@@ -11,6 +11,500 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.17.9] - 2026-11-28
+
+### Added
+- **`test_pack_and_serial_hand_the_leg_the_same_signal_birth`**
+  (`scripts/tests/test_run_tests_leg_parallelism.py`) pins the one part of this
+  that the runner owns: a packed leg and a serial leg must be handed the *same*
+  signal posture, and neither may be handed an ignored `SIGINT`/`SIGQUIT`. It runs
+  the shipped runner twice (`HSCC_TEST_PARALLEL=1` and `=3`) against a
+  `HSCC_TEST_PY` stand-in that reports the dispositions it was born with, and the
+  runner is launched behind a `preexec_fn` reset so the answer is the runner's own
+  doing rather than the launch shape of the suite that asks (the same launcher-side
+  shape #833 put on `test_load_burners.py`).
+  Teeth, by mutation: comment out `set -m` at `run_tests.sh:837` and the case goes
+  red with `pack=[{'INT': 'SIG_IGN', 'QUIT': 'SIG_IGN'}]
+  serial=[{'INT': 'HANDLER', 'QUIT': 'SIG_DFL'}]` — the pack half alone, which is
+  exactly the drift that would otherwise resurface as a signal-test flake two
+  layers away. With `set -m` restored the file is `25 passed`.
+  Why a pin and not a reset in the runner: an ignore handed down by the *spawner*
+  cannot be undone inside `run_tests.sh` either (measured below), so the runner can
+  only promise not to add one itself. `run_tests.sh` is unchanged.
+- **`hscc doctor` can now SEE a stale sparkrun reservation — and release it
+  only when the operator says so.** A killed sparkrun client leaves a
+  reservation row in sparkrun's operations ledger whose owner pid is dead;
+  the next launch or proxy start then fails "Execution resources are busy or
+  require reconciliation after an interrupted operation" — this is what
+  blocked the .244 orchestrator launch during the template switch, and
+  nothing in hscc could see the row, so a stale claim read as real
+  contention. New row `sparkrun reservations (stale execution claims)`
+  reports every dead-owner claim NAMED, with its resource, pid and NODE
+  (WARN, never fatal — a stale row blocks a launch, it does not condemn an
+  install). `doctor --fix` is the release half and the ONLY path that
+  deletes: one `reconcile_reservation` call per dead owner. An unanswered
+  probe is an ERROR and its node is never touched — a false-empty would
+  clear the way for a launch that then fails.
+
+  Both rules the card set are held. **Liveness is a fleet fact**: the probe
+  ships to the node and runs there under the node's own sparkrun venv
+  python (resolved from the node's `sparkrun` CLI shebang, the
+  `_SPARKRUN_STATUS_SCRIPT` shape), over the sanctioned
+  `clusterlib.ssh_cmd -> sparkrun_bridge` door — never local, never
+  hand-rolled ssh; a local pid probe is false-empty on this fleet. **The
+  ledger is sparkrun's**: the remote python names only
+  `sparkrun.core.coordination.reservations` (returns `{owner, resource,
+  process, alive}` — the node judging its own processes via
+  `process_identity.alive`) and `reconcile_reservation(…,
+  acknowledge_effects=True)`, which re-checks liveness inside its own
+  `BEGIN IMMEDIATE` and refuses a live owner. hscc never opens
+  `operations.sqlite3`, never greps it, and the probe payload is asserted
+  free of SQL by test. Production transport REFUSES to exist inside a
+  pytest process (the `_default_ssh_factory` fence, shared
+  `doctor_rows.under_pytest` marker); every test injects a host-keyed
+  fake — 29 cases, 0 sockets, 0 real sparkrun imports.
+- **`4node-flash-next-hibrid48` template.** Same uniform 4-node Flash-Next
+  shape as `4node-flash-next-all` (uniform pool, distinct ports, coding family,
+  least-in-flight, xhigh/medium/low tiers), on myllmbox's vLLM build serving
+  `myllmbox/Qwen3.8-Flash-Next-hibrid48`. Measured on one GB10 per candidate
+  (llama-benchy 0.4.0, code corpus, 3 runs): ~53 t/s on one stream at 32k-258k
+  depth and ~99-105 t/s per node at 4-10 streams (32k), against ~30 t/s on one
+  stream for the eugr NVFP4 recipe. `max_num_seqs: 5` is sized to the recipe's
+  ~728k-token KV pool (five 128k requests fit, six fall off a measured cliff).
+
+### Changed
+- **`4node-flash-next-all` caps 12/3 -> 6/2**, the operator's live kanban caps.
+  The shipped value would otherwise rewrite the live config on the next
+  `hscc template apply`. `TestShippedTemplateCapsMatchSOT` now pins 6/2 and
+  checks both flash-next templates.
+
+### Fixed
+- **The isolated-install test wrote orchpad into the LIVE Hermes venv.**
+  `test_bootstrap_isolated.py` (and the main-orchestrator e2e) symlink the
+  sandbox's `hermes-agent` to the real tree, so bootstrap's orchpad stage
+  pip-installed into the shared venv with console-script shebangs pointing at
+  pytest's tmp dir. Once that dir was gone, the live `bin/orchpad` and
+  `orchpad-hermes` were dead and the 2.17.8 bootstrap's orchpad stage failed on
+  every orchestrator profile. New `--skip-orchpad-package` (installer
+  `--no-package`): check the package, never install it; profiles are reported
+  `skipped` when none is there. Both real-bootstrap tests pass it, and the
+  isolated test now asserts the live venv's `bin/orchpad*` and dist-info
+  `RECORD` are byte-identical before and after.
+- **A user's own orchpad install is never broken.** orchpad is standalone, so it
+  may be installed before hscc. The stage no longer reinstalls the pin over any
+  version that is not exactly the pin: a version at or above the pin is left as
+  it is (no downgrade), a local/editable checkout (`direct_url.json`
+  `dir_info`) is `user-managed` and left alone whatever its version, and only a
+  missing or older regular install is installed/upgraded. Standalone installs
+  outside the Hermes venv are never touched; `plugins.enabled` keeps every
+  existing entry.
+- **A leg-log sweep that deleted nothing read exactly like a host with no
+  litter.** `run_tests.sh` printed its reclaim line only when it took a dir, so
+  a packed run could not tell "nothing to reclaim" from "the reclaim is a no-op
+  on this host" — the same blind spot that let #825 ship a sweep that deleted
+  nothing on the Linux runner while every must-survive case stayed green
+  (t_3d406a71). The sweep now reports on every packed run:
+  `parallel: leg-log sweep: took N stale leg-log dir(s) older than Xs (scanned M)`.
+- **`test_the_sweep_is_off_when_its_floor_says_off` false-failed a gate on a busy
+  host (the `scripts` leg of PR #832).** Its fixture — a dir backdated past the
+  default floor inside the host-global `/tmp/hscc-legs-*` namespace — is precisely
+  what any other suite's start-time sweep is entitled to take, and age plus uid is
+  the sweep's entire eligibility test. The case now takes its verdict from the
+  pack's own captured stream (no report ⇒ the floor skipped the block, which is the
+  property) and skips with the cause named when a concurrent suite took the
+  fixture; `test_the_sweep_is_not_on_the_serial_path` carried the same racy half.
+- **A template switch left a stale `serve_cmd` on the unit and every status
+  read errored about it forever (t_207ee360).** apply's Step 1 intentionally
+  carries recorded `serve_cmd` values across the serving.json rewrite — so
+  across a template switch it carried the PREVIOUS recipe's command onto the
+  unit's new fields too. The stored command then contradicted the unit it sat
+  on, and the daemon's refuse-a-corrupt-record guard did its job: every
+  `autodown status` / `fleet_up_plan` printed `serve_cmd refused ... using
+  derived command` for that unit — permanently, on every read (live incident:
+  the operator's `orch` unit, key removed by hand). The carry-forward is now
+  NARROWED, not removed: a record is preserved only while its PLACEMENT
+  (recipe path, `--hosts` node set, `--port`) still matches the unit's
+  fields; a placement contradiction means stale by definition, and the record
+  is dropped and named in the apply step
+  (`serve_cmds_stale_dropped: ["orch: serve_cmd recipe ... != unit recipe ..."]`).
+  Placement is judged through the `_serve_cmd_flags` normalisation — never raw
+  argv equality — and uses the SAME definition the daemon guard applies
+  before trusting a record: the carry decision and the refusal decision must
+  agree, or apply re-plants what status reads then refuse. Flag-only
+  differences are NOT dropped: a recorded flag the current render dropped is
+  drift/override evidence, which is the half the carry exists to preserve and
+  the next apply's drift check is its arbiter. Dropped records are never
+  rewritten: provision stamps only what it actually launched, and the carry
+  must not claim a launch that did not happen; a recipe-changed unit is
+  relaunched by provision in the same apply and re-stamps a fresh command.
+  The existing pin
+  `test_apply.py::TestServeCmdCarriedAcrossRewrite` was deliberately narrowed
+  to the placement-matching case, and the non-regression half (placement
+  matches, flag differs -> survives byte-identical) is pinned by new tests.
+- **A config-side non-OK step no longer records the template just because a
+  launch step ALSO warned (t_59c72c12).** #842 lifted the applied-record veto
+  for non-OK LAUNCH steps and stated the invariant that a non-OK CONFIG-side
+  step "keeps the full veto" — but the code only filtered `unconfirmed` to
+  launch steps, so with e.g. `proxy-declaration` warn + `provision` warn the
+  launch warn alone set `launch_unconfirmed`, and the record was then written
+  regardless of why `success` was False. The file's meaning — "these files are
+  on the nodes" — was asserted while a config write had not landed, and the
+  flag (`launch_unconfirmed: ["provision"]`) actively misattributed the gap to
+  the launch. Now the waiver is granted only when EVERY non-OK step is a
+  launch step; any config-side non-OK step anywhere reasserts the full veto and
+  nothing is recorded. The launch-only waiver #842 added is unchanged.
+  Reachable combination today: `proxy-declaration` warn + `provision` warn.
+- **`hscc doctor` can now see a stale sparkrun reservation in the gateway's OWN
+  ledger — the row that actually blocked an orchestrator launch.** #843 shipped
+  the row asking each cluster node about its own reservation ledger, and
+  nothing else; its module docstring stated the premise outright — the two
+  documented sparkrun calls are made "on the node". That premise is false for
+  the incident it was written for: the stale row that blocked the orchestrator
+  launch sat in the gateway host's own `~/.config/sparkrun/operations.sqlite3`
+  (`process {"pid": 71357, "platform": "darwin"}`), because it is the sparkrun
+  client `hscc apply` spawns LOCALLY that holds that claim — ledger and owner
+  pid both local. **The node-only probe reported that host clean.** The row now
+  probes both ledgers, through the SAME two calls (`reservations(root)`,
+  `reconcile_reservation(root, owner, acknowledge_effects=True)`), the local one
+  run under hscc's own sparkrun venv python — resolved by
+  `hscc_daemon.sparkrun_bin`, the resolver hscc already uses for local sparkrun
+  work, never a PATH `python3`.
+
+  Liveness needs no new logic and must not get any: sparkrun answers `alive`
+  with its own `process_identity` compare, and a compare is only valid on the
+  host that owns the pid. That is why the local ledger cannot be read from a
+  node either — a `platform: "darwin"` identity matched against a node's
+  `/proc` identity is never equal, so a remote probe would call a LIVE local
+  owner dead, and "dead" is the only thing that licenses a delete. So the
+  corrected rule is *ask liveness where the owner process lives* — one
+  question per ledger, never one question for the fleet.
+
+  The boundaries that made #843 correct are unchanged, and now hold for both
+  legs: hscc still never opens the ledger — zero `sqlite3`, zero `connect()`
+  (pinned by an AST sweep of the module, not by a grep that a reworded comment
+  could dodge). An answer we cannot trust is an ERROR, never "no
+  reservations". Release stays explicit-operator-only and fail-closed: an
+  unanswered probe — local or remote — is `NOT touched` and issues no
+  reconcile, a live owner is `LEFT` with sparkrun's own refusal named, and
+  both doors REFUSE to exist inside a pytest process, so a suite that forgets
+  to inject can neither reach the fleet nor read the operator's own ledger.
+  Classification of an answer and the release rule are each ONE function
+  shared by both legs, so the local ledger cannot inherit a weaker rule than a
+  node's.
+- **`hscc node resume` confirms a restart from `/health` and `/v1/models`.**
+  The resume no longer treats the launch client's exit code (or an inference
+  token) as the verdict. A unit that answers both endpoints is reported
+  RESUMED and its pause is cleared even when the client was cut loose or exited
+  non-zero. When the client failed or was cut loose and the unit is still
+  loading, the interactive resume keeps re-asking both endpoints every 5 s for
+  up to 900 s (`HSCC_RESUME_CONFIRM_BUDGET`; 0 = ask once) before deciding it
+  is NOT confirmed; the wait only reads the endpoints and never relaunches. The
+  daemon expiry stream always uses the single ask (budget 0), so a slow unit
+  cannot hold its stream thread. The launch-path probe is unchanged.
+- **`test_signal_to_the_harness_takes_every_burner_with_it[2-130]` was not a
+  timing flake: it was the *launch shape of the suite*.** `load_burners.sh` traps
+  INT, TERM and HUP, and a POSIX shell is not allowed to `trap` a signal it was
+  born ignoring — bash 3.2 obeys that. An inherited `SIG_IGN` is sticky: `execve`
+  preserves it, CPython does not install its own SIGINT handler over one, and
+  every child inherits it again. So when the suite is started as an
+  **asynchronous command of a non-interactive shell** — `( pytest … ) &`, which is
+  how `scripts/run_tests.sh` starts every leg in parallel mode and how all three
+  audits reproduced this stall — the harness is born deaf to SIGINT, the kernel
+  *discards* the test's SIGINT (t_44a09412 read a stalled harness from outside:
+  `ignored INT=1 / caught INT=0`, while `caught TERM=1 HUP=1` —
+  `docs/audits/load-burners-sigint-trace-stage_t_5f9fab03.md`), the trap never
+  runs and the harness has no internal end: it dies only at its own 60 s
+  watchdog. The same file launched in the **foreground** is born `SIG_DFL` and
+  passes — which is the "sibling-suite dependent" and "tight race" readings
+  reaching for, and neither is needed.
+  **Ruling:** the launcher fixes it, not the assertion. `_running()` now passes
+  `preexec_fn=_born_able_to_trap`, which resets INT/TERM/HUP to `SIG_DFL` in the
+  child between fork and exec, so the harness is born able to trap the signals the
+  harness's own contract says it handles, whatever shape started the suite. No
+  skip, xfail, retry or widened timeout, and no change to `load_burners.sh`, to
+  `run_tests.sh`, or to the arm's assertions.
+  `test_the_reset_is_what_the_int_arm_rests_on()` pins the reset: it puts the
+  suite process itself into the born-ignoring state, launches the harness from
+  there, and still requires `exit 130` — so if the reset is ever dropped the
+  suite goes red in *every* launch shape instead of the flake silently returning.
+* `scripts/load_burners.sh` can now take the SIGINT that `cmd &` handed it. POSIX (sh spec, *Asynchronous Command*) makes a non-interactive shell give an `&` command SIGINT as `SIG_IGN`, the ignore survives `fork`+`execve`, and a shell may not `trap` a signal it inherited ignored — so bash 3.2 silently refused the harness's own `trap … INT`, the kernel discarded every SIGINT addressed to it, `cleanup()` never ran and the burners orphaned: the t_71ed3b1c incident recreated by nothing but how the process was started. Measured on one test file with no sibling suite and no load: `1 failed, 6 passed in 14.09s` as `cmd &` vs `7 passed in 4.14s` in the foreground, and `ignored INT=1 / caught INT=0` on the harness with SIGINT not delivered — so the `t_f8e6fe38` alone-vs-paired split (0/60 vs 4/4+2/2) was the launcher, not the second suite or CPU pressure. It is not confined to a diagnostic: `scripts/run_tests.sh`'s pack mode launches every leg as `( … ) &`.
+* The harness restores its own disposition, because the harness owns the no-orphan guarantee: when `trap -p INT` reports no trap (exact on bash 3.2, and costs no process), it asks python3 — already a dependency of `new_group` — whether SIGINT is inherited ignored and, if so, re-execs the same script once through an interpreter that puts it back to `SIG_DFL`. Pid, session, argv and the output contract are preserved (argv is rebuilt from `$BURNERS`/`$LIMIT`/`$@`, because the parse-time `shift`s have already consumed the first two). TERM and HUP stay as inherited — `nohup` ignores HUP, and with those ignored the harness survives rather than orphaning — and `HSCC_LOAD_BURNERS_KEEP_SIGINT=1` keeps the caller's ignore. No test file touched, no timeout raised, no `loadstress` marker, wait/trap structure unchanged.
+* `HSCC_LOAD_BURNERS_TRACE` gains a `sigint-reset` marker, so the fix path is observable in the trace the loadstress leg already uses. `docs/audits/load-burners-signal-owner_t_8bb39d12.md` records the 2×2 (disposition is causal; the async shape is neither necessary nor sufficient), the `trap -p` discriminator, and corrects both parent audits' "narrow startup race" wording: under such a launcher the SIGINT is lost every single time.
+- **A healthy, busy merge queue read as a stalled one, because the surfaces
+  showed neither liveness nor reasons.** Measured 2026-11-27:
+  `state/merge_queue.json` held a live gating claim (PR #847, elapsed 90.4 s)
+  while `hscc merge-queue list hscc --json` answered `in_flight: None` with
+  two waiting PRs exposed as bare `{pr, attempts}` rows — two orchestrators
+  read that pair as a 4-hour livelock while the engine was alive and
+  REFUSING those waiting PRs every tick (`mergeable=CONFLICTING` each,
+  checks green, 25–26 commits behind main). Three reporting gaps, three
+  fixes, no queue decision touched:
+  1. **Liveness is a surface now.** `view()`, `status --json` and
+     `list` carry an `engine` block: the age of the LEDGER write
+     (`generated_at`, advances every tick that returns) and of the
+     health STAMP (heartbeats from inside a gate leg), and
+     `seconds_since_last_write` — the fresher of the two. A ledger
+     alone freezes for a whole leg and would call a live gating engine
+     dead; the pair cannot. "No claim, 400 s" is a healthy idle;
+     "no claim, 4 h" visibly is not.
+  2. **A waiting entry names WHY it waits.** The wait-list drain and the
+     initial park now stamp `waiting_reason`/`waiting_detail` onto the
+     entry (rendered by `view` rows and `list`; carried whole by
+     `status --json` / `list --json`):
+     `dirty-head` (mergeable=CONFLICTING) is distinct from
+     `checks-failing`, `checks-pending`, `changes-requested`,
+     `draft`, `merge-unknown` — the refusals that looked like one
+     state today are distinct fields, asserted, not log volume.
+  3. **`list` renders a held claim.** It used to print "merge queue is
+     empty" while a gate ran — the claim was in the data but not on the
+     human surface.
+- Classification reuses `_pr_ready`/`_checks_verdict` verbatim —
+  `required_checks=None` ("could not determine") passes through
+  un-normalized, so an undetermined answer is never read as
+  green.
+- **A failed launch step silently kept the OLD template as `applied`, so
+  `template status` lied (t_cf6bf476).** `apply_template` wrote
+  `~/.hscc/applied_template.json` only when EVERY step came back OK — so an
+  apply where serving/models/config/routing/caps/reasoning all wrote cleanly
+  but ONE launch step reported failed recorded NOTHING, and the status read
+  path kept reporting the PREVIOUS template after a successful switch (the
+  operator had to write the file by hand). One failed sub-step vetoed the
+  whole record: the file's meaning — "what is applied to the nodes" — was
+  coupled to launch CONFIRMATION, not to what was actually written.
+  Now the record tracks the writes: a non-OK **launch-side** step
+  (`provision`, `gateway-restart`) still fails the apply, but the new
+  template is recorded with a `launch_unconfirmed: true` flag naming the
+  unconfirmed steps, and the apply report carries the same flag. A non-OK
+  **config-side** step keeps the full veto — it means one of hscc's own write
+  claims is false, and a rolled-back apply records nothing either way. A
+  clean apply's record gains NO new keys — full-green records stay
+  byte-identical to before (§7 no-phantom-key rule). Rejected alternative —
+  re-checking unit health before deciding to record: it re-couples the record
+  to live cluster state, can time out or race a slow vLLM start, and a
+  health-check false-negative would reproduce the exact stale-record bug this
+  fixes, while the honest answer to "what did apply write?" is already in
+  hand at that point in the flow.
+- **A dead worker proxy is now detected from the port OR from sparkrun's
+  state, and restarted by replaying the argv hscc actually started.** The
+  2026-11-27 shape was `No proxy state found` with nothing listening on :4000;
+  `check_proxy` decided health only from its `/v1/models` probe and rebuilt a
+  launch command when it did repair. `check_proxy` now reads two independent
+  liveness signals before its catalogue verdict — the listener on the port and
+  sparkrun's own `proxy status --json` record — and either missing signal is a
+  dead proxy. A confirmed dead proxy also no longer sleeps out the normal
+  relaunch cooldown.
+- **The restart is a detached replay with an observed verdict.** hscc records
+  the exact start argv in its own durable `proxy_launch` stream (the proxy check
+  rewrites `proxy.json` every tick, so the seed cannot live there). On death the
+  tick writes the detection and the issued argv to state BEFORE spawning, runs
+  the recorded argv in a new session, then polls the port. `restart_state` is
+  `verified` only when a listener is observed again; otherwise it stays
+  `issued`/pending and the next tick finishes the observation. A watchdog that
+  loses its own inference path mid-restart therefore cannot erase the report or
+  claim a recovery it did not see.
+- **Both hscc start paths seed the replay.** The daemon's relaunch/repair paths
+  record the argv they execute, and `hscc cluster apply`'s `install_proxy`
+  records `sparkrun proxy start --port <port> --cluster hscc` after a successful
+  start, so the port and cluster survive a later replay.
+- **A replay still starting is observed, not spawned again.** The first replay
+  tick could only wait `PROXY_REPAIR_VERIFY_WAIT_S` (20 s); a litellm-through-uvx
+  launch often takes longer, so the next tick found the port free and started a
+  SECOND detached proxy. While the durable `restart_state: issued` row is
+  younger than `PROXY_RELAUNCH_DOWN_COOLDOWN_S` and its `restart_pid` is alive,
+  `check_proxy` now observes the port only — no lease, no strike, no spawn — and
+  writes `verified` if the child has bound. A dead child with a free port still
+  replays (the dead-entrypoint case), and a verified successful listener resets
+  the streak.
+- **Replay attempts are bounded by the existing durable streak.** An argv that
+  never binds used to spawn once per tick forever. The replay path now counts
+  against `relaunch_streak` / `PROXY_RELAUNCH_MAX_CONSECUTIVE`: at the cap it
+  stops spawning and raises the existing `proxy.relaunch.stalled` alarm instead,
+  so a broken replay pages once rather than storming.
+- **The replay executes the same sparkrun binary that was recorded.** `install_proxy`
+  records the bare `sparkrun` name from an interactive shell, but the daemon runs
+  under a launchd PATH where that name can resolve to a different install or not
+  at all. The recorded list is kept verbatim and `argv[0]` is resolved at REPLAY
+  time through `hscc_daemon.sparkrun_bin.exec_argv`; an absolute `argv[0]` passes
+  through unchanged and every recorded argument (port, cluster) stays
+  byte-identical. The resolved argv is what `restart_argv` carries.
+- **A dead sidecar read as ALIVE, so a green teardown red-gated a queue run (the
+  `hscc-api` leg of PR #836).** `_alive` probes twice — `kill(pid, 0)` first, then
+  `ps -ww -o state=,command= -p` — and the second answer was thrown away whenever
+  it came back empty: empty output became `UNKNOWN`, and `UNKNOWN` is reported as
+  *alive*. Measured on macOS, a reaped pid makes that `ps` exit **1** and print
+  **nothing** — it is answering "there is no such process", the same statement the
+  `/proc` branch already makes from a missing `stat`. So when the reaper lands
+  between the two probes, the assertion taken right after `_wait_until_gone` has
+  already seen the pid go — `assert not _alive(info["pid"], serve_marker)` —
+  answers "alive" and reddens on a serve that is verifiably dead. Now a probe that
+  RAN and reported no such process is `DEAD`. A `ps` that could not run stays
+  `UNKNOWN`, and an empty answer with a ZERO exit stays `UNKNOWN` too: "gone" is
+  the answer that can hide an orphan. No bound widened, nothing skipped, retried
+  or re-timed.
+
+### Verified
+- `hscc-bootstrap/tests`: 1567 passed, including the real isolated and
+  main-orchestrator bootstraps; an md5 of the live venv's `bin/orchpad`,
+  `bin/orchpad-hermes` and the orchpad `RECORD` was identical before and after
+  the run. 8 new cases in `test_install_orchpad_t_2d87d94d.py` (newer, editable,
+  older, enabled-entries, `--no-package` both ways, flag plumbing, version
+  compare).
+- The #832 failure reproduced first, deterministically: that one case plus a
+  concurrent default-floor `run_tests.sh` ⇒ `AssertionError: the sweep ran with
+  the floor at 0` in 2.75 s. Probes: default floor takes an aged foreign fixture
+  (`took 2 … (scanned 2)`), `HSCC_LEG_SWEEP_MIN_AGE_SECONDS=0` prints no report
+  and leaves it.
+- `scripts/tests/test_run_tests_leg_tmp_lifecycle.py` +
+  `test_run_tests_leg_parallelism.py` + `test_run_tests_leg_log_path.py`:
+  **49 passed**, and the same files green while a concurrent suite keeps starting
+  beside them.
+- `hscc-bootstrap/tests/test_doctor_sparkrun_reservations.py`: 29 -> **53**
+  cases. Pinned in BOTH directions, so a regression to node-only probing
+  cannot look green: a `platform: "darwin"` dead-owner row seeded in the
+  faked local ledger is reported stale, AND the node leg is asserted to answer
+  **clean** for that same fixture — the miss itself is under test. The local
+  leg also stands alone with ZERO cluster hosts (the incident host is not a
+  fleet node), an alive local pid is reported live and never nominated for
+  release, the fake judges `alive` off this machine's real process table
+  (`os.getpid()` is live; a scanned-down pid is provably dead) rather than a
+  typed flag, and the two doors are shape-guarded against each other — a node
+  transport handed an argv list, or the local runner a shell string, fails
+  rather than answering.
+- The local probe ships the SAME embedded payload the remote base64's to a
+  node (byte-identical assertion); production execs it under the RESOLVED
+  sparkrun interpreter with the timeout forwarded and never `shell=True`, and
+  spawns NOTHING when that interpreter is unresolvable — the v1.15.0
+  false-empty class, closed on the new path as it was closed on the old one.
+- `hscc-bootstrap/tests/test_doctor.py`: 2 `--fix` no-op cases now state the
+  local ledger they previously never asked about — an empty `fixes_applied`
+  means "nothing needed fixing", not "nobody looked at this leg".
+- Shape, measured rather than inferred (`probe_chain.py`): a suite-shaped python
+  process launched `foreground sh -c …` reads
+  `<built-in function default_int_handler>`; the same process launched as
+  `sh -c '… &'` reads `<Handlers.SIG_IGN: 1>`. A `/bin/sh` born default traps a
+  self-sent SIGINT (`CAUGHT`); a `/bin/sh` born ignoring does not (`NOBODY`) —
+  the `trap` never installs.
+- Red before, deterministically, at load 3.7–4.3 on 14 cpus
+  (`sigint_shape_rig.sh`, base `a7041cf5`): **background 5/5 runs failed**
+  (`1 failed, 2 passed, 4 deselected`, 11.7 s each — the 10 s `proc.wait` plus
+  the rescue `terminate()`), **foreground 0/5** (3 passed, 1.6 s each). A
+  reproduction that does not depend on CPU load or on a ms-wide race.
+- Green after, same rig, same load: **background 0/5 failed** (`3 passed`,
+  1.7 s each — the run time falling from 11.7 s to 1.7 s is the stalled harness
+  gone), and `[2-130]` alone **20/20 runs passed** in the background shape with
+  ten CPU burners alive, load 5.5–8.8 recorded per run (skill
+  `hscc-ci-flake-triage` §3).
+- Teeth by mutation, not by reading: delete the `preexec_fn` argument and the
+  file goes `1 failed, 7 passed` — the failing case is
+  `test_the_reset_is_what_the_int_arm_rests_on`, in the *foreground* shape, where
+  the three ordinary arms still pass. That is the point of the pin: it catches the
+  dropped reset in the launch shape that hides it.
+- 0/20 and 0/5 against a 5/5-reproducible base is not by itself proof of
+  elimination at a low rate — the real proof is this arm running inside every
+  queued gate. What *is* proved here is that the failure has a shape, the shape
+  is named, and the shape is severed.
+- **The premise "packed legs inherit SIGINT ignored" is false for the runner as
+  it is written, and the serial and packed gates test the *same* signal posture
+  today.** Measured end-to-end through the real `scripts/run_tests.sh` (a stand-in
+  `HSCC_TEST_PY` that reports its own dispositions instead of running pytest — the
+  runner's own launch line, nothing edited):
+  `HSCC_TEST_PARALLEL` unset **and** `=2` both hand the leg
+  `INT=default_int_handler QUIT=SIG_DFL TERM=SIG_DFL HUP=SIG_DFL`, i.e. born able
+  to trap. The switch is `set -m` at `run_tests.sh:837`: bash 3.2 non-interactive
+  with job control in effect does *not* apply the POSIX "asynchronous command
+  ignores INT and QUIT" rule to its `&` children — measured in all four
+  combinations (`neither` → INT/QUIT `SIG_IGN`, `m_only` → default, `trap_only` →
+  `SIG_IGN`, `both` → default), so `set -m` is what severs it and the runner's own
+  `trap on_sigint INT` contributes nothing to the child. The bad birth is real but
+  comes from `cmd &` **without job control** — the audit rigs
+  (`docs/audits/support/t_44a09412/pair_chase.sh:34,36`), not from the pack.
+- **The `set -m` protection has a limit worth naming: it stops bash ADDING the
+  ignore, it does not undo one already handed down.** A parent (the analogue of a
+  daemon or a wrapper) that is itself ignoring INT, launching the same pack shape,
+  yields `INT=SIG_IGN QUIT=SIG_IGN` legs **with and without** `set -m` (2 runs
+  each): only `SIG_IGN` survives `execve`, so nothing between can repair it. That
+  is why the fix for a trap-a-child case belongs on its own launcher (#833) and
+  why the runner is only asked to be consistent with itself.
+- **Which gate the queue runs:** the serial one. `merge_queue.RUN_TESTS_GATE` is
+  `bash scripts/run_tests.sh` (merge_queue.py:264), the narrowed form only prepends
+  `HSCC_TEST_LEGS` (:1235), and `HSCC_TEST_PARALLEL` appears nowhere in the tree
+  outside `run_tests.sh` and its own tests — unset means the serial loop
+  (`run_tests.sh:610`). GitHub CI runs one leg per job the same way
+  (`.github/workflows/pytest-legs.yml:288-290`).
+- **The daemon-as-spawner path is self-neutralising.** `merge_queue.py:2062` spawns
+  the gate with plain `Popen(start_new_session=True)`, so the gate inherits the
+  daemon's disposition — but only an *ignored* disposition survives `execve`, and
+  the daemon entry installs INT/TERM/HUP handlers before it ever gates anything
+  (pinned by `test_daemon_entry_signal_mask_t_81e00872.py`). Measured both halves:
+  a parent born `SIG_IGN` that installs handlers → child `INT=default`; the same
+  parent without handlers → child `INT=SIG_IGN`. So a queue gate cannot inherit the
+  ignore through a daemon that handles its own stop signals.
+- **Mechanism confirmed at test level rather than assumed**: an inherited `SIG_IGN`
+  does reach a test's own `Popen` child through a real pytest session (pytest
+  installs no SIGINT handler of its own, so there is nothing for `execve` to reset),
+  and a `/bin/sh` (bash 3.2) born ignoring SIGINT does not run its INT trap — it
+  survived the signal and had to be killed, where the same script born default
+  caught it and exited 130.
+- **The inventory, asked twice rather than read**: every case in the tree that
+  delivers a catchable signal to a real child (`send_signal`/`os.kill` with
+  INT/TERM/HUP/QUIT — 4 `send_signal` sites, the rest `os.kill`) was run once with
+  the suite born default and once with it born `SIGINT/SIGQUIT`-ignored, same
+  interpreter, same env, same node ids. **One case changes verdict.**
+
+  | case | born default | born ignoring | verdict |
+  |---|---|---|---|
+  | `test_load_burners.py::test_signal_to_the_harness_takes_every_burner_with_it[2-130]` | 7 passed | **1 failed** (10 s `wait` then the rescue `terminate`) | dependent — the shell harness cannot trap an INT it was born ignoring; fixed at the launcher by #833 |
+  | `test_loadstress_leg.py::test_a_signal_to_the_leg_takes_the_burners_with_it[SIGTERM/SIGINT]` | 2 passed | 2 passed | independent — the leg is python and `_forwarded_stop` installs its own handler; the harness dies through the closed pipe, as that case's own docstring already says |
+  | `test_run_tests_leg_parallelism.py` (24 items, incl. the SIGTERM-to-the-runner case) | 24 passed | 24 passed | independent — TERM is not in the async-ignore set |
+  | `test_daemon_entry_signal_mask_t_81e00872.py` (8) | 8 passed | 8 passed | independent — the child blocks/unblocks the *mask* and installs its own handler; the async rule touches dispositions, not masks |
+  | `test_api_cli_stop_sidecar.py` (the 3 signalled cases) | 6 passed | 6 passed | independent — python child with its own handlers; also `@pytest.mark.loadstress`, so it never runs packed anyway |
+  | `test_api_server_stop_signal.py` (20) | 20 passed | 20 passed | independent — same two reasons |
+  | `test_api_cli_detach_stdio.py` (6) | 6 passed | 6 passed | independent — SIGTERM only |
+  | `test_gateway_serve_watchdog.py` (20) | 19 passed, 1 xfail | 19 passed, 1 xfail | independent — SIGKILL/SIGTERM only |
+
+  Two structural facts do the rest of the work: the only two files the stress leg
+  runs (`scripts/loadstress_leg.py:74-76` — `hscc-api/tests/test_api_server_stop_signal.py`,
+  `hscc_daemon/tests/test_api_cli_stop_sidecar.py`) are `@pytest.mark.loadstress`,
+  so every ordinary leg deselects them, and `run_tests.sh` forces the loadstress
+  leg serial ("the loadstress leg needs the box to itself") — those signal cases
+  cannot be packed even when a pack is requested. Everything left in an ordinary
+  leg either signals a python child that installs its own handler, or signals
+  TERM/HUP/KILL, which the async rule does not touch.
+- **Answer to the card's question:** the serial gate and the packed gate do **not**
+  test different signal postures today, and the queue runs the serial one; only the
+  `load_burners` case was ever disposition-dependent, and it is fixed at the
+  launcher by #833. What is new is the pin that keeps the two shapes from
+  diverging silently later.
+- `hscc_daemon/tests/test_health.py`: new `TestProxyLivenessReplay` pins the
+  port-dead and state-missing signals independently, exact-argv replay,
+  durable-before-spawn ordering, no restart on a healthy proxy, pending (not
+  "back") when nothing is observed, and the recorded argv surviving a state
+  rewrite. Follow-up cases pin the slow binder (tick 1 spawns; tick 2 with the
+  PID alive spawns nothing; a later tick verifies), a dead child with a free port
+  (exactly one new spawn), an always-failing argv (spawn count stops at
+  `PROXY_RELAUNCH_MAX_CONSECUTIVE` and the stall alarm fires), and replay-time
+  binary resolution (bare name resolved through a fake `exec_argv`, absolute
+  name untouched, arguments byte-identical).
+- `hscc-cluster/tests/test_apply.py`: `install_proxy` records the exact
+  `--port 4000 --cluster hscc` argv for the daemon's replay.
+- Run: `HSCC_TEST_LEGS=hscc_daemon bash scripts/run_tests.sh` and
+  `HSCC_TEST_LEGS=hscc-cluster bash scripts/run_tests.sh` — both green.
+- Reproduced before touching anything: **1 failed in 24** `[poison]` runs of
+  `test_watchdog_buries_its_child_when_the_parent_is_sigkilled` on the gate host,
+  and **2 in 30** in a bare sampling loop of just those two probes, both with
+  another `run_tests.sh` running beside them. The flip printed
+  `('Z', False) -> ('Z', True)` and then `unknown`; direct probes of the same
+  `ps` gave `rc=1` with empty stdout for a reaped pid and `rc=0`/`Z <defunct>`
+  for a zombie — the two answers the reader had been merging.
+- `test_state_and_command_believes_a_ps_that_says_no_such_process` is the
+  BSD-branch half the file was missing (the Linux branch already had a fake
+  `/proc`): **red against the unfixed reader**
+  (`('unknown', None) != ('dead', None)`), green after, and it pins a `ps` that
+  cannot run and an empty-with-zero-exit answer as `UNKNOWN`.
+- After the fix: **0 in 34** `[poison]` runs and **0 in 40** probe-loop flips at
+  load ~2.1, and the same loop's re-read now reports `dead` where it reported
+  `unknown`. `hscc-api/tests/test_gateway_serve_watchdog.py`:
+  **20 passed, 1 xfailed**.
 ## [2.17.8] - 2026-11-25
 
 ### Added
