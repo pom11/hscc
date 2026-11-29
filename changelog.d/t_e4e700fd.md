@@ -1,7 +1,7 @@
-## Added
+kind: Added
 
-- `orchpad_overview` agent tool (main orchestrator only) and
-  `GET /v1/orchpad/overview`: a read-only cross-pad view over every
+- **`orchpad_overview` agent tool (main orchestrator only) and
+  `GET /v1/orchpad/overview`.** A read-only cross-pad view over every
   orchestrator pad. Per the operator re-scope, hscc adds no overview logic of
   its own — both surfaces delegate to the standalone orchpad CLI's own
   `show --all-under <profiles> --json` (orchpad O4, orchpad 0.2.0) through one
