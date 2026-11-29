@@ -118,6 +118,13 @@ def _inject(profile: str, message: str, mode: str) -> dict:
     injection (no pane / ambiguous pane / bad mode) or a tmux failure is
     REPORTED, never raised — a pause must hold the board even when the
     orchestrator's pane is gone.
+
+    ``kind`` rides along when the raised error names one (``InjectError.kind``,
+    e.g. ``no_panes``/``ambiguous`` — t_4b3e3806's reason codes), so a caller
+    can tell WHICH refusal this is. :func:`resume` uses it to report a missing
+    pane as a warning instead of damage; a caller-supplied ``inject`` without a
+    kind is classified by the message text alone (see
+    :func:`_orchestrator_report_is_missing_pane`).
     """
     repl = _load_repl_inject()
     if repl is None:
@@ -126,7 +133,11 @@ def _inject(profile: str, message: str, mode: str) -> dict:
     try:
         receipt = repl.inject(profile, message, mode=mode)
     except Exception as exc:  # InjectError or anything a live tmux raises
-        return {"ok": False, "error": str(exc)[-200:] or repr(exc), "mode": mode, "pane": None}
+        res = {"ok": False, "error": str(exc)[-200:] or repr(exc), "mode": mode, "pane": None}
+        kind = getattr(exc, "kind", None)
+        if kind:
+            res["kind"] = kind
+        return res
     return {"ok": True, "error": None,
             "mode": receipt.get("mode"), "pane": receipt.get("target")}
 
@@ -150,6 +161,33 @@ def active_crons(profile: str, cron: Callable = _run_cron) -> list:
 def orchestrator_for(board: str) -> str:
     """Per-project orchestrator naming convention: board `<p>` -> `<p>-orch`."""
     return f"{board}-orch"
+
+
+def _orchestrator_report_is_missing_pane(rep) -> bool:
+    """True when an ``_inject`` report says the orchestrator's pane is ABSENT.
+
+    repl_inject's ``InjectError(kind="no_panes")`` (``resolve_pane``) means zero
+    tmux panes run a Hermes REPL for the profile. A missing pane is not board
+    damage — it means nothing is there to RECEIVE the wake — so ``resume``
+    turns it into a warning on a successful release (t_8e1b95e4). Every other
+    injection failure stays a hard ``ok: False``: an ambiguous pane, a tmux
+    transport error and a missing ``hscc-api`` plugin are all things an operator
+    must still fix.
+
+    Classification is ``kind`` first — the reason code, the robust signal, now
+    propagated by :func:`_inject` itself (a test fake raises a real
+    ``InjectError`` with no import). The message-text fallback covers a
+    caller-supplied ``inject`` that returns a bare report (the pause tests'
+    lambda shape) — repl_inject's own wording, "no tmux pane running a Hermes
+    REPL for profile", which t_75f17c83's test pinned exactly.
+    """
+    if not isinstance(rep, dict) or rep.get("ok") is not False:
+        return False
+    if rep.get("kind") is not None:
+        return rep["kind"] == "no_panes"
+    return "no tmux pane running a Hermes REPL for profile" in str(rep.get("error") or "")
+
+
 HOLD_STATUSES = ("running", "ready")
 _DEFAULT = object()   # "use the module-level runner", resolved at call time
 
@@ -495,16 +533,36 @@ def resume(boards: list, *, run: Callable = _run_hermes,
         for card in entry.get("cards") or []:
             r = run(["--board", board, "unblock", card["id"]])
             (released if r.returncode == 0 else failed).append(card["id"])
-        report[board] = {"released": released, "failed": failed,
+        report[board] = {"ok": not failed, "released": released, "failed": failed,
                          "triage_left": entry.get("triage_left") or []}
         if cron is not None:
             report[board]["crons_resumed"] = [
                 c["job"] for c in entry.get("crons_paused") or []
                 if cron(c["profile"], ["resume", c["job"]]).returncode == 0]
         if inject is not None:
-            report[board]["orchestrator"] = inject(
-                orchestrator_for(board), RESUME_NOTE.format(board=board, n=len(released)),
-                "auto")
+            orch = inject(orchestrator_for(board),
+                          RESUME_NOTE.format(board=board, n=len(released)), "auto")
+            # t_8e1b95e4: a MISSING orchestrator pane is not board damage — it
+            # means nothing is there to receive the wake — so a clean release
+            # reports it as a `warning` on an `ok: True` board instead of
+            # ok:False noise indistinguishable from a resume that broke. We
+            # deliberately do NOT spawn a pane: inventing a receiver for a
+            # board the operator never opened would mask exactly the signal
+            # this warning carries. Any OTHER injection failure (ambiguous
+            # pane, tmux transport, missing plugin) keeps ok:False, and an
+            # inject report that is not a dict keeps the pre-fix shape with no
+            # verdict written — a contract this function never graded before.
+            if not isinstance(orch, dict):
+                report[board]["orchestrator"] = orch
+            elif _orchestrator_report_is_missing_pane(orch) and not failed:
+                report[board]["warning"] = (
+                    f"no orchestrator pane for {orchestrator_for(board)!r} to "
+                    f"receive the resume wake on board {board!r} — cards "
+                    "released, nothing steered")
+            else:
+                report[board]["orchestrator"] = orch
+                if orch.get("ok") is False:
+                    report[board]["ok"] = False
     if not paused_boards(state) and "_auto_decompose_was" in state:
         was = state.pop("_auto_decompose_was")
         if was:
