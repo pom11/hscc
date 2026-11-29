@@ -49,6 +49,7 @@ provides_tools:
   - apply_template
   # _ORCH_TOOLS
   - orch_message
+  - orchpad_overview
 # Same registry-first rule as provides_tools above, for hooks: this list
 # mirrors every ctx.register_hook(...) call in __init__.py exactly, in both
 # directions, and the pair is asserted on every suite run by

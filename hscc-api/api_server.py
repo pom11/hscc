@@ -1276,6 +1276,7 @@ import routes_ops  # noqa: E402,F401  (registers /v1/{verify,daemon/status,trigg
 import routes_bootstrap  # noqa: E402,F401  (registers /v1/projects/new/{plan,})
 import routes_kanban  # noqa: E402,F401  (registers /v1/kanban/{blocked,blocked/{id}/recover,stale})
 import routes_merge_queue  # noqa: E402,F401  (registers /v1/merge-queue — the local merge queue's read-only rows)
+import routes_orchpad  # noqa: E402,F401  (registers /v1/orchpad/overview — orchpad's read-only cross-pad JSON)
 import routes_mobile  # noqa: E402,F401  (registers /v1/mobile/summary — read-only per-board status counts for the iOS widget/Live Activity client)
 import routes_template  # noqa: E402,F401  (registers /v1/template/{list,status,preview/{name},validate/{name}})
 import routes_profile  # noqa: E402,F401  (registers /v1/profile/{list,install,export,export/{file}})
