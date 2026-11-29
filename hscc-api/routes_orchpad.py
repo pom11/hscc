@@ -6,33 +6,23 @@ the ``orchpad_overview`` agent tool calls and the operator's own
 re-scope, t_e4e700fd), this route only exposes its JSON over HTTP. No
 handler-local pad parsing; no writes (``show`` reads only).
 
-The profiles dir is an operator-level path, resolved like every other read
-here: the server's ``HSCC_API_PROFILES_ROOT`` intent when set (the D1 channel
-in ``profile_root.py``), else the host default from the shared backend.
+Reads are deliberately OUT of the profile_root write-guard's scope (D11 there);
+the profiles dir is this server's ambient ``HERMES_HOME`` ladder, exactly the
+default the agent tool uses, so the two surfaces resolve identically.
 """
 
 from __future__ import annotations
 
-import os
 import re
 
 from api_server import ROUTES, ApiError
-
-
-def _profiles_dir() -> str:
-    from profile_root import INTENT_ENV  # noqa: PLC0415 - same-package module
-    intent = os.environ.get(INTENT_ENV)
-    if intent:
-        return str(intent)
-    from hscc_daemon import orchpad_overview  # noqa: PLC0415
-    return orchpad_overview.default_profiles_dir()
 
 
 def handle_orchpad_overview(server, ctx, query, body):
     """GET /v1/orchpad/overview — orchpad's JSON, token-gated like every route."""
     from hscc_daemon import orchpad_overview  # noqa: PLC0415
     try:
-        data = orchpad_overview.run_overview(profiles_dir=_profiles_dir())
+        data = orchpad_overview.run_overview()
     except Exception as exc:  # noqa: BLE001 — the backend swallows, this is belt-and-braces
         raise ApiError(500, "orchpad_overview_failed",
                        f"orchpad overview failed: {exc}",
