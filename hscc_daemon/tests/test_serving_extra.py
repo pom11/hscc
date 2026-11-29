@@ -1045,13 +1045,15 @@ class TestResumeReproducesTheLaunchArgv:
     def test_the_fallback_rendering_is_pinned(self):
         """No record ⇒ the field rebuild, EXACTLY as it rendered before this
         card. Pinning it verbatim is what lets the record-preferring change be
-        reviewed as a non-change for every unit that has no record."""
+        reviewed as a non-change for every unit that has no record. (The only
+        token ever added since: the t_86f20269 `--no-ready-wait` tail — a
+        run-time behaviour flag, no intent input moves.)"""
         from hscc_daemon import serving
         expected = ["sparkrun", "run", self.RECIPE_ABS, "--cluster",
                     serving.HSCC_CLUSTER, "--hosts", self.NODE, "--port",
                     "8003", "--no-follow", "--ensure", "--served-model-name",
                     "lab/Flash-Next-NVFP4 worker-model", "--tp", "1",
-                    "-o", "max_num_seqs=5"]
+                    "-o", "max_num_seqs=5", "--no-ready-wait"]
         assert serving._unit_run_cmd(dict(self.UNIT)) == expected
         assert serving._unit_run_cmd(dict(self.UNIT),
                                      prefer_serve_cmd=True) == expected
@@ -1118,3 +1120,116 @@ class TestResumeReproducesTheLaunchArgv:
             "lab/Flash-Next-NVFP4 worker-model orchestrator-model"
         err = capsys.readouterr().err
         assert "serve_cmd refused" in err
+
+
+class TestWakeLaunchSkipsSparkrunReadyWait:
+    """t_86f20269: a derived wake/relaunch launch skips sparkrun's readiness
+    WAIT, because a multi-name ``--served-model-name`` poisons sparkrun's own
+    startup probe.
+
+    sparkrun's probe sends ``overrides["served_model_name"]`` VERBATIM as the
+    probe request's ``model`` (sparkrun orchestration/startup.py:224:
+    ``overrides.get("served_model_name") or
+    recipe.effective_served_model_name`` — a single slot, no per-run
+    second name). vLLM resolves a served name EXACTLY, so a unit launched
+    as ``<concrete> worker-model orchestrator-model`` never answers the
+    probe: the port+health+inference budgets burn to ~66 min and
+    ``sparkrun run`` exits 1 on a unit that is in fact serving fine
+    (observed: ``~/.hscc/relaunch-10.0.0.x-8003.log`` — total 3944.6s,
+    reason "inference").
+
+    DECISION (b): hscc's launches carry ``--no-ready-wait`` and hscc's own
+    checks own readiness — ``health.check_workers`` re-probes every
+    keep-alive unit each tick with the load grace, and the per-unit wedge
+    probe discovers its model from the unit's OWN ``/v1/models``, so a
+    multi-name value can never poison the model hscc sends.
+    REJECTED (a) — derive ``--served-model-name`` as the first name only: it
+    drops the role aliases AND changes sparkrun's intent hash, i.e. the
+    t_e1ff0e8e parallel-duplicate class (a fleet-wide re-key is an operator
+    event, not a bugfix). ``--no-ready-wait`` is run-time behaviour only:
+    the intent inputs keep their exact tokens, so ``--ensure`` re-issues
+    the declared workload unchanged.
+    """
+
+    WK = {"id": "wk1", "role": "worker", "keepalive": True,
+          "nodes": ["192.0.2.246"], "port": 8003, "tp": 1,
+          "recipe": "/abs/recipes/hibrid48.yaml",
+          "model": "myllmbox/Qwen3.8-Flash-Next-hibrid48",
+          "uniform_pool": True}
+    SERVED = ("myllmbox/Qwen3.8-Flash-Next-hibrid48 worker-model "
+              "orchestrator-model")
+
+    def test_derived_launch_skips_sparkrun_ready_wait(self):
+        from hscc_daemon import serving
+        cmd = serving._unit_run_cmd(dict(self.WK))
+        assert "--no-ready-wait" in cmd
+
+    def test_flag_last_and_identity_untouched(self):
+        """The multi-name launch leg stays green: the flag is APPENDED last
+        and none of sparkrun's intent inputs (served names, --tp) move.
+        This is exactly what keeps ``--ensure`` re-issuing the SAME
+        workload (t_e1ff0e8e)."""
+        from hscc_daemon import serving
+        cmd = serving._unit_run_cmd(dict(self.WK))
+        assert cmd[-1] == "--no-ready-wait"
+        assert serving._flag_after(cmd, "--served-model-name") == self.SERVED
+        assert serving._flag_after(cmd, "--tp") == "1"
+
+    def test_resume_record_stays_verbatim(self):
+        """t_09708c17: the resume path returns the RECORDED apply-path argv
+        verbatim — the new derived flag must not leak into it (a resume
+        reproduces its unit's original launch, record included)."""
+        from hscc_daemon import serving
+        recorded = ["sparkrun", "run", "/abs/recipes/hibrid48.yaml",
+                    "--cluster", "hscc", "--hosts", "192.0.2.246",
+                    "--port", "8003", "--no-follow", "--ensure",
+                    "--served-model-name", self.SERVED, "--tp", "1"]
+        cmd = serving._unit_run_cmd(dict(self.WK, serve_cmd=recorded),
+                                    prefer_serve_cmd=True)
+        assert cmd == recorded
+        assert "--no-ready-wait" not in cmd
+
+    def test_hscc_probe_sends_first_name_never_a_multi_name(self, monkeypatch):
+        """hscc's OWN unit probe (the wedge probe's model source,
+        ``health._served_model_name`` → ``_probe_unit_generation``) sends the
+        FIRST id the unit advertises at ``/v1/models`` — never a value
+        containing whitespace, the exact shape that poisons sparkrun's
+        probe. Driven entirely through fakes; no socket is opened."""
+        import json
+        import urllib.error
+        import urllib.request
+        from hscc_daemon import health
+
+        body = json.dumps({"data": [{"id": n} for n in
+                                    self.SERVED.split()]}).encode()
+        posted = []
+
+        class _Resp:
+            status = 200
+
+            def __init__(self, payload):
+                self._p = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return self._p
+
+        def fake_urlopen(req, timeout=None):
+            if str(req.full_url).endswith("/v1/models"):
+                return _Resp(body)
+            posted.append(json.loads(req.data.decode()))
+            # Stop the stream parsing here — the assertion is about the
+            # model in the POSTed probe request, not its answer.
+            raise urllib.error.URLError("fake: no stream")
+
+        monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+        health._probe_unit_generation("192.0.2.246", 8003)
+        assert posted, "the probe never POSTed a completion request"
+        model = posted[0]["model"]
+        assert model == "myllmbox/Qwen3.8-Flash-Next-hibrid48"
+        assert " " not in model

@@ -717,6 +717,49 @@ class TestCheckWorkers:
         assert "relaunch-192.0.2.2-8000.log" in log_path
         assert log_mode == "a"
 
+    def test_relaunch_argv_skips_sparkrun_ready_wait(self, tmp_hfcc_dir,
+                                                     monkeypatch):
+        """t_86f20269: the fire-and-forget relaunch skips sparkrun's startup
+        readiness wait. With the multi-name ``--served-model-name`` the
+        relaunched unit carries, sparkrun's own probe sends that WHOLE
+        string as the probe's ``model``; vLLM resolves served names exactly,
+        so the probe never sees a first non-empty token — 66 min of
+        port+health+inference budget, then rc 1 on a unit that serves fine
+        (observed: relaunch-10.0.0.x-8003.log). The captured launch argv
+        must carry ``--no-ready-wait`` AND keep the full multi-name served
+        value — identity unchanged, wait skipped.
+        """
+        health, serving = self._setup(tmp_hfcc_dir, monkeypatch,
+                                      nodes=["192.0.2.2"])
+        monkeypatch.setattr(health, "http_check",
+                            lambda url, timeout=5: {"ok": False})
+        monkeypatch.setattr(health, "run_cmd",
+                            lambda args, **k: {"ok": True})
+        popen_calls = []
+        def fake_popen(*args, **kwargs):
+            popen_calls.append((args, kwargs))
+            raise RuntimeError("mock")
+        monkeypatch.setattr(health.subprocess, "Popen", fake_popen)
+        # The relaunch log opens for real — redirect ~/.hscc/ into a tmp dir
+        # that EXISTS (note the p[2:]: a leading "/" would make pathlib
+        # REPLACE the tmp root, the trap the sibling test's fake_open hides).
+        hscc_dir = tmp_hfcc_dir / "hscc"
+        hscc_dir.mkdir(exist_ok=True)
+        def fake_expanduser(p):
+            if p.startswith("~/.hscc/"):
+                return str(hscc_dir / p[len("~/.hscc/"):])
+            return p
+        monkeypatch.setattr(os.path, "expanduser", fake_expanduser)
+
+        health.check_workers()
+
+        assert len(popen_calls) == 1
+        argv = popen_calls[0][0][0]
+        assert "--no-ready-wait" in argv
+        assert serving._flag_after(argv, "--served-model-name") == \
+            "W worker-model"
+
+
     def test_popen_exception_logged(self, tmp_hfcc_dir, monkeypatch):
         """On Popen exception, log ERROR with exception text."""
         health, _ = self._setup(tmp_hfcc_dir, monkeypatch, nodes=["192.0.2.2"])
