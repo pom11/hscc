@@ -357,11 +357,18 @@ class TestProvisionReportsCapDrift:
 
     def test_unchanged_cap_stays_silent(self, monkeypatch, tmp_path):
         """The important half of the drift contract: an unchanged fleet is
-        SILENCE — no drift warning when the cap matches the record."""
+        SILENCE — no drift warning when the cap matches the record.
+
+        t_e18698c0: the unit runs the wanted recipe so its --ensure launch
+        is skipped (it can only hang against a running job), and this
+        harness leaves the serving probe unmocked — the status is therefore
+        warn from skipped_running (a heal pointer), NOT from any drift.
+        The drift silence this test owns is the empty warnings list."""
         calls, result = self._invoke(monkeypatch, tmp_path,
                                      recorded_cap=5, cap=5)
         assert result["warnings"] == []
-        assert result["status"] == "ok"
+        assert result["status"] == "warn"
+        assert "skipped_running" in result
         assert [c for c in calls if c[:2] == ["sparkrun", "stop"]] == []
 
 

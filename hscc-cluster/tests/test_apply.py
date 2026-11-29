@@ -2304,14 +2304,16 @@ class TestProvisionReusedNode:
 
     def test_node_serving_wanted_model_kept_running(self, monkeypatch, tmp_path):
         # A container already serving the WANTED model (deepseek) is on the node
-        # → no stop, no relaunch (the --ensure run is the only run, and there is
-        # no stop for the node).
+        # → no stop, and (t_e18698c0) NO run at all: the sweep verdict alone
+        # skips the --ensure launch, because that call against a running job
+        # hangs on its readiness observation instead of no-op'ing. (Before
+        # t_e18698c0 this asserted the hang-candidate run was issued.)
         status = ("Job: ~/recipes/deepseek.yaml\n"
                   "192.0.2.2\n")
         calls = self._invoke(monkeypatch, tmp_path, status, unit_nodes=("192.0.2.2",))
         stops = self._stops(calls)
         assert stops == []  # idempotent — nothing stopped
-        assert len(self._run_for(calls, "deepseek.yaml")) == 1
+        assert self._run_for(calls, "deepseek.yaml") == []
 
     def test_fresh_node_no_spurious_stop(self, monkeypatch, tmp_path):
         # Nothing running on the worker node → it is just launched, no stop.
@@ -2363,6 +2365,50 @@ class TestProvisionTimeout:
 
         timeout_values = [kw.get("timeout") for kw in call_kws]
         assert cluster_template.PROVISION_TIMEOUT_S in timeout_values
+
+    def test_never_exiting_launch_is_cut_off_at_timeout(self, monkeypatch, tmp_path):
+        """t_e18698c0: a FAKE sparkrun launch subprocess that never exits is
+        CUT OFF at the timeout instead of blocking the apply loop.
+
+        Deterministic proof, not a kwarg-assertion: the bound is forced to 1s
+        and the fake is a real local subprocess that sleeps 300s, so this
+        test can only pass if the hard timeout actually fires and the loop
+        survives it. Local sleeper only — no fleet command anywhere (and the
+        SPARKRUN fence guard would refuse one).
+        """
+        import sys
+        import time
+
+        monkeypatch.setattr(cluster_template, "PROVISION_TIMEOUT_S", 1)
+        # The two prod status reads carry their own 15s bounds; stub them so
+        # the ONLY real subprocess in this test is the never-exiting fake
+        # launch itself.
+        monkeypatch.setattr(cluster_template, "_running_nodes_via_sparkrun",
+                            lambda: [])
+        monkeypatch.setattr(cluster_template, "_running_recipes_via_sparkrun",
+                            lambda: {})
+        monkeypatch.setattr(cluster_template, "SERVING_JSON",
+                            tmp_path / "serving.json")
+        # FAKE sparkrun: real subprocess, never exits inside the bound.
+        monkeypatch.setattr(
+            cluster_template, "_render_serve_cmd",
+            lambda *a, **k: [sys.executable, "-c",
+                             "import time; time.sleep(300)"])
+
+        orch = ti.ResolvedUnit("orchestrator", None, "~/recipes/orch.yaml",
+                               "orch", ["192.0.2.1"], 8000, 1, 1)
+        plan = ti.ResolvedPlan(template="test", orchestrator=orch, families=[])
+        t0 = time.monotonic()
+        result = cluster_template._provision_models(plan, do_launch=True)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 30, (
+            f"the never-exiting launch was not cut off at the 1s bound "
+            f"({elapsed:.1f}s elapsed) — the apply path can block forever")
+        # The cutoff is SURFACED, not swallowed: failed unit + warn status.
+        assert len(result["failed"]) == 1
+        assert "timed out" in result["failed"][0]["error"]
+        assert result["status"] == "warn"
 
 
 # ── HSCC v1.5.1: logical alias advertisement via --served-model-name ─────────
@@ -2777,7 +2823,13 @@ class TestProvisionRecreateOnChange:
         """THE key half: a unit already running the same recipe whose RECORDED
         serve command equals the freshly rendered one is genuinely unchanged —
         apply must NOT emit any drift warning. Silence here is what makes the
-        warning meaningful."""
+        warning meaningful.
+
+        t_e18698c0: no run is issued at all (the sweep already runs this
+        recipe, and --ensure against a running job hangs instead of no-op'ing).
+        This harness leaves the serving probe UNMOCKED (real TEST-NET probe,
+        unreachable), so the unit lands in skipped_running — a HEAL pointer,
+        never a drift claim."""
         status = ("Job: ~/recipes/deepseek.yaml\n"
                   "192.0.2.2\n")
         # The worker's previous provision recorded the SAME command we render now.
@@ -2785,13 +2837,16 @@ class TestProvisionRecreateOnChange:
             monkeypatch, tmp_path, status, recreate=False,
             unit_nodes=("192.0.2.2",),
             worker_serve_cmd=self._expected_worker_cmd())
-        # no stop (already running), single --ensure no-op run
+        # no stop (already running), and no run either — skip authority is
+        # the sweep, not the probe (t_e18698c0).
         assert self._stops(calls) == []
-        assert len(self._run_for(calls, "deepseek.yaml")) == 1
+        assert self._run_for(calls, "deepseek.yaml") == []
         # ...and critically NO drift warning: unchanged is silence.
-        assert result["status"] == "ok"
         assert result["warnings"] == []
         assert "drift" not in result["note"].lower()
+        # Not proven serving though, so it is NOT called ok/provisioned.
+        assert result["status"] == "warn"
+        assert "skipped_running" in result
 
     def test_changed_unit_reported_as_real_drift(self, monkeypatch, tmp_path):
         """A unit whose RECORDED serve command differs from the freshly rendered
@@ -2808,9 +2863,12 @@ class TestProvisionRecreateOnChange:
         calls, result = self._invoke(
             monkeypatch, tmp_path, status, recreate=False,
             unit_nodes=("192.0.2.2",), worker_serve_cmd=old_cmd)
-        # same recipe already running → no stop, single --ensure run
+        # same recipe already running → no stop, and (t_e18698c0) no run
+        # either: --ensure against a running job cannot apply the changed
+        # flags (it no-ops on the job, then hangs on its readiness wait).
+        # The remedy for drift stays --force-recreate.
         assert self._stops(calls) == []
-        assert len(self._run_for(calls, "deepseek.yaml")) == 1
+        assert self._run_for(calls, "deepseek.yaml") == []
         # ...but apply must NOT claim success: real drift is reported loudly.
         assert result["status"] == "warn"
         assert "skipped with command drift" in result["note"]
@@ -2839,7 +2897,9 @@ class TestProvisionRecreateOnChange:
             monkeypatch, tmp_path, status, recreate=False,
             unit_nodes=("192.0.2.2",), worker_serve_cmd=None)
         assert self._stops(calls) == []
-        assert len(self._run_for(calls, "deepseek.yaml")) == 1
+        # t_e18698c0: running the recipe → no --ensure run (it cannot apply
+        # anything to a running job and hangs doing it).
+        assert self._run_for(calls, "deepseek.yaml") == []
         assert result["status"] == "warn"
         assert len(result["warnings"]) == 1
         assert "drift not checked" in result["warnings"][0]
@@ -3840,14 +3900,27 @@ class TestProvisionAlreadyServingSkip:
         assert "192.0.2.2:8000:deepseek.yaml" in result["provisioned"]
         assert result["status"] == "ok" and result["warnings"] == []
 
-    def test_hollow_or_unreachable_unit_still_launches(self, monkeypatch, tmp_path):
+    def test_hollow_or_unreachable_running_unit_is_skipped_not_launched(
+            self, monkeypatch, tmp_path):
+        # t_e18698c0: the sweep already says this span RUNS the wanted recipe,
+        # and the serving probe says it is NOT answering (hollow / mid-load /
+        # unreachable). The old behaviour was to launch anyway — but
+        # `--ensure` on a running job prints "Job already running" and then
+        # waits on a readiness observation that can never be satisfied
+        # (observed 3944 s). The launch cannot repair a running job, so it is
+        # NOT issued; the unit is surfaced as skipped_running instead, and
+        # the daemon's stop+no-ensure heal is the verb that can fix it.
         monkeypatch.setattr(cluster_template, "_unit_models_probe",
                             lambda url, timeout=2: {"ok": True, "models": [], "error": None})
         status = "Job: ~/recipes/deepseek.yaml\n192.0.2.2\n"
         calls, result = self._invoke(monkeypatch, tmp_path, status, recreate=False,
                                      unit_nodes=("192.0.2.2",))
-        assert len(self._run_for(calls, "deepseek.yaml")) == 1
+        assert self._run_for(calls, "deepseek.yaml") == []
         assert "skipped_serving" not in result
+        assert result["skipped_running"] == ["192.0.2.2:8000:deepseek.yaml"]
+        assert "192.0.2.2:8000:deepseek.yaml" not in result["provisioned"]
+        assert result["status"] == "warn"
+        assert "not serving" in result["note"] and "heal" in result["note"]
 
     def test_recreate_ignores_the_skip(self, monkeypatch, tmp_path):
         self._serving(monkeypatch)
@@ -3858,11 +3931,22 @@ class TestProvisionAlreadyServingSkip:
         assert result["recreated"] == ["192.0.2.2:8000:deepseek.yaml"]
 
     def test_tp_span_needs_every_node_serving(self, monkeypatch, tmp_path):
-        self._serving(monkeypatch, up=("192.0.2.2",))         # peer 192.0.2.3 silent
+        # A tp=2 span with ONE node answering is a lone responder
+        # mid-formation — never treated as serving. t_e18698c0 refines the
+        # remedy: the sweep says BOTH nodes already run the job, so
+        # `--ensure` would no-op on the running job and then hang — it is
+        # NOT launched; it is surfaced as skipped_running (warn), never as
+        # skipped_serving/provisioned (the anti-lie this test has always
+        # pinned).
+        seen = self._serving(monkeypatch, up=("192.0.2.2",))         # peer 192.0.2.3 silent
         status = "Job: ~/recipes/deepseek.yaml\n192.0.2.2\n192.0.2.3\n"
         calls, result = self._invoke(monkeypatch, tmp_path, status, recreate=False,
                                      unit_nodes=("192.0.2.2", "192.0.2.3"))
-        assert len(self._run_for(calls, "deepseek.yaml")) == 1
+        assert self._run_for(calls, "deepseek.yaml") == []
+        assert "skipped_serving" not in result
+        assert result["skipped_running"] == ["192.0.2.2,192.0.2.3:8000:deepseek.yaml"]
+        assert result["status"] == "warn"
+        assert len(seen) == 2  # both span nodes were asked
 
     def test_drifted_serving_unit_still_reports_drift(self, monkeypatch, tmp_path):
         self._serving(monkeypatch)

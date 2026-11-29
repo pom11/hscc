@@ -958,14 +958,38 @@ def _provision_models(plan: Any, cluster: str = "hscc",
         # prior record (which is what we just compared against), so we never
         # overwrite "what's running" with a command that did NOT take effect.
         actually_relaunched = recreate or not already_running_same
-        if (not recreate and already_running_same
-                and _span_already_serving(want_span, port)):
-            # --ensure would be a no-op; skip the call that can hang.
-            result["provisioned"].append(
-                f"{hosts_arg}:{port}:{recipe.split('/')[-1]}")
-            result.setdefault("skipped_serving", []).append(
-                f"{hosts_arg}:{port}:{recipe.split('/')[-1]}")
-            continue
+        # THE --ensure HANG (t_e18698c0): sparkrun's post-launch readiness
+        # observation needs a FRESH first inference token from a launch — and
+        # when the job is ALREADY RUNNING ("Job already running") it launches
+        # nothing, so the observation can never be satisfied. The call cannot
+        # repair, cannot change flags, cannot succeed: the observed live case
+        # hung 3944 s and came back `endpoint did not become ready`. So the
+        # sweep verdict — sparkrun itself says this span runs the wanted
+        # recipe — is the skip authority even when /v1/models is empty or
+        # unreachable. The old gate (already_running_same AND every span node
+        # serving) let a mid-load/hollow/cold-cache unit fall through to
+        # exactly that 900 s hang per unit, serial, across the fleet.
+        # A running-but-NOT-serving unit is NOT repaired here: `--ensure`
+        # no-ops on a running job, so the only verb that can fix a hollow
+        # container is the daemon's stop+no-ensure heal — say so, don't
+        # launch a call that provably cannot help.
+        if not recreate and already_running_same:
+            span_running_same = bool(want_span) and all(
+                running_recipes.get(n)
+                and _extract_model_name(running_recipes[n]) == want_model
+                for n in want_span)
+            serving_now = _span_already_serving(want_span, port)
+            if span_running_same or serving_now:
+                label = f"{hosts_arg}:{port}:{recipe.split('/')[-1]}"
+                if serving_now:
+                    result["provisioned"].append(label)
+                    result.setdefault("skipped_serving", []).append(label)
+                    continue
+                # Running per the sweep but not answering: skipped, NOT
+                # counted provisioned (it is not up), NOT relaunched (--ensure
+                # cannot touch it), surfaced in the note below.
+                result.setdefault("skipped_running", []).append(label)
+                continue
         try:
             # Concrete id = recipe's model field (fall back to the resolved
             # unit's model). Always advertise concrete + alias so the endpoint
@@ -1043,6 +1067,17 @@ def _provision_models(plan: Any, cluster: str = "hscc",
                           f"the current serve command.")
     else:
         result["note"] = f"{len(result['provisioned'])} model(s) ensured up"
+    # skipped_running units are NOT "ensured up" — the launch was skipped
+    # because sparkrun reports the job running while it does not answer
+    # (mid-load or hollow). Naming them keeps the count honest and points at
+    # the verb that CAN fix them (t_e18698c0).
+    if result.get("skipped_running"):
+        result["note"] += (
+            f"; {len(result['skipped_running'])} unit(s) already running but "
+            "not serving — launch skipped (`--ensure` no-ops on a running "
+            "job): " + ", ".join(result["skipped_running"]) +
+            " — worker heal is the repair verb for these")
+        result["status"] = "warn"
     return result
 
 
