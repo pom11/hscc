@@ -784,6 +784,15 @@ def _unit_run_cmd(unit, prefer_serve_cmd=False):
     The intent flags come from :func:`_unit_intent` — the same pairs
     :func:`unit_stop_cmd` splices into ``sparkrun stop``. A unit's run argv and
     stop argv are therefore built from ONE derivation (t_8ad06a53).
+
+    Every derived launch ends with ``--no-ready-wait`` (t_86f20269): a
+    multi-name ``--served-model-name`` poisons sparkrun's own startup probe
+    (it sends the value verbatim as the probe's ``model``; vLLM resolves
+    served names exactly), so readiness after a wake launch belongs to
+    hscc's per-tick health checks. See the emission site for the full
+    decision record. The ``prefer_serve_cmd`` path returns the RECORDED
+    apply-path command and therefore does NOT carry the flag — a resume
+    reproduces its unit's original launch verbatim (t_09708c17).
     """
     if prefer_serve_cmd:
         recorded = _recorded_launch_cmd(unit)
@@ -851,6 +860,27 @@ def _unit_run_cmd(unit, prefer_serve_cmd=False):
     cap = _max_num_seqs_from(unit)
     if cap is not None:
         cmd.extend(["-o", f"max_num_seqs={cap}"])
+    # t_86f20269: every wake/relaunch launch skips sparkrun's startup
+    # readiness WAIT. sparkrun's own probe sends
+    # ``overrides["served_model_name"]`` VERBATIM as the probe request's
+    # ``model`` (sparkrun orchestration/startup.py:224). This builder's
+    # ``--served-model-name`` is deliberately multi-name (``<concrete>
+    # <alias...>``), and vLLM resolves a served name exactly — so the probe
+    # never sees a first non-empty token, the port+health+inference budgets
+    # burn to ~66 min, and ``sparkrun run`` exits 1 on a unit that is in
+    # fact serving (observed: relaunch-10.0.0.x-8003.log, 3944.6s total,
+    # reason "inference"). Readiness after a wake launch is ALREADY hscc's
+    # own job: ``health.check_workers`` re-probes every keep-alive unit each
+    # tick with the load grace and heal machinery, and the per-unit wedge
+    # probe (``health._probe_unit_generation``) discovers its model from the
+    # unit's OWN ``/v1/models`` — so a multi-name value can never poison
+    # hscc's probe the way it poisons sparkrun's. Rejected alternative —
+    # sending only the first served name here: it drops the role aliases
+    # AND changes sparkrun's intent hash, which is the t_e1ff0e8e
+    # parallel-duplicate class. Never add a flag that changes an intent
+    # input; ``--no-ready-wait`` is pure run-time behaviour, so
+    # ``--ensure`` still re-issues the declared workload unchanged.
+    cmd.append("--no-ready-wait")
     return cmd
 
 
