@@ -260,6 +260,130 @@ def test_inject_refusal_is_reported_not_fatal(monkeypatch, env):
     assert sorted(rep["low"]["held"]) == ["q1", "r1"]
 
 
+def _inject_error(kind, message):
+    """An InjectError of `kind` without importing hscc-api (a sibling plugin
+    dir, importable from this checkout but NOT a dependency of hscc_daemon):
+    fall back to a duck-typed exception carrying exactly the two attributes
+    _inject reads (`kind`, and str() for the error text)."""
+    try:
+        import repl_inject
+        return repl_inject.InjectError(kind, message)
+    except ImportError:
+        class _InjectErr(Exception):       # duck-type: _inject reads .kind + str()
+            def __init__(self, kind_, message_):
+                super().__init__(message_)
+                self.kind = kind_
+                self.message = message_
+        return _InjectErr(kind, message)
+
+
+class FakeMissingPaneRepl:
+    """repl_inject stub with NO pane for the profile: records inject() calls,
+    then raises the resolve_pane refusal — no spawn, no tmux, ever."""
+
+    def __init__(self, kind="no_panes"):
+        self.calls = []
+        self.kind = kind
+
+    def inject(self, profile, message, mode="auto", pane_override=None, dry_run=False):
+        self.calls.append({"profile": profile, "message": message, "mode": mode})
+        raise _inject_error(
+            self.kind,
+            f"no tmux pane running a Hermes REPL for profile {profile!r} (found: none).")
+
+
+def _paused_low(env):
+    """Pause board 'low' with inject/cron suppressed; the tests below own
+    those seams themselves."""
+    h = _boards()
+    kp.pause(["low"], run=h, state_path=env["state_path"], config_path=env["config_path"],
+             inject=None, cron=None)
+    return h
+
+
+def test_resume_missing_orchestrator_pane_is_a_warning_not_a_failure(monkeypatch, env):
+    """t_8e1b95e4: a board whose `<board>-orch` pane does not exist released
+    cleanly is SUCCESS carrying a warning that names the board and the missing
+    pane — never ok:false noise. And no spawn is attempted for a missing pane."""
+    fake = FakeMissingPaneRepl()
+    monkeypatch.setattr(kp, "_load_repl_inject", lambda: fake)
+    h = _paused_low(env)
+    rep = kp.resume(["low"], run=h, state_path=env["state_path"],
+                    config_path=env["config_path"])
+    low = rep["low"]
+    assert sorted(low["released"]) == ["q1", "r1"]
+    assert low["failed"] == []
+    assert low["ok"] is True, low
+    assert "orchestrator" not in low, low     # the wake note, not an error report
+    assert fake.calls and fake.calls[0]["mode"] == "auto"   # the wake was ATTEMPTED
+    warn = low["warning"]
+    assert "low-orch" in warn and "low" in warn, warn       # names board + missing pane
+    assert "spawn" not in warn.lower(), warn                # says nothing about spawning
+    # The resume NEVER spawns a pane as a fallback: inject() was reached
+    # through the module stub, the wake was refused, and that is where it
+    # stopped — nothing else was attempted after the refusal.
+    assert fake.calls[-1]["profile"] == "low-orch"
+
+
+def test_resume_missing_pane_still_carries_kind_and_pane(monkeypatch, env):
+    """_inject propagates InjectError.kind (the reason code) so a caller can
+    classify without string-matching; pane/mode stay None on a refusal."""
+    fake = FakeMissingPaneRepl()
+    monkeypatch.setattr(kp, "_load_repl_inject", lambda: fake)
+    rep = kp.pause(["low"], run=_boards(), state_path=env["state_path"],
+                   config_path=env["config_path"])
+    orch = rep["low"]["orchestrator"]
+    assert orch["ok"] is False and orch["kind"] == "no_panes"
+    assert orch["pane"] is None and orch["mode"] == "plain"
+    assert sorted(rep["low"]["held"]) == ["q1", "r1"]       # pause unaffected
+
+
+def test_resume_genuine_failures_stay_hard_failures(monkeypatch, env):
+    """The fix must not widen into silencing real errors: an ambiguous pane
+    (kind=ambiguous) stays ok:false, a missing hscc-api plugin stays ok:false,
+    'not paused' stays an error, and a missing-pane report does NOT mask a
+    genuinely failed unblock."""
+    # (a) ambiguous pane: several panes for one profile — the operator must
+    # fix that, so a resume past it is a hard failure, never a warning.
+    h = _paused_low(env)
+    monkeypatch.setattr(kp, "_load_repl_inject", lambda: FakeMissingPaneRepl(kind="ambiguous"))
+    rep = kp.resume(["low"], run=h, state_path=env["state_path"],
+                    config_path=env["config_path"])
+    assert rep["low"]["ok"] is False, rep
+    assert "warning" not in rep["low"], rep
+    assert rep["low"]["orchestrator"]["ok"] is False
+    assert rep["low"]["orchestrator"]["kind"] == "ambiguous"
+    # (b) genuinely failed unblock + a missing-pane report: the REAL failure
+    # still answers ok:false, and the missing pane stays a full orchestrator
+    # error report (not a warning) — the two must not trade places. A card
+    # that is 'ready' behind the pause's back makes `unblock` exit non-zero
+    # in the fake, the same shape a real unblock refuses with.
+    h2 = FakeHermes({"low": {"c2": {"status": "ready"}, "b1": {"status": "running"}}})
+    kp.pause(["low"], run=h2, state_path=env["state_path"], config_path=env["config_path"],
+             inject=None, cron=None)
+    h2.boards["low"]["b1"]["status"] = "ready"        # released behind the pause's back
+    monkeypatch.setattr(kp, "_load_repl_inject", lambda: FakeMissingPaneRepl())
+    rep = kp.resume(["low"], run=h2, state_path=env["state_path"],
+                    config_path=env["config_path"])
+    assert rep["low"]["failed"] == ["b1"], rep
+    assert rep["low"]["ok"] is False, rep
+    assert "warning" not in rep["low"], rep
+    assert rep["low"]["orchestrator"]["ok"] is False
+    # (c) missing hscc-api plugin (the autouse fixture's default): a broken
+    # deploy is damage — ok:false, no warning.
+    h3 = _paused_low(env)
+    monkeypatch.setattr(kp, "_load_repl_inject", lambda: None)
+    rep = kp.resume(["low"], run=h3, state_path=env["state_path"],
+                    config_path=env["config_path"])
+    assert rep["low"]["ok"] is False, rep
+    assert "repl_inject not importable" in rep["low"]["orchestrator"]["error"]
+    assert "warning" not in rep["low"], rep
+    # (d) the pre-existing 'not paused' error path: unchanged shape.
+    rep = kp.resume(["nope"], run=_boards(), state_path=env["state_path"],
+                    config_path=env["config_path"])
+    assert rep == {"nope": {"error": "not paused"}}
+
+
 def test_load_repl_inject_resolves_the_sibling_hscc_api_module():
     """The loader must find the REAL hscc-api/repl_inject.py from a repo/deploy
     layout (sibling dir), and must expose the functions _inject calls."""
