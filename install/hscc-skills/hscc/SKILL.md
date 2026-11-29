@@ -317,7 +317,7 @@ intent): topology, families, per-node request caps, kanban caps, balancer
 `reap_orphans`, so a stale copy makes a live workload reapable: double-check
 `serving.json` against reality before reaping anything (audit F13).
 
-## The `hscc-cluster` agent tools (31)
+## The `hscc-cluster` agent tools (32)
 
 Registered in `hscc-cluster/__init__.py` in seven families — reads:
 `cluster_status`, `list_recipes`, `pick_node`, `discovery_status`,
@@ -328,7 +328,7 @@ ops: `provision_model`, `stop_model`, `model_health`, `node_pause`,
 heal: `restart_model`, `remount_nas`, `repair_nas_export`, `reap_orphans` ·
 fleet: `cluster_verify`, `cluster_throughput`, `fleet_stats`,
 `autoscale_advice` · template: `list_templates`, `preview_template`,
-`apply_template` · orch: `orch_message`.
+`apply_template` · orch: `orch_message`, `orchpad_overview`.
 
 Every mutating tool is GUARDED: without `confirm=true` it returns a
 preview/plan and touches nothing. `discovery_status` precedence is
