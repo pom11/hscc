@@ -9,6 +9,7 @@ from . import discovery
 from . import fleet
 from . import template_tools
 from . import orch_message
+from . import orchpad_tools
 from . import autodown_tools as adt
 from . import heal_tools as hlt
 from . import main_status as mst
@@ -183,6 +184,12 @@ _ORCH_TOOLS = [
      "per hour. Not `hscc orch inject` (types into a "
      "live pane), not `/orch-restart` (restarts the orchestrator vLLM), not "
      "the `POST /v1/orchestrator/chat` route (one chat turn, by job id)."),
+    ("orchpad_overview", orchpad_tools.ORCHPAD_OVERVIEW_SCHEMA,
+     orchpad_tools.orchpad_overview, "📋",
+     "Read-only overview of every orchestrator pad: orchpad's own "
+     "'show --all-under' JSON across all profile pads (per-pad counts, "
+     "boards). Never writes; an unavailable orchpad returns ok=false, "
+     "not an error. Not `hscc cards` (board rows, not pads)."),
 ]
 
 

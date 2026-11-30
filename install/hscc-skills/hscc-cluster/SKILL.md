@@ -1,6 +1,6 @@
 ---
 name: hscc-cluster
-description: Manages DGX Spark GPU cluster — the 31 registered agent tools, each tool's state source, the CLI verbs, and node/NAS diagnostics
+description: Manages DGX Spark GPU cluster — the 32 registered agent tools, each tool's state source, the CLI verbs, and node/NAS diagnostics
 tags: [hsc, cluster, gpu, spark, hosts, monitor, jobs, agent-tools, serving]
 ---
 
@@ -9,7 +9,7 @@ tags: [hsc, cluster, gpu, spark, hosts, monitor, jobs, agent-tools, serving]
 The DGX Spark GPU cluster is reached through the `hscc-cluster` plugin. There are
 two ways in, and they are not interchangeable:
 
-- **Agent tools** — 31 tools registered by `hscc-cluster/__init__.py`. This is what
+- **Agent tools** — 32 tools registered by `hscc-cluster/__init__.py`. This is what
   a model calls. Most of them are read-only; the rest are confirm-gated.
 - **The `hscc` CLI** — what an operator (or a shell) runs. Fleet-wide and
   power-mutating verbs live only here and on confirm-gated API routes.
@@ -34,12 +34,12 @@ the decisions quoted below.
 - Diagnosing a node (GPU/disk/OOM/docker), a vLLM container's logs, or the NAS mount
 - Asked what the fleet would look like scaled (advice, not action)
 
-## The registered agent tools (31)
+## The registered agent tools (32)
 
 `confirm=true` is the plugin's spelling of the CLI's confirmation: **absent means
 "dry-run and report", never "do it".** Every tool returns a JSON string.
 
-### Read (10) — no confirmation, no side effects
+### Read (12) — no confirmation, no side effects
 
 | tool | answers | state source |
 |---|---|---|
@@ -54,9 +54,10 @@ the decisions quoted below.
 | `doctor` | every HSCC preflight check as findings — `checks[]` rows of `name` / `ok` / `detail` (one-line cause) / `fix` / `fatal`, plus `ok` and `fatal_failures`. The `fix` text is advice copied from the payload, never an action | runs the operator's own door as a subprocess: `python3 hscc-bootstrap/doctor.py --json` (the line `bootstrap.sh` Stage 1 execs) and relays its payload. Live at call time, cached nowhere. `--fix` — the door's one mutating mode, which rewrites `config.yaml` via `enable_plugins.enable` — is unreachable from here |
 | `heal_status` | per node: heal-breaker strikes inside the rolling window, the age of each strike, whether the daemon is refusing to heal it and for how long, and the `hscc heal-clear <node>` verb it deliberately does **not** expose | `heal_breaker.snapshot()` over `~/.hscc/heal-breaker.json` — the same module and window arithmetic `hscc heal-status` and every heal path use. **Read-only; `heal-clear` is CLI-only** |
 | `main_status` | the configured main orchestrator — name, profile and board from the one resolver — plus its live shape: tmux pane + busy/idle/not-running/ambiguous, and the daemon waker's enabled/freshness/board state | calls the CLI's own verb `main_cli.cmd_main(["status", "--json"])`; the identity is `hscc-roles/main_orch.py` (never a baked-in name), panes are `repl_inject`'s (the same discovery `hscc orch inject` uses), and `waker` is `orch_waker.waker_status()` — the function `hscc orch waker status` renders |
+| `orchpad_overview` | one pass over every orchestrator pad: per-pad item counts and boards, from orchpad's own `show --all-under --json` | delegates to `hscc_daemon/orchpad_overview.run_overview` — the same backend behind `GET /v1/orchpad/overview` and the operator's `orchpad show`. **Read-only, no arguments**; an unavailable orchpad returns `ok: false`, never raises. Not `fleet_stats` (board rows, not pads) |
 
-`autodown_status`, `merge_queue_status`, `doctor`, `heal_status` and
-`main_status` take **no arguments at all** (`additionalProperties: false`) — the
+`autodown_status`, `merge_queue_status`, `doctor`, `heal_status`,
+`main_status` and `orchpad_overview` take **no arguments at all** (`additionalProperties: false`) — the
 schema itself refuses an invented `host`, `node`, `profile` or `confirm`, because
 none has a meaning on a surface that is read-only by contract. On `doctor` a
 `fix` key would be worse: it is the mutation the tool exists to withhold.

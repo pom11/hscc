@@ -231,10 +231,15 @@ def test_cluster_manifest_is_exactly_the_30_registered_tools():
     lifecycle verbs (`start`, `wakeups`, and any rename) are deliberately NOT in
     the count — an agent that can spawn, re-attach or re-schedule the operator's
     main orchestrator is the door this tool exists to withhold.
+
+    Amended 31 -> 32 by t_e4e700fd: `orchpad_overview` (in `_ORCH_TOOLS`), a
+    read-only passthrough of orchpad's own `show --all-under --json` (the
+    operator re-scope keeps the cross-pad logic in orchpad; this tool only
+    surfaces its JSON for the main orchestrator).
     """
     declared = _manifest_tools(str(REPO / "hscc-cluster"))
     assert len(declared) == len(_registered_names(
-        (REPO / "hscc-cluster" / "__init__.py").read_text())) == 31
+        (REPO / "hscc-cluster" / "__init__.py").read_text())) == 32
     for previously_missing in ("orch_message", "apply_template", "list_templates",
                                "preview_template", "fleet_stats", "cluster_verify",
                                "cluster_throughput", "autoscale_advice",
