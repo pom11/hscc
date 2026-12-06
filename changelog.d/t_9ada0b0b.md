@@ -25,10 +25,11 @@ task: t_9ada0b0b
 kind: Verified
 order: 1
 
-- `ios-app/scripts/build_check.sh`: all four iOS targets compile clean,
-  0 errors and 0 warnings. The two files this touches are the ones both
-  macOS targets already compile by path, so that one run covers both
-  platforms' source sets without a device or a simulator.
+- `ios-app/scripts/build_check.sh`: every iOS target compiles clean, 0 errors
+  and 0 warnings (quote the run for its per-target file counts — this entry
+  deliberately does not transcribe them). The two files this touches are the
+  ones both macOS targets already compile by path, so that one run covers
+  both platforms' source sets without a device or a simulator.
 - `ios-app/scripts/check_theme.sh` prints byte-identical output with and
   without this diff: every new colour literal is confined to
   `Sources/HSCC/Views/Theme.swift`, the one file that gate exempts, and the
