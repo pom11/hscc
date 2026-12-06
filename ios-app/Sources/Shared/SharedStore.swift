@@ -227,9 +227,10 @@ enum AppGroup {
     // keyed by surface kind, read by every widget / Live Activity extension.
     static let widgetSettingsKey = "hscc.widgetSettings"
     // The five-theme redesign (A1): the operator's chosen theme, stored as its
-    // `AppTheme.rawValue` string. NOTHING reads or writes it yet — the picker
-    // and the surfaces it will drive are separate cards; A1 lands the key and
-    // the enum so both sides agree on one name and one default.
+    // `AppTheme.rawValue` string. A1 landed the key and the enum so both sides
+    // agree on one name and one default; B1's Appearance picker is the first
+    // writer (via `AppThemeSelection` below). The surfaces it will drive are
+    // still separate cards — nothing renders from this key yet.
     static let themeKey = "hscc.theme"
 }
 
@@ -273,6 +274,37 @@ enum AppTheme: String, Codable, CaseIterable {
     /// — one boolean owns the rule, so a new theme cannot silently forget it.
     var isLight: Bool {
         self == .paper
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Theme selection storage (B1: the Appearance picker writes, wave B reads)
+// ---------------------------------------------------------------------------
+//
+// The two calls every process uses for `AppGroup.themeKey`, so the read rule
+// (absent or unknown string = the shipped default) lives once and an unset
+// device renders exactly today's look with no nil-handling at each call site.
+// Same Foundation-only shape as `remember()` / `lastWorkingHost()` below:
+// a widget can read this moments after the app wrote it, so a write flushes
+// the suite before returning.
+enum AppThemeSelection {
+    /// The operator's chosen theme. Unset — or a stored string no case knows
+    /// (a future case rolled back onto an older build) — reads
+    /// `AppTheme.defaultValue`, never nil.
+    static func current() -> AppTheme {
+        let raw = UserDefaults(suiteName: AppGroup.suiteName)?
+            .string(forKey: AppGroup.themeKey)
+        guard let raw, let theme = AppTheme(rawValue: raw) else {
+            return AppTheme.defaultValue
+        }
+        return theme
+    }
+
+    /// Persist the choice for every process that reads the App Group.
+    static func save(_ theme: AppTheme) {
+        let defaults = UserDefaults(suiteName: AppGroup.suiteName)
+        defaults?.set(theme.rawValue, forKey: AppGroup.themeKey)
+        defaults?.synchronize()
     }
 }
 

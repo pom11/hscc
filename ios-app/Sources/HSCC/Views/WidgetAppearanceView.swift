@@ -19,15 +19,39 @@ import AppKit
 struct WidgetAppearanceView: View {
     @EnvironmentObject private var store: WidgetSettingsStore
 
+    // B1: the whole-app theme picker. Reads the persisted selection once at
+    // first render (an unset device shows the shipped default, ember, because
+    // that is what `AppThemeSelection.current()` answers).
+    @State private var theme: AppTheme = AppThemeSelection.current()
+
+    /// The one caption both shells show with the theme rows. A1's rule in one
+    /// sentence: only Paper is a light theme, and it follows light mode.
+    static let themeCaption = "Paper follows light mode; the other four themes stay dark."
+
+    /// The picker's write path: the @State moves the checkmark, the App Group
+    /// persists the choice for every extension. There is deliberately no
+    /// reload hook here — no surface renders from this key yet (wave B's
+    /// consumers are separate cards), so a refresh would reload nothing.
+    private func themeBinding() -> Binding<AppTheme> {
+        Binding(
+            get: { theme },
+            set: { picked in
+                theme = picked
+                AppThemeSelection.save(picked)
+            }
+        )
+    }
+
 #if os(macOS)
     /// Which editor the macOS master-detail pane is showing. `WidgetSurfaceKind`
     /// is Hashable (String raw value), so the selection survives a store update.
     private enum Selection: Hashable {
+        case theme
         case global
         case surface(WidgetSurfaceKind)
     }
 
-    @State private var selection: Selection = .global
+    @State private var selection: Selection = .theme
 #endif
 
     var body: some View {
@@ -39,6 +63,20 @@ struct WidgetAppearanceView: View {
         // iOS editor code compiled into this target unchanged.
         HSplitView {
             List(selection: $selection) {
+                Section("App Theme") {
+                    HStack(spacing: Theme.Spacing.md.rawValue) {
+                        Image(systemName: "paintpalette.fill")
+                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
+                            Text("App theme")
+                            Text(theme.rawValue.capitalized)
+                                .font(.caption)
+                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                        }
+                    }
+                    .tag(Selection.theme)
+                }
                 Section("Global Style") {
                     HStack(spacing: Theme.Spacing.md.rawValue) {
                         Image(systemName: "paintpalette")
@@ -77,6 +115,14 @@ struct WidgetAppearanceView: View {
         }
 #else
         Form {
+            Section {
+                AppThemeRows(selection: themeBinding())
+            } header: {
+                Text("App Theme")
+            } footer: {
+                Text(WidgetAppearanceView.themeCaption)
+            }
+
             Section {
                 NavigationLink {
                     WidgetStyleEditor(
@@ -140,6 +186,14 @@ struct WidgetAppearanceView: View {
     @ViewBuilder
     private var detail: some View {
         switch selection {
+        case .theme:
+            Form {
+                Section {
+                    AppThemeRows(selection: themeBinding())
+                } footer: {
+                    Text(WidgetAppearanceView.themeCaption)
+                }
+            }
         case .global:
             WidgetStyleEditor(
                 title: "Global Style",
@@ -164,6 +218,36 @@ struct WidgetAppearanceView: View {
     static func summary(_ style: WidgetStyle) -> String {
         let scale = Int((style.textScale * 100).rounded())
         return "\(style.fontDesign.displayName) · \(style.density.displayName) · \(scale)%"
+    }
+}
+
+/// The five theme rows (B1): one per `AppTheme.allCases` in ramp order —
+/// ember, the shipped default, first — each labelled by one line (the case
+/// name, capitalised off the raw value so a sixth case can never ship an
+/// out-of-date label list), checkmark on the selection. Tapping writes
+/// through to the App Group via the caller's binding; nothing needs a
+/// reload because no surface renders from the key yet (wave B cards).
+private struct AppThemeRows: View {
+    @Binding var selection: AppTheme
+
+    var body: some View {
+        ForEach(AppTheme.allCases, id: \.self) { theme in
+            Button {
+                selection = theme
+            } label: {
+                HStack(spacing: Theme.Spacing.md.rawValue) {
+                    Text(theme.rawValue.capitalized)
+                        .foregroundColor(Theme.Semantic.onSurface)
+                    Spacer(minLength: 0)
+                    if selection == theme {
+                        Image(systemName: "checkmark")
+                            .foregroundColor(Theme.Semantic.accent)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 
