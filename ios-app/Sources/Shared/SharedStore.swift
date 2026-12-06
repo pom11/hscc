@@ -226,6 +226,54 @@ enum AppGroup {
     // Widgets & Live Activities shared settings (t_dea36c48): one JSON blob
     // keyed by surface kind, read by every widget / Live Activity extension.
     static let widgetSettingsKey = "hscc.widgetSettings"
+    // The five-theme redesign (A1): the operator's chosen theme, stored as its
+    // `AppTheme.rawValue` string. NOTHING reads or writes it yet — the picker
+    // and the surfaces it will drive are separate cards; A1 lands the key and
+    // the enum so both sides agree on one name and one default.
+    static let themeKey = "hscc.theme"
+}
+
+// ---------------------------------------------------------------------------
+// Theme selection (A1: the five-theme redesign)
+// ---------------------------------------------------------------------------
+//
+// WHICH theme the operator picked. Deliberately Foundation-only, like the rest
+// of this file: the persisted form is just the `rawValue` string under
+// `AppGroup.themeKey`, so a widget extension, a Live Activity or the macOS
+// target can name a theme without importing anything UI-side.
+//
+// The colours, radius and font that a case means are its design tokens, and
+// they live with every other design token — `Theme.Tokens` in
+// Sources/HSCC/Views/Theme.swift — because check_theme.sh allows raw colour in
+// exactly one file. Splitting the two keeps "which theme" persistable and
+// "what it looks like" in one gated place.
+//
+// Cases are in ramp order (four dark themes, then the light one last), which is
+// also the order a picker renders, since it iterates `allCases`.
+enum AppTheme: String, Codable, CaseIterable {
+    /// Pure black + the icon's orange. The shipped look today, so also the
+    /// default: a device that never opens a picker must not change appearance.
+    case ember
+    /// Frosted dark glass over a blue-grey gradient, iOS-system blue accent.
+    case graphite
+    /// Deep navy over a violet-tinted radial, violet accent.
+    case midnight
+    /// Green-phosphor CRT, tight corners, monospaced type throughout.
+    case phosphor
+    /// Warm off-white paper. The only LIGHT theme, so `isLight` is true only
+    /// here; the other four keep the app's dark-only behaviour.
+    case paper
+
+    /// The theme for "nothing stored yet" — and the one the app ships with.
+    static let defaultValue: AppTheme = .ember
+
+    /// Whether this theme wants a LIGHT interface. Paper is the only one; the
+    /// other four are dark, matching the app's dark-only stance today. A
+    /// surface applies this as `.preferredColorScheme(isLight ? .light : .dark)`
+    /// — one boolean owns the rule, so a new theme cannot silently forget it.
+    var isLight: Bool {
+        self == .paper
+    }
 }
 
 // ---------------------------------------------------------------------------

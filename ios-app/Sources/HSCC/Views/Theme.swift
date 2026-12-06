@@ -27,6 +27,16 @@ enum Theme {
               blue: Double(value & 0xFF) / 255.0)
     }
 
+    /// The translucent form of `hex`. Needed by the glass theme, whose surfaces
+    /// are deliberately see-through (the desk shows through them); kept next to
+    /// `hex` so raw colour still has exactly two doors, both in this file.
+    private static func rgba(_ value: UInt32, _ alpha: Double) -> Color {
+        Color(red: Double((value >> 16) & 0xFF) / 255.0,
+              green: Double((value >> 8) & 0xFF) / 255.0,
+              blue: Double(value & 0xFF) / 255.0,
+              opacity: alpha)
+    }
+
     enum Palette {
         /// #000000 — base surface, pure black.
         static let graphite = Theme.hex(0x000000)
@@ -152,6 +162,168 @@ enum Theme {
         static let midRadius: CGFloat = 16
         static let midY: CGFloat = 6
     }
+}
+
+// MARK: - Theme tokens (A1: the five themes as data)
+//
+// The five themes of the widgets+themes redesign, expressed as tokens.
+// `AppTheme` (Sources/Shared/SharedStore.swift) stores WHICH one the operator
+// picked; this is what each one LOOKS like, and it is the only place a theme
+// colour is written — check_theme.sh permits a raw hex in this file alone, so a
+// surface that wants a themed colour asks a token for it instead of pasting one.
+//
+// The fields keep the design reference's own token names (--desk, --bg, --bg2,
+// --line, --tx/-2/-3, --acc, --ok, --warn, --bad, --info, --radius, --wfont)
+// rather than inventing a second vocabulary: a reviewer can diff one theme
+// against the CSS block line by line, and every consuming card — the iOS
+// surfaces, the macOS popover, the macOS dashboard — takes the same names from
+// this file instead of re-deciding them.
+//
+// A1 lands tokens only. No surface reads them yet: the picker and each themed
+// surface is its own card, so landing these changes nothing on screen.
+extension Theme {
+    /// One theme's full token set. Every field is a colour, a radius or a font
+    /// choice — no behaviour, so a theme is data and stays reviewable.
+    struct Tokens {
+        /// `--desk` — what sits BEHIND every surface: the wallpaper a card
+        /// floats on. Solid, or a gradient for the two themes that have one.
+        let desk: Backdrop
+        /// `--bg` — a surface's own fill (a card, a pane, the popover).
+        let bg: Color
+        /// `--bg2` — a raised or inset panel sitting on `bg`.
+        let bg2: Color
+        /// `--line` — hairline separators and card strokes.
+        let line: Color
+        /// `--tx` — primary text and glyphs.
+        let tx: Color
+        /// `--tx2` — secondary text: labels, subtitles, muted values.
+        let tx2: Color
+        /// `--tx3` — tertiary text: timestamps, placeholders, de-emphasis.
+        let tx3: Color
+        /// `--acc` — the theme's accent: primary action and selection. A ROLE
+        /// of its own, exactly as in `Theme.Semantic`: it never means "ok".
+        let acc: Color
+        /// `--ok` — healthy / serving / done.
+        let ok: Color
+        /// `--warn` — busy / waiting / warning.
+        let warn: Color
+        /// `--bad` — down / fault / failing.
+        let bad: Color
+        /// `--info` — informational tint (throughput, neutral highlights).
+        let info: Color
+        /// `--radius` — this theme's card corner, in points. It differs a lot
+        /// per theme (6 pt CRT to 22 pt glass), so it is a theme token and not
+        /// a `Theme.Corner` step: a themed surface takes its radius from here.
+        let radius: CGFloat
+        /// `--wfont` — the theme's typeface choice, as a SwiftUI design.
+        let fontDesign: Font.Design
+    }
+
+    /// `--desk` is not always one colour: two of the five themes are gradients,
+    /// so a backdrop carries its stops IN ORDER (one stop for a solid desk)
+    /// rather than losing a theme's depth to a single average.
+    struct Backdrop {
+        /// How the stops are painted. `solid` has exactly one stop.
+        enum Kind {
+            case solid
+            /// CSS `linear-gradient`: top-left to bottom-right.
+            case linear
+            /// CSS `radial-gradient`: a circle biased off-centre.
+            case radial
+        }
+
+        let kind: Kind
+        /// Stops, outermost first as written in the design reference.
+        let colors: [Color]
+
+        init(_ kind: Kind, _ colors: [Color]) {
+            self.kind = kind
+            self.colors = colors
+        }
+    }
+
+    /// The five token sets. `switch` is EXHAUSTIVE over `AppTheme`, so adding a
+    /// theme without tokens is a build error rather than a surface that quietly
+    /// renders the wrong palette.
+    ///
+    /// Values come from the design reference's per-theme CSS blocks; only the
+    /// colour / radius / font values, never its content.
+    static func tokens(for theme: AppTheme) -> Tokens {
+        switch theme {
+        case .ember:
+            // The shipped look. Note `acc` is the reference's #FF5A2C, one step
+            // brighter than the icon's #FF5722 in `Palette.accent` above; A1
+            // does NOT repaint the app (nothing reads tokens yet), so both
+            // values exist on purpose until a themed surface replaces the
+            // unthemed one.
+            return Tokens(
+                desk: Backdrop(.solid, [hex(0x000000)]),
+                bg: hex(0x0D0D0E), bg2: hex(0x151517), line: hex(0x232326),
+                tx: hex(0xECECEE), tx2: hex(0x8D8D93), tx3: hex(0x5C5C62),
+                acc: hex(0xFF5A2C),
+                ok: hex(0x34D058), warn: hex(0xF5A623),
+                bad: hex(0xFF453A), info: hex(0x64A8FF),
+                radius: 16, fontDesign: .default)
+        case .graphite:
+            // Frosted glass: `bg`/`bg2`/`line` are translucent in the
+            // reference, so the desk gradient shows through them — which is the
+            // theme's whole effect, and why these are rgba rather than flat.
+            return Tokens(
+                desk: Backdrop(.linear, [hex(0x2A3340), hex(0x1B1F27), hex(0x262033)]),
+                bg: rgba(0x282A30, 0.72),
+                bg2: rgba(0xFFFFFF, 0.06),
+                line: rgba(0xFFFFFF, 0.09),
+                tx: hex(0xF2F2F5), tx2: hex(0xA3A6AD), tx3: hex(0x6E717A),
+                acc: hex(0x0A84FF),
+                ok: hex(0x30D158), warn: hex(0xFFD60A),
+                bad: hex(0xFF453A), info: hex(0x64D2FF),
+                radius: 22, fontDesign: .default)
+        case .midnight:
+            return Tokens(
+                desk: Backdrop(.radial, [hex(0x141A3A), hex(0x05060D)]),
+                bg: hex(0x0B0E1F), bg2: hex(0x121735), line: hex(0x1D2450),
+                tx: hex(0xE8EAFF), tx2: hex(0x8A90C2), tx3: hex(0x545A8A),
+                acc: hex(0x8B7CFF),
+                ok: hex(0x3EE6A8), warn: hex(0xFFC35A),
+                bad: hex(0xFF5C8A), info: hex(0x5CC8FF),
+                radius: 18, fontDesign: .default)
+        case .phosphor:
+            // A CRT: `acc` and `ok` are the SAME phosphor green in the
+            // reference — on this theme the accent IS the signal. Deliberate,
+            // not a transcription slip; warn/bad/info stay distinct so a status
+            // never depends on telling two greens apart.
+            return Tokens(
+                desk: Backdrop(.solid, [hex(0x050806)]),
+                bg: hex(0x07100A), bg2: hex(0x0B1A10), line: hex(0x123A1E),
+                tx: hex(0xB9FFCB), tx2: hex(0x4FBF6E), tx3: hex(0x2B6E3D),
+                acc: hex(0x39FF7A),
+                ok: hex(0x39FF7A), warn: hex(0xFFD23F),
+                bad: hex(0xFF4D6D), info: hex(0x4DE2FF),
+                radius: 6, fontDesign: .monospaced)
+        case .paper:
+            // The one light theme: `AppTheme.isLight` is what tells the scene
+            // to render light, so chrome (keyboards, sheets, system controls)
+            // follows these dark-on-light values instead of staying dark.
+            return Tokens(
+                desk: Backdrop(.solid, [hex(0xE9E6DF)]),
+                bg: hex(0xFBFAF7), bg2: hex(0xF1EFE9), line: hex(0xE2DED4),
+                tx: hex(0x1D1C1A), tx2: hex(0x6F6B63), tx3: hex(0xA29D92),
+                acc: hex(0xE2541F),
+                ok: hex(0x1F9D55), warn: hex(0xC98A04),
+                bad: hex(0xD23B2F), info: hex(0x2F6FD6),
+                radius: 20, fontDesign: .default)
+        }
+    }
+}
+
+extension AppTheme {
+    /// This theme's design tokens. The one call a surface needs:
+    /// `Theme.tokens(for: theme)`, or this property for the same thing.
+    var tokens: Theme.Tokens { Theme.tokens(for: self) }
+
+    /// `.preferredColorScheme` argument for this theme: paper is light, the
+    /// other four stay dark.
+    var preferredColorScheme: ColorScheme { isLight ? .light : .dark }
 }
 
 extension Theme {
