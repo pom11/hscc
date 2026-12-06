@@ -191,9 +191,10 @@ func run(monitorFixture: String, themeFixture: String, outDir: String) -> Int32 
                                   Rectangle().fill(Color(red: want.0, green: want.1, blue: want.2)),
                                   size: CGSize(width: 40, height: 30), scale: 2,
                                   outDir: outDir) else {
-        print("RENDER PROBE DEFERRED — 0 PNGs: ImageRenderer returned no image for a flat rectangle, "
-              + "so this host has no raster session (no window server). Render legs need a logged-in mac; "
-              + "nothing about the widget sources was judged.")
+        print("RENDER PROBE DEFERRED — 0 PNGs: the control rectangle produced no decodable "
+              + "bitmap (`CGImageDestinationFinalize failed for output type public.tiff` is the "
+              + "form it takes), so this host cannot raster at all. Render legs need a logged-in "
+              + "mac; nothing about the widget sources was judged.")
         return 0
     }
     expect(group, "control render is the requested pixel size",

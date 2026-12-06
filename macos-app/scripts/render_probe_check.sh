@@ -116,6 +116,12 @@ echo ""
 "$TMP/render_probe_check" "$PWD/$MONITOR_FIXTURE" "$PWD/$THEME_FIXTURE" "$OUT"
 verdict=$?
 
+# An executed PASS does not overwrite a structural FAIL's rc (the same
+# false-green shape the iOS gate documents).
+if [ "$rc" -ne 0 ]; then
+  echo "MAC RENDER PROBE FAILED — a structural leg above reported a FAIL" >&2
+  verdict=1
+fi
 if [ "$verdict" -ne 0 ]; then
   echo "MAC RENDER PROBE FAILED — see the assertion list above" >&2
 fi

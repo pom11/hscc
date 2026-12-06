@@ -30,15 +30,23 @@
 #
 # WHAT IT DOES NOT PROVE: nothing about layout being CORRECT (no assertion
 # compares glyph positions), nothing about a device or a real widget container,
-# and nothing about a runner that has no window-server session — there the
-# control render fails first, the run prints `DEFERRED` with 0 PNGs, and it
-# prints no PASSED banner. A DEFERRED run is a host report, not a green render.
+# and nothing about a CI runner, which has not been measured here — but a host
+# that cannot raster fails the flat control rectangle FIRST and prints
+# `DEFERRED` with 0 PNGs and no `PASSED` banner, so such a host reports itself
+# instead of reporting a render pass. A DEFERRED run is a host report, never a
+# green render.
 #
 # PNGs go to a scratch dir and are never committed: by default a temp dir
 # removed on exit; set RENDER_PROBE_OUT=<dir> outside the repo to keep them.
 #
 # Usage: ios-app/scripts/render_probe_check.sh
 set -uo pipefail
+# Resolved BEFORE the cd: `${BASH_SOURCE[0]}` is relative to the CALLER's cwd, so
+# `ios-app/scripts/<name>.sh` — the CI invocation, from the repo root — stops
+# existing the moment this script moves. Measured: the leg below printed `ok`
+# over a grep "No such file or directory", which is a guard that quietly became
+# prose.
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
@@ -84,7 +92,8 @@ echo "structural proofs"
 # appear anywhere in this file, comment included, which is why this comment
 # cannot name it either.
 report "no stub-path appears in this script" \
-  "$(grep -n 'model_decode_check/[A-Za-z]*\.swift' "${BASH_SOURCE[0]}" || true)"
+  "$( { [ -f "$SELF" ] || echo "the gate could not find its own source at $SELF"; \
+        grep -n 'model_decode_check/[A-Za-z]*\.swift' "$SELF"; } 2>/dev/null || true)"
 # The compiled theme must be the real one AND must define the environment bridge
 # the widget body reads.
 fail_absent() {  # fail_absent <label> <file> <fixed-string>
@@ -148,6 +157,14 @@ echo ""
 "$TMP/render_probe_check" "$PWD/$MONITOR_FIXTURE" "$PWD/$THEME_FIXTURE" "$OUT"
 verdict=$?
 
+# The structural legs above carry their own rc, and an executed PASS must not
+# overwrite it: a gate whose grep leg FAILs and whose render leg PASSES used to
+# exit 0 here, which is the runner-returns-green-on-failure shape this repo's
+# own probe harness exists to catch.
+if [ "$rc" -ne 0 ]; then
+  echo "RENDER PROBE FAILED — a structural leg above reported a FAIL" >&2
+  verdict=1
+fi
 if [ "$verdict" -ne 0 ]; then
   echo "RENDER PROBE FAILED — see the assertion list above" >&2
 fi

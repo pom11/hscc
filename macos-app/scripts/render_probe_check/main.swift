@@ -136,9 +136,9 @@ func run(monitorFixture: String, themeFixture: String, outDir: String) -> Int32 
                                   Rectangle().fill(Color(red: want.0, green: want.1, blue: want.2)),
                                   size: CGSize(width: 40, height: 30), scale: 2,
                                   outDir: outDir) else {
-        print("MAC RENDER PROBE DEFERRED — 0 PNGs: ImageRenderer returned no image for a flat "
-              + "rectangle, so this host has no raster session. Nothing about the desktop "
-              + "sources was judged.")
+        print("MAC RENDER PROBE DEFERRED — 0 PNGs: the control rectangle produced no decodable "
+              + "bitmap, so this host cannot raster at all. Nothing about the desktop sources "
+              + "was judged.")
         return 0
     }
     expectEquals("control", "control render is the requested pixel size",
