@@ -395,7 +395,7 @@ struct SmallClusterWidget: View {
                 // ring, never a ring around nothing.
                 ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,
                                  loadPercent: c1.slotsLoadPercent)
-                    .frame(width: 46, height: 46)
+                    .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(c1.slotsBusyText)
