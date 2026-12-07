@@ -32,6 +32,12 @@ struct HSCCApp: App {
     /// external link can land the operator on the exact project, card or
     /// session.
     @StateObject private var router = DeepLinkRouter.shared
+    /// The app-wide colour scheme follows the five-theme selection (F1).
+    /// B1's Appearance picker writes the choice through `AppThemeState.select`
+    /// — the ONE write path, which persists to the App Group for every
+    /// extension AND publishes here, so a tap applies live. The foreground
+    /// entry below only re-reads, for a selection another process wrote.
+    @StateObject private var themeState = AppThemeState.shared
 
     init() {
         // t_0f3f70e6 (iOS pivot): the fixture/offline capture harness
@@ -56,11 +62,25 @@ struct HSCCApp: App {
                 .environmentObject(widgetSettings)
                 .environmentObject(router)
                 .environmentObject(updates)
-                // Dark-only (operator request 2026-11-18): the black/orange
-                // palette has no light variants, so pin every scene to dark
-                // even if the device is set to light. The Info.plist
-                // `UIUserInterfaceStyle=Dark` key backs this up at launch.
-                .preferredColorScheme(.dark)
+                // This wave (t_8e363169): the Settings + Appearance surfaces
+                // read their colours from the SELECTED theme's tokens, so the
+                // one selection has to reach them as an observable value. It
+                // is derived from `themeState` — the object the picker's write
+                // publishes into — so a tap re-renders every themed view AND
+                // flips the window scheme below, in the same update.
+                .environment(\.appTheme, themeState.theme)
+                // The five-theme rule (A1, wired by F1): Paper renders light,
+                // the other four themes stay dark — the one boolean
+                // `AppTheme.isLight` decides the scheme, so a new theme cannot
+                // silently forget it. The app's dark-only Theme.Semantic
+                // palette still has no light variants, which is why the four
+                // dark themes stay pinned. The Info.plist
+                // `UIUserInterfaceStyle=Dark` key stays as the launch default:
+                // it sets the APP-level style only, and this window-level
+                // `.preferredColorScheme` outranks it (SwiftUI writes it as a
+                // UIWindow overrideUserInterfaceStyle), so Paper needs no
+                // plist change to render light.
+                .preferredColorScheme(themeState.theme.preferredColorScheme)
         }
         // Cluster watch (A2), the one Live Activity. Scene phase resumes or
         // stops its foreground loop; the one-time hooks (task registration +
@@ -70,6 +90,13 @@ struct HSCCApp: App {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
+                // The cross-process fallback, and the ONLY other thing that
+                // moves the selection: a choice written by another process
+                // (an extension, a second app on this App Group) is invisible
+                // to a direct publish, so a foreground entry re-reads the
+                // suite. An in-app picker tap does not need this — it already
+                // published through `select`.
+                themeState.refreshFromSelection()
                 // In-app update check (t_2a1e5913): launch + every foreground
                 // entry, throttled to one attempt per six hours by
                 // UpdatePreferences. Never touches the cluster connection.
