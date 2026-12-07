@@ -354,16 +354,32 @@ struct HarnessEntries {
 /// and the colour scoring that consumes it goes quietly wrong.
 func assertPinnedClock(_ entries: HarnessEntries) -> Bool {
     var flagged = 0
+    // A stamp BEHIND the pin is a data condition the surfaces are built to
+    // print. A stamp AFTER it is not: `ageMinutes` is `max(0, …)`, so a
+    // backwards age prints `0 min` — "just now" — with no label to flag. The
+    // committed set did exactly that (t_f10a4ab2: monitor.json's numeric
+    // `json.timestamp` was 13 h behind the ISO stamps in the same payload), so
+    // every duration in the batch read `0s` and this function still said
+    // PASSED, because the only defect left was the one the clamp erases.
+    var clamped = 0
     for surface in entries.staleness {
         guard let state = surface.state else {
             print("clock: \(surface.name) — no StaleState (a gated surface)")
             continue
         }
         if state.label != nil { flagged += 1 }
+        // Its OWN two dates, asked of the shipped entry — not a recomputed
+        // age, which would only mirror the rule under test. Equality is
+        // honest: three surfaces take the pin AS their dataAt by design.
+        let ahead = state.dataAt?.timeIntervalSince(state.now) ?? 0
+        if ahead > 0 { clamped += 1 }
         print("clock: \(surface.name) age=\(state.ageMinutes)min "
               + "stale=\(state.isStale) offline=\(state.isOffline) "
               + "dataAt=\(stamp(state.referenceDate)) "
-              + "label=\(state.label ?? "none")")
+              + "label=\(state.label ?? "none")"
+              + (ahead > 0 ? " CLAMPED — dataAt is \(Int(ahead / 60))min "
+                           + "AFTER the pin, so the printed age is a lie"
+                           : ""))
     }
     guard flagged == 0 else {
         print("FAIL: \(flagged) of \(entries.staleness.count) surfaces would "
@@ -371,8 +387,16 @@ func assertPinnedClock(_ entries: HarnessEntries) -> Bool {
               + "clock — the pin and the fixture stamps no longer agree.")
         return false
     }
+    guard clamped == 0 else {
+        print("FAIL: \(clamped) of \(entries.staleness.count) surfaces are "
+              + "stamped AFTER the pinned clock and age backwards into the "
+              + "clamp — no label, no stale flag, and an age printed as 0. "
+              + "Re-derive the fixture set to one sample instant (see "
+              + "fixtures/README.md).")
+        return false
+    }
     print("stale-flagged surfaces: 0 of \(entries.staleness.count) against the "
-          + "pinned clock — nothing in this batch is dimmed")
+          + "pinned clock — nothing in this batch is dimmed, none clamped")
     return true
 }
 
