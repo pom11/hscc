@@ -436,7 +436,7 @@ def test_attach_tokens_without_state_db_leaves_dashes(tmp_path):
 # `owner_admitted` task_event for `tasks.current_run_id`
 # (payload keys: birth, db, pid, request_id, session_id). `task_runs` has no
 # session column, so that event is the only board-side run -> session link.
-# Cards claimed in the same second — what the operator hit on ecofire-bc with
+# Cards claimed in the same second — what the operator hit on a busy board with
 # t_a727e3b8 / t_2e818869 / t_48c90037 — are indistinguishable to a
 # started_at window, so identity is the only thing that can attribute tokens.
 
@@ -451,11 +451,11 @@ def _tri_board(db_path, run_started_at):
 
     def build(c):
         for i, (tid, run_id, sid) in enumerate(cards):
-            _run(c, run_id, tid, profile="ecofire-bc-engineer",
+            _run(c, run_id, tid, profile="sample-engineer",
                  started_at=run_started_at, last_heartbeat_at=NOW - 30)
             c.execute("INSERT INTO tasks (id,title,assignee,status,created_at,current_run_id) "
                       "VALUES (?,?,?,'running',?,?)",
-                      (tid, f"job {i}", "ecofire-bc-engineer", run_started_at, run_id))
+                      (tid, f"job {i}", "sample-engineer", run_started_at, run_id))
             c.execute("INSERT INTO task_events (task_id,run_id,kind,payload,created_at) "
                       "VALUES (?,?,?,?,?)",
                       (tid, run_id, "owner_admitted",
@@ -488,7 +488,7 @@ def test_three_cards_started_in_one_second_get_three_distinct_token_pairs(tmp_pa
     """The reported bug: all three printed `1.4M/22k` because every window
     matched the same `ORDER BY started_at LIMIT 1` session row."""
     started = NOW - 600                      # identical claim second for all three
-    db = tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db"
+    db = tmp_path / "profiles" / "sample-engineer" / "state.db"
     _state_db(db, [
         ("local-aaa", "kanban", started + 2, 1_000_000, 12_000),
         ("local-bbb", "kanban", started + 2, 2_738_286, 34_510),
@@ -508,7 +508,7 @@ def test_known_session_id_never_falls_back_to_the_window(tmp_path):
     """A run WITH an `owner_admitted` event must not be matched by time: the
     window would happily hand back the neighbouring card's session."""
     started = NOW - 600
-    db = tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db"
+    db = tmp_path / "profiles" / "sample-engineer" / "state.db"
     _state_db(db, [("local-neighbour", "kanban", started + 1, 999, 9)])   # inside the window
     d = _collect(kb=_FakeKb({"tri": _tri_board(str(db), started)}))
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
@@ -533,7 +533,7 @@ def test_owner_admitted_payload_db_wins_over_the_profile_path(tmp_path):
     started = NOW - 600
     owner = tmp_path / "elsewhere" / "state.db"
     _state_db(owner, [("local-aaa", "kanban", started + 2, 111, 1)])
-    _state_db(tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db",
+    _state_db(tmp_path / "profiles" / "sample-engineer" / "state.db",
               [("local-aaa", "kanban", started + 2, 777, 7)])   # stale copy
     d = _collect(kb=_FakeKb({"tri": _tri_board(str(owner), started)}))
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
@@ -852,7 +852,7 @@ def test_token_windows_are_three_groups_that_add_up(tmp_path):
 
 # ── 'in' = the FULL prompt (input + cache reads + cache writes) ────────────
 #
-# Measured by Claude over the window from the engine start 12-05 18:17 (all
+# Measured over the window from the engine start 12-05 18:17 (all
 # state.db files, sessions started since): engine prompt 2110 M of which
 # prefix-cache hits 1846 M (uncached 264 M), gen 16.8 M; hermes sessions
 # input 230 M + cache_read 1685 M = 1915 M, output 15.2 M. The counters AGREE —
@@ -865,7 +865,7 @@ def test_a_rows_in_is_input_plus_cache_reads_and_writes(tmp_path):
     card's tok_in is their SUM, tok_cached is the cache_read term, and the
     window table charges the same sum (never the uncached remainder)."""
     started = NOW - 600
-    db = tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db"
+    db = tmp_path / "profiles" / "sample-engineer" / "state.db"
     _state_db(db, [
         # the measured live shape of one worker session: input 365 k against
         # 3.46 M cache reads — the row a warm fleet actually leaves behind
@@ -1381,9 +1381,8 @@ def _archived_never_done(c):
 
 
 def test_done_24h_counts_a_completion_that_was_archived():
-    """The archive path keeps `completed_at` (measured: 54 archived rows across the
-    live boards still carry it — hscc 25 of 110, ecofire-app 10 of 24, flightdeck
-    5 of 19), so a card that finished today and was archived today used to leave
+    """The archive path keeps `completed_at` (measured: archived rows across
+    several live and archived boards still carry it), so a card that finished today and was archived today used to leave
     the `Done 24h` column, and could take its board out of the view with it. A card
     that never completed (measured: 212 archived rows with completed_at NULL) stays
     out."""
