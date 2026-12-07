@@ -9,7 +9,10 @@ guard args.count == 4 else {
     exit(2)
 }
 let status = MainActor.assumeIsolated {
-    renderWidgets(platform: args[1], fixturesDir: args[2], outRoot: args[3])
+    // One pin for the process, read off the fixtures before anything renders.
+    let now = harnessNow(fixturesDir: args[2])
+    return renderWidgets(platform: args[1], fixturesDir: args[2],
+                         outRoot: args[3], now: now)
 }
 if status == 0 {
     print("RENDER HARNESS PASSED")
