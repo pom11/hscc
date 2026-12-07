@@ -73,6 +73,21 @@ struct ConnectionBanner: View {
                 .foregroundColor(Theme.Semantic.bad)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
+            // t_139168ce: the OTHER group failure — a build that cannot NAME
+            // its group. Every suite write from this target then goes to a
+            // bundle-id-derived group the extensions never read, and no
+            // container check sees it. One app-level row owns that warning
+            // for ALL writers (clusters, widget settings, theme, snapshots),
+            // so no per-pane duplicate is needed anywhere downstream.
+            if settings.appGroupUnconfigured {
+                Label(
+                    SettingsStore.appGroupUnconfiguredNotice,
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption2)
+                .foregroundColor(Theme.Semantic.bad)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
@@ -472,6 +487,16 @@ struct ConfigView: View {
                     }
                     if settings.appGroupUnavailable {
                         Label("The shared App Group isn't reachable on this install, so saved settings won't reach the widget or Siri. Reinstall the app to fix it — the app itself still connects fine.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundColor(Theme.Semantic.bad)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    // t_139168ce: the same un-NAMED-group warning at the
+                    // screen whose controls do the writing. Same published
+                    // flag, same owned copy — a second derivation here
+                    // would be the drift shared_store_check.sh 3b refuses.
+                    if settings.appGroupUnconfigured {
+                        Label(SettingsStore.appGroupUnconfiguredNotice, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
                             .foregroundColor(Theme.Semantic.bad)
                             .fixedSize(horizontal: false, vertical: true)

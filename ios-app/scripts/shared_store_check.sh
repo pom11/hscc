@@ -71,6 +71,39 @@ grep -q "settings.appGroupUnavailable" "$CONTENT" \
   && ok "UI renders the unavailable state" \
   || fail "nothing in ConfigView reads appGroupUnavailable"
 
+# 3b. The OTHER group failure (t_139168ce) must be surfaced with the SAME
+#     discipline: the build cannot NAME its group (HSCCAppGroup missing,
+#     empty, or unexpanded), so AppGroup.suiteName silently derives a
+#     per-target group and every app-side writer lands where no extension
+#     reads. containerURL cannot catch it - a derived group resolves a
+#     container too, just the WRONG one - so this is a distinct signal:
+#     published, and rendered at the settings surface that owns the writers.
+#     Every leg is END-ANCHORED. A bare "appGroupUnconfigured" grep is a
+#     substring match: a renamed-off appGroupUnconfiguredX still contains
+#     it, and that false green was measured, not theorized (neg test,
+#     t_139168ce). Anchor each pattern to a token only the real form has.
+grep -q "AppGroup.configuredSuiteName == nil" "$SETTINGS" \
+  && ok "un-configured suite name is DETECTED once, at the store" \
+  || fail "SettingsStore does not detect AppGroup.configuredSuiteName == nil"
+grep -q "@Published private(set) var appGroupUnconfigured: Bool" "$SETTINGS" \
+  && ok "the un-configured state is published" \
+  || fail "appGroupUnconfigured is not a published Bool property"
+grep -qE "settings\.appGroupUnconfigured[^A-Za-z0-9_]" "$CONTENT" \
+  && ok "the settings UI renders the un-configured state" \
+  || fail "nothing in ConfigView reads appGroupUnconfigured"
+# 3c. ONE owner for that render site: a render file re-reading the plist key
+#     (or re-deriving a group name itself) is the drift the two asserts above
+#     exist to prevent, so neither render site may re-implement the rule.
+#     Fixed-string greps on the two fragments ONLY the check itself writes,
+#     comment lines stripped - prose about the rule is not a second check.
+CODE_LINES=$(grep -v '^[[:space:]]*//' "$CONTENT")
+if echo "$CODE_LINES" | grep -qF 'forInfoDictionaryKey: "HSCCAppGroup"' \
+   || echo "$CODE_LINES" | grep -qF 'hasPrefix("$('; then
+  fail "ConfigView re-derives the App Group key check instead of reading the flag"
+else
+  ok "the render site reads the flag, it does not re-derive the check"
+fi
+
 # 4. The EXTENSIONS must not fall back to .standard — they would silently read
 #    the app's private defaults and look configured while being wrong.
 if grep -rn "UserDefaults(suiteName:" "$SHARED_DIR" | grep -q "?? .standard"; then
