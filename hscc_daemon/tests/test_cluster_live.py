@@ -528,6 +528,27 @@ def test_fmt_cached_pct():
     assert cl.fmt_cached_pct(10.0, "junk") == "-"
 
 
+def test_parse_vllm_metrics_reads_the_bare_process_collector_spelling():
+    # Live-measured 2026-12-07: the gauge is prometheus_client's own, so it
+    # carries NO 'vllm:' prefix and no model_name label — it parses under '?'
+    # (ServingPoller lifts it to backend level; see the poller test).
+    text = f"process_start_time_seconds 1764065820.0\n{METRICS}"
+    parsed = cl.parse_vllm_metrics(text)
+    assert parsed["?"] == {"start_times": [1764065820.0]}
+    assert parsed[MODEL]["prompt_total"] == 5000.0
+
+
+def test_poller_lifts_the_bare_start_gauge_onto_every_backend_row():
+    net, clock = FakeNet(), [0.0]
+    net.metrics["192.0.2.2:8001"] = (
+        f'vllm:num_requests_running{{model_name="{MODEL}"}} 1\n'
+        "process_start_time_seconds 1764065820.0\n")
+    rows = _poller(net, clock).poll()
+    late = [r for r in rows if r["node"] == "192.0.2.2"]
+    assert [r["model"] for r in late] == [MODEL]      # no phantom '?' row
+    assert late[0]["start_times"] == [1764065820.0]   # lifted to the real row
+
+
 def test_fmt_engine_start_roundtrips_local_wall_clock():
     # mktime(strptime) round-trips through localtime(strftime) in ANY
     # timezone, so the pin is the FORMAT, not this machine's offset.

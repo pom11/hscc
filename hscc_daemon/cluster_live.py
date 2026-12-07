@@ -49,9 +49,12 @@ _METRICS = {
     # In was never actually recomputed (measured 2026-12-07: 1846M of 2110M).
     "vllm:prefix_cache_hits_total": "cache_total",
 }
-# Per-engine, never summed across engines: it is a start TIME, not a count.
-# One entry per `engine` label, kept so the header can name each window.
-_START_TIME = "vllm:process_start_time_seconds"
+# Start-time gauge, per PROCESS. vLLM exposes it WITHOUT the 'vllm:' prefix
+# (it is prometheus_client's own process collector, live-measured 2026-12-07:
+# bare `process_start_time_seconds`, no model_name label) — the prefixed
+# spelling is accepted too. Never summed across series: it is a start TIME,
+# not a count.
+_START_TIME = "process_start_time_seconds"
 _PROM_LINE = re.compile(r'^([a-zA-Z_:][\w:]*)(\{[^}]*\})?\s+(\S+)')
 _MODEL_LABEL = re.compile(r'model_name="([^"]*)"')
 
@@ -77,7 +80,7 @@ def parse_vllm_metrics(text: str) -> dict:
         m = _PROM_LINE.match(line)
         if not m:
             continue
-        is_start = m.group(1) == _START_TIME
+        is_start = m.group(1) in (_START_TIME, "vllm:" + _START_TIME)
         key = "start_times" if is_start else _METRICS.get(m.group(1))
         if key is None:
             continue
@@ -538,16 +541,26 @@ class ServingPoller:
 
     def _scrape(self, hp):
         try:
-            return hp, parse_vllm_metrics(self._get(f"http://{hp}/metrics", 3).decode("utf-8", "replace")), None
+            body = self._get(f"http://{hp}/metrics", 3).decode("utf-8", "replace")
+            metrics = parse_vllm_metrics(body)
+            # The live gauge is prometheus_client's PROCESS collector — no
+            # model_name label, so it parses under the '?' model. That is the
+            # whole backend's start, not a model's: lift it to process level
+            # and keep it out of the model rows.
+            proc = {}
+            if "?" in metrics and set(metrics["?"]) <= {"start_times"}:
+                proc = metrics.pop("?")
+            return hp, metrics, None, proc.get("start_times")
         except Exception as e:
-            return hp, None, str(e) or type(e).__name__
+            return hp, None, str(e) or type(e).__name__, None
 
     def poll(self) -> list:
         """One sample: a row per (backend, model) with load + token rates."""
         now = self._clock()
         self._refresh_routes(now)
         rows = []
-        for hp, metrics, err in self._pool.map(self._scrape, sorted(self.routes)):
+        for hp, metrics, err, proc_starts in self._pool.map(self._scrape,
+                                                            sorted(self.routes)):
             node, _, port = hp.rpartition(":")
             base = {"node": node, "port": port, "routes": self.routes.get(hp, [])}
             if metrics is None:
@@ -558,6 +571,9 @@ class ServingPoller:
             for model, m in sorted(metrics.items()):
                 gen, prompt = rates(prev_m.get(model), m,
                                     now - prev_t if prev_t is not None else 0)
+                # per-model start_times only exist on the prefixed spelling;
+                # the bare PROCESS gauge lands as one window for the backend.
+                starts = m.get("start_times") or proc_starts
                 rows.append({**base, "model": model,
                              "running": int(m.get("running", 0)),
                              "waiting": int(m.get("waiting", 0)),
@@ -567,8 +583,8 @@ class ServingPoller:
                              "gen_total": m.get("gen_total"),
                              # how much of prompt_total was a prefix-cache hit
                              "cache_total": m.get("cache_total"),
-                             # per-engine start epochs — the window above covers
-                             "start_times": m.get("start_times")})
+                             # the window the three totals above cover
+                             "start_times": starts})
             self._prev[hp] = (now, metrics)
         return rows
 
