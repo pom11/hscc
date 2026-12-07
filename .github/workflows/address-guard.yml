@@ -225,7 +225,7 @@ jobs:
       # public the moment it is opened. Population: PR title+body + every
       # commit message of THIS PR, via the API — main's own history is out of
       # scope by construction (push events never run this step), which is also
-      # the answer to "does a 'Claude' in old history redden every future
+      # the answer to "does an AI name in old history redden every future
       # PR?": no.
       #
       # HARD, not gated by ADDRESS_GUARD_ENFORCE: there is no committed
@@ -238,11 +238,12 @@ jobs:
       # materialised to a 0600 file and handed to the driver. It is a SECRET
       # because a committed banned-list would PUBLISH the private names it
       # exists to hide. Unset -> a warning annotation: the public classes
-      # (AI-name shapes, attribution trailers, addresses/home paths/hostnames)
-      # still run; only the private-name class is absent. The driver itself
-      # fails closed (rc=2) on an explicitly-named names file that is missing,
-      # so a secret that fails to materialise mid-rollback cannot scan
-      # "clean".
+      # still run (AI-name via the guard's single AI-name authority,
+      # scripts/ai_name_guard.py — delegated, never duplicated here — plus
+      # attribution trailers and address/home-path/hostname shapes); only the
+      # private-name class is absent. The driver itself fails closed (rc=2)
+      # on an explicitly-named names file that is missing, so a secret that
+      # fails to materialise mid-rollback cannot scan "clean".
       #
       # The step's OWN output is value-free by construction — the guard's
       # message-mode report never echoes a matched name (see the message/body
@@ -263,7 +264,7 @@ jobs:
           if [ -n "${BANNED_NAMES:-}" ]; then
             printf '%s\n' "$BANNED_NAMES" > "$names"
           else
-            echo "::warning::GUARD_BANNED_NAMES secret is unset — private reviewer/profile/project names are NOT scanned (public AI-name, trailer, address and hostname patterns still are)"
+            echo "::warning::GUARD_BANNED_NAMES secret is unset — private reviewer/profile/project names are NOT scanned (the public classes — AI-name via the guard's delegation to ai_name_guard.py, attribution trailers, address/home-path and hostname patterns — still are)"
           fi
           # gh writes the JSON to 0700 RUNNER_TEMP files; neither file is ever
           # echoed — they are PR-authored text and may themselves be the leak.

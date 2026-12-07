@@ -919,6 +919,9 @@ def test_the_backslash_form_is_a_named_limit_not_a_claim():
 ZEPH = "zeph" + "ania"          # invented personal name
 QUILT = "quilt" + "works"       # invented private-project / profile stem
 MARN = "marn" + "ora"           # invented persona name
+AIASB = "cl" + "aude"           # the ONE name the delegated authority knows —
+                                # assembled, like scripts/ai_name_guard.py's own
+                                # fixture: a literal may not appear anywhere.
 CLEAN_MSG = (
     "guard: refuse banned names in commit messages\n\n"
     "The reviewer left two comments; worker-a addressed both. "
@@ -938,16 +941,32 @@ def _msg(tmp_path, text, names=None, extra=()):
     return subprocess.run(cmd, capture_output=True)
 
 
-def test_message_mode_refuses_public_ai_names():
-    """Hit: every public AI-name branch, case-insensitively, word-bounded."""
-    for text in (f"then {ZEPH} approved, then Claude merged",
-                 "rebased after claude flagged the pin",
-                 "pinged CHATGPT for a second opinion",
-                 "model: gpt-4.1-mini",
-                 "model: GPT_5o",
-                 "copilot suggested the fold",
-                 "gemini cross-checked, openAI and anthropic too"):
+def test_message_mode_refuses_ai_names_via_the_authority():
+    """Hit: the AI-name class is DELEGATED to scripts/ai_name_guard.py — the
+    one AI-name authority (#889). This guard carries NO AI-name list of its
+    own; the names the delegated authority knows are refused here too, with
+    the AUTHORITY's vocabulary and posture (its detector is a plain
+    substring match, so a word containing the name fires — a
+    word-bounded-miss expectation here would be a second policy, which is
+    what this card removes).
+    """
+    for text in (f"then {ZEPH} approved, then {AIASB.capitalize()} merged",
+                 f"rebased after {AIASB} flagged the pin",
+                 f"generated with {AIASB.upper()} code",
+                 f"{AIASB}ish heuristics"):                   # substring posture, pinned
         assert address_guard.message_findings(text), text
+
+
+def test_message_mode_no_longer_carries_a_second_list():
+    """No second AI-name authority: the public-product-word shapes the
+    pre-delegation branch carried are NOT this guard's verdict — the
+    authority's vocabulary is the only one. If the authority ever gains a
+    name, THIS mode follows it with no edit here; that is the delegation."""
+    assert address_guard.message_findings(
+        "GUID Partition Table (GPT) resize") == []
+    assert not any(n in dir(address_guard)
+                   for n in ("AI_NAMES", "_AI_NAME_BRANCH")), \
+        "a second AI-name pattern is back in this module — delegate instead"
 
 
 def test_message_mode_misses_generic_and_adjacent_forms():
@@ -958,16 +977,9 @@ def test_message_mode_misses_generic_and_adjacent_forms():
     """
     for text in (CLEAN_MSG,
                  "the reviewer approved; worker-a rebased",
-                 "clause extraction for the parser",          # not 'Claude'
-                 "GUID Partition Table (GPT) resize",         # bare GPT is storage
-                 "gpt_partition maps are read",               # no model digit
-                 "claudeish heuristics",                      # word-bounded
-                 "gemini-like is spelled with a hyphen mid-word"):  # 'gemini' IS a
-        # ... hit, deliberately — the miss list must not quietly weaken a name.
-        # Assert the exception by name instead of loosening the loop:
-        if "gemini-like" in text:
-            assert address_guard.message_findings(text), text
-            continue
+                 "clause extraction for the parser",          # not the AI name
+                 "GUID Partition Table (GPT) resize",         # storage, no name
+                 "gpt_partition maps are read"):              # no authority name
         assert address_guard.message_findings(text) == [], text
 
 
@@ -993,7 +1005,7 @@ def test_message_mode_private_names_are_word_bounded(tmp_path):
     # a name is not skipped because it is a SUBSTRING someone else could form:
     assert address_guard.message_findings(f"asked {ZEPH}, ", pats)
     # public AI names still fire with NO names file at all
-    r = _msg(tmp_path, "Claude merged it")
+    r = _msg(tmp_path, f"{AIASB.capitalize()} merged it")
     assert r.returncode == 1
     assert "public AI name" in r.stderr.decode()
 
@@ -1033,13 +1045,13 @@ def test_message_report_never_carries_the_value(tmp_path):
     thing these gates may echo, so it must be value-free at the source.
     """
     addr = _addr("10", ".0.0.244")
-    text = (f"{ZEPH} reviewed then Claude merged\n"
+    text = (f"{ZEPH} reviewed then {AIASB.capitalize()} merged\n"
             f"Co-Authored-By: Marnora Smith <{MARN.lower()}.smith@example.invalid>\n"
             f"host {addr} and {QUILT}-lead were named\n")
     r = _msg(tmp_path, text, names=[ZEPH, QUILT + "-lead", MARN])
     assert r.returncode == 1
     printed = r.stdout.decode() + r.stderr.decode()
-    for banned in (ZEPH, "Claude", QUILT, MARN.capitalize(), MARN.lower(), addr,
+    for banned in (ZEPH, AIASB.capitalize(), QUILT, MARN.capitalize(), MARN.lower(), addr,
                    "Marnora Smith"):
         assert banned not in printed, f"the report echoed {banned!r}"
     # ...and still USEFUL: scope, line numbers and the fix text are present.
@@ -1066,10 +1078,29 @@ def test_message_mode_cli_exit_codes(tmp_path):
     assert str(tmp_path).encode() not in missing.stderr
 
 
+def test_message_mode_fails_closed_without_the_authority(tmp_path):
+    """Delegation must be fail-CLOSED: an address_guard.py whose AI-name
+    authority sibling is absent cannot scan, rc=2 — never the AI-blind pass a
+    deleted second list would have been."""
+    lone = tmp_path / "lone"
+    lone.mkdir()
+    (lone / "address_guard.py").write_text(
+        (REPO / "scripts" / "address_guard.py").read_text(encoding="utf-8"),
+        encoding="utf-8")
+    mf = tmp_path / "msg.txt"
+    mf.write_text(CLEAN_MSG, encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, str(lone / "address_guard.py"),
+         "--message-file", str(mf)], capture_output=True, text=True)
+    assert r.returncode == 2, r.stderr
+    assert "CANNOT RUN" in r.stderr
+    assert str(tmp_path) not in r.stderr       # the cannot-run text stays path-free
+
+
 def test_message_mode_does_not_disturb_the_tree_gates(tmp_path):
     """--message-file is a mode, not a re-plumbing: the tree modes keep their
     exact exit contract, and message-mode classes are NOT pushed into the
-    tracked-tree FORBIDDEN (a 'Claude' in old history must not redden the
+    tracked-tree FORBIDDEN (an AI name in old history must not redden the
     suite retroactively — that gate's population is tracked content)."""
     r = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "address_guard.py"),
@@ -1077,7 +1108,7 @@ def test_message_mode_does_not_disturb_the_tree_gates(tmp_path):
         capture_output=True)
     assert r.returncode == 0, "current main's tracked tree must pass clean: " + \
         r.stderr.decode()[:2000]
-    assert address_guard.find_in_text("Claude reviewed this") == []
+    assert address_guard.find_in_text(f"{AIASB.capitalize()} reviewed this") == []
     assert address_guard.find_in_text(f"{ZEPH} {MARN} {QUILT}") == []
 
 

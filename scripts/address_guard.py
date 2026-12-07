@@ -72,6 +72,7 @@ commit, so anything it costs gets paid by every commit in the repo.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import subprocess
@@ -799,6 +800,15 @@ def report(offenders, scope="staged tree"):
 # no file ever contains — an AI/reviewer name, a private profile name, a private
 # project name, an attribution trailer whose email GitHub maps to an account.
 #
+# ONE DETECTOR PER CLASS: the AI-name class is NOT detected here. It belongs to
+# scripts/ai_name_guard.py, the repo's single AI-name authority (#889), and this
+# mode only DELEGATES to it (`_ai_hits`). A second AI-name list here would be a
+# second authority disagreeing with the first about which names exist — the
+# exact two-detectors-one-class failure this repo keeps being reminded of.
+# What this mode owns, and #889 does not have: the attribution-trailer shape,
+# the address/home-path/hostname classes applied to MESSAGES (not just files),
+# and private names sourced from a RUNTIME names file.
+#
 # THE OFFENDER LINES NEVER CARRY THE MATCHED VALUE. For a real address the
 # local gates print the value (you need it to scrub) and CI pipes the report
 # through ``redact_guard_report.py``. Here that split is impossible: a banned
@@ -815,20 +825,47 @@ def report(offenders, scope="staged tree"):
 # the docs-index lint step took ("Never ship a red-by-default gate" is about
 # baselines; an empty one is already scrubbed).
 
-# The public AI-name branch. SAFE TO PUBLISH, deliberately and only: these are
-# public product names, so naming them in a public guard leaks nothing, while
-# writing an operator-specific reviewer/persona name HERE would be the leak
-# this mode exists to refuse. Anything private belongs in the runtime names
-# file (``--names-file``), never in this pattern.
-#
-# Word-bounded, case-insensitive. ``GPT`` alone is NOT matched (it is also the
-# GUID Partition Table — a storage term this fleet discusses); the branch
-# requires the model-number shape ``gpt-4`` / ``gpt5.1`` / ``GPT_4o``.
-_AI_NAME_BRANCH = (
-    r"\b(?:Claude|ChatGPT|Copilot|Gemini|OpenAI|Anthropic"
-    r"|GPT[-_.]?\d[\w.]*)\b"
-)
-AI_NAMES = re.compile(_AI_NAME_BRANCH, re.IGNORECASE)
+_AI_NAME_GUARD = None
+
+
+def _ai_name_guard():
+    """Load scripts/ai_name_guard.py ONCE — the single AI-name authority.
+
+    importlib, the repo's convention for script-dir siblings (no package to
+    install, the module is a standalone stdlib script). LAZY on purpose: the
+    tree gates (--staged / --tracked) never run an AI-name scan, so a broken
+    sibling must not break them, and the cost is paid only by a message scan.
+
+    Fail-CLOSED: an unloadable authority raises GuardError, exactly the CI
+    driver's posture for its own guard load — a message scan that silently
+    lost the AI-name class would be a gate going green while missing leaks.
+    """
+    global _AI_NAME_GUARD
+    if _AI_NAME_GUARD is None:
+        path = Path(__file__).resolve().parent / "ai_name_guard.py"
+        spec = importlib.util.spec_from_file_location("ai_name_guard", path)
+        if spec is None or spec.loader is None:
+            raise GuardError("AI-name authority cannot be loaded")
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            # TYPE name only — an exception str could carry source text.
+            raise GuardError(
+                f"AI-name authority load raised {type(exc).__name__}") from exc
+        _AI_NAME_GUARD = module
+    return _AI_NAME_GUARD
+
+
+def _ai_hits(line):
+    """True if the AI-name authority flags ``line``.
+
+    Uses the authority's ``find()`` and DISCARDS its line numbers, reporting
+    only a class suffix — the value-free report of this mode is preserved at
+    the source, which is what lets the CI step skip the redactor.
+    """
+    return bool(_ai_name_guard().find(line))
+
 
 # The attribution-trailer branch — the SAME names the ``.githooks/commit-msg``
 # hook strips (there is one list, in that hook; this is the gate for the paths
@@ -900,7 +937,7 @@ def message_findings(text, name_patterns=()):
     """
     findings = []
     for i, line in enumerate(text.split("\n"), 1):
-        for suffix in (MSG_CLASS_AI_NAME if AI_NAMES.search(line) else None,
+        for suffix in (MSG_CLASS_AI_NAME if _ai_hits(line) else None,
                        MSG_CLASS_TRAILER if ATTRIBUTION_TRAILER.search(line) else None):
             if suffix:
                 findings.append((i, suffix))
@@ -977,6 +1014,10 @@ def main(argv=None):
             else:
                 text = Path(args.message_file).read_text(encoding="utf-8",
                                                          errors="replace")
+            # INSIDE the try: the scan lazily loads the AI-name authority, and
+            # an unloadable authority is GuardError -> rc=2, never a traceback
+            # and never a name-less pass (fail closed).
+            offenders = message_offenders(text, patterns)
         except GuardError as exc:
             print(f"address_guard: CANNOT RUN — {exc}", file=sys.stderr)
             return 2
@@ -984,7 +1025,6 @@ def main(argv=None):
             print(f"address_guard: CANNOT RUN — message file is "
                   f"{type(exc).__name__}", file=sys.stderr)
             return 2
-        offenders = message_offenders(text, patterns)
         if offenders:
             print(message_report(offenders), file=sys.stderr)
             return 1

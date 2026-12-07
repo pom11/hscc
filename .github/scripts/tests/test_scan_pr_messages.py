@@ -8,9 +8,10 @@ test that refuses it.
 What is pinned, by execution:
 
   * clean PR json + commits -> rc 0, silent;
-  * a public AI name in the BODY, a private name in a COMMIT message, and an
-    attribution trailer -> rc 1 with per-source scopes (`pr:N`,
-    `commit <sha>:N`);
+  * a public AI name in the BODY (via the guard's delegation to
+    scripts/ai_name_guard.py, the one AI-name authority), a private name in a
+    COMMIT message, and an attribution trailer -> rc 1 with per-source scopes
+    (`pr:N`, `commit <sha>:N`);
   * NO refused value appears anywhere in stdout+stderr (the job log is
     public — this driver is its only echo of this class);
   * a missing --names-file and a garbage JSON are CANNOT-RUN (rc 2), never
@@ -27,6 +28,8 @@ CI_SCRIPTS = HERE.parent
 REPO = CI_SCRIPTS.parents[1]
 DRIVER = CI_SCRIPTS / "scan_pr_messages.py"
 
+AIASB = "cl" + "aude"           # the ONE name the delegated authority knows;
+                                # assembled — no literal anywhere in the repo.
 ZEPH = "zeph" + "ania"          # invented personal name
 QUILT = "quilt" + "works"       # invented private project stem
 MARN = "marn" + "ora"           # invented persona name
@@ -74,7 +77,7 @@ def test_empty_names_file_is_a_pass_for_clean_and_still_scans_public(tmp_path):
     r = subprocess.run(base, capture_output=True)
     assert r.returncode == 0, r.stderr.decode()
 
-    prf.write_text(json.dumps({"title": "then Claude merged it", "body": ""}),
+    prf.write_text(json.dumps({"title": f"then {AIASB.capitalize()} merged it", "body": ""}),
                    encoding="utf-8")
     r2 = subprocess.run(base, capture_output=True)
     assert r2.returncode == 1
@@ -114,7 +117,7 @@ def test_missing_names_file_is_cannot_run_never_a_clean_pass(tmp_path):
 
 
 def test_no_names_file_argument_still_scans_public_classes(tmp_path):
-    r = _run(tmp_path, {"title": "gpt-4.1 was the model", "body": ""},
+    r = _run(tmp_path, {"title": f"{AIASB.upper()}-generated was the claim", "body": ""},
              CLEAN_COMMITS, omit_names=True)
     assert r.returncode == 1
     assert "public AI name" in r.stderr.decode()
