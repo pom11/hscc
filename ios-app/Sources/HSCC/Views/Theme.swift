@@ -9,10 +9,13 @@ import SwiftUI
 /// semantic colours (ok green, warn amber, bad red), retuned to stay readable
 /// on black — status must never collapse into the orange accent.
 ///
-/// The app is DARK ONLY. `HSCCApp` pins `.preferredColorScheme(.dark)` and every
-/// Info.plist sets `UIUserInterfaceStyle=Dark`; the palette has no light
-/// variants to fall back to, so a trait change can never repaint a light
-/// screen. Widgets and Live Activities compile this same file.
+/// App-wide colour scheme is driven by the five-theme selection (A1 rule,
+/// wired by F1): Paper is the one LIGHT theme, the other four stay dark, and
+/// `HSCCApp` applies `AppTheme.preferredColorScheme` at the window level.
+/// The Info.plist `UIUserInterfaceStyle=Dark` keys stay as the launch default
+/// behind that window override. This palette has no light variants to fall
+/// back to, so a themed surface must carry its own colours, never a system
+/// semantic. Widgets and Live Activities compile this same file.
 ///
 /// Every color at a call site must come from the semantic roles below (or the
 /// raw `Palette` slots), never from an ad-hoc hex or a hardcoded `.red` /
@@ -326,6 +329,91 @@ extension AppTheme {
     var preferredColorScheme: ColorScheme { isLight ? .light : .dark }
 }
 
+// MARK: - Themed-surface plumbing (this wave: Settings + Appearance)
+//
+// A themed surface reads its colours from the SELECTED theme's tokens, never
+// from `Theme.Semantic` (the dark-only shipped palette). Which theme is
+// selected must therefore be an observable value inside the view tree, not a
+// UserDefaults read at render time: the Appearance picker can change it while
+// the app runs, and F1's window-level `.preferredColorScheme` must flip with
+// it, or a light theme would paint dark-on-light text onto chrome that is
+// still dark.
+//
+// The shape: one ObservableObject owns the selection (`AppThemeState` below),
+// `HSCCApp` reads it and injects the value via
+// `.environment("appTheme")`; every themed view reads it back with
+// `@Environment` and re-renders the moment the selection moves, because the
+// value it reads is derived from a published change. Views outside this wave
+// keep reading `Theme.Semantic` unchanged (dark-only until their own wave
+// lands).
+private struct AppThemeEnvironmentKey: EnvironmentKey {
+    static let defaultValue: AppTheme = AppTheme.defaultValue
+}
+
+extension EnvironmentValues {
+    /// The selected app theme, injected once by `HSCCApp` at the root, read
+    /// from `AppThemeState.shared.theme`.
+    var appTheme: AppTheme {
+        get { self[AppThemeEnvironmentKey.self] }
+        set { self[AppThemeEnvironmentKey.self] = newValue }
+    }
+}
+
+/// The ONE owner of "which theme is selected" for a running process.
+///
+/// WHY the write is the publish. `AppThemeSelection.save` only persists, so a
+/// call site that wanted the running app to apply its own choice had to make a
+/// SECOND call — and F1's HOLD on #861 was exactly that pair having drifted:
+/// the Appearance picker persisted Paper and nothing applied it until the next
+/// foreground entry re-read the suite. `select` below is now the only route
+/// from a control to a stored theme, and applying is not a step a caller can
+/// omit — it is what the write does.
+///
+/// WHY an ObservableObject and not `@State` at the root plus an injected
+/// setter: the root has to READ the selection and a control deep in the tree
+/// has to WRITE it, and the only shape where one object is both is an
+/// observed one. The previous wave injected the root's setter as an
+/// environment closure, which is the same two-call contract wearing a
+/// different hat — a caller who forgot it got a silent no-op.
+///
+/// WHY `.shared` and not an `EnvironmentObject`: the Appearance editor is
+/// compiled into the macOS target too, and a host that never injects the
+/// object crashes at render rather than failing to compile. `DeepLinkRouter
+/// .shared`, which `HSCCApp` already holds as a `@StateObject`, is the same
+/// shape for the same reason.
+///
+/// NOT a notification, a timer, a KVO observation of UserDefaults, or a poll:
+/// the write happens in this process, so publishing it is a direct
+/// assignment. The one thing a direct assignment cannot see is a selection
+/// written by ANOTHER process, and that is `refreshFromSelection` below.
+final class AppThemeState: ObservableObject {
+    static let shared = AppThemeState()
+
+    /// The selection every themed surface and the window's colour scheme read.
+    /// `private(set)`: the only ways to move it are the two named methods.
+    @Published private(set) var theme: AppTheme
+
+    private init() {
+        theme = AppThemeSelection.current()
+    }
+
+    /// The ONE write path. Persists for every extension, then publishes for
+    /// this process, so the re-render and the scheme flip are consequences of
+    /// the write rather than a second call someone has to remember.
+    func select(_ picked: AppTheme) {
+        AppThemeSelection.save(picked)
+        theme = picked
+    }
+
+    /// The cross-process fallback: re-reads what the App Group holds, for a
+    /// selection this process did not write. One defaults read, no
+    /// subscription — and because `select` persists before it publishes, a
+    /// foreground entry re-reads the value this process already applied.
+    func refreshFromSelection() {
+        theme = AppThemeSelection.current()
+    }
+}
+
 extension Theme {
     /// Colour ROLE for a kanban card status — the tone a leading `HSStatusDot`
     /// or chip carries.
@@ -397,7 +485,16 @@ extension Font {
 /// Prefer the app's `hsccMono`-free path; the label is human copy.
 struct HSLoading: View {
     let label: String?
-    init(_ label: String? = nil) { self.label = label }
+    /// Label colour. Defaults to the dark-only `Semantic` role so every
+    /// existing (still-dark) screen is unchanged; a THEMED surface passes its
+    /// own `tokens.tx2` — the wave boundary is decided by its own call sites,
+    /// not by this shared component.
+    let color: Color
+
+    init(_ label: String? = nil, color: Color = Theme.Semantic.onSurfaceMuted) {
+        self.label = label
+        self.color = color
+    }
 
     var body: some View {
         VStack(spacing: Theme.Spacing.sm.rawValue) {
@@ -405,7 +502,7 @@ struct HSLoading: View {
             if let label {
                 Text(label)
                     .font(.subheadline)
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                    .foregroundColor(color)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -419,17 +516,23 @@ struct HSError: View {
     let title: String
     let message: String
     let retry: () -> Void
+    /// Icon colour; defaults to the dark-only `Semantic.bad` so the
+    /// still-dark screens are unchanged, and a themed surface passes its
+    /// own `tokens.bad` (same rule as `HSLoading.color`).
+    let iconColor: Color
 
-    init(_ title: String, message: String, retry: @escaping () -> Void) {
+    init(_ title: String, message: String, iconColor: Color = Theme.Semantic.bad,
+         retry: @escaping () -> Void) {
         self.title = title
         self.message = message
+        self.iconColor = iconColor
         self.retry = retry
     }
 
     var body: some View {
         ContentUnavailableView {
             Label(title, systemImage: "exclamationmark.triangle")
-                .foregroundColor(Theme.Semantic.bad)
+                .foregroundColor(iconColor)
         } description: {
             Text(message)
         } actions: {

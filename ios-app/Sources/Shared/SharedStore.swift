@@ -315,6 +315,12 @@ enum AppTheme: String, Codable, CaseIterable {
 // a widget can read this moments after the app wrote it, so a write flushes
 // the suite before returning.
 enum AppThemeSelection {
+    /// The selection as a read a call site can name inline — the wave-B
+    /// surfaces write `Theme.tokens(for: AppThemeSelection.selected)`.
+    /// Deliberately not SwiftUI: a widget extension resolves the same
+    /// property, so it stays Foundation-only like everything here.
+    static var selected: AppTheme { current() }
+
     /// The operator's chosen theme. Unset — or a stored string no case knows
     /// (a future case rolled back onto an older build) — reads
     /// `AppTheme.defaultValue`, never nil.
