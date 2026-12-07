@@ -446,7 +446,7 @@ struct MediumClusterWidget: View {
             HStack(spacing: 6) {
                 ForEach(c1.nodes.prefix(4)) { node in
                     Tile {
-                        ClusterNodeTile(node: node)
+                        ClusterNodeTile(node: node, trend: entry.nodeTrends[node.label])
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -482,7 +482,7 @@ struct LargeClusterWidget: View {
         let rows = clusterNodePairs(c1.nodes)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                ClusterC1Label(text: "Cluster")
+                ClusterHeader()
                 Spacer(minLength: 0)
                 AsOfStamp(date: c1.dataAt)
             }
@@ -523,7 +523,7 @@ struct LargeClusterWidget: View {
                     GridRow {
                         ForEach(row) { node in
                             Tile {
-                                ClusterNodeTile(node: node)
+                                ClusterNodeTile(node: node, trend: entry.nodeTrends[node.label])
                             }
                             .frame(maxWidth: .infinity)
                         }
@@ -558,7 +558,7 @@ struct ExtraLargeClusterWidget: View {
         let c1 = entry.c1
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                ClusterC1Label(text: "Cluster")
+                ClusterHeader()
                 Spacer(minLength: 0)
                 Text("every \(c1.refreshMinutes) min")
                     .font(NativeStyle.small())
@@ -603,7 +603,7 @@ struct ExtraLargeClusterWidget: View {
                             GridRow {
                                 ForEach(row) { node in
                                     Tile {
-                                        ClusterNodeTile(node: node)
+                                        ClusterNodeTile(node: node, trend: entry.nodeTrends[node.label])
                                     }
                                     .frame(maxWidth: .infinity)
                                 }

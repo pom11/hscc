@@ -49,6 +49,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/HSCC/Views/Theme.swift \
+     Sources/HSCC/Views/HSCCMark.swift \
      Sources/HSCCWidgets/ClusterWidgetViews.swift \
      Sources/HSCCWidgets/ClusterWidgetMetrics.swift \
      Sources/HSCCWidgets/NativeStyleKit.swift \

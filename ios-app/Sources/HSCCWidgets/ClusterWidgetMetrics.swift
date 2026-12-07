@@ -418,6 +418,13 @@ struct ClusterEntry: TimelineEntry {
     let refreshMinutes: Int
     /// The daemon-host sidecar, read only by sizes that draw its state.
     let daemonHost: MonitorDaemonHost?
+    /// The per-node GPU sparks of this refresh's own history answer, keyed by
+    /// node label. The node tiles read this; a label missing from it draws the
+    /// single-sample bar instead (the no-trend fallback).
+    var nodeTrends: [String: ClusterSmallGrid.Trend] {
+        ClusterNodeTrends.byLabel(from: history)
+    }
+
     /// The large tile's 2 h total-throughput series, from the same history read
     /// the old small tile used. Empty means "no chart", never a flat zero line.
     let throughput: [ClusterThroughputPoint]
