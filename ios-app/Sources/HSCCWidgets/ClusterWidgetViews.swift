@@ -156,7 +156,9 @@ private struct ClusterFleetTallyRing: View {
     var body: some View {
         if let answered = c1.answered, let judged = c1.judged, judged > 0 {
             Gauge(value: Double(answered), in: 0...Double(judged)) {
-                Text("nodes up")
+                // EmptyView: .accessoryCircular still draws a non-nil label
+                // outside the ring — the caller prints the caption itself.
+                EmptyView()
             } currentValueLabel: {
                 Text(c1.tally)
                     .font(NativeStyle.number(12, weight: .bold))
@@ -201,18 +203,25 @@ private struct ClusterNodeTile: View {
             MeterBar(value: node.gpuPct.map { $0 / 100 },
                      tint: NativeStyle.utilisation(node.gpuPct),
                      height: 4)
-            HStack(spacing: 3) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(node.powerW.map { "\(Int($0.rounded())) W" } ?? "— W")
-                Text("·")
                 Text(node.genTps.map { "\(Int($0.rounded())) tok/s" } ?? "— tok/s")
             }
             .font(NativeStyle.small())
             .monospacedDigit()
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The mockup's 4-column node grid cut to two rows of two, capped at four
+/// tiles so a 5th node never reflows the row widths (the "+N" line names it).
+private func clusterNodePairs(_ nodes: [ClusterC1Node]) -> [[ClusterC1Node]] {
+    let visible = Array(nodes.prefix(4))
+    return stride(from: 0, to: visible.count, by: 2).map {
+        Array(visible[$0..<min($0 + 2, visible.count)])
     }
 }
 
@@ -291,17 +300,17 @@ struct SmallClusterWidget: View {
 
             Spacer(minLength: 0)
 
+            // Mockup w02 footer: status dot + word only. tok/s stays out of
+            // this line — it would reach into the corner the
+            // StaleModifier label owns bottom-trailing (visible in every
+            // stale render), and the mockup keeps this footer short.
             HStack(spacing: 4) {
                 ClusterStatusDot(color: ClusterC1Ink.headline(c1))
                 Text(c1.headline)
                     .font(NativeStyle.small())
                     .foregroundStyle(ClusterC1Ink.headline(c1))
                     .lineLimit(1)
-                Text("·")
-                Text(c1.tokText)
-                    .font(NativeStyle.small())
-                    .monospacedDigit()
-                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
             }
         }
@@ -372,10 +381,7 @@ struct LargeClusterWidget: View {
 
     private var largeBody: some View {
         let c1 = entry.c1
-        let visible = Array(c1.nodes.prefix(4))
-        let rows = stride(from: 0, to: visible.count, by: 2).map {
-            Array(visible[$0..<min($0 + 2, visible.count)])
-        }
+        let rows = clusterNodePairs(c1.nodes)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
                 ClusterC1Label(text: "Cluster")
@@ -400,15 +406,17 @@ struct LargeClusterWidget: View {
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
-                    HStack(spacing: 4) {
-                        Text(c1.modelLine)
-                        Text("·")
-                        Text(c1.daemonText)
-                    }
-                    .font(NativeStyle.small())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    // modelLine is long (`name ×N · name ×N`); sharing one
+                    // line with daemonText clipped it at the 338 pt width.
+                    Text(c1.modelLine)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Text(c1.daemonText)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
 
@@ -491,16 +499,22 @@ struct ExtraLargeClusterWidget: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                VStack(spacing: 8) {
-                    ForEach(c1.nodes.prefix(4)) { node in
-                        Tile {
-                            ClusterNodeTile(node: node)
+                VStack(alignment: .leading, spacing: 6) {
+                    Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                        ForEach(clusterNodePairs(c1.nodes), id: \.first?.label) { row in
+                            GridRow {
+                                ForEach(row) { node in
+                                    Tile {
+                                        ClusterNodeTile(node: node)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                            }
                         }
                     }
                     if c1.nodes.count > 4 {
                         ClusterC1Label(text: "+\(c1.nodes.count - 4) more nodes")
                     }
-                    Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity)
 
