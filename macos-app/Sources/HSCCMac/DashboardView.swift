@@ -439,13 +439,19 @@ struct DashboardView: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
+                // The manual Sparkle check. Its label is the same wording
+                // Settings uses for the same command, deliberately: a second
+                // name for one command is drift, and `update_check.sh`
+                // refuses a dropdown whose manual-update affordance has gone
+                // (t_2a1e5913), so renaming this away reddens that gate.
                 Button {
                     updates.checkForUpdates()
                 } label: {
-                    Text(updates.isChecking ? "Checking…" : "Check updates")
+                    Text(updates.isChecking ? "Checking…" : "Check for Updates…")
                 }
                 .buttonStyle(.plain)
                 .disabled(updates.isChecking)
+                .accessibilityHint("Opens Sparkle's update window")
             }
             .font(themeFont(.caption2, theme))
             .foregroundColor(tokens.tx2)
