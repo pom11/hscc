@@ -40,6 +40,30 @@ final class SettingsStore: ObservableObject {
     /// extended surfaces while the app reports success.
     @Published private(set) var appGroupUnavailable: Bool
 
+    /// True when THIS BUILD cannot name its App Group: the `HSCCAppGroup`
+    /// Info.plist key is missing, empty or unexpanded, so
+    /// `AppGroup.suiteName` silently derives a group from this target's own
+    /// bundle id. Every app-side writer to the shared suite — clusters and
+    /// connection settings here, `WidgetSettingsStore`'s pause/cadence/scope
+    /// writes, `AppThemeSelection.save`, the snapshot stores — then lands in
+    /// a group NO extension's plist names (t_139168ce).
+    ///
+    /// This is a build defect, not a provisioning one, and
+    /// `appGroupUnavailable` cannot catch it: `containerURL` checks a
+    /// group NAME, and a derived group can still resolve a container —
+    /// the wrong one. `appGroupUnavailable` has a real remedy (reinstall);
+    /// this one is baked into the artifact, so the copy never promises
+    /// otherwise. Surfaced once, app-wide, rather than per-pane: the
+    /// condition is a launch-time plist fact every writer shares, so a
+    /// row per pane would repeat identical copy without new information.
+    /// `shared_store_check.sh` 3b holds the published + rendered pair.
+    @Published private(set) var appGroupUnconfigured: Bool
+
+    /// The one copy for both render sites (`ConnectionBanner` and the
+    /// Settings diagnostics section — same pattern as the two
+    /// `appGroupUnavailable` strings). Owned by the state it describes.
+    static let appGroupUnconfiguredNotice = "This build can't name its App Group, so nothing saved here can reach the widgets, Live Activities, or Siri. Reinstall from a correct build."
+
     /// The shared suite the extensions read from too.
     ///
     /// STATIC on purpose: `init()` reads it to seed the stored properties, and a
@@ -67,6 +91,13 @@ final class SettingsStore: ObservableObject {
         // headlessly here — it is a device-only signal; the headless harness
         // instead proves the identity/save logic.)
         appGroupUnavailable = !SharedStore.containerAvailable
+        // The OTHER App Group failure (t_139168ce): the group this target
+        // NAMES. A missing/empty/unexpanded HSCCAppGroup key means every
+        // suite write below silently targets a bundle-id-derived group the
+        // extensions never read. Static per launch, but published (and
+        // gate-asserted) exactly like the flag above so no render site has
+        // to re-derive the plist condition.
+        appGroupUnconfigured = AppGroup.configuredSuiteName == nil
 
         // Decode the saved cluster list, tolerating a corrupt/missing value.
         if let raw = defaults.data(forKey: AppGroup.clustersKey),
