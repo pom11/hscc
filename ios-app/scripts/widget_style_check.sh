@@ -28,6 +28,7 @@ WIDGET_VIEWS=(
   Sources/HSCCWidgets/CardsRunningWidget.swift
   Sources/HSCCWidgets/NeedsMeWidget.swift
   Sources/HSCCWidgets/MergeQueueWidget.swift
+  Sources/HSCCWidgets/OrchpadWidget.swift
   Sources/HSCCLiveActivityMonitor/ClusterHealthLiveActivity.swift
 )
 
@@ -105,12 +106,14 @@ else
       widgetCardsRunning) native_file=Sources/HSCCWidgets/CardsRunningWidget.swift ;;
       widgetNeedsMe) native_file=Sources/HSCCWidgets/NeedsMeWidget.swift ;;
       widgetMergeQueue) native_file=Sources/HSCCWidgets/MergeQueueWidget.swift ;;
+      widgetOrchpad) native_file=Sources/HSCCWidgets/OrchpadWidget.swift ;;
       *) native_file="" ;;
     esac
     if [ -n "$native_file" ]; then
-      # R3 running, N3 needs-me and M1 merge queue are Native redesign
-      # surfaces: they take tokens, the data clock and the stale rule from the
-      # one kit instead of resolving a per-surface WidgetStyle.
+      # R3 running, N3 needs-me, M1 merge queue and the orchpad pad (#873) are
+      # Native redesign surfaces: they take tokens, the data clock and the
+      # stale rule from the one kit instead of resolving a per-surface
+      # WidgetStyle.
       if grep -q 'NativeStyle' "$native_file" \
          && grep -q 'AsOfStamp' "$native_file" \
          && grep -q 'StaleState' "$native_file" \
@@ -198,7 +201,7 @@ for f in "${WIDGET_VIEWS[@]}"; do
     continue
   fi
   case "$(basename "$f")" in
-    CardsRunningWidget.swift|NeedsMeWidget.swift|MergeQueueWidget.swift)
+    CardsRunningWidget.swift|NeedsMeWidget.swift|MergeQueueWidget.swift|OrchpadWidget.swift)
       if grep -q 'NativeStyle' "$f" && grep -q 'AsOfStamp' "$f" \
          && grep -q 'StaleState' "$f" && grep -q 'containerBackground(NativeStyle.surface' "$f"; then
         ok "$(basename "$f"): native kit components are wired"

@@ -346,7 +346,7 @@ private struct OrchpadRowView: View {
                         // Honest breadcrumb: a url EXISTS. The wire never
                         // sends one, and this extension opens nothing.
                         Image(systemName: "link")
-                            .font(.system(size: 8))
+                            .font(NativeStyle.micro())
                             .foregroundStyle(.secondary)
                     }
                 }
