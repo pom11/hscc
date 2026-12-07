@@ -48,23 +48,21 @@ struct PopoverNodeTile: View {
                     .foregroundColor(loadColor(reading.loadBand))
             }
             sparkline
-            // The queue keeps its own line (the #865 ruling): a clipped
-            // "2 run · 1…" says less than a full "2 run · 1 wait", and the
-            // tile's width is fixed at half the 360 pt pane.
-            Text("\(ClusterSmallGrid.countText(queue?.run)) run · "
-                 + "\(ClusterSmallGrid.countText(queue?.wait)) wait")
+            // The w01 bottom line: temp · queue · watts on ONE line, the
+            // three segments colour-decided as before. The #865 ruling gave
+            // the queue its own line because a clipped "2 run · 1…" says
+            // less than the full pair; at w01's compact density the joined
+            // line reclaims a row per tile, and the clip risk is settled by
+            // the render harness, which vision-checks exactly this string.
+            (Text(reading.tempText).foregroundColor(heatColor(reading.heatBand))
+             + Text(" · ")
+             + Text("\(ClusterSmallGrid.countText(queue?.run)) run · "
+                    + "\(ClusterSmallGrid.countText(queue?.wait)) wait")
+                 .foregroundColor(queueColor(queue))
+             + Text(" · ")
+             + Text(reading.wattsText).foregroundColor(tokens.tx2))
                 .font(font(.caption2).monospacedDigit())
-                .foregroundColor(queueColor(queue))
                 .lineLimit(1)
-            HStack(spacing: Theme.Spacing.sm.rawValue) {
-                Text(reading.tempText)
-                    .foregroundColor(heatColor(reading.heatBand))
-                Spacer(minLength: 0)
-                Text(reading.wattsText)
-                    .foregroundColor(tokens.tx2)
-            }
-            .font(font(.caption2).monospacedDigit())
-            .lineLimit(1)
         }
         .padding(Theme.Spacing.sm.rawValue)
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
-/// The dropdown behind the menu bar H — the trimmed popover (wave B2).
-/// It is a read-only glance: a status pill, the top three alerts, four node
-/// tiles with 1 h GPU sparks, one fleet line, the boards' actionable counts,
-/// and a footer naming the merge queue, the autodown switch and the Details
-/// window. What the old popover also drew — the recipe-carrying workload
+/// The dropdown behind the menu bar H — the trimmed popover (wave B2), shaped
+/// to mockup w01: a status pill, the top three alerts, four node tiles with
+/// 1 h GPU sparks, the boards' actionable counts, and a ONE-line footer —
+/// the merge-queue/autodown status, the Details affordance, and the four
+/// app actions (Settings, Refresh, the manual update check, Quit) behind a
+/// trailing gear. What the old popover also drew — the recipe-carrying workload
 /// table, the per-node slot list, the since-start token totals, the CLI host
 /// and serving tables, and the eight chart pairs — is NOT drawn here any
 /// more; those section views still compile (`DashboardDetailSections.swift`
@@ -128,38 +129,49 @@ struct DashboardView: View {
             .foregroundColor(Theme.Semantic.onSurfaceMuted)
     }
 
-    // MARK: - Header (icon, cluster, time, status pill)
+    // MARK: - Header (icon, cluster + time, status pill)
 
     private func header(_ theme: AppTheme) -> some View {
-        HStack(spacing: Theme.Spacing.sm.rawValue) {
+        let tokens = theme.tokens
+        return HStack(spacing: Theme.Spacing.sm.rawValue) {
             headerIcon
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
                 .frame(width: 20, height: 20)
-                .foregroundColor(theme.tokens.acc)
+                .foregroundColor(tokens.acc)
             VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
-                Text("HSCC")
-                    .font(themeFont(.headline, theme, weight: .bold))
-                    .foregroundColor(theme.tokens.tx)
-                Text(clusterName ?? settings.activeCluster?.name ?? "No cluster selected")
-                    .font(themeFont(.caption, theme))
-                    .foregroundColor(theme.tokens.tx2)
+                HStack(spacing: Theme.Spacing.xs.rawValue) {
+                    Text("HSCC")
+                        .font(themeFont(.headline, theme, weight: .bold))
+                        .foregroundColor(tokens.tx)
+                    // The spinner rides the title, not the pill column: the
+                    // w01 header keeps the state pill alone on the right.
+                    if dashboard.isRefreshing {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+                Text(subtitle())
+                    .font(themeFont(.caption, theme).monospacedDigit())
+                    .foregroundColor(tokens.tx2)
                     .lineLimit(1)
             }
             Spacer()
-            VStack(alignment: .trailing, spacing: Theme.Spacing.xxs.rawValue) {
-                statusPill(theme)
-                if dashboard.isRefreshing {
-                    ProgressView()
-                        .controlSize(.small)
-                } else if let updated = dashboard.snapshot.lastRefresh {
-                    Text(updated.formatted(date: .omitted, time: .shortened))
-                        .font(themeFont(.caption2, theme).monospacedDigit())
-                        .foregroundColor(theme.tokens.tx3)
-                }
-            }
+            statusPill(theme)
         }
+    }
+
+    /// The one-line w01 subtitle: the active cluster, then the data clock
+    /// once a fetch has happened. Before the first fetch there is no time
+    /// to show, so nothing is appended — the name alone, as before. The
+    /// time is `dataClock`'s instant (the snapshot's own), the same seam
+    /// the age chips age against: a render fed a pinned snapshot always
+    /// prints that pin, never the machine's wall clock.
+    private func subtitle() -> String {
+        let name = clusterName ?? settings.activeCluster?.name ?? "No cluster selected"
+        guard let updated = dashboard.snapshot.lastRefresh else { return name }
+        return "\(name) · \(updated.formatted(date: .omitted, time: .shortened))"
     }
 
     /// The state dot + label + fleet tally, on a raised chip. The tally is
@@ -314,7 +326,9 @@ struct DashboardView: View {
             HStack {
                 sectionTitle("Nodes", theme)
                 Spacer()
-                Text(parts.isEmpty ? "-" : parts.joined(separator: " · "))
+                // w01 draws the fleet line in the same caps as the section
+                // title it hangs off — one voice for the header row.
+                Text(parts.isEmpty ? "-" : parts.joined(separator: " · ").uppercased())
                     .font(themeFont(.caption2, theme).monospacedDigit())
                     .foregroundColor(tokens.tx2)
             }
@@ -415,63 +429,66 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Footer (merge queue + autodown + Details, then the actions)
+    // MARK: - Footer (status line + Details + the actions behind a gear)
 
+    /// w01's footer is ONE line: the fleet status left, the `Details ›`
+    /// affordance right. The four app actions the old native row printed
+    /// are no less reachable for being invisible until asked — they live
+    /// behind the trailing gear. `update_check.sh` keeps this honest: it
+    /// refuses the file once the manual-update command's literal is gone
+    /// from the real code below, so the menu can never be trimmed away
+    /// quietly (the comment here names the gate, never the command).
     private func footer(_ theme: AppTheme) -> some View {
         let tokens = theme.tokens
         return VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
             Divider().overlay(tokens.line)
-            HStack {
+            HStack(spacing: Theme.Spacing.sm.rawValue) {
                 Text(PopoverFleetReading.footerStatus(mergeQueueQueued: dashboard.snapshot.mergeQueue.map(\.queued),
                                                       mergeQueueFailure: dashboard.snapshot.mergeQueueFailure,
                                                       autodownEnabled: dashboard.snapshot.autodownEnabled))
                     .font(themeFont(.caption2, theme).monospacedDigit())
                     .foregroundColor(tokens.tx2)
                     .lineLimit(1)
-                Spacer()
+                Spacer(minLength: Theme.Spacing.sm.rawValue)
                 // The affordance only. The window itself is B3's scene — a
                 // button that opened nothing would be the lie here, so until
                 // that scene lands this is a label of where the trim went.
+                // w01 paints it in the accent, like a link.
                 Text("Details ›")
                     .font(themeFont(.caption2, theme, weight: .semibold))
-                    .foregroundColor(tokens.tx3)
+                    .foregroundColor(tokens.acc)
+                Menu {
+                    SettingsLink {
+                        Text("Settings…")
+                    }
+                    Button {
+                        Task { await dashboard.refresh() }
+                    } label: {
+                        Text("Refresh")
+                    }
+                    .disabled(dashboard.isRefreshing)
+                    Button {
+                        updates.checkForUpdates()
+                    } label: {
+                        Text(updates.isChecking ? "Checking…" : "Check for Updates…")
+                    }
+                    .disabled(updates.isChecking)
+                    .accessibilityHint("Opens Sparkle's update window")
+                    Button(role: .destructive) {
+                        NSApplication.shared.terminate(nil)
+                    } label: {
+                        Text("Quit")
+                    }
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+                .menuStyle(.button)
+                .buttonStyle(.borderless)
+                .menuIndicator(.hidden)
+                .controlSize(.small)
+                .accessibilityLabel("Actions")
             }
             Divider().overlay(tokens.line)
-            HStack(spacing: Theme.Spacing.md.rawValue) {
-                SettingsLink {
-                    Text("Settings…")
-                }
-                .buttonStyle(.plain)
-                Button {
-                    Task { await dashboard.refresh() }
-                } label: {
-                    Text("Refresh")
-                }
-                .buttonStyle(.plain)
-                .disabled(dashboard.isRefreshing)
-                Button {
-                    NSApplication.shared.terminate(nil)
-                } label: {
-                    Text("Quit")
-                }
-                .buttonStyle(.plain)
-                Spacer()
-                // The manual Sparkle check. Its label is the same wording
-                // Settings uses for the same command, deliberately: a second
-                // name for one command is drift, and `update_check.sh`
-                // refuses a dropdown whose manual-update affordance has gone
-                // (t_2a1e5913), so renaming this away reddens that gate.
-                Button {
-                    updates.checkForUpdates()
-                } label: {
-                    Text(updates.isChecking ? "Checking…" : "Check for Updates…")
-                }
-                .buttonStyle(.plain)
-                .disabled(updates.isChecking)
-                .accessibilityHint("Opens Sparkle's update window")
-            }
-            .font(themeFont(.caption2, theme))
-            .foregroundColor(tokens.tx2)
         }
     }
 }
