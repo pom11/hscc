@@ -145,6 +145,46 @@ struct Tile<Content: View>: View {
     }
 }
 
+/// The 2026-12-06 mockup's `.hd` line: a 16 pt accent H mark, the UPPERCASE
+/// caption beside it, and an optional right slot (`.r`: medium weight, not
+/// uppercased, a shade lighter). Every Home Screen family re-styled to that
+/// mockup set opens with this header — a restyled widget title is never a
+/// plain label any more. Both colours are tokens: the mark is
+/// `NativeStyle.accent` under `Theme.Semantic.onAccent`, the caption is the
+/// system secondary.
+struct NativeHeader: View {
+    let title: String
+    var right: String? = nil
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("H")
+                .font(.system(size: 10, weight: .heavy, design: .rounded))
+                .foregroundStyle(Theme.Semantic.onAccent)
+                .frame(width: 16, height: 16)
+                .background(NativeStyle.accent,
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(0.3)
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 4)
+            if let right {
+                Text(right)
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(right.map { "\(title): \($0)" } ?? title)
+    }
+}
+
 /// The L2 Lock Screen gauge: one system `accessoryCircular` ring with a big
 /// value and a short caption inside it. `tint` is state-only; the value and
 /// caption carry the reading unchanged when iOS renders the accessory vibrant

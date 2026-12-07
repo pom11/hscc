@@ -482,24 +482,33 @@ struct SmallNeedsMe: View {
             } else if entry.isAllClear {
                 NeedsMeAllClearView(entry: entry, compact: true)
             } else if let newest = entry.newest {
+                // w03-S: H-mark header (no right slot), one big ACCENT count,
+                // its caption, the top alert's title clamped to two lines,
+                // then its age. w03 draws no clock anywhere, so this branch
+                // ends at the age line — a stale or offline read still
+                // surfaces its "stale · HH:mm" via .stale() bottom-trailing.
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Needs you")
-                        .font(NativeStyle.label())
-                        .foregroundStyle(.secondary)
+                    NativeHeader(title: "Needs you")
                     Text("\(entry.count)")
-                        .font(NativeStyle.hero())
-                        .foregroundStyle(NativeStyle.bad)
+                        .font(NativeStyle.hero(42))
+                        .monospacedDigit()
+                        .foregroundStyle(NativeStyle.accent)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    Text(entry.count == 1 ? "item waiting on you" : "items waiting on you")
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Text(newest.title)
-                        .font(NativeStyle.small())
-                        .fontWeight(.semibold)
+                        .font(NativeStyle.sub())
                         .foregroundStyle(.primary)
                         .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text("\(newest.ageLabel(now: entry.date)) ago")
                         .font(NativeStyle.small())
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Spacer(minLength: 0)
-                    AsOfStamp(date: entry.dataAt)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .stale(entry.staleState)
@@ -519,42 +528,71 @@ struct MediumNeedsMe: View {
                 NeedsMeOfflineView(entry: entry)
             } else if entry.isAllClear {
                 NeedsMeAllClearView(entry: entry)
-            } else if let newest = entry.newest {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Needs you now")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(NativeStyle.bad)
-                        Text(newest.title)
-                            .font(NativeStyle.sub())
-                            .foregroundStyle(.primary)
-                            .lineLimit(3)
-                        Spacer(minLength: 0)
-                        Text("\(newest.ageLabel(now: entry.date)) ago · \(newest.level.label.lowercased())")
-                            .font(NativeStyle.small())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+            } else {
+                // w08-M: the header carries the count in its right slot, and
+                // the body is the mockup's 3-row list — level dot, title and
+                // body line (each one line), age right — hairline-divided.
+                // The old highlighted-card + big-number split was not this
+                // row's structure. No AsOf line: w08 draws no clock, and
+                // .stale() keeps the offline/stale stamp bottom-trailing.
+                VStack(alignment: .leading, spacing: 0) {
+                    NativeHeader(title: "Needs you", right: "\(entry.count)")
+                    VStack(spacing: 0) {
+                        ForEach(Array(entry.items.prefix(NeedsMeReading.mediumRowLimit)
+                            .enumerated()), id: \.element.id) { index, item in
+                            if index > 0 {
+                                Divider()
+                            }
+                            NeedsMeListRow(entry: entry, item: item)
+                        }
                     }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(NativeStyle.bad.opacity(0.14),
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                    VStack(spacing: 2) {
-                        Text("\(entry.count)")
-                            .font(NativeStyle.hero(34))
-                            .foregroundStyle(NativeStyle.bad)
-                            .lineLimit(1)
-                        Text("open")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(width: 74)
+                    .padding(.top, 2)
+                    Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .stale(entry.staleState)
             }
         }
+    }
+}
+
+/// The w08-M list row: a 7 pt level dot, title + body line each clamped to
+/// one line, tabular age right. The Large family keeps `NeedsMeRowView`
+/// (severity bar, 2-line title) — no mockup row dictates that size.
+private struct NeedsMeListRow: View {
+    let entry: NeedsMeEntry
+    let item: NeedsMeItem
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle()
+                .fill(NeedsMeRowView.color(item.level))
+                .frame(width: 7, height: 7)
+                .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title)
+                    .font(NativeStyle.sub())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if !item.bodyFirstLine.isEmpty {
+                    Text(item.bodyFirstLine)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            Spacer(minLength: 4)
+            Text(item.ageLabel(now: entry.date))
+                .font(NativeStyle.number(11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.vertical, 3)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.level.label) \(item.title), \(item.ageLabel(now: entry.date)) old")
     }
 }
 
