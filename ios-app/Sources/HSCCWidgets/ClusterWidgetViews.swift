@@ -2,15 +2,33 @@ import SwiftUI
 import WidgetKit
 
 // ---------------------------------------------------------------------------
-// Cluster widget views — C1 Health line (2026-11-20 operator pick).
+// Cluster widget views — Wave B/C restyle 1: the mockup's section structure
+// (hscc-widget-mockups w02-S / w07-M / w17-L / w19-XL), C1 Health data.
 //
-// small  — "Cluster", the fleet in one word, tok/s and the hottest temperature.
-// medium — a 112 pt tally column and one row per node: name, util meter, temp.
-// large  — header + now tok/s, the 2 h total-throughput area chart, the node
-//          table (node ◆ orchestrator, util, temp, power, tok/s), and a footer
-//          naming the models and daemon state.
+// Each Home Screen family draws the mockup row's sections in the mockup's
+// order, filled only with what this surface's own reads answer. The mockup
+// sections whose data belongs to another surface — Needs-you, Boards, merge
+// queue, the slots/waiting queues, and the per-node 1 h sparklines (no
+// cluster family reads any per-node history) — are NOT drawn here;
+// cluster_widget_check.sh refuses a cluster body reaching kanban data, and
+// an invented curve is forbidden.
 //
-// The Lock Screen accessory bodies below are the L2 Gauges pick: a
+// small  — header + clock, a system ring on the answered/judged pair with
+//          the big tally, one util bar per node with its label, and a
+//          dot + state-word + tok/s footer.
+// medium — a header naming the fleet pair, then four node tiles: name and
+//          temperature, the big GPU %, a util bar, power and tok/s.
+// large  — header, a ring + verdict block (state word, tally · tok/s ·
+//          hottest, models and daemon), the node tiles as a 2x2 grid, and
+//          the 2 h total-throughput chart this size pays for.
+// XL     — the mockup's three-column dashboard: a throughput tile with the
+//          2 h chart plus a fleet-counts tile, the node-tile column, and a
+//          fleet-detail column (the mockup's third column is Needs-you and
+//          merge-queue data — never cluster's — so this column answers with
+//          the verdict word, parked count, models, daemon and cadence).
+//
+// The Lock Screen accessory bodies below are unchanged — still the
+// L2 Gauges pick: a
 // 0...90 °C hottest-node ring, a "CLUSTER · N TOK/S" row with four node temps,
 // and "4/4 up · N tok/s" inline. They read the same C1 projection as the Home
 // Screen tile, so no family can disagree about a node, a temperature or tok/s.
@@ -115,6 +133,118 @@ private struct ClusterC1Gate: View {
     }
 }
 
+// MARK: - Shared mockup parts
+
+/// The 7 pt state dot the mockup prints before a status sentence.
+private struct ClusterStatusDot: View {
+    let color: Color
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 7, height: 7)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The mockup's ring, drawn with the SYSTEM circular gauge (the kit's rule:
+/// no custom rings): the answered/judged pair the whole app tallies. No
+/// judged nodes is no ring — a ring around nothing is an invented circle.
+private struct ClusterFleetTallyRing: View {
+    let c1: ClusterC1
+
+    var body: some View {
+        if let answered = c1.answered, let judged = c1.judged, judged > 0 {
+            Gauge(value: Double(answered), in: 0...Double(judged)) {
+                // EmptyView: .accessoryCircular still draws a non-nil label
+                // outside the ring — the caller prints the caption itself.
+                EmptyView()
+            } currentValueLabel: {
+                Text(c1.tally)
+                    .font(NativeStyle.number(12, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+            .gaugeStyle(.accessoryCircular)
+            .tint(ClusterC1Ink.headline(c1))
+            .accessibilityHidden(true) // the big tally beside it speaks
+        }
+    }
+}
+
+/// One mockup node tile (w07/w17): name and temperature across the top, the
+/// big GPU %, a util bar, and power · tok/s along the bottom. The tile's
+/// sparkline is NOT drawn — no cluster family reads a per-node history, and
+/// an invented curve is forbidden; the util bar is the kit's own glyph for
+/// "how busy right now".
+private struct ClusterNodeTile: View {
+    let node: ClusterC1Node
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 3) {
+                Text(node.isOrchestrator ? "\(node.label)◆" : node.label)
+                    .font(NativeStyle.sub())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+                Text(node.tempC.map { "\(Int($0.rounded()))°" } ?? "—")
+                    .font(NativeStyle.number(12, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(ClusterC1Ink.temperature(node.tempC))
+                    .lineLimit(1)
+            }
+            Text(node.gpuPct.map { "\(Int($0.rounded()))%" } ?? "—")
+                .font(NativeStyle.hero(24))
+                .monospacedDigit()
+                .foregroundStyle(NativeStyle.utilisation(node.gpuPct))
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            MeterBar(value: node.gpuPct.map { $0 / 100 },
+                     tint: NativeStyle.utilisation(node.gpuPct),
+                     height: 4)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(node.powerW.map { "\(Int($0.rounded())) W" } ?? "— W")
+                Text(node.genTps.map { "\(Int($0.rounded())) tok/s" } ?? "— tok/s")
+            }
+            .font(NativeStyle.small())
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The mockup's 4-column node grid cut to two rows of two, capped at four
+/// tiles so a 5th node never reflows the row widths (the "+N" line names it).
+private func clusterNodePairs(_ nodes: [ClusterC1Node]) -> [[ClusterC1Node]] {
+    let visible = Array(nodes.prefix(4))
+    return stride(from: 0, to: visible.count, by: 2).map {
+        Array(visible[$0..<min($0 + 2, visible.count)])
+    }
+}
+
+/// One centred count cell of the XL fleet-counts tile (mockup `.kan .c`).
+private struct ClusterCountCell: View {
+    let value: String
+    let caption: String
+    var tint: Color = .primary
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Text(value)
+                .font(NativeStyle.hero(20))
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+            ClusterC1Label(text: caption)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 // MARK: - Small
 
 struct SmallClusterWidget: View {
@@ -130,25 +260,59 @@ struct SmallClusterWidget: View {
 
     private var smallBody: some View {
         let c1 = entry.c1
-        return VStack(alignment: .leading, spacing: 4) {
-            ClusterC1Label(text: "Cluster")
-            Spacer(minLength: 2)
-            Text(c1.headline)
-                .font(NativeStyle.hero())
-                .foregroundStyle(ClusterC1Ink.headline(c1))
-                .lineLimit(1)
-                .minimumScaleFactor(0.55)
-            Text(c1.tokText)
-                .font(NativeStyle.sub())
-                .monospacedDigit()
-                .lineLimit(1)
-            Text(c1.hottestText)
-                .font(NativeStyle.sub())
-                .monospacedDigit()
-                .foregroundStyle(ClusterC1Ink.temperature(c1.hottestC))
-                .lineLimit(1)
-            Spacer(minLength: 2)
-            AsOfStamp(date: c1.dataAt)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline) {
+                ClusterC1Label(text: "Cluster")
+                Spacer(minLength: 0)
+                AsOfStamp(date: c1.dataAt)
+            }
+
+            HStack(spacing: 8) {
+                ClusterFleetTallyRing(c1: c1)
+                    .frame(width: 44, height: 44)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(c1.tally)
+                        .font(NativeStyle.hero(30))
+                        .monospacedDigit()
+                        .foregroundStyle(ClusterC1Ink.headline(c1))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    ClusterC1Label(text: "nodes up")
+                }
+                Spacer(minLength: 0)
+            }
+
+            HStack(spacing: 4) {
+                ForEach(c1.nodes.prefix(4)) { node in
+                    VStack(spacing: 3) {
+                        MeterBar(value: node.gpuPct.map { $0 / 100 },
+                                 tint: NativeStyle.utilisation(node.gpuPct),
+                                 height: 4)
+                        Text(node.label)
+                            .font(NativeStyle.small())
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            // Mockup w02 footer: status dot + word only. tok/s stays out of
+            // this line — it would reach into the corner the
+            // StaleModifier label owns bottom-trailing (visible in every
+            // stale render), and the mockup keeps this footer short.
+            HStack(spacing: 4) {
+                ClusterStatusDot(color: ClusterC1Ink.headline(c1))
+                Text(c1.headline)
+                    .font(NativeStyle.small())
+                    .foregroundStyle(ClusterC1Ink.headline(c1))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer(minLength: 0)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)
@@ -170,45 +334,32 @@ struct MediumClusterWidget: View {
 
     private var mediumBody: some View {
         let c1 = entry.c1
-        return HStack(alignment: .top, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline) {
                 ClusterC1Label(text: "Cluster")
-                Text(c1.tally)
-                    .font(NativeStyle.hero(30))
-                    .foregroundStyle(ClusterC1Ink.headline(c1))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                Text("serving")
-                    .font(NativeStyle.small())
-                    .foregroundStyle(.secondary)
-                Text(c1.tokText)
-                    .font(NativeStyle.small())
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 2)
-                AsOfStamp(date: c1.dataAt)
-            }
-            .frame(width: 112, alignment: .leading)
-
-            VStack(spacing: 8) {
-                ForEach(c1.nodes) { node in
-                    HStack(spacing: 8) {
-                        Text(node.label)
-                            .font(NativeStyle.small())
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .frame(width: 42, alignment: .leading)
-                        MeterBar(value: node.gpuPct.map { $0 / 100 },
-                                 tint: NativeStyle.utilisation(node.gpuPct))
-                        Text(node.tempC.map { "\(Int($0.rounded()))°" } ?? "—")
-                            .font(NativeStyle.number())
-                            .foregroundStyle(ClusterC1Ink.temperature(node.tempC))
-                            .frame(width: 34, alignment: .trailing)
-                    }
-                }
                 Spacer(minLength: 0)
+                Text("\(c1.tally) up · \(c1.tokText)")
+                    .font(NativeStyle.small())
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 6) {
+                ForEach(c1.nodes.prefix(4)) { node in
+                    Tile {
+                        ClusterNodeTile(node: node)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                if c1.nodes.count > 4 {
+                    ClusterC1Label(text: "+\(c1.nodes.count - 4)")
+                        .frame(width: 22)
+                }
+            }
+
+            Spacer(minLength: 0)
+            AsOfStamp(date: c1.dataAt)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)
@@ -230,68 +381,64 @@ struct LargeClusterWidget: View {
 
     private var largeBody: some View {
         let c1 = entry.c1
-        return VStack(alignment: .leading, spacing: 6) {
+        let rows = clusterNodePairs(c1.nodes)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text("Cluster · \(c1.headline)")
-                    .font(NativeStyle.label())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                ClusterC1Label(text: "Cluster")
                 Spacer(minLength: 0)
                 AsOfStamp(date: c1.dataAt)
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(c1.tokPerSec.map { "\(Int($0.rounded()))" } ?? "—")
-                    .font(NativeStyle.hero(34))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                Text("tok/s now")
-                    .font(NativeStyle.sub())
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                ClusterFleetTallyRing(c1: c1)
+                    .frame(width: 56, height: 56)
+                VStack(alignment: .leading, spacing: 2) {
+                    let hot = c1.hottestC.map { "hottest \(Int($0.rounded()))°" } ?? "hottest —"
+                    HStack(spacing: 5) {
+                        ClusterStatusDot(color: ClusterC1Ink.headline(c1))
+                        Text(c1.headline)
+                            .font(NativeStyle.sub())
+                            .foregroundStyle(ClusterC1Ink.headline(c1))
+                            .lineLimit(1)
+                    }
+                    Text("\(c1.tally) up · \(c1.tokText) · \(hot)")
+                        .font(NativeStyle.small())
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    // modelLine is long (`name ×N · name ×N`); sharing one
+                    // line with daemonText clipped it at the 338 pt width.
+                    Text(c1.modelLine)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                    Text(c1.daemonText)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
 
-            ClusterThroughputChart(points: entry.throughput)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 5) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                ForEach(rows, id: \.first?.label) { row in
                     GridRow {
-                        ClusterC1Label(text: "node")
-                        ClusterC1Label(text: "util")
-                        ClusterC1Label(text: "temp")
-                        ClusterC1Label(text: "power")
-                        ClusterC1Label(text: "tok/s")
-                    }
-                    ForEach(c1.nodes) { node in
-                        GridRow {
-                            Text(node.isOrchestrator ? "\(node.label)◆" : node.label)
-                                .font(NativeStyle.small())
-                                .lineLimit(1)
-                            MeterBar(value: node.gpuPct.map { $0 / 100 },
-                                     tint: NativeStyle.utilisation(node.gpuPct))
-                            Text(node.tempC.map { "\(Int($0.rounded()))°" } ?? "—")
-                                .font(NativeStyle.number())
-                                .foregroundStyle(ClusterC1Ink.temperature(node.tempC))
-                            Text(node.powerW.map { "\(Int($0.rounded())) W" } ?? "—")
-                                .font(NativeStyle.number())
-                            Text(node.genTps.map { "\(Int($0.rounded()))" } ?? "—")
-                                .font(NativeStyle.number())
+                        ForEach(row) { node in
+                            Tile {
+                                ClusterNodeTile(node: node)
+                            }
+                            .frame(maxWidth: .infinity)
                         }
                     }
                 }
             }
 
-            Spacer(minLength: 0)
-            HStack(alignment: .firstTextBaseline) {
-                Text(c1.modelLine)
-                    .font(NativeStyle.small())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Text(c1.daemonText)
-                    .font(NativeStyle.small())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            if c1.nodes.count > 4 {
+                ClusterC1Label(text: "+\(c1.nodes.count - 4) more nodes")
             }
+
+            ClusterC1Label(text: "Throughput · 2 h")
+            ClusterThroughputChart(points: entry.throughput)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)
@@ -302,7 +449,98 @@ struct ExtraLargeClusterWidget: View {
     let entry: ClusterEntry
 
     var body: some View {
-        LargeClusterWidget(entry: entry)
+        if !entry.configured || entry.paused {
+            ClusterC1Gate(entry: entry)
+        } else {
+            xlBody
+        }
+    }
+
+    private var xlBody: some View {
+        let c1 = entry.c1
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                ClusterC1Label(text: "Cluster")
+                Spacer(minLength: 0)
+                Text("every \(c1.refreshMinutes) min")
+                    .font(NativeStyle.small())
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                AsOfStamp(date: c1.dataAt)
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Tile {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ClusterC1Label(text: "Throughput")
+                            Text(c1.tokText)
+                                .font(NativeStyle.hero(28))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            ClusterThroughputChart(points: entry.throughput)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    Tile {
+                        HStack(alignment: .top) {
+                            ClusterCountCell(value: c1.tally, caption: "up",
+                                             tint: ClusterC1Ink.headline(c1))
+                            ClusterCountCell(value: c1.hottestC.map { "\(Int($0.rounded()))°" } ?? "—",
+                                             caption: "hottest",
+                                             tint: ClusterC1Ink.temperature(c1.hottestC))
+                            ClusterCountCell(value: c1.paused.map { "\($0)" } ?? "—",
+                                             caption: "parked",
+                                             tint: .secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                        ForEach(clusterNodePairs(c1.nodes), id: \.first?.label) { row in
+                            GridRow {
+                                ForEach(row) { node in
+                                    Tile {
+                                        ClusterNodeTile(node: node)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                            }
+                        }
+                    }
+                    if c1.nodes.count > 4 {
+                        ClusterC1Label(text: "+\(c1.nodes.count - 4) more nodes")
+                    }
+                }
+                .frame(maxWidth: .infinity)
+
+                VStack(alignment: .leading, spacing: 7) {
+                    ClusterC1Label(text: "Fleet detail")
+                    Text(c1.headline)
+                        .font(NativeStyle.sub())
+                        .foregroundStyle(ClusterC1Ink.headline(c1))
+                        .lineLimit(1)
+                    Text(c1.modelLine)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.75)
+                    Text(c1.daemonText)
+                        .font(NativeStyle.small())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    AsOfStamp(date: c1.dataAt)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .stale(c1.stale)
     }
 }
 
