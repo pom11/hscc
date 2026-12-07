@@ -40,24 +40,36 @@ enum NativeStyle {
     }
 
     /// The widget card: white in light mode, #1C1C1E in dark.
+    ///
+    /// The two fills are Theme TOKENS, not raw colour — the dark arm is
+    /// `Semantic.surfaceElevated` (#1C1C1E) and the light arm is the design
+    /// system's primary-text token, `Semantic.onSurface`. The dynamic provider
+    /// is not something Theme can carry: Theme.swift is dark-only by design
+    /// (`:60-62`, no light variants), while a widget card must resolve per
+    /// trait.
     #if canImport(UIKit)
     static let surface = Color(uiColor: UIColor { traits in
         traits.userInterfaceStyle == .dark
-            ? UIColor(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255, alpha: 1)
-            : .white
+            ? UIColor(Theme.Semantic.surfaceElevated)
+            : UIColor(Theme.Semantic.onSurface)
     })
     #else
     static let surface = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255, alpha: 1)
-            : .white
+            ? NSColor(Theme.Semantic.surfaceElevated)
+            : NSColor(Theme.Semantic.onSurface)
     })
     #endif
 
-    static let accent = Color.blue
-    static let ok = Color.green
-    static let warn = Color.orange
-    static let bad = Color.red
+    // theme-allow: the operator's 2026-11-20 "Native" style is SYSTEM colours —
+    // these four ARE this style's token set, deliberately distinct from Theme
+    // Semantic (ok/warn/bad have different values; accent is the system tint,
+    // never Theme's orange). Moving them to Theme tokens would repaint every
+    // Native widget without an approved design change.
+    static let accent = Color.blue  // theme-allow: Native style = system accent, not #FF5722
+    static let ok = Color.green  // theme-allow: Native style band, distinct from #4ADE80
+    static let warn = Color.orange  // theme-allow: Native style band, distinct from #FFC857
+    static let bad = Color.red  // theme-allow: Native style band, distinct from #FF6B6B
 
     static func temperature(_ celsius: Double?) -> Color {
         guard let celsius else { return .secondary }
