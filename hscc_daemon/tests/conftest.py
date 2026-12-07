@@ -408,6 +408,12 @@ def _isolate_hscc(tmp_path, monkeypatch):
             # NEXT test's identical WARN suppressed, so the suite would pass or
             # fail on test ORDER. Rebound fresh, exactly like the latch above.
             (health, "_paused_stale_router_state", {"signature": None}),
+            # health.py (t_aab3403d) — the tracked detached gentle-relaunch
+            # clients. In-process only, but a test that leaves a LIVE fake
+            # client on a shared (node, port) would make the live-client
+            # guard suppress the NEXT test's relaunch — the suite would pass
+            # or fail on test ORDER. Rebound fresh, same reason as above.
+            (health, "_worker_relaunch_proc", {}),
             # heal_lease.py (F2) — the durable single-flight repair lease. This
             # MUST be redirected: check_workers / check_proxy / recover now all
             # take and release it, so an unredirected path would write a LIVE
