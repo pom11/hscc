@@ -236,7 +236,7 @@ func clusterEntry(_ f: Fixtures) -> ClusterEntry {
                         history: f.history,
                         dataAt: FIXED_DATE,
                         refreshMinutes: 30,
-                        throughput: [])
+                        throughput: ClusterThroughput.series(f.history))
 }
 
 func cardsRunningEntry(_ f: Fixtures) -> CardsRunningEntry {
