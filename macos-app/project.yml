@@ -133,6 +133,9 @@ targets:
       # The merge queue's wire types, CLI cells and snapshot (MQ5): the dropdown
       # draws the same rows/cells the widget extension does.
       - path: ../ios-app/Sources/Shared/MergeQueueReading.swift
+      # The orchpad pad's stored rows and snapshot (t_8a89a2c4): the desktop
+      # extension draws the same projection the iOS widget does.
+      - path: ../ios-app/Sources/Shared/OrchpadReading.swift
       # "Test connection" here runs the same per-address probe as iOS: one row
       # per saved address, one overall line, one last-working update.
       - path: ../ios-app/Sources/Shared/ConnectionAddressProbe.swift
@@ -308,6 +311,9 @@ targets:
       # The client's `mergeQueue()` names `MergeQueueLite` (MQ5); the widget
       # extension draws the same projection.
       - path: ../ios-app/Sources/Shared/MergeQueueReading.swift
+      # The client's `orchpadPad()` names `OrchpadLite` (t_8a89a2c4); the
+      # stored-row projection rides with it.
+      - path: ../ios-app/Sources/Shared/OrchpadReading.swift
       - path: ../ios-app/Sources/Shared/ClusterNodeTally.swift
       # The monitor view-model (t_61ed3f5e): the widget cards draw the CLI's
       # own host and serving cells rather than re-deriving units and rounding.
