@@ -49,18 +49,15 @@ struct PopoverNodeTile: View {
             }
             sparkline
             // The w01 bottom line: temp · queue · watts on ONE line, the
-            // three segments colour-decided as before. The #865 ruling gave
-            // the queue its own line because a clipped "2 run · 1…" says
-            // less than the full pair; at w01's compact density the joined
-            // line reclaims a row per tile, and the clip risk is settled by
-            // the render harness, which vision-checks exactly this string.
-            (Text(reading.tempText).foregroundColor(heatColor(reading.heatBand))
-             + Text(" · ")
-             + Text("\(ClusterSmallGrid.countText(queue?.run)) run · "
-                    + "\(ClusterSmallGrid.countText(queue?.wait)) wait")
-                 .foregroundColor(queueColor(queue))
-             + Text(" · ")
-             + Text(reading.wattsText).foregroundColor(tokens.tx2))
+            // three segments colour-decided as before. Joined as one
+            // AttributedString, never `Text + Text` — that operator is
+            // deprecated on macOS 26 and this app's compile gate refuses
+            // every warning. The #865 ruling gave the queue its own line
+            // because a clipped "2 run · 1…" says less than the full pair;
+            // at w01's compact density the joined line reclaims a row per
+            // tile, and the clip risk is settled by the render harness,
+            // which vision-checks exactly this string.
+            Text(joinedFooter(reading: reading, tokens: tokens))
                 .font(font(.caption2).monospacedDigit())
                 .lineLimit(1)
         }
@@ -111,6 +108,27 @@ struct PopoverNodeTile: View {
 
     private func font(_ style: Font.TextStyle, _ weight: Font.Weight = .regular) -> Font {
         .system(style, design: theme.tokens.fontDesign).weight(weight)
+    }
+
+    /// The one bottom line as a single AttributedString — `Text + Text` is
+    /// deprecated on macOS 26 and the compile gate refuses warnings, while
+    /// per-run `foregroundColor` attributes on the string carry the same
+    /// per-segment colours the two-row layout painted.
+    private func joinedFooter(reading: PopoverNodeTileReading,
+                              tokens: Theme.Tokens) -> AttributedString {
+        let queueText = "\(ClusterSmallGrid.countText(queue?.run)) run · "
+            + "\(ClusterSmallGrid.countText(queue?.wait)) wait"
+        var out = AttributedString()
+        for segment in [(reading.tempText, heatColor(reading.heatBand)),
+                        (" · ", tokens.tx3 as Color),
+                        (queueText, queueColor(queue)),
+                        (" · ", tokens.tx3 as Color),
+                        (reading.wattsText, tokens.tx2 as Color)] {
+            var part = AttributedString(segment.0)
+            part.foregroundColor = segment.1
+            out += part
+        }
+        return out
     }
 
     /// The mockup's load colour: calm is `ok`, warn is `warn`, the busy band
