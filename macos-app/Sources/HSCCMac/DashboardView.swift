@@ -41,6 +41,15 @@ struct DashboardView: View {
     /// `settings` is not read at all.
     var clusterName: String?
 
+    /// Seam for the render harness only: the actions panel drawn open, so
+    /// the gear's contents have a pixel proof (a CLI render cannot tap).
+    /// The live dropdown never passes it — the panel opens from
+    /// `actionsShown` when the gear is tapped.
+    var actionsPinnedOpen: Bool = false
+
+    /// Whether the footer's gear panel is currently open (the live path).
+    @State private var actionsShown = false
+
     /// This render's theme. The dropdown is rebuilt every time it opens (the
     /// same fact `onAppear` relies on for a Settings write), so a theme
     /// change in the iOS app or this app's Appearance pane is visible on the
@@ -74,6 +83,22 @@ struct DashboardView: View {
         .frame(width: 360)
         .background(ThemeBackdrop(backdrop: theme.tokens.desk))
         .preferredColorScheme(theme.isLight ? .light : .dark)
+        // The gear's panel floats over the whole pane, with a scrim that
+        // closes it on an outside tap — the live affordance a native Menu
+        // would have provided for free, rebuilt so a render can see it.
+        .overlay {
+            if actionsPinnedOpen || actionsShown {
+                ZStack(alignment: .bottomTrailing) {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { actionsShown = false }
+                        .accessibilityHidden(true)
+                    actionsPanel(theme)
+                        .padding(.trailing, Theme.Spacing.sm.rawValue)
+                        .padding(.bottom, Theme.Spacing.xl.rawValue)
+                }
+            }
+        }
         // The dropdown is rebuilt every time it opens, so a Settings write
         // (cluster switch, cadence, appearance) is visible on the next open
         // instead of waiting for the menu bar loop's next tick.
@@ -457,39 +482,79 @@ struct DashboardView: View {
                 Text("Details ›")
                     .font(themeFont(.caption2, theme, weight: .semibold))
                     .foregroundColor(tokens.acc)
-                Menu {
-                    SettingsLink {
-                        Text("Settings…")
-                    }
-                    Button {
-                        Task { await dashboard.refresh() }
-                    } label: {
-                        Text("Refresh")
-                    }
-                    .disabled(dashboard.isRefreshing)
-                    Button {
-                        updates.checkForUpdates()
-                    } label: {
-                        Text(updates.isChecking ? "Checking…" : "Check for Updates…")
-                    }
-                    .disabled(updates.isChecking)
-                    .accessibilityHint("Opens Sparkle's update window")
-                    Button(role: .destructive) {
-                        NSApplication.shared.terminate(nil)
-                    } label: {
-                        Text("Quit")
-                    }
+                // The gear. A native `Menu` is deliberately NOT used: a
+                // swiftc-CLI render draws it as a yellow placeholder tile
+                // (measured on this card), so its contents could never be
+                // pixel-proven — this panel is plain themed views and the
+                // harness renders it open via `actionsPinnedOpen`.
+                Button {
+                    actionsShown.toggle()
                 } label: {
                     Image(systemName: "gearshape")
+                        .font(themeFont(.caption, theme))
+                        .foregroundColor(tokens.tx2)
                 }
-                .menuStyle(.button)
-                .buttonStyle(.borderless)
-                .menuIndicator(.hidden)
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .accessibilityLabel("Actions")
             }
             Divider().overlay(tokens.line)
         }
+    }
+
+    /// The four app actions, on one themed card above the gear. Every
+    /// control is the same command the old native row carried — one
+    /// Settings scene, one refresh call, one manual Sparkle check (the
+    /// wording Settings uses for the same command, which is also what
+    /// `update_check.sh` refuses the file without), one terminate.
+    private func actionsPanel(_ theme: AppTheme) -> some View {
+        let tokens = theme.tokens
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
+            SettingsLink {
+                actionRow("gearshape", "Settings…", theme, tokens)
+            }
+            .buttonStyle(.plain)
+            Button {
+                actionsShown = false
+                Task { await dashboard.refresh() }
+            } label: {
+                actionRow("arrow.clockwise", "Refresh", theme, tokens)
+            }
+            .buttonStyle(.plain)
+            .disabled(dashboard.isRefreshing)
+            Button {
+                actionsShown = false
+                updates.checkForUpdates()
+            } label: {
+                actionRow("arrow.down.circle",
+                          updates.isChecking ? "Checking…" : "Check for Updates…",
+                          theme, tokens)
+            }
+            .buttonStyle(.plain)
+            .disabled(updates.isChecking)
+            .accessibilityHint("Opens Sparkle's update window")
+            Button(role: .destructive) {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                actionRow("power", "Quit", theme, tokens)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(Theme.Spacing.sm.rawValue)
+        .background(RoundedRectangle(cornerRadius: tokens.radius).fill(tokens.bg2))
+        .overlay(RoundedRectangle(cornerRadius: tokens.radius).stroke(tokens.line, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+    }
+
+    /// One panel row: glyph + label, the tile rows' ink.
+    private func actionRow(_ symbol: String, _ title: String,
+                           _ theme: AppTheme, _ tokens: Theme.Tokens) -> some View {
+        HStack(spacing: Theme.Spacing.sm.rawValue) {
+            Image(systemName: symbol)
+                .foregroundColor(tokens.tx2)
+            Text(title)
+                .foregroundColor(tokens.tx)
+        }
+        .font(themeFont(.caption, theme))
     }
 }
 

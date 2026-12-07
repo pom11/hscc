@@ -135,6 +135,7 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
     print("popover: age chips @ \(chipClock.formatted(date: .omitted, time: .shortened)) -> \(chips)")
 
     var written = 0
+    var actionsWritten = 0
     var failures = 0
     for theme in AppTheme.allCases {
         let tokens = theme.tokens
@@ -167,8 +168,31 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
             failures += 1
             print("FAIL: popover/\(theme.rawValue) did not render a full dropdown")
         }
+        // The gear's actions panel, pinned open (t_c728f7e0): the footer
+        // carries no native row any more, so the four actions are only
+        // reachable behind the gear — and a CLI render cannot tap. The
+        // view's own `actionsPinnedOpen` seam draws the shipped panel, so
+        // its copy (Settings…, Refresh, the update check, Quit) has a
+        // frame like every other claim this harness makes.
+        let openView = DashboardView(dashboard: monitor,
+                                     headerIcon: Image(systemName: "h.square.fill"),
+                                     clusterName: "Sample cluster",
+                                     actionsPinnedOpen: true)
+            .environmentObject(SparkleUpdater())
+            .padding(.vertical, 2)
+            .background(themeBackdrop(tokens))
+            .fontDesign(tokens.fontDesign)
+        let openOut = renderPNG(name: "popover-actions", view: openView, size: nil,
+                                scale: RENDER_SCALE, outDir: themeDir)
+        if let r = openOut, r.bytes > 0, r.wide >= 720, r.high > 200 {
+            actionsWritten += 1
+        } else {
+            failures += 1
+            print("FAIL: popover-actions/\(theme.rawValue) did not render")
+        }
     }
     print("popover: \(written) written, \(failures) failed — 1 surface x "
-          + "\(AppTheme.allCases.count) themes")
-    return failures == 0 && written == AppTheme.allCases.count ? 0 : 1
+          + "\(AppTheme.allCases.count) themes (+ \(actionsWritten) pinned-open action frames)")
+    return failures == 0 && written == AppTheme.allCases.count
+        && actionsWritten == AppTheme.allCases.count ? 0 : 1
 }
