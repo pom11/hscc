@@ -105,7 +105,7 @@
           "card": "t_99aabbcc",
           "branch": "wt/t_99aabbcc",
           "state": "merging",
-          "age_s": 96,
+          "age_s": 456,
           "enqueued_at": "2026-12-06T08:57:24+00:00",
           "last_result": "gate-green",
           "detail": null,
