@@ -1001,7 +1001,28 @@ def test_a_live_turn_lease_is_the_only_thing_that_makes_a_working_orchestrator(t
     kanban_live.attach_orchestrators(d, hermes_home=str(tmp_path), now=NOW)
     assert d["orchestrators"] == [{
         "profile": "hscc-orch", "session": "local-41d4ee6a", "turn_s": 323,
-        "tok_in": 1_685_225, "tok_out": 10_065, "state": "receiving stream response"}]
+        "tok_in": 1_685_225, "tok_out": 10_065, "tok_cached": 0,
+        "state": "receiving stream response"}]
+
+
+def test_a_live_orchestrator_row_reports_the_full_prompt(tmp_path):
+    """(t_aab21a1a) The REPL row's `tok_in` is the FULL prompt — input + cache
+    reads + cache writes — the same quantity the card rows, the token table and
+    the legend line on this very pane all call `in`. Measured on the host: 230 M
+    plain input of a 1915 M full prompt, so an input-only row understates a warm
+    orchestrator roughly 8-fold. Reverting the `_LIVE_TURNS` sum turns this red:
+    tok_in lands at 230 M and tok_cached disappears from the row."""
+    _state_db(tmp_path / "profiles" / "hscc-orch" / "state.db",
+              [("local-9f2b", "local", NOW - 7200, 230_000_000, 12_000_000,
+                None, "hscc", NOW - 40, "receiving stream response",
+                1_685_000_000, 0)],
+              leases=[_turn("local-9f2b", NOW - 323)])
+    d = _collect()
+    kanban_live.attach_orchestrators(d, hermes_home=str(tmp_path), now=NOW)
+    r, = d["orchestrators"]
+    assert r["tok_in"] == 1_915_000_000          # 230 M + 1685 M + 0
+    assert r["tok_cached"] == 1_685_000_000      # what the Cached column divides
+    assert r["tok_out"] == 12_000_000            # output is not prompt-summed
 
 
 def test_a_repl_without_a_lease_is_idle_and_not_listed(tmp_path):
@@ -1152,6 +1173,7 @@ def test_render_shows_orchestrators_and_7d_tokens():
                                      "since": NOW - 3600}}
     d["orchestrators"] = [{"profile": "sphoin-orch", "session": "local-41d4ee6a",
                            "turn_s": 323, "tok_in": 97_000_000, "tok_out": 990_000,
+                           "tok_cached": 77_600_000,
                            "state": "receiving stream response"}]
     buf = io.StringIO()
     make_console(file=buf, width=200, color_system=None).print(kanban_live.render(d))
@@ -1168,8 +1190,12 @@ def test_render_shows_orchestrators_and_7d_tokens():
         "420.0M", "6.3M", "89%", "2.09G", "31.0M", "89%"]
     assert "orchestrators (1 running)" in out
     orch = next(l for l in lines if l.startswith("sphoin-orch")).split()
-    assert orch == ["sphoin-orch", "local-41d4ee6a", "5m", "97.0M/990k",
+    # The Tokens cell is the full prompt now and the row carries its own
+    # Cached share — 77.6 M of 97.0 M = 80 %, one definition with every other
+    # token cell this pane prints (80 % appears nowhere else in this render).
+    assert orch == ["sphoin-orch", "local-41d4ee6a", "5m", "97.0M/990k", "80%",
                     "receiving", "stream", "response"]
+    assert out.count("80%") == 1
     assert "orchestrator history since" not in out
 
 

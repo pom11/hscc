@@ -996,6 +996,7 @@ _LIVE_LEASE = "SELECT 1 FROM session_turn_leases WHERE expires_at > ? LIMIT 1"
 
 _LIVE_TURNS = (
     "SELECT s.id AS id, s.input_tokens AS tok_in, s.output_tokens AS tok_out, "
+    "       s.cache_read_tokens AS cache_read, s.cache_write_tokens AS cache_write, "
     "       s.last_activity_description AS state, l.acquired_at AS acquired_at "
     "FROM session_turn_leases l JOIN sessions s ON s.id = l.conversation_id "
     "WHERE l.expires_at > ? "
@@ -1058,8 +1059,11 @@ def attach_orchestrators(data, hermes_home=None, now=None):
 
     A row is a session whose ``session_turn_leases`` entry has not expired, read
     from the store that owns it: ``profile``, ``session`` (the session id),
-    ``turn_s`` (age of the lease's ``acquired_at``), lifetime ``tok_in`` /
-    ``tok_out`` and ``state`` (``sessions.last_activity_description``). A REPL
+    ``turn_s`` (age of the lease's ``acquired_at``), lifetime ``tok_in`` (the
+    FULL prompt — input + cache reads + cache writes, the same quantity
+    :func:`attach_tokens` computes for the card rows and the token table calls
+    ``in``), ``tok_out``, ``tok_cached`` (cache reads — the renderer's per-row
+    cached share) and ``state`` (``sessions.last_activity_description``). A REPL
     with no lease row is idle and is NOT listed — the section claims *in a turn
     right now*, which is what its ``(N running)`` header says. Turn liveness
     comes from the lease alone: ``ended_at`` is not consulted, because a live
@@ -1075,7 +1079,10 @@ def attach_orchestrators(data, hermes_home=None, now=None):
     Read-only: every database goes through ``_open_ro`` and nothing here writes.
     A store that is missing, unreadable, locked, or predates
     ``session_turn_leases`` contributes no row and never raises — the rest of the
-    view still renders.
+    view still renders. Nor does one whose ``sessions`` table lacks the cache
+    columns the full-prompt sum reads: no kernel on this host writes lease rows
+    without them, and no half-migrated store was measured, so the one
+    ``sqlite3.Error`` guard keeps its single-store-skipped shape.
     """
     home = hermes_home or HERMES_HOME
     now_s = int(now if now is not None else time.time())
@@ -1092,12 +1099,18 @@ def attach_orchestrators(data, hermes_home=None, now=None):
         except sqlite3.Error:
             continue                  # old store, garbage, or locked: no row
         for h in hits:
+            # Same arithmetic as the card rows in attach_tokens: a store that
+            # reads the columns answers 0 for a NULL count, never a dash — the
+            # dash belongs to a store whose reader got nothing readable.
             rows.append({
                 "profile": prof,
                 "session": _clean(h["id"]),
                 "turn_s": None if h["acquired_at"] is None
                           else now_s - int(h["acquired_at"]),
-                "tok_in": h["tok_in"], "tok_out": h["tok_out"],
+                "tok_in": ((h["tok_in"] or 0) + (h["cache_read"] or 0)
+                           + (h["cache_write"] or 0)),
+                "tok_out": h["tok_out"],
+                "tok_cached": h["cache_read"] or 0,
                 "state": _clean(h["state"])})
     rows.sort(key=lambda r: -(r["turn_s"] if r["turn_s"] is not None else -1))
     data["orchestrators"] = rows
@@ -1222,16 +1235,23 @@ def running_table(rows, width=None) -> Table:
 def orchestrators_table(rows, width=None) -> Table:
     t = _plain_table()
     for col, just in (("Profile", "left"), ("Session", "left"),
-                      ("Turn", "right"), ("Tokens", "right")):
+                      ("Turn", "right"), ("Tokens", "right"),
+                      ("Cached", "right")):
         t.add_column(col, justify=just, no_wrap=True)
     t.add_column("state", no_wrap=True, overflow="ellipsis",
                  max_width=max(20, (width or 120) - 72))
     for r in rows:
         tok = ("-" if r.get("tok_in") is None
                else f"{fmt_tokens(r['tok_in'])}/{fmt_tokens(r['tok_out'])}")
+        # Same cell shape as running_table: tok_in already contains the cache
+        # reads, so cached_share divides them out. A row from an older producer
+        # with no tok_cached answers 0 — an honest 0 %, not a guessed one.
+        cached = ("-" if r.get("tok_in") is None
+                  else cached_share([r["tok_in"], 0, r.get("tok_cached") or 0]))
         t.add_row(esc(_clean(r["profile"])), esc(r.get("session") or "-"),
                   Text(fmt_age(r.get("turn_s")), style="ok"),
-                  Text(tok, style="dim"), esc(_clean(r.get("state")) or "-"))
+                  Text(tok, style="dim"), Text(cached, style="dim"),
+                  esc(_clean(r.get("state")) or "-"))
     return t
 
 
