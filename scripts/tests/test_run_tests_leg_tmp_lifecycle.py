@@ -365,6 +365,16 @@ def test_sigkill_leaves_the_dir_because_no_handler_can_run(pack):
     assert rc == -9, f"rc={rc}\n{pack.text()}"
     assert d.exists(), "SIGKILL stopped being uncatchable — re-read this card"
 
+    # Non-vacuity for the kill path (t_ffae6728): the two 30 s stubs are
+    # live right now, so the identity filter must still call them ours —
+    # an over-tight guard would read as green here by silently letting
+    # real burners leak. Then the guarded cleanup runs, in-view, and must
+    # leave nothing of ours behind (the dir assertion above ran first).
+    assert len(pack.orphaned_legs()) == 2, (
+        "the identity guard no longer recognises a live leg as ours")
+    pack.cleanup()
+    assert pack.orphaned_legs() == []
+
 
 def test_a_sigkill_leaked_dir_is_gone_after_the_next_pack(pack):
     """Candidate 2, end to end: the next pack reclaims the previous one's litter."""
