@@ -222,13 +222,25 @@ else
   printf '%s\n' "$calls" >&2
 fi
 
-# (B) The removed mechanism stays removed. Word-anchored: a bare substring grep
-# reads true on a renamed setter, which would be a claim about nothing.
-if grep -rn --include=*.swift -E 'setAppTheme([^A-Za-z0-9_|]|$)' Sources/ >/dev/null; then
+# (B) The removed mechanism stays removed, in EITHER app. The macOS host was
+# given its own app-root copy plus an injected setter by t_2afea412 and a clean
+# rebase kept both, so a leg that scanned only ios-app would have watched a
+# non-compiling branch go green. Word-anchored: a bare substring grep reads
+# true on a renamed setter, which would be a claim about nothing.
+setters=""
+for root in Sources ../macos-app/Sources; do
+  if [ ! -d "$root" ]; then
+    gfail "source root $root is gone — this leg would pass on nothing"
+    continue
+  fi
+  hits=$(grep -rn --include=*.swift -E 'setAppTheme([^A-Za-z0-9_|]|$)' "$root" || true)
+  setters="${setters}${hits}"
+done
+if printf '%s' "$setters" | grep -q .; then
   gfail "an environment setter for the theme came back — the write path is a pair again:"
-  grep -rn --include=*.swift -E 'setAppTheme([^A-Za-z0-9_|]|$)' Sources/ >&2
+  printf '%s\n' "$setters" >&2
 else
-  grepok "no setAppTheme environment setter anywhere in Sources"
+  grepok "no setAppTheme environment setter in either app's sources"
 fi
 
 # (C) The mechanism itself carries no notification, timer or KVO input. Sliced

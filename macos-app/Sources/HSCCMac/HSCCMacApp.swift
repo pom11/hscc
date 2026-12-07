@@ -27,11 +27,14 @@ struct HSCCMacApp: App {
     /// Sparkle 2 (t_2a1e5913): daily automatic checks by default, the menu
     /// item/Settings check, and the "update available" badge in the dropdown.
     @StateObject private var updates = SparkleUpdater()
-    /// The ONE app-root theme state, mirroring HSCCApp's F1 (t_2afea412).
-    /// Seeded from the shared App Group selection so the Settings window's
-    /// themed surfaces render the SELECTED theme, not the shipped default;
-    /// the Appearance picker writes back through the injected `setAppTheme`.
-    @State private var appTheme: AppTheme = AppThemeSelection.current()
+    /// The theme selection, through the SAME mechanism iOS uses (t_ba13dcad),
+    /// not a second copy of it. t_2afea412 gave this host its own app-root
+    /// `@State` plus an injected setter because that was the iOS pattern of
+    /// the day; iOS has one now, and an observed object is exactly what a
+    /// second host also wants — the Appearance picker's write publishes to
+    /// both apps' readers, and a host with no setter cannot forget to pair a
+    /// second call.
+    @StateObject private var themeState = AppThemeState.shared
 
     var body: some Scene {
         MenuBarExtra {
@@ -51,15 +54,14 @@ struct HSCCMacApp: App {
                 .environmentObject(widgetSettings)
                 .environmentObject(dashboard)
                 .environmentObject(updates)
-                // The shared Appearance editor is themed (wave B): it reads
-                // `@Environment(\.appTheme)`. Without this injection the
-                // Settings window would render the shipped default forever
-                // (the key's default value), i.e. a dark fallback — so the
-                // same HSCCApp pattern (value + setter + window scheme) is
-                // injected here too.
-                .environment(\.appTheme, appTheme)
-                .environment(\.setAppTheme) { appTheme = $0 }
-                .preferredColorScheme(appTheme.preferredColorScheme)
+                // The shared Appearance editor is themed (wave B): it reads the
+                // injected appTheme. Without this injection the Settings window
+                // would render the shipped default forever (the key's default
+                // value), i.e. a dark fallback. The value and the window scheme
+                // are both derived from the one observable, so the picker
+                // re-themes this scene the moment its write publishes.
+                .environment(\.appTheme, themeState.theme)
+                .preferredColorScheme(themeState.theme.preferredColorScheme)
         }
     }
 }
