@@ -1,6 +1,58 @@
 {
   "ok": true,
   "generated_at": "2026-12-06T09:05:00+00:00",
+  "rows": [
+    {
+      "project": "sample-a",
+      "position": 1,
+      "pr": 901,
+      "card": "t_11223344",
+      "branch": "wt/t_11223344",
+      "state": "queued",
+      "age_s": 245,
+      "last_result": null,
+      "detail": null,
+      "is_last": false
+    },
+    {
+      "project": "sample-a",
+      "position": 2,
+      "pr": 902,
+      "card": "t_55667788",
+      "branch": "wt/t_55667788",
+      "state": "gating",
+      "age_s": 3310,
+      "last_result": "checks-running",
+      "detail": null,
+      "is_last": true
+    },
+    {
+      "project": "sample-b",
+      "position": 1,
+      "pr": 903,
+      "card": "t_99aabbcc",
+      "branch": "wt/t_99aabbcc",
+      "state": "merging",
+      "age_s": 96,
+      "last_result": "gate-green",
+      "detail": null,
+      "is_last": false
+    },
+    {
+      "project": "sample-b",
+      "position": 2,
+      "pr": 904,
+      "card": "t_ddeeff00",
+      "branch": "wt/t_ddeeff00",
+      "state": "merged",
+      "age_s": 5428,
+      "last_result": "merged",
+      "detail": null,
+      "is_last": true
+    }
+  ],
+  "count": 4,
+  "queued": 3,
   "projects": {
     "sample-a": {
       "enabled": true,
