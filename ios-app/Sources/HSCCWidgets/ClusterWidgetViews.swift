@@ -132,7 +132,7 @@ private struct ClusterC1Gate: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ClusterC1Label(text: "Cluster")
+            ClusterHeader()
             Spacer(minLength: 0)
             Text(entry.shortGateLabel)
                 .font(NativeStyle.hero(24))

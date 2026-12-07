@@ -114,7 +114,60 @@ fail_when_absent "the shared kit owns MeterBar" "$KIT" 'struct MeterBar'
 fail_when_absent "the shared kit owns Tile" "$KIT" 'struct Tile'
 fail_when_absent "the shared kit owns the stale/offline rule" "$KIT" 'struct StaleModifier'
 fail_when_absent "temperature bands are 70/75" "$KIT" 'celsius >= 75'
-fail_when_absent "utilisation warns above 85" "$KIT" 'percent > 85'
+fail_when_absent "the load band turns at 85" "$KIT" 'percent > 85'
+fail_when_absent "a busy machine paints the brand accent, not the Native blue" "$KIT" \
+  'percent > 85 ? Theme.Semantic.accent : ok'
+
+# ---------------------------------------------------------------------------
+# w02/w07 — the four cluster corrections (t_e143a67c), each pinned to the
+# string a body must contain. These are the shapes a render proves in pixels
+# and a compile cannot: a header that lost its mark, a tile that fell back to
+# a bar, a headline that reprinted the ring's own pair.
+# ---------------------------------------------------------------------------
+
+echo ""
+echo "w02/w07 cluster corrections"
+
+fail_when_absent "every Home Screen header is the H mark + the CLUSTER caption" "$VIEWS" \
+  'ClusterHeader()'
+fail_when_absent "the header reuses the shipped mark, not a widget-local drawing" "$VIEWS" \
+  'HSCCMark(size: 14)'
+report "no body prints a lowercase 'Cluster' label — every header is the caption" \
+  "$(grep -n 'ClusterC1Label(text: "Cluster")' "$VIEWS")"
+
+# The tally has exactly ONE drawing site left: the ring's own label. The old
+# small tile drew it a second time as the big number (w02, item 4).
+tallySites=$(grep -c 'Text(c1.tally)' "$VIEWS")
+report "the tally is drawn exactly once (in the ring), got $tallySites" \
+  "$([ "$tallySites" -eq 1 ] || echo x)"
+
+fail_when_absent "a node tile draws the recorder's area spark" "$VIEWS" \
+  'ClusterNodeSparkline(segments: trend.segments'
+fail_when_absent "the spark fills, it is not a bare stroke" "$VIEWS" \
+  'ClusterSparkAreaPath(points: run)'
+fail_when_absent "the tile takes its trend off the entry, keyed by node label" "$VIEWS" \
+  'trend: entry.nodeTrends[node.label]'
+fail_when_absent "a node with no trend keeps the single-sample bar" "$VIEWS" \
+  'MeterBar(value: node.gpuPct.map { $0 / 100 },'
+
+fail_when_absent "the big GPU % paints the load colour" "$VIEWS" \
+  '.foregroundStyle(NativeStyle.load(node.gpuPct))'
+
+fail_when_absent "the small headline is throughput, not the ring's own pair" "$VIEWS" \
+  'Text(c1.tokValueText)'
+fail_when_absent "the ring speaks its own pair (it is the only copy)" "$VIEWS" \
+  'nodes up'
+fail_when_absent "the number half of tok/s is owned by the text model" "$METRICS" \
+  'var tokValueText: String'
+
+# The spark's data is a real read, not an invented curve: the per-host series
+# has to be asked for, and the sizes that draw a tile are the sizes that pay.
+fail_when_absent "the history read asks for the per-host GPU series" "$SUBJECT" \
+  'ClusterHistoryMetric.gpuUtilPct.rawValue'
+fail_when_absent "the medium size pays for the read its tiles draw" "$SUBJECT" \
+  '[.systemMedium, .systemLarge, .systemExtraLarge].contains(family)'
+fail_when_absent "the trend reuses the small grid's reduction" "$METRICS" \
+  'ClusterSmallGrid.trends(from: history)'
 
 report "the C1 bodies draw no removed table view" \
   "$(grep -n 'MonitorTablesBlock\|CLIMonitorHostTableView' "$VIEWS")"

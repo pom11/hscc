@@ -112,10 +112,9 @@ struct ClusterTimelineProvider: TimelineProvider {
         // sums, and the per-host `gpu_util_pct` rows the node tiles' sparkline
         // draws. Both come back in the same tier, so no surface mixes tiers.
         return await WidgetData.read(using: client) {
-            await $0.clusterHistory(
-                window: "6h",
-                metrics: [ClusterHistoryMetric.genTps.rawValue,
-                          ClusterHistoryMetric.gpuUtilPct.rawValue])
+            await $0.clusterHistory(window: "6h",
+                                    metrics: [ClusterHistoryMetric.genTps.rawValue,
+                                              ClusterHistoryMetric.gpuUtilPct.rawValue])
         }
     }
 
