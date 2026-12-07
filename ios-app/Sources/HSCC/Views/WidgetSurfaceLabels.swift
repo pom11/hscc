@@ -23,6 +23,11 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetKanbanMonitor, .widgetCardsRunning,
              .widgetNeedsMe, .widgetMergeQueue:
             return "Lock Screen: circular · rectangular · inline"
+        // systemSmall-only by design (the surface IS one node's card), so it
+        // ships no Lock Screen family — the row omits the line, it does not
+        // claim a family it never offers.
+        case .widgetNode:
+            return nil
         case .liveActivityClusterHealth:
             return nil
         }

@@ -291,6 +291,7 @@ struct HarnessEntries {
     let kanban: KanbanMonitorEntry
     let needsMe: NeedsMeEntry
     let mergeQueue: MergeQueueEntry
+    let node: NodeEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -332,6 +333,15 @@ struct HarnessEntries {
                                      failure: nil, partialReason: nil,
                                      ageMinutes: nil, refreshMinutes: 15,
                                      paused: false, now: now)
+        // The Node surface projects through the SAME NodeReading the shipped
+        // provider runs — no scope choice exists in the harness, so the
+        // first-up-node fallback is what renders, exactly as on a fresh install.
+        node = NodeEntry(date: now, configured: true,
+                         reading: NodeReading.project(monitor: f.monitor,
+                                                      history: f.history,
+                                                      scopeNode: nil),
+                         failure: nil, refreshMinutes: 15, paused: false,
+                         now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -341,7 +351,8 @@ struct HarnessEntries {
          ("cards-running", cardsRunning.staleState),
          ("kanban-monitor", kanban.staleState),
          ("needs-me", needsMe.staleState),
-         ("merge-queue", mergeQueue.staleState)]
+         ("merge-queue", mergeQueue.staleState),
+         ("node", node.staleState)]
     }
 }
 
@@ -447,6 +458,15 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(MediumMergeQueue(entry: m)),
             "l": AnyView(LargeMergeQueue(entry: m)),
             "xl": AnyView(LargeMergeQueue(entry: m)),
+        ]),
+        // systemSmall is the ONLY shipped Node family. The other slugs render
+        // the same small body the widget's own `default:` arm renders —
+        // honest, because that arm is what would answer any other ask.
+        ("node", [
+            "s": AnyView(NodeSmallView(entry: e.node)),
+            "m": AnyView(NodeSmallView(entry: e.node)),
+            "l": AnyView(NodeSmallView(entry: e.node)),
+            "xl": AnyView(NodeSmallView(entry: e.node)),
         ]),
     ]
 }

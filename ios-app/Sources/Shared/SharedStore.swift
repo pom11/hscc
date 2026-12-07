@@ -656,7 +656,7 @@ extension WidgetSurfaceKind {
     var isLiveActivity: Bool {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
-             .widgetNeedsMe, .widgetMergeQueue:
+             .widgetNeedsMe, .widgetMergeQueue, .widgetNode:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -678,6 +678,11 @@ extension WidgetSurfaceKind {
     var scopeLevels: Set<WidgetScopeLevel> {
         switch self {
         case .widgetKanbanMonitor: return [.board]
+        // The Node surface IS a single node — the operator picks which, and
+        // the shared WidgetScopeNodeQuery fills the picker from the same
+        // monitor route the widget reads, so the choice is never a dead
+        // control: the provider's NodeReading.project filters by exactly it.
+        case .widgetNode: return [.node]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .liveActivityClusterHealth:
             return []
@@ -737,7 +742,7 @@ extension WidgetSurfaceKind {
         // The merge queue is one list (FIFO rows) with no optional part: the
         // position, PR, card, branch, state, age and last result ARE the row.
         // A section toggle would either empty the surface or do nothing.
-        case .widgetMergeQueue: return []
+        case .widgetMergeQueue, .widgetNode: return []
         // Only the tally is optional here. The serving state is this
         // activity's HEADLINE — every region of the Island and the Lock
         // Screen row draws from it — and there is no honest rendering of a

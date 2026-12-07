@@ -13,6 +13,7 @@ struct HSCCWidgetList: WidgetBundle {
         ClusterWidget()
         CardsRunningWidget()
         KanbanMonitorWidget()
+        NodeWidget()
         NeedsMeWidget()
         MergeQueueWidget()
     }

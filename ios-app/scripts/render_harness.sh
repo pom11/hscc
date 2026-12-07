@@ -59,6 +59,8 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/HSCCWidgets/KanbanMonitorWidget.swift \
      Sources/HSCCWidgets/NeedsMeWidget.swift \
      Sources/HSCCWidgets/MergeQueueWidget.swift \
+     Sources/HSCCWidgets/NodeWidget.swift \
+     Sources/HSCCWidgets/NodeReading.swift \
      Sources/Shared/ClusterMonitorViewModel.swift \
      Sources/Shared/ClusterMonitorTables.swift \
      Sources/Shared/ClusterNodeTally.swift \

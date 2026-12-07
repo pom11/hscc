@@ -4,6 +4,7 @@
 
 /// Run every per-widget decode block without editing main.swift.
 func checkWidgetDecodeFixtures(_ c: DecodeCheck) {
+    checkNodeWidget(c)
     checkNeedsMeWidget(c)
     checkMergeQueueWidget(c)
 }
