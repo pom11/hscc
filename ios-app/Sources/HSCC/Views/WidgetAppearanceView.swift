@@ -28,6 +28,13 @@ struct WidgetAppearanceView: View {
     /// sentence: only Paper is a light theme, and it follows light mode.
     static let themeCaption = "Paper follows light mode; the other four themes stay dark."
 
+    /// F3 (t_6a6fbef3): the macOS shell shows this INSTEAD of the theme rows
+    /// when the build cannot name its App Group. Writing then would hit a
+    /// fallback group derived from this target's own bundle id — one the
+    /// widget extension's plist never names — so the row says so and no
+    /// control that writes is offered.
+    static let themeSuiteError = "This build cannot resolve its App Group, so a theme picked here could not reach the widgets. No choice was saved."
+
     /// The picker's write path: the @State moves the checkmark, the App Group
     /// persists the choice for every extension. There is deliberately no
     /// reload hook here — no surface renders from this key yet (wave B's
@@ -189,7 +196,21 @@ struct WidgetAppearanceView: View {
         case .theme:
             Form {
                 Section {
-                    AppThemeRows(selection: themeBinding())
+                    // F3 (t_6a6fbef3): the macOS surface must never write to a
+                    // group its widgets do not read. A build whose
+                    // HSCCAppGroup key is missing or unexpanded resolves
+                    // AppGroup.suiteName from its OWN bundle id — a different
+                    // group from the widget extension's — so the honest render
+                    // is this row, not a picker whose writes go nowhere.
+                    if AppGroup.configuredSuiteName == nil {
+                        Label(WidgetAppearanceView.themeSuiteError,
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundColor(Theme.Semantic.bad)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        AppThemeRows(selection: themeBinding())
+                    }
                 } footer: {
                     Text(WidgetAppearanceView.themeCaption)
                 }

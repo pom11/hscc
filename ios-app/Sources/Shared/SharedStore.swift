@@ -182,13 +182,24 @@ enum AppGroup {
     /// that compile this file as a bare executable with no Info.plist. An app
     /// or extension always has the key; a bare harness has no bundle id either,
     /// so it keeps the historical default group the gates have always used.
-    static var suiteName: String {
-        if let configured = Bundle.main.object(forInfoDictionaryKey: "HSCCAppGroup") as? String,
-           !configured.isEmpty,
-           !configured.hasPrefix("$(") {
-            return configured
+    ///
+    /// A shipped UI that writes shared state must NOT rely on the fallback:
+    /// a build whose `HSCCAppGroup` key is missing, empty or unexpanded
+    /// derives its fallback group from its OWN bundle id, and the targets have
+    /// different bundle ids — so the writer and the readers land in different
+    /// groups with no error anywhere. Those surfaces gate on
+    /// `configuredSuiteName == nil` and show an error instead of writing.
+    static var configuredSuiteName: String? {
+        guard let configured = Bundle.main.object(forInfoDictionaryKey: "HSCCAppGroup") as? String,
+              !configured.isEmpty,
+              !configured.hasPrefix("$(") else {
+            return nil
         }
-        return "group." + (Bundle.main.bundleIdentifier ?? "com.hscc.ios")
+        return configured
+    }
+
+    static var suiteName: String {
+        configuredSuiteName ?? "group." + (Bundle.main.bundleIdentifier ?? "com.hscc.ios")
     }
     /// Keychain item identity (service/account) shared by app + extensions.
     static let keychainService = "com.hscc.ios"
