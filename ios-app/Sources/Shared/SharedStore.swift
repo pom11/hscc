@@ -268,6 +268,22 @@ enum AppTheme: String, Codable, CaseIterable {
     /// The theme for "nothing stored yet" — and the one the app ships with.
     static let defaultValue: AppTheme = .ember
 
+    /// The label every picker row and selection caption shows. A plain
+    /// `rawValue.capitalized` would render "Graphite", but the design name of
+    /// that theme is "Graphite glass", so the names live here instead of being
+    /// derived. Deliberately EXHAUSTIVE with no `default:` — a sixth case must
+    /// fail to compile until its display name is written, so no theme can ship
+    /// a fallback label.
+    var displayName: String {
+        switch self {
+        case .ember:     return "Ember"
+        case .graphite:  return "Graphite glass"
+        case .midnight:  return "Midnight"
+        case .phosphor:  return "Phosphor"
+        case .paper:     return "Paper"
+        }
+    }
+
     /// Whether this theme wants a LIGHT interface. Paper is the only one; the
     /// other four are dark, matching the app's dark-only stance today. A
     /// surface applies this as `.preferredColorScheme(isLight ? .light : .dark)`

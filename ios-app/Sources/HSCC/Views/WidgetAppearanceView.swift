@@ -70,7 +70,7 @@ struct WidgetAppearanceView: View {
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                             Text("App theme")
-                            Text(theme.rawValue.capitalized)
+                            Text(theme.displayName)
                                 .font(.caption)
                                 .foregroundColor(Theme.Semantic.onSurfaceMuted)
                         }
@@ -222,9 +222,9 @@ struct WidgetAppearanceView: View {
 }
 
 /// The five theme rows (B1): one per `AppTheme.allCases` in ramp order —
-/// ember, the shipped default, first — each labelled by one line (the case
-/// name, capitalised off the raw value so a sixth case can never ship an
-/// out-of-date label list), checkmark on the selection. Tapping writes
+/// ember, the shipped default, first — each labelled by one line (the case's
+/// `displayName`, an exhaustive switch on the enum, so a sixth case cannot
+/// compile without its own label), checkmark on the selection. Tapping writes
 /// through to the App Group via the caller's binding; nothing needs a
 /// reload because no surface renders from the key yet (wave B cards).
 private struct AppThemeRows: View {
@@ -236,7 +236,7 @@ private struct AppThemeRows: View {
                 selection = theme
             } label: {
                 HStack(spacing: Theme.Spacing.md.rawValue) {
-                    Text(theme.rawValue.capitalized)
+                    Text(theme.displayName)
                         .foregroundColor(Theme.Semantic.onSurface)
                     Spacer(minLength: 0)
                     if selection == theme {
