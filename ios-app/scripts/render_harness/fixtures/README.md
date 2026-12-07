@@ -29,3 +29,14 @@ card started 11 hours earlier. `assertPinnedClock` fails that by name now.
 The history window moves as ONE delta with the rest (its 60 s step, 1 h
 length and which buckets carry points are geometry, not clock: only the
 absolute base shifts, so no chart moves).
+
+`history.json` carries BOTH series the widgets read. `hosts[]` feeds the
+macOS dropdown's four host panels; the large cluster tile's 2 h
+total-throughput chart is an ENGINE series (`ClusterThroughput.series`
+sums `gen_tps` from `engines[]`, keyed `node:port`), so it needs engine
+rows — a `gen_tps` value on a host row is never read. The four engine rows
+per timestamp mirror `monitor.json serving`: same identity, model and
+`gen_tps` at the window's last point, so the chart's right-hand edge
+(116.5 tok/s) equals the headline the same tile prints. `counts` counts
+identities, not rows — a stylisation the shipped `speak` line shares; the
+live route counts points.
