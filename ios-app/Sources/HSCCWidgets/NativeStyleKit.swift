@@ -28,8 +28,12 @@ enum NativeStyle {
     static let heroSize: CGFloat = 34
     static let subSize: CGFloat = 13
     static let smallSize: CGFloat = 11
+    // Kit-level like every other size here (#877's rule): a glyph this small
+    // still may not carry a .font(.system…) literal in a widget view file.
+    static let microSize: CGFloat = 8
 
     static func label() -> Font { .system(size: labelSize, weight: .semibold) }
+    static func micro() -> Font { .system(size: microSize) }
     static func hero(_ size: CGFloat = heroSize) -> Font {
         .system(size: size, weight: .bold, design: .rounded)
     }
