@@ -1,13 +1,26 @@
 import AppKit
 import SwiftUI
 
-/// The dropdown behind the menu bar H. It is a read-only dashboard: cluster
-/// health, `hscc cluster monitor`'s host and serving tables, `hscc cluster
-/// status`'s workloads and slots, the cards being worked, board totals and the
-/// project list — all from the shared client's existing GET routes, and every
-/// CLI-shaped string drawn out of the shared view-model rather than formatted
-/// here (`DashboardFleetSection.swift`, `DashboardFleetReading.swift`). Actions
-/// are limited to refresh, opening Settings and quitting.
+/// The dropdown behind the menu bar H — the trimmed popover (wave B2).
+/// It is a read-only glance: a status pill, the top three alerts, four node
+/// tiles with 1 h GPU sparks, one fleet line, the boards' actionable counts,
+/// and a footer naming the merge queue, the autodown switch and the Details
+/// window. What the old popover also drew — the recipe-carrying workload
+/// table, the per-node slot list, the since-start token totals, the CLI host
+/// and serving tables, and the eight chart pairs — is NOT drawn here any
+/// more; those section views still compile (`DashboardDetailSections.swift`
+/// et al.) and move into the dashboard window in B3.
+///
+/// The one data path is `DashboardMonitor`'s shared `WidgetDataClient`; no
+/// number here is formatted by a second owner, and a value the route did not
+/// send renders `-`, never `0`.
+///
+/// THEME: every colour, corner and font design below comes from
+/// `AppThemeSelection.current().tokens` (`Theme.Tokens` in
+/// `ios-app/Sources/HSCC/Views/Theme.swift`) — the shared App-Group key the
+/// iOS Appearance picker writes, so one setting drives the phone, the
+/// widgets and this pane. No raw colour: a themed surface that pasted a hex
+/// would be exactly the drift `check_theme.sh` exists to refuse.
 struct DashboardView: View {
     @ObservedObject var dashboard: DashboardMonitor
     @EnvironmentObject private var settings: SettingsStore
@@ -17,70 +30,49 @@ struct DashboardView: View {
     /// The header glyph (t_55290d99). The app passes nothing and gets the
     /// asset-catalog `MenuBarIcon` exactly as before; the render harness
     /// (`macos-app/scripts/render_harness`) passes an SF Symbol because
-    /// asset-catalog images do NOT resolve in a swiftc-built CLI —
-    /// `NSImage(named:)` answers nil there, measured by `render_probe_check`.
-    /// The glyph stays a template image either way, so neither path changes
-    /// how the header is drawn.
+    /// asset-catalog images do NOT resolve in a swiftc-built CLI. The
+    /// harness also feeds a fixed snapshot, which is why the two seams below
+    /// are the whole public surface a non-app caller touches.
     var headerIcon: Image = Image("MenuBarIcon")
 
-    /// The header subtitle override (t_55290d99). The app passes nothing and
-    /// shows the ACTIVE cluster's name as before; the render harness passes a
-    /// fixture name, so a harness PNG never draws the operator's real cluster
-    /// and the render stays reproducible. When non-nil, `settings` is not
-    /// even read — a CLI harness also never opens the App-Group suite or the
-    /// Keychain the live store would touch.
+    /// The header subtitle override (t_55290d99): a fixture name in the
+    /// harness, the ACTIVE cluster's name in the app. When non-nil,
+    /// `settings` is not read at all.
     var clusterName: String?
+
+    /// This render's theme. The dropdown is rebuilt every time it opens (the
+    /// same fact `onAppear` relies on for a Settings write), so a theme
+    /// change in the iOS app or this app's Appearance pane is visible on the
+    /// next open — no observers, no refresh plumbing, one read per render.
+    var theme: AppTheme { AppThemeSelection.current() }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md.rawValue) {
-            header
-            Divider().overlay(Theme.Semantic.surfaceElevated)
+            header(theme)
 
-            if let version = updates.availableVersion {
-                Button {
-                    updates.checkForUpdates()
-                } label: {
-                    HStack(spacing: Theme.Spacing.sm.rawValue) {
-                        Label("Update \(version) available", systemImage: "arrow.down.circle.fill")
-                            .font(.caption.weight(.semibold))
-                        Spacer()
-                        Text("Install…")
-                            .font(.caption)
-                    }
-                    .foregroundColor(Theme.Semantic.accent)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint("Opens Sparkle's update window")
-            }
+            updateBadge(theme)
 
             if !dashboard.snapshot.configured {
-                setupInvite
+                setupInvite(theme)
             } else {
-                needsMeSection
-                mergeQueueSection
-                clusterSection
-                clusterMonitorSection
-                clusterStatusSection
-                graphsSection
-                runningSection
-                boardSection
-                projectsSection
+                needsYouSection(theme)
+                nodesSection(theme)
+                boardsSection(theme)
             }
 
             if let failure = dashboard.snapshot.failure {
                 Label(failure, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.warn)
+                    .font(themeFont(.caption, theme))
+                    .foregroundColor(theme.tokens.warn)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Divider().overlay(Theme.Semantic.surfaceElevated)
-            footer
+            footer(theme)
         }
         .padding(Theme.Spacing.lg.rawValue)
         .frame(width: 360)
-        .background(Theme.Semantic.surface)
-        .preferredColorScheme(.dark)
+        .background(ThemeBackdrop(backdrop: theme.tokens.desk))
+        .preferredColorScheme(theme.isLight ? .light : .dark)
         // The dropdown is rebuilt every time it opens, so a Settings write
         // (cluster switch, cadence, appearance) is visible on the next open
         // instead of waiting for the menu bar loop's next tick.
@@ -89,389 +81,402 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - Theme plumbing (one owner)
 
-    private var header: some View {
-        HStack(spacing: Theme.Spacing.sm.rawValue) {
-            headerIcon
-                .renderingMode(.template)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 20, height: 20)
-                .foregroundColor(Theme.Semantic.accent)
-            VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
-                Text("HSCC")
-                    .font(.headline)
-                    .foregroundColor(Theme.Semantic.onSurface)
-                Text(clusterName ?? settings.activeCluster?.name ?? "No cluster selected")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                    .lineLimit(1)
-            }
-            Spacer()
-            if dashboard.isRefreshing {
-                ProgressView()
-                    .controlSize(.small)
-            } else if let updated = dashboard.snapshot.lastRefresh {
-                Text(updated.formatted(date: .omitted, time: .shortened))
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-            }
-        }
+    /// A font at the given text style, in THIS theme's typeface
+    /// (`--wfont`). Every Text in the popover gets its font through this —
+    /// phosphor's monospaced design can otherwise only be honoured by
+    /// repeating `design:` at each call site, which is how a theme rots.
+    func themeFont(_ style: Font.TextStyle, _ theme: AppTheme,
+                   weight: Font.Weight = .regular) -> Font {
+        .system(style, design: theme.tokens.fontDesign).weight(weight)
     }
 
-    // MARK: - Setup
-
-    private var setupInvite: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm.rawValue) {
-            Label("No cluster configured", systemImage: "plus.circle")
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(Theme.Semantic.onSurface)
-            Text("Add a host, port and token in Settings. Saved clusters keep their own Keychain token and fall back through every address you list.")
-                .font(.caption)
-                .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                .fixedSize(horizontal: false, vertical: true)
-            SettingsLink {
-                Text("Open HSCC Settings…")
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(Theme.Semantic.accent)
-        }
+    /// The section header style the trimmed popover draws. Internal on
+    /// purpose: `private` is file-scoped, and a second copy of the header
+    /// style would be a second design system. The themed half; see the
+    /// 1-arg form below for what the stored (un-drawn) sections compile with.
+    func sectionTitle(_ title: String, _ theme: AppTheme) -> some View {
+        Text(title.uppercased())
+            .font(themeFont(.caption2, theme, weight: .semibold))
+            .foregroundColor(theme.tokens.tx3)
     }
 
-    // MARK: - Needs you (alert feed, card R3)
-
-    /// The main orchestrator's unacknowledged alerts. Hidden when the feed is
-    /// empty — there is no "nothing needs you" row in a menu an operator opens
-    /// to look at work. A failed read is not empty: it says why, in the shared
-    /// client's address-free words.
-    @ViewBuilder
-    private var needsMeSection: some View {
-        if let failure = dashboard.snapshot.needsMeFailure {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-                sectionTitle("Needs you")
-                Label("Alert feed unavailable: \(failure)",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.warn)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } else if let feed = dashboard.snapshot.needsMe, !feed.items.isEmpty {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-                HStack {
-                    sectionTitle("Needs you")
-                    Spacer()
-                    Text("\(feed.count)")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundColor(Theme.Semantic.accent)
-                }
-                ForEach(feed.items.prefix(3)) { item in
-                    HStack(alignment: .top, spacing: Theme.Spacing.sm.rawValue) {
-                        Circle()
-                            .fill(item.level.isUrgent
-                                  ? Theme.Semantic.accent : Theme.Semantic.onSurfaceMuted)
-                            .frame(width: 6, height: 6)
-                            .padding(.top, 4)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title)
-                                .font(.caption.weight(.medium))
-                                .foregroundColor(Theme.Semantic.onSurface)
-                                .lineLimit(1)
-                            if !item.bodyFirstLine.isEmpty {
-                                Text(item.bodyFirstLine)
-                                    .font(.caption2)
-                                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 0)
-                        Text(item.ageLabel())
-                            .font(.caption2.monospacedDigit())
-                            .foregroundColor(item.level.isUrgent
-                                             ? Theme.Semantic.accent : Theme.Semantic.onSurfaceMuted)
-                    }
-                }
-                if feed.count > 3 {
-                    Text("+\(feed.count - 3) more")
-                        .font(.caption2)
-                        .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                }
-            }
-        }
-    }
-
-    // MARK: - Merge queue (card MQ5)
-
-    /// The local queue's rows, in the CLI's order. Hidden when the queue is
-    /// empty — there is no "nothing queued" row in a menu an operator opens to
-    /// look at work. A failed read is not empty: it says why.
-    @ViewBuilder
-    private var mergeQueueSection: some View {
-        if let failure = dashboard.snapshot.mergeQueueFailure {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-                sectionTitle("Merge queue")
-                Label("Merge queue unavailable: \(failure)",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.warn)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } else if let feed = dashboard.snapshot.mergeQueue, !feed.rows.isEmpty {
-            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-                HStack {
-                    sectionTitle("Merge queue")
-                    Spacer()
-                    Text("\(feed.queued) queued")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundColor(feed.queued > 0
-                                         ? Theme.Semantic.accent : Theme.Semantic.onSurfaceMuted)
-                }
-                ForEach(feed.rows.prefix(4)) { row in
-                    HStack(alignment: .top, spacing: Theme.Spacing.sm.rawValue) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("\(row.project) · \(row.prLabel)")
-                                .font(.caption.weight(.medium).monospacedDigit())
-                                .foregroundColor(Theme.Semantic.onSurface)
-                                .lineLimit(1)
-                            Text("\(row.cells[2]) · \(row.cells[3]) · \(row.cells[6])")
-                                .font(.caption2)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text(row.state)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundColor(mergeStateColor(row.state))
-                            Text(row.ageLabel)
-                                .font(.caption2.monospacedDigit())
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                        }
-                    }
-                }
-                if feed.rows.count > 4 {
-                    Text("+\(feed.rows.count - 4) more")
-                        .font(.caption2)
-                        .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                }
-            }
-        }
-    }
-
-    private func mergeStateColor(_ state: String) -> Color {
-        switch state {
-        case "merged": return Theme.Semantic.ok
-        case "resolve", "failed": return Theme.Semantic.bad
-        case "rebasing", "gating", "merging": return Theme.Semantic.warn
-        default: return Theme.Semantic.onSurfaceMuted
-        }
-    }
-
-    // MARK: - Cluster health
-
-    private var clusterSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm.rawValue) {
-            sectionTitle("Cluster")
-            HStack(spacing: Theme.Spacing.sm.rawValue) {
-                Circle()
-                    .fill(dashboard.snapshot.clusterState.color)
-                    .frame(width: 8, height: 8)
-                Text(dashboard.snapshot.clusterState.label)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(Theme.Semantic.onSurface)
-                Spacer()
-                Text(nodesText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-            }
-            HStack(spacing: Theme.Spacing.lg.rawValue) {
-                metric("Models", modelsText)
-                metric("Running", runningCountText)
-                metric("Projects", projectCountText)
-            }
-        }
-    }
-
-    private var nodesText: String {
-        // `answered/judged`, parked machines excluded from both sides — the same
-        // `FleetVerdict.tallyText` the menu bar title and the C1 tile print. A
-        // parked machine is not a machine that failed, so it belongs in neither
-        // half of this fraction.
-        let verdict = dashboard.snapshot.fleetVerdict
-        guard verdict.answered != nil, verdict.judged != nil else { return "nodes —" }
-        return "\(verdict.tallyText) nodes up"
-    }
-
-    private var modelsText: String {
-        guard let count = dashboard.snapshot.modelCount else { return "—" }
-        return count == 1 ? "1" : "\(count)"
-    }
-
-    private var runningCountText: String {
-        guard let running = dashboard.snapshot.running else { return "—" }
-        let count = running.runningCount ?? (running.rows.isEmpty ? nil : running.rows.count)
-        guard let count else { return "—" }
-        return "\(count)"
-    }
-
-    private var projectCountText: String {
-        guard let count = dashboard.snapshot.projectCount else { return "—" }
-        return "\(count)"
-    }
-
-    // MARK: - Running cards
-
-    private var runningSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-            sectionTitle("Running cards")
-            if let running = dashboard.snapshot.running, !running.rows.isEmpty {
-                ForEach(running.rows.prefix(5)) { card in
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(card.headline(max: 46))
-                            .font(.caption)
-                            .foregroundColor(Theme.Semantic.onSurface)
-                            .lineLimit(1)
-                        Text("\(card.workerText) · \(card.ageText)")
-                            .font(.caption2)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                            .lineLimit(1)
-                    }
-                }
-            } else {
-                Text(dashboard.snapshot.running == nil ? "—" : "No cards running")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-            }
-        }
-    }
-
-    // MARK: - Board totals
-
-    private var boardSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.sm.rawValue) {
-            sectionTitle("Kanban")
-            if let totals = dashboard.snapshot.boardTotals {
-                HStack(spacing: Theme.Spacing.md.rawValue) {
-                    countCell("Todo", totals.todo, Theme.Semantic.neutral)
-                    countCell("Ready", totals.ready, Theme.Semantic.accent)
-                    countCell("Running", totals.running, Theme.Semantic.ok)
-                    countCell("Blocked", totals.blocked, Theme.Semantic.bad)
-                    countCell("Done", totals.done, Theme.Semantic.ok)
-                }
-            } else {
-                Text("—")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-            }
-        }
-    }
-
-    private func countCell(_ label: String, _ value: Int, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text("\(value)")
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundColor(color)
-            Text(label)
-                .font(.caption2)
-                .foregroundColor(Theme.Semantic.onSurfaceMuted)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - Projects
-
-    private var projectsSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-            sectionTitle("Projects")
-            if dashboard.snapshot.projects.isEmpty {
-                Text(dashboard.snapshot.projectCount == nil ? "—" : "No projects")
-                    .font(.caption)
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
-            } else {
-                ForEach(dashboard.snapshot.projects) { project in
-                    HStack(spacing: Theme.Spacing.sm.rawValue) {
-                        Text(project.name)
-                            .font(.caption)
-                            .foregroundColor(Theme.Semantic.onSurface)
-                            .lineLimit(1)
-                        Spacer()
-                        if let board = project.board, !board.isEmpty {
-                            Text(board)
-                                .font(.caption2)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: - Footer
-
-    private var footer: some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
-            Button {
-                updates.checkForUpdates()
-            } label: {
-                if updates.isChecking {
-                    Label("Checking for updates…", systemImage: "arrow.triangle.2.circlepath")
-                } else {
-                    Label("Check for Updates…", systemImage: "arrow.triangle.2.circlepath")
-                }
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(Theme.Semantic.onSurface)
-            .disabled(updates.isChecking)
-
-            SettingsLink {
-                Label("Open HSCC Settings…", systemImage: "gearshape")
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(Theme.Semantic.onSurface)
-
-            Button {
-                Task { await dashboard.refresh() }
-            } label: {
-                Label("Refresh now", systemImage: "arrow.clockwise")
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(Theme.Semantic.onSurface)
-            .disabled(dashboard.isRefreshing)
-
-            Button {
-                NSApplication.shared.terminate(nil)
-            } label: {
-                Label("Quit", systemImage: "power")
-            }
-            .buttonStyle(.plain)
-            .foregroundColor(Theme.Semantic.onSurface)
-        }
-        .font(.caption)
-    }
-
-    // MARK: - Small pieces
-
-    /// The section header style, shared by the sections in this file, the two
-    /// CLI-surface sections in `DashboardFleetSection.swift` AND the graphs
-    /// section in `DashboardGraphsView.swift`. It is internal on purpose:
-    /// `private` in Swift is file-scoped, so a second file extending this view
-    /// could not reuse it, and a second copy of the header style would be a
-    /// second design system.
+    /// The 1-arg form the two stored section files (`DashboardFleetSection`,
+    /// `DashboardGraphsView`) still call. They are not drawn by this popover
+    /// any more — B3 hosts them in the dashboard window and themes them
+    /// there — so this keeps them compiling on the old unthemed ink without
+    /// a second header STYLE (same font, same muted role).
     func sectionTitle(_ title: String) -> some View {
         Text(title.uppercased())
             .font(.caption2.weight(.semibold))
             .foregroundColor(Theme.Semantic.onSurfaceMuted)
     }
 
-    private func metric(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(value)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundColor(Theme.Semantic.onSurface)
-            Text(label)
-                .font(.caption2)
-                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+    // MARK: - Header (icon, cluster, time, status pill)
+
+    private func header(_ theme: AppTheme) -> some View {
+        HStack(spacing: Theme.Spacing.sm.rawValue) {
+            headerIcon
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 20, height: 20)
+                .foregroundColor(theme.tokens.acc)
+            VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
+                Text("HSCC")
+                    .font(themeFont(.headline, theme, weight: .bold))
+                    .foregroundColor(theme.tokens.tx)
+                Text(clusterName ?? settings.activeCluster?.name ?? "No cluster selected")
+                    .font(themeFont(.caption, theme))
+                    .foregroundColor(theme.tokens.tx2)
+                    .lineLimit(1)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: Theme.Spacing.xxs.rawValue) {
+                statusPill(theme)
+                if dashboard.isRefreshing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if let updated = dashboard.snapshot.lastRefresh {
+                    Text(updated.formatted(date: .omitted, time: .shortened))
+                        .font(themeFont(.caption2, theme).monospacedDigit())
+                        .foregroundColor(theme.tokens.tx3)
+                }
+            }
+        }
+    }
+
+    /// The state dot + label + fleet tally, on a raised chip. The tally is
+    /// `FleetVerdict.tallyText` — the same `answered/judged` fraction the C1
+    /// tile and the menu bar title print, parked machines excluded from
+    /// both sides.
+    private func statusPill(_ theme: AppTheme) -> some View {
+        let tokens = theme.tokens
+        let state = dashboard.snapshot.clusterState
+        let verdict = dashboard.snapshot.fleetVerdict
+        let tally = (verdict.answered != nil && verdict.judged != nil) ? verdict.tallyText : nil
+        return HStack(spacing: Theme.Spacing.xs.rawValue) {
+            Circle()
+                .fill(stateColor(state, tokens))
+                .frame(width: 6, height: 6)
+            Text(tally.map { "\(state.label) \($0)" } ?? state.label)
+                .font(themeFont(.caption2, theme, weight: .semibold).monospacedDigit())
+                .foregroundColor(stateColor(state, tokens))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, Theme.Spacing.sm.rawValue)
+        .padding(.vertical, Theme.Spacing.xxs.rawValue)
+        .background(Capsule().fill(tokens.bg2))
+        .overlay(Capsule().stroke(tokens.line, lineWidth: 1))
+        .accessibilityLabel("Cluster \(state.label)\(tally.map { ", \($0) nodes up" } ?? "")")
+    }
+
+    /// State to colour, by ROLE, never by hex: the four states the CLI
+    /// vocabulary has (serving / waking / down / unreachable-and-unknown).
+    private func stateColor(_ state: ClusterState, _ tokens: Theme.Tokens) -> Color {
+        switch state {
+        case .serving: return tokens.ok
+        case .waking: return tokens.warn
+        case .down: return tokens.bad
+        case .unreachable, .unknown: return tokens.tx3
+        }
+    }
+
+    // MARK: - Sparkle badge (kept from the previous popover, themed)
+
+    @ViewBuilder
+    private func updateBadge(_ theme: AppTheme) -> some View {
+        if let version = updates.availableVersion {
+            Button {
+                updates.checkForUpdates()
+            } label: {
+                HStack(spacing: Theme.Spacing.sm.rawValue) {
+                    Label("Update \(version) available", systemImage: "arrow.down.circle.fill")
+                        .font(themeFont(.caption, theme, weight: .semibold))
+                    Spacer()
+                    Text("Install…")
+                        .font(themeFont(.caption, theme))
+                }
+                .foregroundColor(theme.tokens.acc)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens Sparkle's update window")
+        }
+    }
+
+    // MARK: - Setup
+
+    private func setupInvite(_ theme: AppTheme) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.sm.rawValue) {
+            Label("No cluster configured", systemImage: "plus.circle")
+                .font(themeFont(.subheadline, theme, weight: .semibold))
+                .foregroundColor(theme.tokens.tx)
+            Text("Add a host, port and token in Settings. Saved clusters keep their own Keychain token and fall back through every address you list.")
+                .font(themeFont(.caption, theme))
+                .foregroundColor(theme.tokens.tx2)
+                .fixedSize(horizontal: false, vertical: true)
+            SettingsLink {
+                Text("Open HSCC Settings…")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(theme.tokens.acc)
+        }
+    }
+
+    // MARK: - Needs you (top three, one line each)
+
+    /// The main orchestrator's unacknowledged alerts, ONE LINE each — the
+    /// second (body) line is full-surface copy that belongs behind Details.
+    /// Hidden when the feed is empty — there is no "nothing needs you" row
+    /// in a menu an operator opens to look at work. A failed read is not
+    /// empty: it says why, in the shared client's address-free words.
+    @ViewBuilder
+    private func needsYouSection(_ theme: AppTheme) -> some View {
+        let tokens = theme.tokens
+        if let failure = dashboard.snapshot.needsMeFailure {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
+                sectionTitle("Needs you", theme)
+                Label("Alert feed unavailable: \(failure)",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(themeFont(.caption, theme))
+                    .foregroundColor(tokens.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else if let feed = dashboard.snapshot.needsMe, !feed.items.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
+                HStack {
+                    sectionTitle("Needs you", theme)
+                    Spacer()
+                    Text("\(feed.count)")
+                        .font(themeFont(.caption, theme, weight: .semibold).monospacedDigit())
+                        .foregroundColor(tokens.acc)
+                }
+                ForEach(feed.items.prefix(3)) { item in
+                    HStack(spacing: Theme.Spacing.sm.rawValue) {
+                        Circle()
+                            .fill(item.level.isUrgent ? tokens.bad : tokens.tx3)
+                            .frame(width: 6, height: 6)
+                        Text(item.title)
+                            .font(themeFont(.caption, theme))
+                            .foregroundColor(tokens.tx)
+                            .lineLimit(1)
+                        Spacer(minLength: Theme.Spacing.sm.rawValue)
+                        Text(item.ageLabel())
+                            .font(themeFont(.caption2, theme).monospacedDigit())
+                            .foregroundColor(item.level.isUrgent ? tokens.bad : tokens.tx3)
+                    }
+                }
+                if feed.count > 3 {
+                    Text("+\(feed.count - 3) more")
+                        .font(themeFont(.caption2, theme))
+                        .foregroundColor(tokens.tx2)
+                }
+            }
+        }
+    }
+
+    // MARK: - Nodes (fleet line + four tiles)
+
+    /// The mockup's Nodes section: the header row carries the fleet line
+    /// (slots / waiting / tok-s), the body four 2 x 2 tiles. Every part of
+    /// the fleet line is independently nil-able and drops its separator
+    /// with it (`PopoverFleetReading` owns which numbers are told).
+    private func nodesSection(_ theme: AppTheme) -> some View {
+        let tokens = theme.tokens
+        let summary = dashboard.snapshot.popoverSummary
+        var parts: [String] = []
+        if let busy = summary.slotsBusy, let total = summary.slotsTotal {
+            parts.append("\(busy)/\(total) slots")
+        }
+        if let waiting = summary.waiting {
+            parts.append(ClusterSmallGrid.countText(waiting) + " waiting")
+        }
+        if let tps = summary.tokPerS {
+            parts.append(String(format: "%.0f tok/s", tps))
+        }
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
+            HStack {
+                sectionTitle("Nodes", theme)
+                Spacer()
+                Text(parts.isEmpty ? "-" : parts.joined(separator: " · "))
+                    .font(themeFont(.caption2, theme).monospacedDigit())
+                    .foregroundColor(tokens.tx2)
+            }
+            let rows = dashboard.snapshot.fleetTile?.rows ?? []
+            if rows.isEmpty {
+                Text(dashboard.snapshot.fleetEmptyText ?? "-")
+                    .font(themeFont(.caption, theme))
+                    .foregroundColor(tokens.tx2)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                let tiles = Array(rows.prefix(PopoverNodeTile.tilesShown))
+                VStack(spacing: Theme.Spacing.xs.rawValue) {
+                    ForEach(Array(stride(from: 0, to: tiles.count, by: 2)), id: \.self) { index in
+                        HStack(alignment: .top, spacing: Theme.Spacing.sm.rawValue) {
+                            PopoverNodeTile(row: tiles[index],
+                                            queue: dashboard.snapshot.popoverQueues[tiles[index].id],
+                                            trend: sparkValues(for: tiles[index].id, theme: theme),
+                                            theme: theme)
+                            if index + 1 < tiles.count {
+                                PopoverNodeTile(row: tiles[index + 1],
+                                                queue: dashboard.snapshot.popoverQueues[tiles[index + 1].id],
+                                                trend: sparkValues(for: tiles[index + 1].id, theme: theme),
+                                                theme: theme)
+                            } else {
+                                Color.clear.frame(maxWidth: .infinity)
+                            }
+                        }
+                    }
+                }
+                let hidden = dashboard.snapshot.fleetTile.map { $0.hiddenHosts } ?? 0
+                if hidden > 0 {
+                    Text("+\(hidden) more host\(hidden == 1 ? "" : "s") behind Details")
+                        .font(themeFont(.caption2, theme))
+                        .foregroundColor(tokens.tx2)
+                }
+            }
+        }
+    }
+
+    /// This host's 1 h GPU-utilisation series, already pixel-reduced by the
+    /// shared chart layer (`ClusterGraphReading` via `DashboardHistory`).
+    /// nil = no panel or no samples — the tile draws `-`, never a flat line.
+    private func sparkValues(for host: String, theme: AppTheme) -> [Double]? {
+        guard let panel = dashboard.snapshot.history?.nodes.first(where: { $0.id == host })?.panel,
+              let line = panel.lines.first(where: { $0.metric == ClusterSmallGrid.trendMetric }),
+              line.hasValue else { return nil }
+        let values = line.points.compactMap { $0.value }
+        return values.isEmpty ? nil : values
+    }
+
+    // MARK: - Boards (run / ready / blocked, non-zero boards only)
+
+    /// The boards an operator can still act on. `PopoverFleetReading.boardRows`
+    /// dropped every board whose three counts are all zero and any board
+    /// whose counts never arrived; a board count no route sent is not a zero.
+    @ViewBuilder
+    private func boardsSection(_ theme: AppTheme) -> some View {
+        let tokens = theme.tokens
+        let rows = dashboard.snapshot.popoverBoards
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
+                HStack {
+                    sectionTitle("Boards", theme)
+                    Spacer()
+                    Text("run · ready · blocked")
+                        .font(themeFont(.caption2, theme, weight: .semibold))
+                        .foregroundColor(tokens.tx3)
+                        .accessibilityHidden(true)
+                }
+                ForEach(rows) { row in
+                    HStack(spacing: Theme.Spacing.sm.rawValue) {
+                        Text(row.board)
+                            .font(themeFont(.caption, theme))
+                            .foregroundColor(tokens.tx)
+                            .lineLimit(1)
+                        Spacer()
+                        Text("\(row.running)")
+                            .frame(width: 36, alignment: .trailing)
+                            .foregroundColor(row.running > 0 ? tokens.ok : tokens.tx3)
+                        Text("\(row.ready)")
+                            .frame(width: 36, alignment: .trailing)
+                            .foregroundColor(row.ready > 0 ? tokens.info : tokens.tx3)
+                        Text("\(row.blocked)")
+                            .frame(width: 36, alignment: .trailing)
+                            .foregroundColor(row.blocked > 0 ? tokens.warn : tokens.tx3)
+                    }
+                    .font(themeFont(.caption, theme).monospacedDigit())
+                    .accessibilityLabel("\(row.board): \(row.running) run, \(row.ready) ready, \(row.blocked) blocked")
+                }
+                if let omitted = dashboard.snapshot.popoverBoardsOmitted, omitted > 0 {
+                    Text("+\(omitted) more board\(omitted == 1 ? "" : "s") (budget)")
+                        .font(themeFont(.caption2, theme))
+                        .foregroundColor(tokens.tx2)
+                }
+            }
+        }
+    }
+
+    // MARK: - Footer (merge queue + autodown + Details, then the actions)
+
+    private func footer(_ theme: AppTheme) -> some View {
+        let tokens = theme.tokens
+        return VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
+            Divider().overlay(tokens.line)
+            HStack {
+                Text(PopoverFleetReading.footerStatus(mergeQueue: dashboard.snapshot.mergeQueue,
+                                                      mergeQueueFailure: dashboard.snapshot.mergeQueueFailure,
+                                                      autodownEnabled: dashboard.snapshot.autodownEnabled))
+                    .font(themeFont(.caption2, theme).monospacedDigit())
+                    .foregroundColor(tokens.tx2)
+                    .lineLimit(1)
+                Spacer()
+                // The affordance only. The window itself is B3's scene — a
+                // button that opened nothing would be the lie here, so until
+                // that scene lands this is a label of where the trim went.
+                Text("Details ›")
+                    .font(themeFont(.caption2, theme, weight: .semibold))
+                    .foregroundColor(tokens.tx3)
+            }
+            Divider().overlay(tokens.line)
+            HStack(spacing: Theme.Spacing.md.rawValue) {
+                SettingsLink {
+                    Text("Settings…")
+                }
+                .buttonStyle(.plain)
+                Button {
+                    Task { await dashboard.refresh() }
+                } label: {
+                    Text("Refresh")
+                }
+                .buttonStyle(.plain)
+                .disabled(dashboard.isRefreshing)
+                Button {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Text("Quit")
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                // The manual Sparkle check. Its label is the same wording
+                // Settings uses for the same command, deliberately: a second
+                // name for one command is drift, and `update_check.sh`
+                // refuses a dropdown whose manual-update affordance has gone
+                // (t_2a1e5913), so renaming this away reddens that gate.
+                Button {
+                    updates.checkForUpdates()
+                } label: {
+                    Text(updates.isChecking ? "Checking…" : "Check for Updates…")
+                }
+                .buttonStyle(.plain)
+                .disabled(updates.isChecking)
+                .accessibilityHint("Opens Sparkle's update window")
+            }
+            .font(themeFont(.caption2, theme))
+            .foregroundColor(tokens.tx2)
+        }
+    }
+}
+
+// MARK: - Backdrop
+
+/// A theme's `--desk` painted: solid, linear (top-left to bottom-right, like
+/// the CSS) or radial. The ONE view that renders a `Theme.Backdrop`, so no
+/// surface re-decides how a gradient theme is drawn.
+struct ThemeBackdrop: View {
+    let backdrop: Theme.Backdrop
+
+    var body: some View {
+        switch backdrop.kind {
+        case .solid:
+            backdrop.colors.first ?? Color.clear
+        case .linear:
+            LinearGradient(colors: backdrop.colors,
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        case .radial:
+            RadialGradient(colors: backdrop.colors,
+                           center: .center, startRadius: 0, endRadius: 480)
         }
     }
 }

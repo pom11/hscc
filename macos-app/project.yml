@@ -85,6 +85,15 @@ targets:
       - path: Sources/HSCCMac/MenuBarLabel.swift
       - path: Sources/HSCCMac/DashboardMonitor.swift
       - path: Sources/HSCCMac/DashboardView.swift
+      # The trimmed popover (wave B2, t_13d459c4): `DashboardPopoverReading`
+      # is the Foundation-only numeric layer (fleet line, per-node queues,
+      # board rows, footer sentence — a harness can run exactly what the
+      # pane runs), `PopoverNodeTile` draws one machine's tile from those
+      # projections, and `DashboardDetailSections` stores the sections the
+      # trimmed popover stopped drawing, intact, for the B3 window.
+      - path: Sources/HSCCMac/DashboardPopoverReading.swift
+      - path: Sources/HSCCMac/PopoverNodeTile.swift
+      - path: Sources/HSCCMac/DashboardDetailSections.swift
       # The dropdown's two CLI surfaces (t_f5fdc6b2): `DashboardFleetReading` is
       # the Foundation-only projection layer (no SwiftUI, no `Color`, so a
       # harness can compile and RUN the bytes the dropdown runs, exactly like
