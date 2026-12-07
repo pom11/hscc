@@ -22,4 +22,37 @@ if grep -Eiq "$pattern" "$msg_file"; then
   grep -Eiv "$pattern" "$msg_file" > "$tmp" && mv "$tmp" "$msg_file"
   printf 'commit-msg: removed attribution trailer(s) (repo rule: no co-authors):\n%s\n' "$removed" >&2
 fi
+
+# Message/body mode of the address guard (t_8354ff9e): refuse banned identity
+# in the message itself — AI/reviewer names, private profile/project names,
+# addresses, home paths, hostnames. Detection lives in scripts/address_guard.py
+# ONLY; CI (address-guard.yml) is the guarantee, this hook is the fast local
+# echo. The private names list is NEVER committed — it is passed only when the
+# operator's own file exists, and CI reads it from the GUARD_BANNED_NAMES
+# secret. The trailer strip above runs first and is the LEGAL local form:
+# locally a trailer is removed, at the gate (PR bodies, hook-bypassing
+# internal commits) it is refused.
+TOP=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+GUARD="$TOP/scripts/address_guard.py"
+if [ -f "$GUARD" ]; then
+  PY2=""
+  for c in "$HOME/.hermes/hermes-agent/venv/bin/python" python3 python; do
+    if [ -n "$c" ] && command -v "$c" >/dev/null 2>&1; then PY2="$c"; break; fi
+  done
+  if [ -z "$PY2" ]; then
+    echo "commit-msg (message guard): no python interpreter — commit blocked (fail closed)." >&2
+    exit 1
+  fi
+  names="$HOME/.hscc/guard-banned-names.txt"
+  if [ -f "$names" ]; then
+    "$PY2" "$GUARD" --message-file "$msg_file" --names-file "$names"
+  else
+    "$PY2" "$GUARD" --message-file "$msg_file"
+  fi
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "commit-msg (message guard): BLOCKED (guard exit $rc)." >&2
+    exit "$rc"
+  fi
+fi
 exit 0
