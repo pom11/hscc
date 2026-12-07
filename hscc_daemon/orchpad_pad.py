@@ -120,14 +120,32 @@ def project_items(raw_items: list) -> list:
     disagree on type and break a typed decoder. Notes are capped to
     ``NOTES_CAP`` — the hard rule — and only the derived booleans reveal a
     url's existence.
+
+    Each id is served AT MOST ONCE, first occurrence winning. ``show
+    --json`` emits a multi-board item once per board (measured with the
+    real writer: ``-m 2 board-1 board-2`` → two copies, and every copy
+    already carries the FULL boards list, so keeping the first loses no
+    board); without this collapse the payload would serve duplicate ids —
+    an ``Identifiable`` collision for SwiftUI, a ``speak`` count inflated
+    past ``stats.total``, and a duplicated child double-listed in its
+    parent's ``subtasks``. Dedup runs BEFORE the subtasks index is built,
+    which is what keeps that index free of repeats too.
     """
-    subtasks: dict = {}
+    seen: set = set()
+    unique: list = []
     for raw in raw_items:
+        ident = raw.get("id")
+        if ident in seen:
+            continue
+        seen.add(ident)
+        unique.append(raw)
+    subtasks: dict = {}
+    for raw in unique:
         parent = raw.get("parent")
         if parent is not None:
             subtasks.setdefault(parent, []).append(raw.get("id"))
     return [_project_item(raw, subtasks.get(raw.get("id"), []))
-            for raw in raw_items]
+            for raw in unique]
 
 
 def _project_item(raw: dict, subtask_ids: list) -> dict:

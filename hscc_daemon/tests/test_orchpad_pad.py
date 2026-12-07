@@ -69,6 +69,50 @@ def test_projection_is_the_fifteen_key_row():
     assert row["notes"] == "" and row["has_url"] is False
 
 
+def test_multi_board_item_serves_one_row_and_a_honest_speak(tmp_path,
+                                                            monkeypatch):
+    """Review round 1 (t_24bcd722): a REAL multi-board item ships ONE row.
+
+    Measured with the actual writer (temp pad, `-m 2 board-1 board-2`):
+    `show --json` emits a multi-board item once per board and EVERY copy
+    carries the FULL boards list — so keeping the FIRST occurrence loses
+    nothing, and a flatten without id-dedup served id 2 twice, spoke "3
+    items" against stats.total 2, and handed SwiftUI an Identifiable
+    collision. Fixture mirrors that measured shape (item 2 under both
+    boards). Red without the dedup: ids [1, 2, 2], speak '3 items'.
+    """
+    items = [_raw_item(1), _raw_item(2, boards=["board-1", "board-2"])]
+    payload = _show_payload(items, boards=("board-1", "board-2"))
+    monkeypatch.setenv("PATH",
+                       _fake_orchpad(tmp_path, _seeded(tmp_path, payload)))
+    view = op.run_pad_view()
+    served = [row["id"] for row in view["items"]]
+    assert served == [1, 2]           # unique, first-occurrence order kept
+    assert len(served) == len(set(served))
+    assert view["speak"] == "2 items across 2 boards."
+    # the survivor keeps the FULL boards list (measured writer property)
+    shared = view["items"][1]
+    assert shared["boards"] == ["board-1", "board-2"]
+
+
+def test_project_items_dedupes_by_id_keeping_first():
+    """project_items is the ONE flatten guard: duplicate ids collapse here.
+
+    Direct on the projection (every consumer shares it, not just
+    run_pad_view): a raw list carrying the same id twice serves one row,
+    built from the first occurrence.
+    """
+    first = _raw_item(2, boards=["board-1", "board-2"], description="Shared item")
+    second = _raw_item(2, boards=["board-1", "board-2"], description="Shared item")
+    rows = op.project_items([_raw_item(1), first, second])
+    assert [r["id"] for r in rows] == [1, 2]
+    # a duplicated CHILD would otherwise double-list in its parent's subtasks
+    kid = _raw_item(3, parent=1)
+    rows = op.project_items([_raw_item(1), kid, dict(kid)])
+    assert [r["id"] for r in rows] == [1, 3]
+    assert rows[0]["subtasks"] == [3]
+
+
 def test_long_notes_are_truncated_to_exactly_200_chars():
     """The HARD RULE: a 500-char note leaves the projection 200 chars long."""
     long_notes = "n" * 500
