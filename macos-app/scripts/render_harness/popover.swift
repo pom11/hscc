@@ -78,6 +78,12 @@ func fixtureSnapshot(fixturesDir: String) -> DashboardSnapshot {
                                                   hosts: monitor.json?.hosts)
     snap.statusError = status.error
     snap.history = DashboardHistory(response: history)
+    // The B2 trimmed-popover projections, same calls refresh() makes.
+    snap.autodownEnabled = autoscale.enabled
+    snap.popoverSummary = PopoverFleetReading.summary(from: monitor)
+    snap.popoverQueues = PopoverFleetReading.queuesByNode(from: monitor)
+    snap.popoverBoards = PopoverFleetReading.boardRows(from: summary)
+    snap.popoverBoardsOmitted = summary.omitted_boards
     snap.running = CardsRunningProjection(running: running, blocked: nil,
                                           now: FIXED_DATE)
     snap.boardTotals = BoardTotals(summary: summary)

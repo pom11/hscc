@@ -16,7 +16,7 @@ import SwiftUI
 // font design applied through the environment — the harness themes surfaces
 // with the token layer itself, never a hand-copied palette.
 //
-// The data axis is the committed generic fixtures (node-a..node-d, "Sample
+// The data axis is the committed generic fixtures (hosts 192.0.2.21..24, "Sample
 // task", board-1..3): every entry is decoded/projected through the SAME
 // types the shipped timeline providers use, so a render cannot disagree with
 // the app about what a host, an alert or a queue row looks like.

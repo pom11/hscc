@@ -60,10 +60,13 @@ enum DashboardGraphPlan {
     /// value; the fetch sends `.requestValue`.
     static let window: ClusterGraphWindow = .oneHour
 
-    /// Per-node temperature and utilisation — the card's ask, in ONE request.
-    /// None of these is a `*_max` column, so all four stay requestable at
-    /// every tier.
-    static let metrics: [ClusterHistoryMetric] = [.cpuTempC, .gpuTempC, .gpuUtilPct, .cpuUtilPct]
+    /// Per-node GPU utilisation — the trimmed popover's ONE sparkline metric
+    /// (B2). The four node tiles are this read's only consumer: the 8 chart
+    /// pairs it used to feed were trimmed out of the popover, and the tiles
+    /// draw one 1 h GPU trend each, the same metric `ClusterSmallGrid` picked
+    /// for the small tile's spark ("one metric, one request, the spoken trend
+    /// cannot disagree with the digit above it").
+    static let metrics: [ClusterHistoryMetric] = [.gpuUtilPct]
 }
 
 /// One node's drawn history: the shared chart layer's panel (its lines, each
@@ -151,6 +154,24 @@ struct DashboardSnapshot {
     /// read this app makes, projected through the shared chart layer.
     var history: DashboardHistory?
     var lastRefresh: Date?
+    /// Whether the autodown watchdog is armed. nil until the first
+    /// `/v1/autodown/status` answers (the popover renders `autodown -`, never
+    /// a false `off`, until then).
+    var autodownEnabled: Bool?
+
+    // MARK: The trimmed popover (B2) — `DashboardPopoverReading.swift`
+
+    /// The Nodes section's one line (`8/20 slots · 0 waiting · 42 tok/s`),
+    /// projected from the last good monitor answer.
+    var popoverSummary: PopoverSummaryLine = .noAnswer
+    /// Per-node run/wait keyed by the wire host string (identity only — a
+    /// popover never renders a key, rule 3 of the reading file).
+    var popoverQueues: [String: PopoverNodeQueue] = [:]
+    /// The board line's non-zero rows, from the last good `/v1/mobile/summary`.
+    var popoverBoards: [PopoverBoardRow] = []
+    /// Boards the summary budget trimmed. nil = the route did not say; the
+    /// section prints nothing for a nil, a count for a real number.
+    var popoverBoardsOmitted: Int?
     /// The first honest failure from this refresh, already reduced to the
     /// shared client's address-free `shortLabel`/`operatorLine` vocabulary.
     var failure: String?
@@ -348,6 +369,7 @@ final class DashboardMonitor: ObservableObject {
         switch await client.autodownStatus() {
         case .success(let auto):
             next.clusterState = Self.clusterState(from: auto.state)
+            next.autodownEnabled = auto.enabled
             anySuccess = true
         case .failure(let failure):
             next.clusterState = .unreachable
@@ -375,6 +397,11 @@ final class DashboardMonitor: ObservableObject {
             // sentence (`fleet monitor unavailable`), not a table of dashes.
             next.fleetEmptyText = monitor.speak
             next.fleetStats = MenuBarFleet.Stats.project(view)
+            // The trimmed popover's fleet line and per-node queues (B2). A
+            // failed monitor read keeps the LAST good values rather than
+            // claiming zeros, like every other stat in this loop.
+            next.popoverSummary = PopoverFleetReading.summary(from: monitor)
+            next.popoverQueues = PopoverFleetReading.queuesByNode(from: monitor)
             anySuccess = true
             monitorOK = true
         case .failure(let failure):
@@ -424,6 +451,8 @@ final class DashboardMonitor: ObservableObject {
         switch await client.mobileSummary() {
         case .success(let summary):
             next.boardTotals = BoardTotals(summary: summary)
+            next.popoverBoards = PopoverFleetReading.boardRows(from: summary)
+            next.popoverBoardsOmitted = summary.omitted_boards
             anySuccess = true
         case .failure(let failure):
             failures.append(failure.shortLabel)

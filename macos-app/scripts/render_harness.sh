@@ -84,6 +84,9 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      ../ios-app/Sources/HSCCWidgets/BoardStatusReading.swift \
      ../ios-app/Sources/HSCCWidgets/ClusterSmallGridView.swift \
      Sources/HSCCMac/DashboardFleetReading.swift \
+     Sources/HSCCMac/DashboardPopoverReading.swift \
+     Sources/HSCCMac/PopoverNodeTile.swift \
+     Sources/HSCCMac/DashboardDetailSections.swift \
      Sources/HSCCMac/DashboardFleetSection.swift \
      Sources/HSCCMac/DashboardGraphsView.swift \
      Sources/HSCCMac/DashboardMonitor.swift \
