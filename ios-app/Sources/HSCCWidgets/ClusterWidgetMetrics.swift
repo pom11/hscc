@@ -84,6 +84,33 @@ enum ClusterMetricHeat: Equatable {
 /// dims to 50% and says "stale · HH:mm". A failed fetch says "offline · HH:mm"
 /// and dims whatever cached content the caller still has. Neither state ever
 /// renders cached data as fresh.
+// MARK: - Per-node GPU trend (w07 node tiles)
+
+/// The per-host `gpu_util_pct` trend of the SAME history answer the 2 h chart
+/// reads, re-keyed onto the node label every cluster surface prints.
+///
+/// The reduction and the gap rule are NOT restated here: `ClusterSmallGrid`
+/// owns the pixel-column downsampler wiring (min/max preserving, one tier per
+/// series, a lone vertex never a segment), so a node tile and the small grid's
+/// GPU cell cannot draw two different readings of one payload.
+///
+/// The join is by label — `MonitorNode.nodeLabel` is the one identity rule both
+/// sides already print (the monitor row and the history row name the same
+/// machine by the same octet). The host string itself stays a key's ingredient,
+/// never a drawn string (§7).
+enum ClusterNodeTrends {
+    /// A label with no two readable points simply has no entry: the tile then
+    /// falls back to its single-sample bar rather than drawing a flat line off
+    /// one reading.
+    static func byLabel(from history: ClusterHistoryResponse?) -> [String: ClusterSmallGrid.Trend] {
+        var out: [String: ClusterSmallGrid.Trend] = [:]
+        for (identity, trend) in ClusterSmallGrid.trends(from: history) {
+            out[MonitorNode.nodeLabel(host: identity, reportedHostname: nil)] = trend
+        }
+        return out
+    }
+}
+
 // MARK: - C1 Health line (2026-11-20 redesign)
 
 /// One node row in the new Cluster widget: identity, state, and the four
@@ -219,6 +246,15 @@ struct ClusterC1: Equatable {
     var tokText: String {
         guard let tokPerSec else { return "— tok/s" }
         return "\(Int(tokPerSec.rounded())) tok/s"
+    }
+
+    /// The number half of `tokText`, for a tile that prints the unit as its own
+    /// caption. The small tile's ring already carries the `answered/judged`
+    /// tally, so its big number is this metric instead — the two never print
+    /// the same pair twice (w02). Nil is the dash, never a formatted 0.
+    var tokValueText: String {
+        guard let tokPerSec else { return "—" }
+        return "\(Int(tokPerSec.rounded()))"
     }
 
     var hottestText: String {

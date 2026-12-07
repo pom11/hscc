@@ -78,9 +78,19 @@ enum NativeStyle {
         return ok
     }
 
-    static func utilisation(_ percent: Double?) -> Color {
-        guard let percent, percent > 85 else { return accent }
-        return warn
+    /// The mockup's LOAD colour for a utilisation reading (`w02`/`w07`): the
+    /// brand accent when the machine is busy, `ok` when it is not — never the
+    /// Native `accent` blue, which is this kit's system tint and carries no
+    /// load meaning. A busy machine is working, not wrong, so high load is the
+    /// accent and not `bad` (the same call the popover's w01 load band makes).
+    ///
+    /// This is the one place the Native kit borrows a Theme token: the mark
+    /// and the load band are the brand, and `Theme.Semantic.accent` is that
+    /// brand's own token, not a raw colour. Paint only — the number is always
+    /// printed beside the colour.
+    static func load(_ percent: Double?) -> Color {
+        guard let percent else { return .secondary }
+        return percent > 85 ? Theme.Semantic.accent : ok
     }
 
     static func hhmm(_ date: Date?) -> String {
