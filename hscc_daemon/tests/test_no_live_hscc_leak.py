@@ -98,6 +98,13 @@ def test_suite_never_writes_live_hscc(tmp_path):
     _plant(ws, "state/dgx.json", '{"ok": true}\n')
     _plant(ws, "state/gateway.json", '{"ok": true}\n')
     _plant(ws, "state/watchdog.json", '{"ok": true}\n')
+    # state/kmon_orch_tokens_v2.json — kanban_live's NEW-KEY orchestrator token
+    # ledger (cache-key change: 4-element [now, full-prompt in, out,
+    # cache_read] samples). Planted realistic so the manifest diff catches
+    # both leak shapes — a test writing the live new-key ledger, and one
+    # overwriting samples the operator's monitor has already accumulated.
+    _plant(ws, "state/kmon_orch_tokens_v2.json",
+           '[[1796000000, 50000, 5000, 42000], [1796000300, 51000, 5100, 42800]]\n')
     # activity.json is EVENT-DRIVEN and lives OUTSIDE state/ (at ~/.hscc root):
     _plant(ws, "activity.json", '{"ts": "planted"}\n')
     # update-check.json (t_a4055572): the 24h GitHub-release cache. Planted so
@@ -227,6 +234,11 @@ def test_suite_never_writes_live_hscc(tmp_path):
         # tmp redirect, which is the fixture pin's job, not this sandbox's.
         "test_plist_seal_install_api_t_2f09d480.py"
         "::TestWriteRemoveLandsInsideTheSeal",
+        # kanban token ledger (cache-key change): the monitor's ONE write is a
+        # new-key ledger at state/kmon_orch_tokens_v2.json. These cases run in
+        # the sandbox so the planted samples above prove the seal load-bearing
+        # — a dropped LEDGER_PATH seal writes/overwrites the operator's ledger.
+        "test_kanban_live.py",
     ]
     paths = [os.path.join(tests_dir, t) for t in targets]
 

@@ -16,15 +16,19 @@ collects:
   completion claims, reaped workers, rate limits, the review lane) across all
   boards, plus ``outcomes``, the same question answered for every card rather
   than for the panel's ``RECENT_LIMIT`` rows;
-* tokens — each running card's OWN worker session (input/output), read from the
-  profiles' ``state.db``. A run's session comes from the ``owner_admitted`` event
-  hermes records for ``tasks.current_run_id`` (``_session_links``), so cards
-  claimed in the same second under one profile stay distinct; the ``started_at``
-  window is the labelled fallback for a run whose event has not landed yet
-  (``attach_tokens``). Plus 24 h / 7 d totals per group (``_token_windows``):
-  workers / scheduled / orchestrators / total, where a session is charged whole to
-  every window it was **active** in — the store keeps no per-call time, so nothing
-  can be split across windows, and the table says so rather than implying a split;
+* tokens — each running card's OWN worker session, read from the profiles'
+  ``state.db``. ``in`` is the FULL prompt — ``input_tokens`` + ``cache_read_tokens``
+  + ``cache_write_tokens`` — deliberately the same quantity as the engine side's
+  ``prompt_tokens_total``, so the two monitors are comparable at a glance; the
+  cached share (``cache_read / in``) rides beside it. A run's session comes from
+  the ``owner_admitted`` event hermes records for ``tasks.current_run_id``
+  (``_session_links``), so cards claimed in the same second under one profile
+  stay distinct; the ``started_at`` window is the labelled fallback for a run
+  whose event has not landed yet (``attach_tokens``). Plus 24 h / 7 d totals per
+  group (``_token_windows``): workers / scheduled / orchestrators / total, where
+  a session is charged whole to every window it was **active** in — the store
+  keeps no per-call time, so nothing can be split across windows, and the table
+  says so rather than implying a split;
 * orchestrators — every session that holds a live turn lease in its own profile
   ``state.db`` (``attach_orchestrators``): profile, session id, turn age,
   lifetime tokens and the session's ``last_activity_description``. The store is
@@ -643,8 +647,15 @@ def _open_board_ro(kanban_db, board, multi=True):
 def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
     """Add worker-session token counts to a ``collect()`` result, in place.
 
-    Each running card gets ``tok_in``/``tok_out`` from ITS OWN worker session and
-    ``tok_match`` says how that session was found:
+    Each running card gets ``tok_in``/``tok_out``/``tok_cached`` from ITS OWN
+    worker session and ``tok_match`` says how that session was found. ``tok_in``
+    is the FULL prompt — ``input_tokens`` + ``cache_read_tokens`` +
+    ``cache_write_tokens`` — the same quantity the engine side calls
+    ``prompt_tokens_total``, so a card's row here and the cluster monitor agree
+    by definition (the old pair summed ``input_tokens`` alone, which is only the
+    ~12 % uncached remainder of a warm fleet — measured: engine prompt 2110 M
+    vs session ``input`` 230 M of 1915 M total). ``tok_cached`` is
+    ``cache_read_tokens``, the share the renderer prints as a %.
 
     ``"session"`` — the run's ``owner_admitted`` event named the session, so it
     is read by identity (``WHERE id=?``). This is the normal v0.23 path and the
@@ -658,7 +669,9 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
     the run's claim. A guess, and it is only ever used when identity is absent.
 
     Either way the row is honestly blank (``None`` → dash, ``tok_match`` None)
-    when nothing matched. ``data["tokens"]`` holds the 24 h / 7 d totals per group
+    when nothing matched — including a store that predates the cache columns,
+    where the whole SELECT raises and no half-quantity is kept.
+    ``data["tokens"]`` holds the 24 h / 7 d totals per group
     (``_token_windows``: workers / scheduled / orchestrators / total, each session
     charged to the windows it was *active* in) and ``data["tokens_24h"]`` is that
     table's workers/24 h cell — the same list object, not a second measurement.
@@ -668,17 +681,19 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
     home = hermes_home or HERMES_HOME
     now_s = int(now if now is not None else time.time())
     for r in data["running"]:
-        r["tok_in"] = r["tok_out"] = r["tok_match"] = None
+        r["tok_in"] = r["tok_out"] = r["tok_cached"] = r["tok_match"] = None
         # The owner's own path when its event named one, else the profile default.
         path = r.get("session_db") or _state_db_path(home, r["worker"])
         if not os.path.exists(path):
             continue
         sid = r.get("session_id")
         if sid:
-            sql, args, match = ("SELECT input_tokens, output_tokens FROM sessions "
+            sql, args, match = ("SELECT input_tokens, output_tokens, "
+                                "cache_read_tokens, cache_write_tokens FROM sessions "
                                 "WHERE id=?", (sid,), "session")
         elif r.get("started_at"):
-            sql = ("SELECT input_tokens, output_tokens FROM sessions "
+            sql = ("SELECT input_tokens, output_tokens, "
+                   "cache_read_tokens, cache_write_tokens FROM sessions "
                    "WHERE source='kanban' AND started_at BETWEEN ? AND ? "
                    "ORDER BY started_at LIMIT 1")
             args = (r["started_at"] - 5, r["started_at"] + SESSION_MATCH_S)
@@ -691,7 +706,10 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
         except sqlite3.Error:
             continue
         if row:
-            r["tok_in"], r["tok_out"] = row["input_tokens"], row["output_tokens"]
+            r["tok_in"] = ((row["input_tokens"] or 0) + (row["cache_read_tokens"] or 0)
+                           + (row["cache_write_tokens"] or 0))
+            r["tok_out"] = row["output_tokens"]
+            r["tok_cached"] = row["cache_read_tokens"] or 0
             r["tok_match"] = match
     paths = [_state_db_path(home, None)]
     try:
@@ -740,7 +758,16 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
 # in `tokens.meta.attribution`.
 
 WINDOWS = (("24h", 86400), ("7d", 7 * 86400))
-LEDGER_PATH = os.path.expanduser("~/.hscc/state/kmon_orch_tokens.json")
+#: NEW-KEY LEDGER — do not point a pre-cache-key file at this path and do not
+#: point this path back at the old one. Samples used to be
+#: `[now, in_without_cache, out]`; a sample is now `[now, full_prompt_in, out,
+#: cache_read]`, where the in element already contains the cache. Differencing a
+#: window across the two shapes silently reads the old uncached remainder plus
+#: the new full prompt as ONE growth, so `_update_ledger` accepts only 4-element
+#: samples and the file name changed: the old `kmon_orch_tokens.json` is left
+#: untouched as history (and prunes itself out of any reader's view), and growth
+#: restarts from the first new-key sample.
+LEDGER_PATH = os.path.expanduser("~/.hscc/state/kmon_orch_tokens_v2.json")
 LEDGER_STEP_S = 300          # one sample per 5 min is plenty for a 24 h window
 
 #: Machine work a card asked for: the dispatched card itself, the subagents it
@@ -786,11 +813,12 @@ def _sum_tokens(paths, queries):
 
     One open per database for the whole window set: this scans ~50 stores every
     tick and the four window queries used to open each of them four separate
-    times. Returns one ``[in, out]`` per query — ``None`` for a query no store
-    could answer, which is how "there is no state.db here" reaches the renderer as
-    a dash rather than a zero. A store that raises is skipped, never raised.
+    times. Returns one ``[in, out, cache_read]`` per query — ``None`` for a
+    query no store could answer, which is how "there is no state.db here"
+    reaches the renderer as a dash rather than a zero. A store that raises is
+    skipped, never raised.
     """
-    total = [[0, 0] for _ in queries]
+    total = [[0, 0, 0] for _ in queries]
     seen = [False] * len(queries)
     for path in paths:
         if not os.path.exists(path):
@@ -801,6 +829,7 @@ def _sum_tokens(paths, queries):
                     row = conn.execute(sql, args).fetchone()
                     total[i][0] += row[0] or 0
                     total[i][1] += row[1] or 0
+                    total[i][2] += row[2] or 0
                     seen[i] = True
         except sqlite3.Error:
             continue
@@ -812,31 +841,38 @@ def _ledger_delta(samples, since_s):
 
     Summed step by step and floored at 0 per step, so a deleted session (the
     lifetime total drops) costs nothing instead of making the window negative.
+    New-key samples are ``[now, full-prompt in, out, cache_read]``; all three
+    quantities difference independently, so an old 3-element sample would raise
+    IndexError here — which is why `_update_ledger` refuses to store one.
     """
     start = 0
     for i, s in enumerate(samples):
         if s[0] <= since_s:
             start = i
     window = samples[start:]
-    delta = [0, 0]
+    delta = [0, 0, 0]
     for prev, cur in zip(window, window[1:]):
-        delta[0] += max(0, cur[1] - prev[1])
-        delta[1] += max(0, cur[2] - prev[2])
+        for i in (1, 2, 3):
+            delta[i - 1] += max(0, cur[i] - prev[i])
     return delta
 
 
 def _update_ledger(path, now_s, cum):
-    """Append ``[now, in, out]`` at most every LEDGER_STEP_S; keep 8 days.
+    """Append ``[now, in, out, cache_read]`` at most every LEDGER_STEP_S; keep 8 days.
 
-    Best effort: an unreadable or unwritable ledger just means no history.
+    New-key only: a 3-element sample is an OLD-key record (`in` without cache)
+    and is DROPPED, never coerced or padded — mixing the two shapes in one file
+    is the corruption this rewrite exists to prevent (see the note at
+    LEDGER_PATH). Best effort otherwise: an unreadable or unwritable ledger
+    just means no history.
     """
     try:
         with open(path) as fh:
-            samples = [s for s in json.load(fh) if len(s) == 3]
+            samples = [s for s in json.load(fh) if len(s) == 4]
     except (OSError, ValueError, TypeError):
         samples = []
     if not samples or now_s - samples[-1][0] >= LEDGER_STEP_S:
-        samples.append([now_s, cum[0], cum[1]])
+        samples.append([now_s] + list(cum))
         samples = [s for s in samples if s[0] >= now_s - 8 * 86400]
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -850,8 +886,13 @@ def _update_ledger(path, now_s, cum):
 
 
 def _token_windows(paths, now_s, ledger_path=None):
-    """``{"workers", "scheduled", "orchestrators", "meta"}`` with 24 h/7 d ``[in, out]``.
+    """``{"workers", "scheduled", "orchestrators", "meta"}`` with 24 h/7 d ``[in, out, cache_read]``.
 
+    Every cell is a 3-list: ``in`` is the FULL prompt
+    (``input_tokens + cache_read_tokens + cache_write_tokens`` — the same
+    quantity the engine side counts as ``prompt_tokens_total``), ``out`` is
+    ``output_tokens``, and ``cache_read`` is ``cache_read_tokens``, kept
+    separate only so the renderer can show its share of ``in``.
     ``workers`` and ``scheduled`` are windowed sums over the sources ``group_of``
     puts in that group, and a session is in a window when it was **active** in it
     (``_ACTIVE_SINCE``) rather than when it began — see the block above
@@ -863,19 +904,23 @@ def _token_windows(paths, now_s, ledger_path=None):
     ``total`` is these three rows added and nothing else is in them: the ledger's
     cumulative deliberately excludes ``WORKER_SOURCES`` + ``SCHEDULED_SOURCES`` so
     a card's tokens cannot be billed twice, and it includes NULL-source rows so
-    nothing falls between the rows. Cache/reasoning tokens are tracked by v0.23
-    and deliberately not shown — the columns stay input and output.
+    nothing falls between the rows. ``reasoning_tokens`` is tracked by v0.23 and
+    is still deliberately not shown — it is output-side, not part of the prompt.
     """
     marks = "(" + ",".join("?" * len(WORKER_SOURCES + SCHEDULED_SOURCES)) + ")"
+    _prompt_sums = (
+        "SUM(COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) "
+        "+ COALESCE(cache_write_tokens, 0)), "
+        "SUM(COALESCE(output_tokens, 0)), SUM(COALESCE(cache_read_tokens, 0))")
     queries, keys = [], []
     for group, sources in (("workers", WORKER_SOURCES), ("scheduled", SCHEDULED_SOURCES)):
-        sql = ("SELECT SUM(input_tokens), SUM(output_tokens) FROM sessions "
+        sql = (f"SELECT {_prompt_sums} FROM sessions "
                "WHERE source IN (" + ",".join("?" * len(sources)) + ") AND "
                + _ACTIVE_SINCE)
         for name, span in WINDOWS:
             queries.append((sql, sources + (now_s - span,)))
             keys.append((group, name))
-    queries.append(("SELECT SUM(input_tokens), SUM(output_tokens) FROM sessions "
+    queries.append((f"SELECT {_prompt_sums} FROM sessions "
                     "WHERE source IS NULL OR source NOT IN " + marks,
                     WORKER_SOURCES + SCHEDULED_SOURCES))
     keys.append(("orchestrators", "cum"))
@@ -906,8 +951,10 @@ def _token_windows(paths, now_s, ledger_path=None):
                    "scheduled": list(SCHEDULED_SOURCES),
                    "orchestrators": "every other source, NULL included (cli, local, "
                                     "telegram) — growth between ledger samples"},
-        "columns": "input and output only; cache_read/cache_write/reasoning exist in "
-                   "v0.23 and are not counted here",
+        "columns": "in = input + cache reads + cache writes — the full prompt, the "
+                   "same quantity as vLLM prompt_tokens_total; out = output tokens; "
+                   "cached = cache_read / in, as %; reasoning_tokens exists in v0.23 "
+                   "and is not counted",
     }
     return out
 
@@ -1102,6 +1149,25 @@ def beat_style(hb_s) -> str:
     return "error" if hb_s > STALE_HEARTBEAT_S else "dim"
 
 
+def cached_share(cell) -> str:
+    """The cached share of a token cell, as ``"88%"``.
+
+    A cell is ``[in, out, cache_read]`` with ``in`` already containing
+    ``cache_read``; the share is ``cache_read / in``. A dash, not a 0 %, when
+    there is no readable number behind it or no prompt to divide —
+    ``None``-cell honesty is the same rule as everywhere else in this view.
+    """
+    if not cell:
+        return "-"
+    try:
+        tok_in, cache_read = cell[0] or 0, cell[2] or 0
+    except (TypeError, IndexError):
+        return "-"
+    if not tok_in:
+        return "-"
+    return f"{round(100 * cache_read / tok_in)}%"
+
+
 def _plain_table() -> Table:
     # same borderless grid as `hscc cluster monitor --live`
     return Table(box=None, pad_edge=False, header_style="accent", padding=(0, 2, 0, 0))
@@ -1135,17 +1201,21 @@ _EVENT_STYLE = {"completed": "ok", "spawned": "dim", "blocked": "warn",
 def running_table(rows, width=None) -> Table:
     t = _plain_table()
     for col, just in (("Board", "left"), ("Card", "left"), ("Worker", "left"),
-                      ("Run", "right"), ("Beat", "right"), ("Tokens", "right")):
+                      ("Run", "right"), ("Beat", "right"), ("Tokens", "right"),
+                      ("Cached", "right")):
         t.add_column(col, justify=just, no_wrap=True)
     _title_col(t, width)
     for r in rows:
         run_style = "warn" if (r["run_s"] or 0) > LONG_RUN_S else "ok"
         tok = ("-" if r.get("tok_in") is None
                else f"{fmt_tokens(r['tok_in'])}/{fmt_tokens(r['tok_out'])}")
+        cached = ("-" if r.get("tok_in") is None
+                  else cached_share([r["tok_in"], 0, r.get("tok_cached") or 0]))
         t.add_row(esc(r["board"]), esc(r["id"]), esc(r["worker"]),
                   Text(fmt_age(r["run_s"]), style=run_style),
                   Text(fmt_age(r["hb_s"]), style=beat_style(r["hb_s"])),
-                  Text(tok, style="dim"), esc(r["title"]))
+                  Text(tok, style="dim"), Text(cached, style="dim"),
+                  esc(r["title"]))
     return t
 
 
@@ -1165,22 +1235,25 @@ def orchestrators_table(rows, width=None) -> Table:
     return t
 
 
-#: Two lines the operator cannot infer from the numbers: which source went into
-#: which row (the old table gave no hint that `subagent` and `telegram` were being
-#: billed as orchestrator use, or that `cron` was not a REPL), and that nothing is
-#: split across windows because the store keeps no per-call time. Kept to two short
-#: lines on purpose — this pane lives in a tmux split and the running table below it
-#: outranks a footnote.
+#: Lines the operator cannot infer from the numbers: WHICH SOURCE every number
+#: comes from (the first line — so this view and the cluster monitor are
+#: comparable at a glance, and no one reconciles 230 M against 2110 M again),
+#: which source went into which row, and what the columns are made of. Kept
+#: short on purpose — this pane lives in a tmux split and the running table
+#: below it outranks a footnote.
 TOKEN_NOTES = (
+    "In/Out = Hermes session tokens (input + cache reads + cache writes) "
+    "· in = full prompt = engine prompt_tokens_total",
     "workers = kanban+subagent+oneshot · scheduled = cron "
     "· orchestrators = the rest (cli/local/telegram/NULL)",
     "lifetime totals charged whole to each window a session was active in "
-    "· in+out only (cache/reasoning not shown)",
+    "· in = input + cache reads/writes, out = output, cached = cache reads / in "
+    "· reasoning not counted",
 )
 
 
 def token_rows(tokens) -> list:
-    """``[(group, [[in, out] per window]), …]`` — the table's rows as plain numbers.
+    """``[(group, [[in, out, cache_read] per window]), …]`` — the table's rows as plain numbers.
 
     This is the only place the arithmetic lives, so the rendered `total` row and any
     check that "the three groups add up" read the same definition. A cell is ``None``
@@ -1194,7 +1267,7 @@ def token_rows(tokens) -> list:
         parts = [groups[g].get(name) for g in GROUPS]
         if all(p is None for p in parts):
             return None
-        return [sum((p or [0, 0])[i] for p in parts) for i in (0, 1)]
+        return [sum((p or [0, 0, 0])[i] for p in parts) for i in (0, 1, 2)]
 
     rows = [(g, [groups[g].get(name) for name, _ in WINDOWS]) for g in GROUPS]
     rows.append(("total", [window_total(name) for name, _ in WINDOWS]))
@@ -1202,26 +1275,32 @@ def token_rows(tokens) -> list:
 
 
 def token_table(tokens) -> list:
-    """The token block: one row per group, in/out per window, two notes, blank row.
+    """The token block: one row per group, in/out/cached per window, notes, blank row.
 
     Three groups that add up to `total`, not two that overlap. The old table billed
     every source that was not `kanban` or `cron` — `subagent`, `telegram`, anything
     unrecognised — as orchestrator use and let `total` absorb them, so the rows
     could not be reconciled against the sources they were named after. `total` here
     is the sum of exactly these three rows (``token_rows``), and the notes say which
-    source went into which row and what the cells are made of.
+    source went into which row and what the cells are made of. A window's `in` is
+    the full prompt (see ``_token_windows``); the cached column is the share of it
+    served from the engine's prefix cache.
     """
     t = _plain_table()
     t.add_column("Tokens", no_wrap=True)
     for name, _ in WINDOWS:
         t.add_column(f"{name} in", justify="right", no_wrap=True)
         t.add_column(f"{name} out", justify="right", no_wrap=True)
-    for group, pairs in token_rows(tokens):
-        cells = []
-        for pair in pairs:
-            cells += ["-", "-"] if pair is None else [fmt_tokens(pair[0]),
-                                                      fmt_tokens(pair[1])]
-        t.add_row(group, *cells, style="" if group == "total" else "dim")
+        t.add_column(f"{name} cached", justify="right", no_wrap=True)
+    for group, cells in token_rows(tokens):
+        row = []
+        for cell in cells:
+            # cached_share answers '-' for a 2-element cell from an older
+            # producer too (its cell[2] read raises IndexError by design):
+            # render what the payload has, never invent a share
+            row += ["-", "-", "-"] if cell is None else [
+                fmt_tokens(cell[0]), fmt_tokens(cell[1]), cached_share(cell)]
+        t.add_row(group, *row, style="" if group == "total" else "dim")
     notes: list[str] = list(TOKEN_NOTES)
     since = (tokens.get("orchestrators") or {}).get("since")
     if since:      # the 7 d orchestrator cell is really "since <when>", so say when

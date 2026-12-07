@@ -273,7 +273,7 @@ def _isolate_hscc(tmp_path, monkeypatch):
             event_driven, install,
             health,
             heal_breaker, heal_lease,
-            hscc, lifecycle, node_pauses,
+            hscc, kanban_live, lifecycle, node_pauses,
             proxy_log_archive,
             serving, state, trigger, update_check, usage,
         )
@@ -328,6 +328,13 @@ def _isolate_hscc(tmp_path, monkeypatch):
             (lifecycle, "WATCHDOG_BLOCK_FILE", p("watchdog-block.json")),
             # state.py (the write_state/read_state funnel)
             (state, "STATE_DIR", p("state")),
+            # kanban_live.py — the orchestrator token ledger is the ONE write
+            # `hscc kanban monitor` performs. Its samples changed SHAPE with the
+            # cache-key change (4-element [now, full-prompt in, out, cache_read]);
+            # the module constant is computed at IMPORT time, so an unredirected
+            # seal means a forgetful test writes the operator's live
+            # state/kmon_orch_tokens_v2.json.
+            (kanban_live, "LEDGER_PATH", p("state/kmon_orch_tokens_v2.json")),
             # usage.py (budget config — never read the operator's real one)
             (usage, "BUDGET_FILE", p("budget.json")),
             # recover.py (cooldown + attempt-cap state)
