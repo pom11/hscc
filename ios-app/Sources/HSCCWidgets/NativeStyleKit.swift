@@ -189,10 +189,31 @@ struct StaleState: Equatable {
     let fetchedAt: Date
     let refreshMinutes: Int
     let failed: Bool
+    /// The clock the age is measured FROM, rather than a `Date()` read in
+    /// place: a caller that renders a FROZEN payload can then age it against
+    /// that payload's own instant. Every shipped provider leaves it at the
+    /// default — the real clock — because the age of live data on a device
+    /// that stopped refreshing has to keep growing, or a surface stuck on a
+    /// three-hour-old timeline would look fresh forever. The render harness is
+    /// the one caller holding a fixed instant worth offering: its fixtures are
+    /// committed, so the morning after a fixture lands a wall-clock age stamps
+    /// `stale ·` on every frame and dims the whole batch (t_b77aabd9 — the
+    /// defect that made every colour score of a batch wrong at once). The
+    /// ENTRY carries it; a view never decides it.
+    let now: Date
+
+    init(dataAt: Date?, fetchedAt: Date, refreshMinutes: Int,
+         failed: Bool, now: Date = Date()) {
+        self.dataAt = dataAt
+        self.fetchedAt = fetchedAt
+        self.refreshMinutes = refreshMinutes
+        self.failed = failed
+        self.now = now
+    }
 
     var referenceDate: Date { dataAt ?? fetchedAt }
     var ageMinutes: Int {
-        max(0, Int(Date().timeIntervalSince(referenceDate) / 60))
+        max(0, Int(now.timeIntervalSince(referenceDate) / 60))
     }
     var isOffline: Bool { failed }
     var isStale: Bool {

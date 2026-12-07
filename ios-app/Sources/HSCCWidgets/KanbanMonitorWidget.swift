@@ -250,6 +250,10 @@ struct KanbanMonitorEntry: TimelineEntry {
     let ageMinutes: Int?
     let refreshMinutes: Int
     let paused: Bool
+    /// The clock this entry's staleness ages against. The shipped providers all
+    /// pass the real clock; only the render harness passes anything else (see
+    /// `StaleState.now`).
+    let now: Date
 
     init(date: Date, configured: Bool, rows: [KanbanBoardRow],
          boardCount: Int?, unreadableBoards: Int?,
@@ -257,7 +261,7 @@ struct KanbanMonitorEntry: TimelineEntry {
          scopeBoard: String? = nil,
          runningTitles: [String] = [], failure: WidgetDataFailure?,
          partialReason: WidgetDataFailure?, ageMinutes: Int?,
-         refreshMinutes: Int, paused: Bool) {
+         refreshMinutes: Int, paused: Bool, now: Date = Date()) {
         self.date = date
         self.configured = configured
         self.rows = rows
@@ -272,6 +276,7 @@ struct KanbanMonitorEntry: TimelineEntry {
         self.ageMinutes = ageMinutes
         self.refreshMinutes = refreshMinutes
         self.paused = paused
+        self.now = now
     }
 
     static let unconfigured = KanbanMonitorEntry(
@@ -303,7 +308,7 @@ struct KanbanMonitorEntry: TimelineEntry {
     /// HH:mm of the server's `generated_at` (the data), never of the render.
     var dataAt: Date? {
         if let ageMinutes {
-            return Date().addingTimeInterval(-Double(ageMinutes) * 60)
+            return now.addingTimeInterval(-Double(ageMinutes) * 60)
         }
         if let generatedAt {
             return generatedAt
@@ -327,9 +332,10 @@ struct KanbanMonitorEntry: TimelineEntry {
     var staleState: StaleState? {
         guard configured, !paused else { return nil }
         return StaleState(dataAt: dataAt,
-                          fetchedAt: Date(),
+                          fetchedAt: now,
                           refreshMinutes: refreshMinutes,
-                          failed: failure != nil || ageMinutes != nil)
+                          failed: failure != nil || ageMinutes != nil,
+                          now: now)
     }
 
     // MARK: Aggregates the families draw

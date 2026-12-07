@@ -186,6 +186,10 @@ struct ClusterC1: Equatable {
     let fetchedAt: Date
     let refreshMinutes: Int
     let failed: Bool
+    /// The clock `stale` ages against — the entry's, never a `Date()` read
+    /// here, so a render of a frozen entry cannot disagree with the instant
+    /// that entry was built for. `StaleState.now` owns why this is a field.
+    let now: Date
 
     var headline: String {
         guard let answered, let judged else { return failed ? "Offline" : "No data" }
@@ -281,7 +285,7 @@ struct ClusterC1: Equatable {
 
     var stale: StaleState {
         StaleState(dataAt: dataAt, fetchedAt: fetchedAt,
-                   refreshMinutes: refreshMinutes, failed: failed)
+                   refreshMinutes: refreshMinutes, failed: failed, now: now)
     }
 
     init(_ entry: ClusterEntry) {
@@ -309,6 +313,7 @@ struct ClusterC1: Equatable {
         self.fetchedAt = entry.date
         self.refreshMinutes = entry.refreshMinutes
         self.failed = entry.failure != nil
+        self.now = entry.now
     }
 }
 
@@ -380,6 +385,10 @@ struct ClusterEntry: TimelineEntry {
     /// The large tile's 2 h total-throughput series, from the same history read
     /// the old small tile used. Empty means "no chart", never a flat zero line.
     let throughput: [ClusterThroughputPoint]
+    /// The clock this entry's staleness ages against. The shipped providers all
+    /// pass the real clock; only the render harness passes anything else (see
+    /// `StaleState.now`).
+    let now: Date
 
     init(date: Date,
          fleet: ClusterFleet?,
@@ -396,7 +405,8 @@ struct ClusterEntry: TimelineEntry {
          dataAt: Date? = nil,
          refreshMinutes: Int = 30,
          daemonHost: MonitorDaemonHost? = nil,
-         throughput: [ClusterThroughputPoint] = []) {
+         throughput: [ClusterThroughputPoint] = [],
+         now: Date = Date()) {
         self.date = date
         self.fleet = fleet
         self.monitor = monitor
@@ -413,6 +423,7 @@ struct ClusterEntry: TimelineEntry {
         self.refreshMinutes = refreshMinutes
         self.daemonHost = daemonHost
         self.throughput = throughput
+        self.now = now
     }
 
     static let availableSections = WidgetSurfaceKind.widgetCluster.availableSections

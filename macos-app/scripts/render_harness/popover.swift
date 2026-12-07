@@ -27,7 +27,7 @@ import SwiftUI
 // ===========================================================================
 
 @MainActor
-func fixtureSnapshot(fixturesDir: String) -> DashboardSnapshot {
+func fixtureSnapshot(fixturesDir: String, now: Date) -> DashboardSnapshot {
     func json<T: Decodable>(_ type: T.Type, _ name: String) -> T {
         let path = "\(fixturesDir)/\(name)"
         guard let data = FileManager.default.contents(atPath: path) else {
@@ -71,7 +71,10 @@ func fixtureSnapshot(fixturesDir: String) -> DashboardSnapshot {
     }
     let view = ClusterMonitorViewModel.project(monitor)
     snap.monitorResponse = monitor
-    snap.fleetTile = DashboardFleetReading.tile(from: view, response: monitor)
+    // The tile's parked-node verdicts age against `now`; passed explicitly so
+    // the dropdown cannot state a parked minute count against the wall clock.
+    snap.fleetTile = DashboardFleetReading.tile(from: view, response: monitor,
+                                                now: now)
     snap.fleetEmptyText = monitor.speak
     snap.fleetStats = MenuBarFleet.Stats.project(view)
     snap.statusPanel = ClusterStatusReading.panel(status: status,
@@ -79,20 +82,34 @@ func fixtureSnapshot(fixturesDir: String) -> DashboardSnapshot {
     snap.statusError = status.error
     snap.history = DashboardHistory(response: history)
     snap.running = CardsRunningProjection(running: running, blocked: nil,
-                                          now: FIXED_DATE)
+                                          now: now)
     snap.boardTotals = BoardTotals(summary: summary)
     snap.projectCount = projects.count ?? projects.projects.count
     snap.projects = projects.rows(limit: 6)
     snap.needsMe = NeedsMeFeed.from(alerts)
     snap.mergeQueue = MergeQueueFeed.from(mergeQueue)
-    snap.lastRefresh = FIXED_DATE
-    snap.menuBarDataAt = FIXED_DATE
+    // The dropdown's own clock fields, pinned like every other arm's: the
+    // header prints `lastRefresh`, and an aged `menuBarDataAt` behind
+    // `menuBarStale` is what dims a retained menu-bar number.
+    snap.lastRefresh = now
+    snap.menuBarDataAt = now
     return snap
 }
 
 @MainActor
-func renderPopover(fixturesDir: String, outRoot: String) -> Int32 {
-    let snap = fixtureSnapshot(fixturesDir: fixturesDir)
+func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
+    let snap = fixtureSnapshot(fixturesDir: fixturesDir, now: now)
+    // Checked, not assumed: the one flag that dims this surface is
+    // `menuBarStale`, and a harness that set it would print a dropdown of
+    // half-faded numbers under the same "PASSED" banner.
+    guard !snap.menuBarStale else {
+        print("FAIL: popover: the fixture snapshot sets `menuBarStale` — "
+              + "a dimmed dropdown is not a colour sample.")
+        return 1
+    }
+    print("popover: now=\(stamp(now)) — lastRefresh=\(stamp(snap.lastRefresh ?? .distantPast)) "
+          + "menuBarDataAt=\(stamp(snap.menuBarDataAt ?? .distantPast)) "
+          + "menuBarStale=false")
     let monitor = DashboardMonitor(fixedSnapshot: snap)
 
     var written = 0

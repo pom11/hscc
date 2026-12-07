@@ -11,8 +11,12 @@ guard args.count == 3 else {
     exit(2)
 }
 let status: Int32 = MainActor.assumeIsolated {
-    let widgets = renderWidgets(platform: "macos", fixturesDir: args[1], outRoot: args[2])
-    let popover = renderPopover(fixturesDir: args[1], outRoot: args[2])
+    // ONE pin, read once, for both legs — a popover aged against a different
+    // instant than the widgets beside it is the same defect wearing a hat.
+    let now = harnessNow(fixturesDir: args[1])
+    let widgets = renderWidgets(platform: "macos", fixturesDir: args[1],
+                                outRoot: args[2], now: now)
+    let popover = renderPopover(fixturesDir: args[1], outRoot: args[2], now: now)
     return (widgets == 0 && popover == 0) ? 0 : 1
 }
 print(status == 0 ? "RENDER HARNESS PASSED" : "RENDER HARNESS FAILED")
