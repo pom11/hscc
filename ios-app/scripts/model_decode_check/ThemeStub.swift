@@ -58,3 +58,38 @@ enum Theme {
         static func tintOverlay(_ base: Color) -> Color { base.opacity(0.16) }
     }
 }
+
+// The stub-side `WidgetStyle` SwiftUI bridge + `widgetStyle` environment key.
+// `WidgetStyle`/`WidgetColor` themselves are the real Codable models in
+// Shared/SharedStore.swift (same single-module swiftc invocation), NOT
+// redeclared here — a second declaration broke the cluster_widget_check
+// compile as an ambiguous lookup. NativeStyleKit is compiled into the stub-fed
+// harnesses and its NativeHeader reads `@Environment(\.widgetStyle)`, so every
+// stub that stands in for Theme.swift must carry this bridge or the harness
+// compile dies on the environment lookup. Only what NativeHeader reads is
+// bridged here — scripts/kanban_monitor_widget_check/ThemeStub.swift owns the
+// fuller mirror, and a new role read by a kit-level view must be bridged in
+// BOTH stubs.
+extension WidgetColor {
+    var color: Color { Color(red: red, green: green, blue: blue, opacity: alpha) }
+}
+
+extension WidgetStyle {
+    var accentColor: Color { accent.color }
+    var secondaryTextColor: Color { secondaryText.color }
+}
+
+private struct WidgetStyleEnvironmentKey: EnvironmentKey {
+    static let defaultValue = WidgetStyle()
+}
+
+extension EnvironmentValues {
+    var widgetStyle: WidgetStyle {
+        get { self[WidgetStyleEnvironmentKey.self] }
+        set { self[WidgetStyleEnvironmentKey.self] = newValue }
+    }
+}
+
+extension View {
+    func widgetStyle(_ style: WidgetStyle) -> some View { environment(\.widgetStyle, style) }
+}
