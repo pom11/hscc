@@ -440,19 +440,30 @@ def test_the_sweep_floor_is_older_than_any_run_the_queue_can_produce():
 
 
 def test_the_sweep_is_not_on_the_serial_path(pack):
-    """Serial runs make no such dir and gain no line (the t_6c2123f9 contract).
+    """The sweep stays pack-only; a serial run gains no sweep line.
 
     Recorded as a deliberate scope line, not an oversight: litter is created by
     packed runs, so a serial host never reclaims it. Widening the sweep to the
     serial path would put a new line in the stream the queue parses, which is a
     different decision with its own evidence.
+
+    Asked for as `HSCC_TEST_PARALLEL=1`, not UNSET (t_97013930 made UNSET the
+    packed default — an unset run here would no longer be the serial path the
+    claim is about). The old marker was "no `parallel:` line at all"; the serial
+    posture now self-reports exactly one line, so the pin narrows to what it has
+    always actually been about — the sweep line — and pins the serial stream's
+    width at one too.
     """
     d = pack.fabricate(age_s=QUEUE_CAP_SECONDS * 4)
-    pack.launch(_plan([(LEG_A, 0.2, 0), (LEG_B, 0.2, 0)]), parallel=None)
+    pack.launch(_plan([(LEG_A, 0.2, 0), (LEG_B, 0.2, 0)]), parallel=1)
     assert pack.proc.wait(timeout=120) == 0
-    assert "parallel:" not in pack.text(), "the serial stream gained a line"
-    # Same authority as the off-floor case: no `parallel:` line means this pack ran
-    # no sweep at all. Whether the aged dir is still there is the host's business.
+    text = pack.text()
+    parallel_lines = [l for l in text.splitlines() if "parallel:" in l]
+    assert len(parallel_lines) == 1 and "running SERIALLY" in parallel_lines[0], (
+        f"the serial stream grew beyond its one self-reporting line: "
+        f"{parallel_lines}")
+    assert "leg-log sweep" not in text, "the sweep ran on the serial path"
+    # One line, and it is not a sweep: the aged dir's fate stays the host's.
     _blame_the_host(d, "the serial path never sweeps")
 
 

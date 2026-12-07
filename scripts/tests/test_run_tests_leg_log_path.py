@@ -314,10 +314,19 @@ def test_the_serial_path_for_the_slash_leg_is_unchanged(tmp_path):
     The bug was pack-only (the serial leg is `233 passed`), so this case is green
     before the fix as well — it is here to prove the fix did not move the path that
     was already working, and to give the red above a survivor to be read against.
+
+    Asked for as `HSCC_TEST_PARALLEL=1`, not as UNSET: since t_97013930 unset is a
+    PACKED posture (the default 2), and an unset run here would silently stop
+    testing the serial path at all. `parallel: absent` was this pin's marker for
+    "a true serial run"; the serial posture now self-reports exactly one line, so
+    the marker becomes exactly-one and it names the serial path.
     """
     r = _run(tmp_path, plan=_plan([(LEG_PLAIN, 0.3, 0), (LEG_SLASH, 0.3, 0)]),
-             parallel=None)
-    assert "parallel:" not in r["log"], f"unset must stay silent:\n{r['log']}"
+             parallel=1)
+    lines = [l for l in r["log"].splitlines() if "parallel:" in l]
+    assert len(lines) == 1 and "running SERIALLY" in lines[0], (
+        f"the serial posture is one self-reporting line and nothing more, got "
+        f"{lines}:\n{r['log']}")
     assert r["rc"] == 0, r["log"]
     assert {name for name, _ in r["argv"]} == {LEG_PLAIN, LEG_SLASH}, r["argv"]
 
