@@ -475,15 +475,45 @@ struct ServingRow: Codable, Identifiable {
     /// How much of `prompt_total` was a prefix-cache hit
     /// (`vllm:prefix_cache_hits_total`). nil means THIS BACKEND LACKS THE
     /// GAUGE — it is not zero, and a 0 would read as "0% cached" (#879's
-    /// honesty rule, mirrored by the CLI's `fmt_cached_pct`). Declared with
-    /// a default so every pre-#879 construction site still compiles.
-    let cache_total: Double? = nil
+    /// honesty rule, mirrored by the CLI's `fmt_cached_pct`).
+    ///
+    /// Declared WITHOUT a property default — a stored property with an
+    /// initial value is silently never decoded (the `paused_nodes` lesson
+    /// above, burned the same way by this card's first cut); the default is
+    /// on the INIT parameter, so every pre-#879 construction site still
+    /// compiles untouched.
+    let cache_total: Double?
     /// Per-engine `process_start_time_seconds` epochs — the window
     /// `prompt_total`/`cache_total`/`gen_total` cover. Absent when the
-    /// backend exposed no start gauge.
-    let start_times: [Double]? = nil
+    /// backend exposed no start gauge. Same no-property-default rule.
+    let start_times: [Double]?
     let gen_total: Double?
     let error: String?
+
+    /// Explicit memberwise init: the only reason it exists is the two
+    /// defaulted, post-#879 parameters — an omitted key decodes to nil (no
+    /// property default, see above), and an omitted argument at a call site
+    /// defaults to nil HERE.
+    init(node: String?, port: String?, model: String?, routes: [String]?,
+         running: Int?, waiting: Int?, kv: Double?, gen_tps: Double?,
+         prompt_tps: Double?, prompt_total: Double?,
+         cache_total: Double? = nil, start_times: [Double]? = nil,
+         gen_total: Double?, error: String?) {
+        self.node = node
+        self.port = port
+        self.model = model
+        self.routes = routes
+        self.running = running
+        self.waiting = waiting
+        self.kv = kv
+        self.gen_tps = gen_tps
+        self.prompt_tps = prompt_tps
+        self.prompt_total = prompt_total
+        self.cache_total = cache_total
+        self.start_times = start_times
+        self.gen_total = gen_total
+        self.error = error
+    }
 
     var id: String { "\(node ?? "?")-\(port ?? "?")-\(model ?? "?")" }
 
