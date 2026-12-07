@@ -216,3 +216,72 @@ jobs:
         # hence `guard`, hence the PR. The summary line (files / docs-index /
         # findings counts) lands in the log for the reviewer either way.
         run: .lint-venv/bin/python scripts/readme_lint.py --repo . --strict
+
+      # ── PR/commit MESSAGE scan (t_8354ff9e) ────────────────────────────────
+      # File CONTENT has had three gates since t_ec2c2f95; PROSE carried into
+      # history through MESSAGE text has had none. The merge queue squashes
+      # every commit message into public `main` (#861's squash is the class
+      # precedent — a reviewer name reached main through it), and a PR body is
+      # public the moment it is opened. Population: PR title+body + every
+      # commit message of THIS PR, via the API — main's own history is out of
+      # scope by construction (push events never run this step), which is also
+      # the answer to "does a 'Claude' in old history redden every future
+      # PR?": no.
+      #
+      # HARD, not gated by ADDRESS_GUARD_ENFORCE: there is no committed
+      # baseline of future PR bodies to scrub first, so a red means one thing
+      # — this PR must be edited (same posture as the lint step above: a gate
+      # with an already-empty baseline cannot freeze the queue).
+      #
+      # GUARD_BANNED_NAMES (repository SECRET, one name per line — reviewer/
+      # AI-persona names, private profile names, private project names) is
+      # materialised to a 0600 file and handed to the driver. It is a SECRET
+      # because a committed banned-list would PUBLISH the private names it
+      # exists to hide. Unset -> a warning annotation: the public classes
+      # (AI-name shapes, attribution trailers, addresses/home paths/hostnames)
+      # still run; only the private-name class is absent. The driver itself
+      # fails closed (rc=2) on an explicitly-named names file that is missing,
+      # so a secret that fails to materialise mid-rollback cannot scan
+      # "clean".
+      #
+      # The step's OWN output is value-free by construction — the guard's
+      # message-mode report never echoes a matched name (see the message/body
+      # section of scripts/address_guard.py) — so no redactor step is needed
+      # here and none is run.
+      - name: Scan PR title/body + commit messages for banned identity
+        if: github.event_name == 'pull_request'
+        env:
+          BANNED_NAMES: ${{ secrets.GUARD_BANNED_NAMES }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          umask 077
+          names="$RUNNER_TEMP/guard-banned-names.txt"
+          : > "$names"
+          if [ -n "${BANNED_NAMES:-}" ]; then
+            printf '%s\n' "$BANNED_NAMES" > "$names"
+          else
+            echo "::warning::GUARD_BANNED_NAMES secret is unset — private reviewer/profile/project names are NOT scanned (public AI-name, trailer, address and hostname patterns still are)"
+          fi
+          # gh writes the JSON to 0700 RUNNER_TEMP files; neither file is ever
+          # echoed — they are PR-authored text and may themselves be the leak.
+          gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --paginate \
+            > "$RUNNER_TEMP/pr-commits.json"
+          gh pr view "$PR_NUMBER" --json title,body \
+            > "$RUNNER_TEMP/pr.json"
+          set +e
+          python3 .github/scripts/scan_pr_messages.py \
+            --pr-json "$RUNNER_TEMP/pr.json" \
+            --commits-json "$RUNNER_TEMP/pr-commits.json" \
+            --names-file "$names"
+          rc=$?
+          set -e
+          case "$rc" in
+            0) exit 0 ;;
+            1) echo "::error::banned identity in the PR title/body or a PR commit message — the pr:N / commit-sha:N lines above name the WHERE; values are withheld because this log is public. Scrub, re-push."
+               exit 1 ;;
+            *) echo "::error::PR message scan could not run (rc=$rc) — failing closed"
+               exit "$rc" ;;
+          esac
