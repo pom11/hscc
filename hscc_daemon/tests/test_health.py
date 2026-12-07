@@ -1051,6 +1051,271 @@ class TestCheckWorkers:
         assert "192.0.2.2" in popen_args
 
 
+class _FakeClientProc:
+    """Fake detached-relaunch client handle for the live-client guard.
+
+    `alive=True` models the incident client: a Popen still inside (or hung
+    on) its run — poll() answers None forever. Flipping `alive` to False
+    models natural exit; poll() then returns an rc (and poll() is also what
+    production uses to reap the zombie)."""
+
+    def __init__(self, pid=4242, alive=True):
+        self.pid = pid
+        self.alive = alive
+
+    def poll(self):
+        return None if self.alive else 0
+
+
+class TestGentleRelaunchGuards:
+    """t_aab3403d — the two guards on the gentle worker relaunch.
+
+    (a) sweep authority: while the sparkrun status sweep reports the unit's
+        job RUNNING, the check must issue NOTHING (no stop, no
+        `run --ensure` — the run cannot change anything and hangs on its
+        readiness observation, 3944 s observed); the unit stays counted
+        down, deferred to auto-heal, with the reason in the log and the
+        workers stream.
+    (b) live-client authority: the detached client's process is tracked;
+        while it is alive, a second relaunch attempt issues nothing; once
+        poll() says it died, the next tick may launch again.
+
+    All fakes — no real cluster or fleet command anywhere.
+    """
+
+    KEY = ("192.0.2.2", 8000)
+
+    def _setup(self, tmp_hfcc_dir, monkeypatch):
+        from hscc_daemon import health, serving
+        from hscc_daemon import state as state_mod
+        logs = []
+        monkeypatch.setattr(health, "log",
+                            lambda *a, **k: logs.append(
+                                " ".join(str(x) for x in a)))
+        state_dir = tmp_hfcc_dir / "state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(state_mod, "STATE_DIR", str(state_dir))
+        monkeypatch.setattr(
+            serving, "load_serving",
+            lambda: {"version": 1, "units": [
+                {"id": "orch", "role": "orchestrator", "nodes": ["192.0.2.1"],
+                 "recipe": "~/r/orch.yaml", "model": "M"},
+                {"id": "w-192.0.2.2", "role": "worker", "keepalive": True,
+                 "nodes": ["192.0.2.2"], "recipe": "~/r/27b.yaml",
+                 "model": "W"},
+            ]})
+        monkeypatch.setattr(serving, "ORCH_NODES", {"192.0.2.1"})
+        # Fresh in-memory bookkeeping — these dicts are module state and a
+        # stamp/streak from any earlier test would gate a different branch.
+        health._worker_relaunch_at.clear()
+        health._worker_down_streak.clear()
+        health._worker_last_autoheal.clear()
+        health._worker_relaunch_proc.clear()
+        health._worker_container_state.clear()
+        monkeypatch.setattr(health, "_WORKER_RELATCH_FILE",
+                            str(tmp_hfcc_dir / "worker_relaunch.json"))
+        # check_workers RE-LOADS the persisted stamps every call; the
+        # grace-rewinds below (simulating "the client has been alive far
+        # past the grace") must survive into the next tick instead of being
+        # overwritten by the file's fresh stamp.
+        monkeypatch.setattr(health, "_load_worker_relaunch_timestamps",
+                            lambda: None)
+        # The relaunch log opens for REAL — redirect ~/.hscc into the tmp dir.
+        hscc_dir = tmp_hfcc_dir / "hscc"
+        hscc_dir.mkdir(exist_ok=True)
+        real_expanduser = os.path.expanduser
+        def fake_expanduser(p):
+            if p.startswith("~/.hscc/"):
+                return str(hscc_dir / p[len("~/.hscc/"):])
+            return real_expanduser(p)
+        monkeypatch.setattr(os.path, "expanduser", fake_expanduser)
+        # No peers, endpoint down, every run_cmd recorded, and no container
+        # age evidence (the gentle path's fail-open is exercised by OTHER
+        # tests — here it must simply never intercept).
+        monkeypatch.setattr(health, "_tp_peer_nodes", lambda: set())
+        monkeypatch.setattr(health, "http_check",
+                            lambda url, timeout=5: {"ok": False})
+        monkeypatch.setattr(health, "_worker_container_created_ts",
+                            lambda node, port: None)
+        calls = []
+        monkeypatch.setattr(
+            health, "run_cmd",
+            lambda args, **k: calls.append(list(args)) or {"ok": True})
+        popens = []
+
+        def fake_popen(*args, **kwargs):
+            popens.append(list(args[0]) if args else [])
+            return _FakeClientProc()
+        monkeypatch.setattr(health.subprocess, "Popen", fake_popen)
+        return health, state_mod, logs, calls, popens
+
+    @staticmethod
+    def _stops(calls):
+        return [c for c in calls
+                if os.path.basename(c[0]) == "sparkrun" and c[1:2] == ["stop"]]
+
+    def test_sweep_running_suppresses_everything(self, tmp_hfcc_dir,
+                                                 monkeypatch):
+        """Acceptance (a): sweep says the job is running → no stop, no Popen;
+        unit reported down + deferred, log names the reason."""
+        health, state_mod, logs, calls, popens = self._setup(
+            tmp_hfcc_dir, monkeypatch)
+        # The incident state itself: the unit is NOT serving (http down) yet
+        # sparkrun still reports its job on this host:port — exactly what the
+        # failed/raced stop leaves behind.
+        monkeypatch.setattr(
+            health, "_launch_guard_status_fn",
+            lambda force=False: {
+                "groups": {"cid_x": {
+                    "meta": {"port": 8000, "started_at": 1.0,
+                             "recipe": "~/r/27b.yaml"},
+                    "containers": [{"host": "192.0.2.2", "role": "node_0",
+                                    "status": "Up"}],
+                }},
+            })
+
+        ok = health.check_workers()
+
+        assert ok is False                          # a unit is down, truthfully
+        assert popens == []                         # NOT one launch issued
+        assert self._stops(calls) == []             # not even the stop
+        state = state_mod.read_state("workers") or {}
+        assert state["down"] == ["w-192.0.2.2"]     # counted down — it IS down
+        assert state["deferred_running"] == ["w-192.0.2.2"]
+        assert "deferred" in state["message"]
+        assert any("reports the job still running" in l for l in logs)
+        assert any("deferred to auto-heal" in l for l in logs)
+        # The auto-heal streak still accrues — deferral means the debounce
+        # path (stop first, no --ensure) gets closer, not that it is reset.
+        assert health._worker_down_streak[self.KEY] == 1
+
+    def test_live_client_blocks_second_launch_then_clears(self, tmp_hfcc_dir,
+                                                          monkeypatch):
+        """Acceptance (b): while the detached client is poll()-alive, a second
+        relaunch attempt issues NOTHING — not even the stop. After it dies,
+        the next tick launches again (guard released + zombie reaped)."""
+        import time as _time
+        from hscc_daemon import lifecycle
+        health, state_mod, logs, calls, popens = self._setup(
+            tmp_hfcc_dir, monkeypatch)
+
+        # Tick 1 — no prior client, sweep empty: the relaunch fires and the
+        # client is tracked.
+        health.check_workers()
+        assert len(popens) == 1
+        assert len(self._stops(calls)) == 1
+        proc = health._worker_relaunch_proc[self.KEY]
+        assert proc.alive is True
+
+        # Tick 2 — grace stamped NOW; roll it back to simulate the incident:
+        # the client is STILL running long after the 20 min load grace (the
+        # 3944 s hang). Streak held below the debounce so this is the GENTLE
+        # path under test, not auto-heal.
+        health._worker_relaunch_at[self.KEY] = (
+            _time.time() - lifecycle.VLLM_LOAD_GRACE_MINUTES * 60 - 60)
+        health._worker_down_streak[self.KEY] = 0
+        health.check_workers()
+        assert len(popens) == 1, (
+            "a second detached client was launched while the first was alive "
+            "— the incident pile-up (3 hung clients in ONE relaunch log)")
+        assert len(self._stops(calls)) == 1, (
+            "the stop issued too — a live client's unit must not be stopped "
+            "under it")
+        assert any("still running" in l for l in logs)
+        state = state_mod.read_state("workers") or {}
+        assert state["down"] == ["w-192.0.2.2"]
+
+        # Tick 3 — the client exits. poll() (the only wait() these detached
+        # children ever get) reaps it, the record clears, repair resumes.
+        proc.alive = False
+        health._worker_relaunch_at[self.KEY] = (
+            _time.time() - lifecycle.VLLM_LOAD_GRACE_MINUTES * 60 - 60)
+        health._worker_down_streak[self.KEY] = 0
+        health.check_workers()
+        assert len(popens) == 2, "a reaped client must not wedge supervision"
+        assert health._worker_relaunch_proc[self.KEY] is not proc
+
+    def test_untracked_client_record_never_blocks_supervision(
+            self, tmp_hfcc_dir, monkeypatch):
+        """Fakes that return None (and a handle whose poll() EXPLODES) must
+        not wedge the repair path: an unusable record is treated as absent,
+        never as 'alive'."""
+        import time as _time
+        from hscc_daemon import lifecycle
+        health, _, _, _, popens = self._setup(tmp_hfcc_dir, monkeypatch)
+        health._worker_relaunch_proc[self.KEY] = None
+        health.check_workers()
+        assert len(popens) == 1
+
+        class _ExplodingProc:
+            pid = 99
+
+            def poll(self):
+                raise RuntimeError("handle unusable")
+        health._worker_relaunch_proc[self.KEY] = _ExplodingProc()
+        health._worker_relaunch_at[self.KEY] = (
+            _time.time() - lifecycle.VLLM_LOAD_GRACE_MINUTES * 60 - 60)
+        health._worker_down_streak[self.KEY] = 0
+        health.check_workers()
+        assert len(popens) == 2
+
+
+class TestSweepReportsUnitRunning:
+    """t_aab3403d: the verdict table of the skip authority itself.
+
+    True = a live job on THIS host:port; False = looked, nothing here;
+    None = unverifiable ('could not look' is neither of the first two).
+    """
+
+    def _group(self, host, port):
+        return {"groups": {"cid": {
+            "meta": {"port": port, "started_at": 1.0},
+            "containers": [{"host": host, "status": "Up"}]}}}
+
+    def test_group_member_at_exact_host_port_is_true(self):
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000, status=self._group("192.0.2.2", 8000)) is True
+
+    def test_solo_entry_is_true(self):
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.4", 8001,
+            status={"solo_entries": [{"host": "192.0.2.4",
+                                      "meta": {"port": 8001}}]}) is True
+
+    def test_wrong_port_and_wrong_host_are_false(self):
+        from hscc_daemon import health
+        # The port is the unit identity on a co-located node — 8000 must not
+        # match a group that runs at 8001.
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000, status=self._group("192.0.2.2", 8001)) is False
+        assert health._sweep_reports_unit_running(
+            "192.0.2.9", 8000, status=self._group("192.0.2.2", 8000)) is False
+
+    def test_empty_sweep_is_false(self):
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000, status={}) is False
+
+    def test_no_status_and_host_error_are_none(self):
+        from hscc_daemon import health, launch_guard
+        # NO_STATUS is the sentinel 'we could not look' — it must read as
+        # None, never as False, or an outage silently re-enables the hang.
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000, status=launch_guard.NO_STATUS) is None
+        # This host did not answer — its emptiness is missing data, not
+        # absence of a job (launch_guard applies the same rule).
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status={"errors": {"192.0.2.2": "ssh timeout"}}) is None
+        # An error about ANOTHER host does not blind this lookup.
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status={"errors": {"192.0.2.5": "ssh timeout"},
+                    "groups": {}}) is False
+
+
 class TestCheckWorkersAutoHeal:
     """WD1: check_workers() debounced auto-heal of a down worker unit.
 
