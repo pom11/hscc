@@ -119,6 +119,17 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
           + "menuBarStale=false")
     let monitor = DashboardMonitor(fixedSnapshot: snap)
 
+    // The age-chip copy this render draws, at the snapshot's own clock
+    // (t_c7100c8d). Printed for the record: a wall-clock chip is a
+    // different number on every render day; a snapshot-clocked chip is the
+    // same number every run, and it is the value the shipped view now
+    // computes, through the view's own `dataClock`, not a copy of the rule.
+    let chipClock = DashboardView.dataClock(in: snap)
+    let chips = (snap.needsMe?.items.prefix(3) ?? [])
+        .map { $0.ageLabel(now: chipClock) }
+        .joined(separator: " ")
+    print("popover: age chips @ \(chipClock.formatted(date: .omitted, time: .shortened)) -> \(chips)")
+
     var written = 0
     var failures = 0
     for theme in AppTheme.allCases {
