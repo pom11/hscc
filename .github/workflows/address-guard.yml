@@ -135,6 +135,28 @@ jobs:
           fi
           exit 0
 
+      # ── AI-assistant names (scripts/ai_name_guard.py) ─────────────────────
+      # HARD from day one: the tracked tree was scrubbed to zero first. Covers
+      # the files AND, on a PR, its title, body and every commit message — the
+      # merge queue squashes the commit messages into main, so they are as
+      # public as the code. The PR text is read from the event payload file,
+      # never interpolated into the shell.
+      - name: AI-name guard (tracked files)
+        run: python3 scripts/ai_name_guard.py --tracked
+
+      - name: AI-name guard (PR title, body and commit messages)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import json,os; e=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]; print(e.get("title") or ""); print(e.get("body") or "")' \
+            | python3 scripts/ai_name_guard.py --stdin "PR title/body"
+          git fetch --no-tags --depth=200 origin "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true
+          git log --format='%H%n%B' "$BASE_SHA..$HEAD_SHA" \
+            | python3 scripts/ai_name_guard.py --stdin "commit messages"
+
       # ── docs-index lint (t_2895cb8e) ─────────────────────────────────────
       # Rule (4) of scripts/readme_lint.py compares every file git tracks
       # under docs/ (`git ls-files docs`) against the backtick-quoted entries

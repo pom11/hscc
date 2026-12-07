@@ -683,14 +683,14 @@ def test_learning_unserved_model_is_problem_naming_both(monkeypatch, capsys, tmp
         tmp_path,
         env={cmd.ENV_AUGMENT_URL: "http://augment.local:8000",
              cmd.ENV_AUGMENT_MODEL: "gpt-4o"},
-        probe=lambda url: ["claude-3-haiku-20240307"],
+        probe=lambda url: ["example-model-20240307"],
     ))
     rc = cmd.cmd_doctor(_args(**snap), projects)
     assert rc == 1
     out = capsys.readouterr().out
     assert "augment-model [PROBLEM]" in out
     assert "'gpt-4o' NOT served" in out
-    assert "'claude-3-haiku-20240307'" in out  # names the served id too
+    assert "'example-model-20240307'" in out  # names the served id too
 
 
 def test_learning_concrete_model_under_alias_is_problem(monkeypatch, capsys, tmp_path):

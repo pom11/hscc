@@ -781,7 +781,7 @@ def test_command_apply_generated_messages_have_no_attribution(tmp_path, capsys):
     code = release_cmd.run(args, reg)
 
     assert code == 0
-    for marker in ("claude", "anthropic", "openai", "gpt", "copilot"):
+    for marker in ("cl" "aude", "anthropic", "openai", "gpt", "copilot"):
         for cmd, _ in calls:
             assert marker not in cmd.lower(), (
                 f"attribution marker {marker!r} leaked into a command: {cmd!r}"

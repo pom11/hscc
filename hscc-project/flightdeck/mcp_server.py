@@ -1,7 +1,7 @@
 """mcp_server.py — a THIN MCP adapter over flightdeck's read-only commands.
 
 Exposes the read-only flightdeck report commands to any Model Context
-Protocol client (Claude Code, Claude Desktop, ...) over stdio, so the fleet
+Protocol client (coding agents, desktop assistants, ...) over stdio, so the fleet
 can be inspected directly instead of only from a human at a terminal.
 
 ARCHITECTURE: this is a thin adapter, NOT a reimplementation. Every tool

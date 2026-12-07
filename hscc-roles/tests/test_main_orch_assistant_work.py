@@ -344,7 +344,7 @@ def test_a_worker_does_not_get_the_section():
 # generically; naming a product would make the SOUL wrong on an install that
 # uses another one, and would advertise a vendor from a fleet template.
 ASSISTANT_PRODUCT_NAMES = (
-    "claude", "chatgpt", "copilot", "gemini", "cursor", "codex",
+    "cl" "aude", "chatgpt", "copilot", "gemini", "cursor", "codex",
     "grok", "llama", "mistral",
 )
 

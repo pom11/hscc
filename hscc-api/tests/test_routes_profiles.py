@@ -61,7 +61,7 @@ def fakes(monkeypatch):
 
     backing = {
         "list_profiles": lambda: [
-            _info("architect", model="claude-3.5", provider="anthropic",
+            _info("architect", model="example-model", provider="example-provider",
                   skills=5, desc="Architecture lead", gw=True),
             _info("backend-engineer", model="worker-model", provider="custom",
                   skills=9),
@@ -73,14 +73,14 @@ def fakes(monkeypatch):
                 "name": name,
                 "is_default": name == "default",
                 "gateway_running": name == "architect",
-                "model": "claude-3.5" if name == "architect" else None,
-                "provider": "anthropic" if name == "architect" else None,
+                "model": "example-model" if name == "architect" else None,
+                "provider": "example-provider" if name == "architect" else None,
                 "skill_count": 5 if name == "architect" else 0,
                 "description": "lead",
                 "description_auto": False,
             },
             "config": {
-                "model": {"default": "claude-3.5", "provider": "anthropic"},
+                "model": {"default": "example-model", "provider": "example-provider"},
                 "toolsets": ["terminal", "web"],
                 "skills": {"preload": ["kanban-worker"]},
                 "compression": {"enabled": True, "threshold_tokens": 100000},
@@ -184,13 +184,13 @@ def test_show_profile(running, token):
     assert payload["summary"]["name"] == "architect"
     # Config whitelist present.
     cfg = payload["config"]
-    assert cfg["model"] == {"default": "claude-3.5", "provider": "anthropic"}
+    assert cfg["model"] == {"default": "example-model", "provider": "example-provider"}
     assert cfg["toolsets"] == ["terminal", "web"]
     assert cfg["skills"]["preload"] == ["kanban-worker"]
     assert "compression" in cfg
     assert "api_key" not in json.dumps(cfg)
     assert "base_url" not in json.dumps(cfg)
-    assert payload["speak"] == "Profile architect (claude-3.5)."
+    assert payload["speak"] == "Profile architect (example-model)."
 
 
 def test_show_profile_not_found(running, token):
@@ -397,7 +397,7 @@ def test_list_never_contains_api_key_field():
     import types
     info = types.SimpleNamespace(
         name="architect", is_default=False, gateway_running=False,
-        model="claude-3.5", provider="anthropic", skill_count=1,
+        model="example-model", provider="example-provider", skill_count=1,
         description="", description_auto=False, distribution_name=None,
         distribution_version=None,
     )

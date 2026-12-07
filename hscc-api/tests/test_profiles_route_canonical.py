@@ -79,7 +79,7 @@ COUNTS_ANSWER = {
 # running work", i.e. a second answer to the counts question.
 ROSTER_ANSWER = [
     {"name": "architect", "is_default": False, "gateway_running": True,
-     "model": "claude-3.5", "provider": "anthropic", "skill_count": 5,
+     "model": "example-model", "provider": "example-provider", "skill_count": 5,
      "description": "Architecture lead", "description_auto": False,
      "distribution_name": None, "distribution_version": None},
     {"name": "default", "is_default": True, "gateway_running": False,

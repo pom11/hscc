@@ -1009,7 +1009,7 @@ class TestConvertOrchestratorIdsToAlias:
                 "base_url": "https://api.openai.com/v1",
             },
             "delegation": {
-                "model": "claude-3-5-sonnet",
+                "model": "example-model",
                 "base_url": "https://api.anthropic.com",
             },
         }
@@ -1017,7 +1017,7 @@ class TestConvertOrchestratorIdsToAlias:
             cfg, _http_get=_fake_http(["orchestrator-model", "worker-model"]))
         assert changed == []
         assert cfg["model"]["default"] == "gpt-4o"
-        assert cfg["delegation"]["model"] == "claude-3-5-sonnet"
+        assert cfg["delegation"]["model"] == "example-model"
 
     def test_vision_web_extract_orch_pointing(self):
         cfg = {

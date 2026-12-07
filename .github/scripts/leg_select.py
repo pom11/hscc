@@ -127,7 +127,6 @@ _RULES: tuple[tuple[tuple[str, ...], object], ...] = (
             "docs/",
             "site/",
             "README",
-            "CLAUDE.md",
             "AGENTS.md",
         ),
         ("scripts",),

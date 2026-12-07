@@ -61,4 +61,17 @@ if [ "$rc" -ne 0 ]; then
   echo "pre-commit (address guard): BLOCKED (guard exit $rc)." >&2
   exit "$rc"
 fi
+
+# AI-assistant names (scripts/ai_name_guard.py): same index-only read. The repo
+# is public and the operator's rule is no AI attribution anywhere.
+# (Skipped only where the script is absent, e.g. a hook-test sandbox; CI's
+# address-guard job runs it on every push and PR regardless.)
+if [ -f "$TOP/scripts/ai_name_guard.py" ]; then
+  ( cd "$TOP" && "$PY" scripts/ai_name_guard.py --staged )
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "pre-commit (AI-name guard): BLOCKED (guard exit $rc). Write 'the reviewer' instead." >&2
+    exit "$rc"
+  fi
+fi
 exit 0
