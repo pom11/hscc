@@ -11,9 +11,25 @@ import SwiftUI
 struct DashboardView: View {
     @ObservedObject var dashboard: DashboardMonitor
     @EnvironmentObject private var settings: SettingsStore
-    @EnvironmentObject private var preferences: MacPreferences
     /// Sparkle state (t_2a1e5913): the update badge/item and the manual check.
     @EnvironmentObject private var updates: SparkleUpdater
+
+    /// The header glyph (t_55290d99). The app passes nothing and gets the
+    /// asset-catalog `MenuBarIcon` exactly as before; the render harness
+    /// (`macos-app/scripts/render_harness`) passes an SF Symbol because
+    /// asset-catalog images do NOT resolve in a swiftc-built CLI —
+    /// `NSImage(named:)` answers nil there, measured by `render_probe_check`.
+    /// The glyph stays a template image either way, so neither path changes
+    /// how the header is drawn.
+    var headerIcon: Image = Image("MenuBarIcon")
+
+    /// The header subtitle override (t_55290d99). The app passes nothing and
+    /// shows the ACTIVE cluster's name as before; the render harness passes a
+    /// fixture name, so a harness PNG never draws the operator's real cluster
+    /// and the render stays reproducible. When non-nil, `settings` is not
+    /// even read — a CLI harness also never opens the App-Group suite or the
+    /// Keychain the live store would touch.
+    var clusterName: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md.rawValue) {
@@ -77,7 +93,7 @@ struct DashboardView: View {
 
     private var header: some View {
         HStack(spacing: Theme.Spacing.sm.rawValue) {
-            Image("MenuBarIcon")
+            headerIcon
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
@@ -87,7 +103,7 @@ struct DashboardView: View {
                 Text("HSCC")
                     .font(.headline)
                     .foregroundColor(Theme.Semantic.onSurface)
-                Text(settings.activeCluster?.name ?? "No cluster selected")
+                Text(clusterName ?? settings.activeCluster?.name ?? "No cluster selected")
                     .font(.caption)
                     .foregroundColor(Theme.Semantic.onSurfaceMuted)
                     .lineLimit(1)

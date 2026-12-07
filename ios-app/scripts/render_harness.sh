@@ -1,0 +1,88 @@
+#!/bin/bash
+# render_harness.sh — batch-render every shipped iOS-tree widget surface,
+# every size and every theme to <OUT>/ios/<theme>/<widget>-<size>.png.
+#
+# The scaled-up sibling of render_probe_check.sh: the probe measured THAT a
+# swiftc-built CLI can raster a themed widget; this harness draws ALL of
+# them, deterministically, from the committed generic fixtures
+# (node-a..node-d, "Sample task", board-1..3 — never the operator's real
+# numbers, and never zeros). No simulator, no install, no network.
+#
+# $OUT is a REQUIRED argument and must live outside this repo — a render
+# harness that wrote into the tree it ships from is the same class of bug as
+# a probe whose symlink lands inside the project.
+#
+# Usage: bash ios-app/scripts/render_harness.sh <out-dir> [fixtures-dir]
+#   fixtures-dir defaults to scripts/render_harness/fixtures (the committed
+#   generic set); pass a second dir to render an off-repo fixture set
+#   (real mockup numbers stay off-repo, passed here by PATH).
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SELF_DIR/.." || exit 1
+
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+SDK=$(xcrun --sdk macosx --show-sdk-path 2>/dev/null) || {
+  echo "error: no macOS SDK (is Xcode installed?)" >&2; exit 1; }
+
+if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+  echo "usage: render_harness.sh <out-dir> [fixtures-dir]" >&2
+  exit 2
+fi
+OUT="$1"
+case "$OUT" in /*) ;; *) OUT="$PWD/$OUT" ;; esac
+case "$OUT" in
+  "$PWD"/*)
+    echo "error: OUT must be outside the repo (got $OUT)" >&2; exit 1 ;;
+esac
+
+FIX="${2:-$PWD/scripts/render_harness/fixtures}"
+case "$FIX" in /*) ;; *) FIX="$PWD/$FIX" ;; esac
+[ -d "$FIX" ] || { echo "error: fixtures dir not found: $FIX" >&2; exit 1; }
+for f in monitor.json history.json running_cards.json alerts.json \
+         merge_queue.json mobile_summary.json; do
+  [ -f "$FIX/$f" ] || { echo "error: fixture missing: $FIX/$f" >&2; exit 1; }
+done
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
+     Sources/HSCC/Views/Theme.swift \
+     Sources/HSCCWidgets/ClusterWidgetViews.swift \
+     Sources/HSCCWidgets/ClusterWidgetMetrics.swift \
+     Sources/HSCCWidgets/NativeStyleKit.swift \
+     Sources/HSCCWidgets/ClusterWidget.swift \
+     Sources/HSCCWidgets/ClusterSmallGrid.swift \
+     Sources/HSCCWidgets/CLIMonitorTableReading.swift \
+     Sources/HSCCWidgets/CardsRunningWidget.swift \
+     Sources/HSCCWidgets/KanbanMonitorWidget.swift \
+     Sources/HSCCWidgets/NeedsMeWidget.swift \
+     Sources/HSCCWidgets/MergeQueueWidget.swift \
+     Sources/Shared/ClusterMonitorViewModel.swift \
+     Sources/Shared/ClusterMonitorTables.swift \
+     Sources/Shared/ClusterNodeTally.swift \
+     Sources/Shared/ClusterHistorySeries.swift \
+     Sources/Shared/ClusterLockScreen.swift \
+     Sources/Shared/NeedsMeReading.swift \
+     Sources/Shared/MergeQueueReading.swift \
+     Sources/Shared/CardsRunningProjection.swift \
+     Sources/Shared/SharedModels.swift \
+     Sources/Shared/SharedStore.swift \
+     Sources/Shared/WidgetSurfaceKind.generated.swift \
+     Sources/Shared/WidgetDataClient.swift \
+     scripts/render_harness/harness.swift \
+     scripts/render_harness/main.swift 2>"$TMP/compile.err"; then
+  echo "FAIL: the render harness did not compile" >&2
+  cat "$TMP/compile.err" >&2
+  exit 1
+fi
+if [ -s "$TMP/compile.err" ]; then
+  echo "FAIL: the render harness compiled with diagnostics:" >&2
+  sed 's/^/    /' "$TMP/compile.err" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT/ios" || { echo "error: cannot create $OUT/ios" >&2; exit 1; }
+"$TMP/render_harness" ios "$FIX" "$OUT"
+exit $?

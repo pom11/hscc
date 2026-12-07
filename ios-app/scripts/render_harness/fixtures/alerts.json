@@ -1,0 +1,46 @@
+{
+  "alerts": [
+    {
+      "id": 101,
+      "ts": "2026-12-06T08:52:00Z",
+      "title": "Sample blocked: worker paused on a missing route",
+      "body": "Sample body line one.\nSample body line two.",
+      "level": "critical",
+      "key": "sample/blocked",
+      "acked": false,
+      "acked_at": null
+    },
+    {
+      "id": 102,
+      "ts": "2026-12-06T08:20:00Z",
+      "title": "Sample review: PR waiting for a reviewer",
+      "body": "Sample body for the review alert.",
+      "level": "action",
+      "key": "sample/review",
+      "acked": false,
+      "acked_at": null
+    },
+    {
+      "id": 103,
+      "ts": "2026-12-06T07:47:00Z",
+      "title": "Sample info: recorder rotated the 7d tier",
+      "body": "Sample body for the info alert.",
+      "level": "info",
+      "key": null,
+      "acked": false,
+      "acked_at": null
+    },
+    {
+      "id": 104,
+      "ts": "2026-12-06T06:15:00Z",
+      "title": "Sample acked: nightly sweep finished",
+      "body": "This row is history and must not need the operator.",
+      "level": "action",
+      "key": null,
+      "acked": true,
+      "acked_at": "2026-12-06T06:31:00Z"
+    }
+  ],
+  "total": 4,
+  "unacked": 3
+}

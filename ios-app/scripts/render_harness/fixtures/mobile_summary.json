@@ -1,0 +1,44 @@
+{
+ "generated_at": "2026-12-06T09:10:00Z",
+ "boards": [
+  {
+   "board": "board-1",
+   "counts": {
+    "todo": 12,
+    "ready": 3,
+    "running": 4,
+    "blocked": 2,
+    "done": 641,
+    "archived": 88
+   },
+   "total": 750
+  },
+  {
+   "board": "board-2",
+   "counts": {
+    "todo": 6,
+    "ready": 2,
+    "running": 1,
+    "blocked": 1,
+    "done": 218,
+    "archived": 30
+   },
+   "total": 258
+  },
+  {
+   "board": "board-3",
+   "counts": {
+    "todo": 9,
+    "ready": 4,
+    "running": 2,
+    "blocked": 0,
+    "done": 133,
+    "archived": 17
+   },
+   "total": 165
+  }
+ ],
+ "board_count": 3,
+ "total_boards": 3,
+ "speak": "3 boards: 43 open, 7 running, 992 done."
+}

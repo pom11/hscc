@@ -1,0 +1,24 @@
+{
+ "workloads": [
+  {
+   "name": "/home/hscc-fixture/.sparkrun-local/recipes/local-fixed/sample-alpha.yaml",
+   "tp": "2",
+   "pp": "1",
+   "container_id": "a1b2c3d4e5f60718_112233445566"
+  },
+  {
+   "name": "/home/hscc-fixture/.sparkrun-local/recipes/local-fixed/sample-beta.yaml",
+   "tp": "2",
+   "pp": "1",
+   "container_id": "b2c3d4e5f6071829_223344556677"
+  }
+ ],
+ "idle_hosts": [
+  "node-a     192.0.2.21                          Up 9 days                 sample/image-alpha:20261201-hscc",
+  "node-b     192.0.2.22                          Up 9 days                 sample/image-alpha:20261201-hscc",
+  "node-c     192.0.2.23                          Up 4 days                 sample/image-beta:20261203-hscc",
+  "node-d     192.0.2.24                          Up 4 days                 sample/image-beta:20261203-hscc"
+ ],
+ "total_hosts": 4,
+ "speak": "4 hosts up. 2 workloads running, 4 idle."
+}

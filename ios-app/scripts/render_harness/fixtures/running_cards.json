@@ -1,0 +1,61 @@
+{
+ "boards": [
+  "board-1",
+  "board-2",
+  "board-3"
+ ],
+ "tasks": [
+  {
+   "board": "board-1",
+   "id": "t_aa11bb22",
+   "title": "Sample task: render every widget family at its exact point size",
+   "assignee": "worker-a",
+   "status": "running",
+   "pid": 41207,
+   "host_local": true,
+   "started_at": "2026-12-06T07:41:19+00:00"
+  },
+  {
+   "board": "board-2",
+   "id": "t_cc33dd44",
+   "title": "Sample task: merge queue rows keep the CLI column order",
+   "assignee": "worker-b",
+   "status": "running",
+   "pid": 41884,
+   "host_local": true,
+   "started_at": "2026-12-06T06:58:02+00:00"
+  },
+  {
+   "board": "board-1",
+   "id": "t_ee55ff66",
+   "title": "Sample task: alert feed stays unacknowledged until acked",
+   "assignee": "worker-a",
+   "status": "running",
+   "pid": 42015,
+   "host_local": true,
+   "started_at": "2026-12-06T08:12:47+00:00"
+  },
+  {
+   "board": "board-3",
+   "id": "t_77889900",
+   "title": "Sample task: history tier 1 answers the 1h window",
+   "assignee": "worker-c",
+   "status": "claimed",
+   "pid": 42190,
+   "host_local": true,
+   "started_at": "2026-12-06T08:39:11+00:00"
+  },
+  {
+   "board": "board-2",
+   "id": "t_99aabb00",
+   "title": "Sample task: fleet tally excludes parked machines from both sides",
+   "assignee": "worker-b",
+   "status": "review",
+   "pid": null,
+   "host_local": true,
+   "started_at": "2026-12-05T22:14:36+00:00"
+  }
+ ],
+ "errors": [],
+ "count": 5
+}
