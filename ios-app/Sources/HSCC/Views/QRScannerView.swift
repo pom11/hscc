@@ -33,6 +33,12 @@ struct QRScannerView: View {
 
     @State private var authorization: AVAuthorizationStatus = .notDetermined
 
+    /// ConfigView's sheet, so it follows the same themed selection as the
+    /// screen that presents it.
+    @Environment(\.appTheme) private var appTheme
+
+    private var tokens: Theme.Tokens { appTheme.tokens }
+
     /// A camera/session setup failure that leaves the preview unable to start.
     /// Non-nil means "the camera is authorized but won't run" — surfaced as a
     /// distinct error state so a dead black preview can never masquerade as
@@ -58,7 +64,7 @@ struct QRScannerView: View {
                 case .notDetermined:
                     // Brief placeholder while we ask; the request is fired in
                     // onAppear and updates `authorization` on completion.
-                    HSLoading("Requesting camera access…")
+                    HSLoading("Requesting camera access…", color: tokens.tx2)
                 @unknown default:
                     permissionDeniedView
                 }
@@ -91,13 +97,13 @@ struct QRScannerView: View {
         VStack(spacing: 16) {
             Image(systemName: "camera.fill")
                 .font(.system(size: 44))
-                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                .foregroundColor(tokens.tx2)
                 .accessibilityHidden(true)
             Text("Camera access is off")
                 .font(.headline)
             Text("HSCC needs the camera only to scan the setup QR code from `hscc api status`. Turn on camera access in Settings to continue.")
                 .font(.subheadline)
-                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                .foregroundColor(tokens.tx2)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal)
             Button("Open Settings") {
@@ -120,6 +126,7 @@ struct QRScannerView: View {
         HSError(
             "Camera unavailable",
             message: message,
+            iconColor: tokens.bad,
             retry: { cameraError = nil }
         )
     }

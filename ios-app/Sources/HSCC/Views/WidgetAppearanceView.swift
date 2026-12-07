@@ -19,10 +19,18 @@ import AppKit
 struct WidgetAppearanceView: View {
     @EnvironmentObject private var store: WidgetSettingsStore
 
-    // B1: the whole-app theme picker. Reads the persisted selection once at
-    // first render (an unset device shows the shipped default, ember, because
-    // that is what `AppThemeSelection.current()` answers).
-    @State private var theme: AppTheme = AppThemeSelection.current()
+    // B1 wrote the picker's choice into `@State`; this wave reads the ONE
+    // app-root state (F1's `appTheme`, injected by HSCCApp) instead: tapping
+    // a row persists to the App Group AND moves the root state, so every
+    // themed view re-renders and the window's `preferredColorScheme` flips
+    // in the same update. An unset device still shows the shipped default,
+    // ember, because that is the environment key's default too.
+    @Environment(\.appTheme) private var appTheme
+    /// The root write path injected by HSCCApp (see Theme.swift).
+    @Environment(\.setAppTheme) private var setAppTheme
+
+    /// Themed chrome for this screen (row labels, icons, checkmarks).
+    private var tokens: Theme.Tokens { appTheme.tokens }
 
     /// The one caption both shells show with the theme rows. A1's rule in one
     /// sentence: only Paper is a light theme, and it follows light mode.
@@ -35,16 +43,15 @@ struct WidgetAppearanceView: View {
     /// control that writes is offered.
     static let themeSuiteError = "This build cannot resolve its App Group, so a theme picked here could not reach the widgets. No choice was saved."
 
-    /// The picker's write path: the @State moves the checkmark, the App Group
-    /// persists the choice for every extension. There is deliberately no
-    /// reload hook here — no surface renders from this key yet (wave B's
-    /// consumers are separate cards), so a refresh would reload nothing.
+    /// The picker's write path: the App Group persists the choice for every
+    /// extension, and the environment write moves the app-root state so the
+    /// scheme and every themed surface follow immediately.
     private func themeBinding() -> Binding<AppTheme> {
         Binding(
-            get: { theme },
+            get: { appTheme },
             set: { picked in
-                theme = picked
                 AppThemeSelection.save(picked)
+                setAppTheme(picked)
             }
         )
     }
@@ -73,13 +80,13 @@ struct WidgetAppearanceView: View {
                 Section("App Theme") {
                     HStack(spacing: Theme.Spacing.md.rawValue) {
                         Image(systemName: "paintpalette.fill")
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                             Text("App theme")
                             Text(theme.displayName)
                                 .font(.caption)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                         }
                     }
                     .tag(Selection.theme)
@@ -87,13 +94,13 @@ struct WidgetAppearanceView: View {
                 Section("Global Style") {
                     HStack(spacing: Theme.Spacing.md.rawValue) {
                         Image(systemName: "paintpalette")
-                            .foregroundColor(Theme.Semantic.accent)
+                            .foregroundColor(tokens.acc)
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                             Text("Global style")
                             Text(WidgetAppearanceView.summary(store.globalStyle))
                                 .font(.caption)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                         }
                     }
                     .tag(Selection.global)
@@ -102,13 +109,13 @@ struct WidgetAppearanceView: View {
                     ForEach(WidgetSurfaceKind.allCases, id: \.self) { kind in
                         HStack(spacing: Theme.Spacing.md.rawValue) {
                             Image(systemName: kind.displayIcon)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                                 Text(kind.displayName)
                                 Text(styleLine(kind))
                                     .font(.caption)
-                                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                    .foregroundColor(tokens.tx2)
                             }
                         }
                         .tag(Selection.surface(kind))
@@ -141,14 +148,14 @@ struct WidgetAppearanceView: View {
                 } label: {
                     HStack(spacing: Theme.Spacing.md.rawValue) {
                         Image(systemName: "paintpalette")
-                            .foregroundColor(Theme.Semantic.accent)
+                            .foregroundColor(tokens.acc)
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                             Text("Global style")
-                                .foregroundColor(Theme.Semantic.onSurface)
+                                .foregroundColor(tokens.tx)
                             Text(WidgetAppearanceView.summary(store.globalStyle))
                                 .font(.caption)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                         }
                     }
                 }
@@ -165,14 +172,14 @@ struct WidgetAppearanceView: View {
                     } label: {
                         HStack(spacing: Theme.Spacing.md.rawValue) {
                             Image(systemName: kind.displayIcon)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                                 .frame(width: 24)
                             VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                                 Text(kind.displayName)
-                                    .foregroundColor(Theme.Semantic.onSurface)
+                                    .foregroundColor(tokens.tx)
                                 Text(styleLine(kind))
                                     .font(.caption)
-                                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                    .foregroundColor(tokens.tx2)
                             }
                         }
                     }
@@ -246,10 +253,16 @@ struct WidgetAppearanceView: View {
 /// ember, the shipped default, first — each labelled by one line (the case's
 /// `displayName`, an exhaustive switch on the enum, so a sixth case cannot
 /// compile without its own label), checkmark on the selection. Tapping writes
-/// through to the App Group via the caller's binding; nothing needs a
-/// reload because no surface renders from the key yet (wave B cards).
+/// through to the App Group AND the app-root theme via the caller's binding,
+/// so the scheme and the themed surfaces follow at once.
 private struct AppThemeRows: View {
     @Binding var selection: AppTheme
+    @Environment(\.appTheme) private var appTheme
+
+    /// The selected theme's tokens — the row text and checkmark are themed
+    /// chrome, not widget-preview colour (that is the `WidgetStyle` the
+    /// editor below edits).
+    private var tokens: Theme.Tokens { appTheme.tokens }
 
     var body: some View {
         ForEach(AppTheme.allCases, id: \.self) { theme in
@@ -258,11 +271,11 @@ private struct AppThemeRows: View {
             } label: {
                 HStack(spacing: Theme.Spacing.md.rawValue) {
                     Text(theme.displayName)
-                        .foregroundColor(Theme.Semantic.onSurface)
+                        .foregroundColor(tokens.tx)
                     Spacer(minLength: 0)
                     if selection == theme {
                         Image(systemName: "checkmark")
-                            .foregroundColor(Theme.Semantic.accent)
+                            .foregroundColor(tokens.acc)
                     }
                 }
                 .contentShape(Rectangle())
@@ -347,6 +360,11 @@ struct WidgetStyleEditor: View {
 /// The controls shared by the global editor and every per-surface editor.
 struct WidgetStyleControls: View {
     @Binding var style: WidgetStyle
+    @Environment(\.appTheme) private var appTheme
+
+    /// Themed chrome for the row labels, checks and swatch stroke. The
+    /// swatch FILLS are the style being edited, not theme colours.
+    private var tokens: Theme.Tokens { appTheme.tokens }
 
     var body: some View {
         Section {
@@ -357,11 +375,11 @@ struct WidgetStyleControls: View {
                     HStack(spacing: Theme.Spacing.md.rawValue) {
                         presetSwatch(preset.style)
                         Text(preset.name)
-                            .foregroundColor(Theme.Semantic.onSurface)
+                            .foregroundColor(tokens.tx)
                         Spacer(minLength: 0)
                         if style == preset.style {
                             Image(systemName: "checkmark")
-                                .foregroundColor(Theme.Semantic.accent)
+                                .foregroundColor(tokens.acc)
                         }
                     }
                 }
@@ -403,7 +421,7 @@ struct WidgetStyleControls: View {
                 Slider(value: $style.textScale, in: 0.8...1.4, step: 0.05)
                 Text("\(Int((style.textScale * 100).rounded()))%")
                     .font(.caption.monospacedDigit())
-                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                    .foregroundColor(tokens.tx2)
                     .frame(width: 44, alignment: .trailing)
             }
         } header: {
@@ -457,7 +475,7 @@ struct WidgetStyleControls: View {
                 .fill(preset.background.color)
                 .overlay(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(Theme.Semantic.onSurfaceMuted.opacity(0.4), lineWidth: 0.5)
+                        .stroke(tokens.tx2.opacity(0.4), lineWidth: 0.5)
                 )
         )
     }

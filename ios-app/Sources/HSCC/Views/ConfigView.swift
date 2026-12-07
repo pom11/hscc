@@ -54,6 +54,11 @@ import SwiftUI
 struct ConnectionBanner: View {
     @EnvironmentObject private var settings: SettingsStore
     @ObservedObject private var monitor = ConnectionMonitor.shared
+    @Environment(\.appTheme) private var appTheme
+
+    /// The selected theme's tokens. This banner sits inside the themed
+    /// Settings screen, so its ok/bad/neutral now come from the theme.
+    private var tokens: Theme.Tokens { appTheme.tokens }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -70,7 +75,7 @@ struct ConnectionBanner: View {
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.caption2)
-                .foregroundColor(Theme.Semantic.bad)
+                .foregroundColor(tokens.bad)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             // t_139168ce: the OTHER group failure — a build that cannot NAME
@@ -91,7 +96,9 @@ struct ConnectionBanner: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 8)
-        .background(Theme.Semantic.tintOverlay(bannerColor))
+        // One recipe, one place: the 16% wash `Semantic.tintOverlay` defines,
+        // painted from the themed base this banner already resolved.
+        .background(bannerColor.opacity(0.16))
     }
 
     private var bannerText: String {
@@ -131,12 +138,12 @@ struct ConnectionBanner: View {
 
     private var bannerColor: Color {
         if settings.appGroupUnavailable {
-            return Theme.Semantic.bad
+            return tokens.bad
         }
         switch monitor.status {
-        case .reachable: return Theme.Semantic.ok
-        case .unreachable: return Theme.Semantic.bad
-        case .unknown: return Theme.Semantic.neutral
+        case .reachable: return tokens.ok
+        case .unreachable: return tokens.bad
+        case .unknown: return tokens.tx3
         }
     }
 }
@@ -155,6 +162,11 @@ struct ConfigView: View {
     /// In-app update feed (t_2a1e5913). Injected by HSCCApp; about/banner only.
     @EnvironmentObject private var updates: UpdateChecker
     @Environment(\.openURL) private var openURL
+    /// This wave: the Settings root is a themed surface — its chrome reads
+    /// `tokens.*` from the selected theme, injected by HSCCApp at the root.
+    @Environment(\.appTheme) private var appTheme
+
+    private var tokens: Theme.Tokens { appTheme.tokens }
 
     // Local editing state seeded from the store.
     @State private var hostField: String = ""
@@ -273,7 +285,7 @@ struct ConfigView: View {
                                 showingToken.toggle()
                             } label: {
                                 Image(systemName: showingToken ? "eye.slash" : "eye")
-                                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                    .foregroundColor(tokens.tx2)
                             }
                             .buttonStyle(.borderless)
                             .accessibilityLabel(showingToken ? "Hide token" : "Show token")
@@ -292,7 +304,7 @@ struct ConfigView: View {
                     if fallbackFields.isEmpty {
                         Text("No extra addresses — only the Host above is tried.")
                             .font(.caption)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                     }
                     ForEach(fallbackFields.indices, id: \.self) { index in
                         HStack(spacing: Theme.Spacing.sm.rawValue) {
@@ -370,7 +382,7 @@ struct ConfigView: View {
                         } icon: {
                             Image(systemName: testIsSuccess == true ? "checkmark.circle.fill" : "xmark.circle.fill")
                         }
-                        .foregroundColor(testIsSuccess == true ? Theme.Semantic.ok : Theme.Semantic.bad)
+                        .foregroundColor(testSuccessColor)
                     }
                     // EVERY address gets a row — not just the first one that
                     // answered. A dead fallback must be visible here, not on
@@ -379,18 +391,18 @@ struct ConfigView: View {
                         ForEach(report.results) { row in
                             HStack(spacing: Theme.Spacing.sm.rawValue) {
                                 Image(systemName: row.isOK ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundColor(row.isOK ? Theme.Semantic.ok : Theme.Semantic.bad)
+                                    .foregroundColor(row.isOK ? tokens.ok : tokens.bad)
                                 Text(row.host)
-                                    .foregroundColor(Theme.Semantic.onSurface)
+                                    .foregroundColor(tokens.tx)
                                 if report.willUse(row.host) {
                                     Text("will use")
                                         .font(.caption2)
-                                        .foregroundColor(Theme.Semantic.accent)
+                                        .foregroundColor(tokens.acc)
                                 }
                                 Spacer(minLength: 0)
                                 Text(row.detail)
                                     .font(.caption)
-                                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                    .foregroundColor(tokens.tx2)
                             }
                         }
                     }
@@ -459,18 +471,18 @@ struct ConfigView: View {
                                      : "questionmark.circle"))
                         }
                         .font(.footnote)
-                        .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                        .foregroundColor(tokens.tx2)
                         .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("Not checked yet.")
                             .font(.footnote)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                     }
 
                     if let lastChecked = updates.lastChecked {
                         Text("Last checked \(lastChecked.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                     }
                 } header: {
                     Text("About")
@@ -482,13 +494,13 @@ struct ConfigView: View {
                     if let tokenSaveFailure = settings.tokenSaveFailure {
                         Label(tokenSaveFailure, systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
-                            .foregroundColor(Theme.Semantic.bad)
+                            .foregroundColor(tokens.bad)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if settings.appGroupUnavailable {
                         Label("The shared App Group isn't reachable on this install, so saved settings won't reach the widget or Siri. Reinstall the app to fix it — the app itself still connects fine.", systemImage: "exclamationmark.triangle.fill")
                             .font(.footnote)
-                            .foregroundColor(Theme.Semantic.bad)
+                            .foregroundColor(tokens.bad)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     // t_139168ce: the same un-NAMED-group warning at the
@@ -614,11 +626,11 @@ struct ConfigView: View {
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.borderedProminent)
-        .tint(Theme.Semantic.accent)
+        .tint(tokens.acc)
         .disabled(!hasEdits)
         .padding(.horizontal, Theme.Spacing.md.rawValue)
         .padding(.vertical, Theme.Spacing.sm.rawValue)
-        .background(Theme.Semantic.surface)
+        .background(tokens.bg)
         .accessibilityHint(hasEdits
             ? "Saves host, port and token for this cluster"
             : "Nothing to save — no field has changed")
@@ -662,12 +674,12 @@ struct ConfigView: View {
                 HSStatusDot(healthColor(cluster.health))
                 VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                     Text(cluster.name)
-                        .foregroundColor(Theme.Semantic.onSurface)
+                        .foregroundColor(tokens.tx)
                         .lineLimit(1)
                     if !cluster.host.isEmpty {
                         Text("\(cluster.host):\(cluster.port) · \(healthLabel(cluster.health))")
                             .font(.caption)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                             .lineLimit(1)
                     }
                     if isActive {
@@ -675,14 +687,14 @@ struct ConfigView: View {
                         // merely which one is first in the saved list.
                         Text("In use: \(inUseHost(for: cluster)):\(cluster.port)")
                             .font(.caption2)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                             .lineLimit(1)
                     }
                 }
                 Spacer()
                 if isActive {
                     Image(systemName: "checkmark.circle.fill")
-                        .foregroundColor(Theme.Semantic.ok)
+                        .foregroundColor(tokens.ok)
                         .accessibilityLabel("Active cluster")
                 }
             }
@@ -737,11 +749,19 @@ struct ConfigView: View {
         }
     }
 
+    /// Overall result of the last test-connection attempt, themed. One bound
+    /// value: the `Label { } icon: { }` around it does not type-check with an
+    /// inline `tokens.*` ternary at the modifier (over the type-check budget;
+    /// a name here costs nothing and keeps the body readable).
+    private var testSuccessColor: Color {
+        testIsSuccess == true ? tokens.ok : tokens.bad
+    }
+
     private func healthColor(_ health: ClusterHealth) -> Color {
         switch health {
-        case .ok: return Theme.Semantic.ok
-        case .failed: return Theme.Semantic.bad
-        case .unknown: return Theme.Semantic.neutral
+        case .ok: return tokens.ok
+        case .failed: return tokens.bad
+        case .unknown: return tokens.tx3
         }
     }
 
@@ -899,14 +919,14 @@ struct ConfigView: View {
                 } label: {
                     HStack(spacing: Theme.Spacing.md.rawValue) {
                         Image(systemName: surfaceIcon(kind))
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                             Text(surfaceName(kind))
-                                .foregroundColor(Theme.Semantic.onSurface)
+                                .foregroundColor(tokens.tx)
                             Text("\(surface.refreshMinutes) min refresh")
                                 .font(.caption)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                             // What this surface will actually show (t_3dd38411).
                             // Read through the SAME resolution the widget
                             // extensions use — `scope(for:)`, own choice first,
@@ -914,13 +934,13 @@ struct ConfigView: View {
                             // advertise a slice the store does not hold for it.
                             Text(scopeLine(kind))
                                 .font(.caption)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                             // The Lock Screen families this surface ships
                             // (L2 Gauges). Live Activities omit the line.
                             if let lockScreen = kind.lockScreenFamilies {
                                 Text(lockScreen)
                                     .font(.caption)
-                                    .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                    .foregroundColor(tokens.tx2)
                             }
                         }
                         Spacer(minLength: 0)
@@ -1092,6 +1112,11 @@ private struct ScopeChoice: Identifiable {
 struct WidgetSurfaceEditor: View {
     let kind: WidgetSurfaceKind
     let store: WidgetSettingsStore
+    @Environment(\.appTheme) private var appTheme
+
+    /// Themed caption text — this editor is reachable from the Settings
+    /// screen, so it follows the selected theme with the rest of it.
+    private var tokens: Theme.Tokens { appTheme.tokens }
 
     /// Which of the three pickers a binding belongs to (t_3dd38411). The three
     /// pickers are ONE choice — at most one field of a scope may be set — so a
@@ -1176,12 +1201,12 @@ struct WidgetSurfaceEditor: View {
                             ProgressView()
                             Text("Loading boards, projects and nodes…")
                                 .font(.caption)
-                                .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                                .foregroundColor(tokens.tx2)
                         }
                     } else if scopeListsAreEmpty {
                         Text("No board, project or node came back from the cluster, so only All is offered here. Check the connection at the top of this screen, then reload.")
                             .font(.caption)
-                            .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                            .foregroundColor(tokens.tx2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -1224,7 +1249,7 @@ struct WidgetSurfaceEditor: View {
                 Section {
                     Text("This surface always shows the whole fleet. Its route ignores a board, project or node, so there is nothing to pick here — choosing a scope and being shown everything anyway would be a control that lies.")
                         .font(.caption)
-                        .foregroundColor(Theme.Semantic.onSurfaceMuted)
+                        .foregroundColor(tokens.tx2)
                         .fixedSize(horizontal: false, vertical: true)
                 } header: {
                     Text("Scope")

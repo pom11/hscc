@@ -62,6 +62,13 @@ struct HSCCApp: App {
                 .environmentObject(widgetSettings)
                 .environmentObject(router)
                 .environmentObject(updates)
+                // This wave (t_8e363169): the Settings + Appearance surfaces
+                // read their colours from the SELECTED theme's tokens, so the
+                // one F1 state has to reach them as an observable value — a
+                // picker tap re-renders every themed view AND flips the
+                // window scheme below, atomically, from this single write.
+                .environment(\.appTheme, appTheme)
+                .environment(\.setAppTheme) { appTheme = $0 }
                 // The five-theme rule (A1, wired by F1): Paper renders light,
                 // the other four themes stay dark — the one boolean
                 // `AppTheme.isLight` decides the scheme, so a new theme cannot
