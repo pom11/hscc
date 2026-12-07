@@ -96,6 +96,15 @@ SHAPE_CHECKED: dict[str, dict] = {
     # answer False from their own ``except`` in a sandbox, so the keys measured are
     # the handler's, not a stub's.
     "GET /v1/projects/new/plan": {"name": "demo", "repo": "/tmp/demo"},
+    # --- t_24bcd722: the single-pad widget read ----------------------------------- #
+    # No seam stub and none is admissible: the handler is a pure passthrough of
+    # `orchpad_pad.run_pad_view`, which ALWAYS answers the same 6 keys — the
+    # NO-LIVE tripwire refuses the spawn, the spawn catch turns that into the
+    # degraded branch, and the degraded branch is key-for-key the healthy one
+    # (pinned by tests/test_orchpad_pad.py). So the sandbox measures the real
+    # contract, not a stub's fiction: pinning it is honest precisely because
+    # every return path is the same shape.
+    "GET /v1/orchpad": {},
 }
 
 #: ``(METHOD, display path) -> [(module, attribute, replacement)]``, applied to the
