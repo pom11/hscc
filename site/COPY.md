@@ -204,6 +204,9 @@ The background watcher that does the checking and the healing.
   `enable`, `disable`.
 - `hscc cards monitor` — one live panel per running card, streaming what its
   worker is doing.
+- `hscc orchpad monitor` — one frame of every orchestrator pad, rendered by
+  the standalone orchpad tool itself; `--live` redraws until Ctrl-C. Without
+  the tool installed it exits non-zero with the install pointer.
 - `hscc main` — the main orchestrator (`general` by default): bring its pane up,
   see whether it is busy, and edit the wake-up schedule the watcher fires into
   it.

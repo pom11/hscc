@@ -1,4 +1,4 @@
-HSCC — Hermes Spark Cluster Control   v2.17.3
+HSCC — Hermes Spark Cluster Control   v2.17.9
 Turn a DGX Spark GPU cluster into a self-running fleet of AI agents.
 Usage:  hscc <command> [args]        hscc help <command>   for details
 Daemon control
@@ -59,8 +59,11 @@ Cluster & templates
   kanban <cmd>
       Board hygiene: blocked stale monitor pause resume paused enforce
   merge-queue <cmd>
-      Local merge queue: status list add remove pause resume enable disable
+      Local merge queue: status list add remove hold unhold pause resume
+      enable disable
   cards monitor [--live] One live panel per running card, streaming its worker
+  orchpad monitor [--live]
+      Orchestrator pad frames, rendered by the orchpad tool
   main start|status|wakeups Main orchestrator pane and daemon wake-up schedule
   orch inject <p> "<msg>"
       Inject into a running Hermes REPL pane (tmux; not orch_message)
