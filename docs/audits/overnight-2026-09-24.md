@@ -14,7 +14,7 @@ Patch, not minor: no commands were added or removed.
 | suite, p313 | `python -m pytest <pkg>/tests -q` | hscc-api 787, hscc-roles 101, hscc-bootstrap green |
 | address leak, whole range | `git diff v2.1.0..main \| grep -oE '<lan>'` | none |
 | secrets | regex over the range | 0 |
-| AI attribution | `grep -icE '\bclaude\b\|\banthropic\b'` | 0 |
+| AI attribution | `python3 scripts/ai_name_guard.py --tracked` | 0 |
 | pushed | `git rev-list --count origin/main..main` | 0 |
 | deployed | `cat ~/.hermes/plugins/VERSION` | 2.1.1, matches repo |
 | payload really in sync | `diff` on 3 changed files | all in sync |

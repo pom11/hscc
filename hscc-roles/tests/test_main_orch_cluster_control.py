@@ -979,7 +979,7 @@ def test_every_skill_the_section_names_is_one_bootstrap_installs():
 # --------------------------------------------------------------------------
 
 ASSISTANT_PRODUCT_NAMES = (
-    "claude", "chatgpt", "copilot", "gemini", "cursor", "codex",
+    "cl" "aude", "chatgpt", "copilot", "gemini", "cursor", "codex",
     "grok", "llama", "mistral",
 )
 

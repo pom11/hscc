@@ -23,7 +23,7 @@ per-card results accumulate below.
   7. pom11/hscc is PUBLIC — scan every commit for LAN addresses + secrets; scrub to
      100.64.0.1 (never drop work). No api keys/tokens ever.
   8. No working notes at repo root — they go in docs/audits/.
-  9. No Claude/AI attribution anywhere.
+  9. No AI attribution anywhere.
   10. Report after each card: branch, commits-ahead-of-main before merge, suite numbers
       under BOTH interpreters, merged/pushed/deployed yes-no + the command that produced
       each number.

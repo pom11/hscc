@@ -309,7 +309,7 @@ MAX_LOCAL_TEST_LEGS = 3
 #: Apple-client arms of .github/scripts/leg_select.py::_RULES — the two tables
 #: must stay in step, pinned by test_local_selection_agrees_with_leg_select.
 NARROW_TO_SCRIPTS_LEG = ("changelog.d/", "docs/", "site/", "README",
-                         "CLAUDE.md", "AGENTS.md", "macos-app/", "ios-app/")
+                         "AGENTS.md", "macos-app/", "ios-app/")
 
 #: The leg that parses and lints them (scripts/tests), per that same map.
 SCRIPTS_LEG = "scripts"

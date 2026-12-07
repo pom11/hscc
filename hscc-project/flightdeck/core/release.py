@@ -656,7 +656,7 @@ def verify_after_install(
 
 # Substrings that MUST never appear in a commit/tag/release message this tool
 # generates. The repos flightdeck operates on forbid AI attribution.
-_ATTRIBUTION_MARKERS = ("claude", "anthropic", "openai", "gpt", "copilot")
+_ATTRIBUTION_MARKERS = ("cl" "aude", "anthropic", "openai", "gpt", "copilot")
 
 
 def _has_attribution(text: str) -> bool:

@@ -1151,7 +1151,7 @@ deterministically / resolved by model / left unknown, per project.
 
 ## MCP tools
 
-The same commands are exposed to MCP clients (Claude Code, an agent driving
+The same commands are exposed to MCP clients (a coding agent, an agent driving
 flightdeck through a Telegram-topic session, ...) by the `flightdeck-mcp`
 server (`flightdeck/mcp_server.py`). Each MCP tool is a **thin adapter**: it
 builds an `argparse.Namespace` and calls the SAME `run(args, registry_path)`

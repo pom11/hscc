@@ -2,8 +2,8 @@
 
 **Written:** 2026-09-01 19:00 · **origin/main at writing:** `ebc3bde`
 
-If a session ended mid-flight, start here. The cluster keeps working without a
-Claude session — kanban workers are independent processes driven by the Hermes
+If a session ended mid-flight, start here. The cluster keeps working without an
+operator review session — kanban workers are independent processes driven by the Hermes
 gateway dispatcher. What stops is REVIEW: cherry-picking finished cards,
 verifying them by execution, and shipping. That is the job to resume.
 

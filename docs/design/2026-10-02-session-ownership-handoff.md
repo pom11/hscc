@@ -14,7 +14,7 @@ app send is refused by Hermes' per-session exclusivity fence with
 `SESSION_NOT_OWNED` (4090) before a turn starts — no reply, no working indicator,
 nothing written. The HSCC bridge already degrades gracefully (working indicator +
 `session_busy` notice), but the operator wants the app to be able to genuinely
-drive the session from the phone, the way Claude Code's remote control lets a
+drive the session from the phone, the way coding-agent remote-control apps let a
 remote drive the same agent.
 
 ## The two fences (from hermes source, confirmed by reading the code)
@@ -39,7 +39,7 @@ remote drive the same agent.
   process (`_detached_lease_holder` iterates `_sessions`, requires dead transport).
   It explicitly leaves "live foreign pid" exclusivity untouched.
 - `hermes acp` (ACP server, `acp_adapter/`) — Agent Client Protocol, the same
-  protocol family Claude Code's remote control uses. IDE integration today.
+  protocol family coding-agent remote controls use. IDE integration today.
 - `GatewayDriver` + serve sidecar (`hscc-api/gateway_*`) — HSCC's bridge.
 
 ## Missing piece (the patch)

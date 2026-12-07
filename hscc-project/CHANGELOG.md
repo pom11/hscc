@@ -165,7 +165,7 @@
   card, refuses an active (running/claimed) source card and unknown target
   projects. Both commands are registered as MCP tools.
 - `flightdeck-mcp` registered as an MCP server for both Hermes
-  (`~/.hermes/config.yaml` `mcp_servers`) and Claude Code, so the orchestrator
+  (`~/.hermes/config.yaml` `mcp_servers`) and other MCP clients, so the orchestrator
   can drive flightdeck directly through a Telegram topic session.
 - `topics audit` now honours the `ignored_topics` list `project sync
   --ignore-topic` already persists — a topic marked known-permanent stopped
@@ -258,7 +258,7 @@
 ## [0.2.0] — the fleet learns
 
 ### Added
-- **MCP server** (`flightdeck-mcp`) — 15 tools so Claude or any MCP client can
+- **MCP server** (`flightdeck-mcp`) — 15 tools so any MCP client can
   drive flightdeck directly. The 6 mutating tools default to `apply=False`.
 - `ingest` — drafts a project's ROADMAP from Hermes skill references, the repo
   (README, docs, git subjects) and its Telegram topic. Synthesis runs as a
