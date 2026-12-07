@@ -329,8 +329,12 @@ def test_hscc_kanban_dispatcher_keeps_json_for_delegated_verbs(monkeypatch, caps
     assert json.loads(capsys.readouterr().out)["caps"] == [6, 2]
 
 
+_CACHE_COLS = ("cache_read_tokens", "cache_write_tokens")
+                                 # the two cache columns v0.23 writes per session;
+                                 # 'in' in this view is input + both of them
 _SESSION_COLS = ("id", "source", "started_at", "input_tokens", "output_tokens",
-                 "ended_at", "title", "last_activity_at", "last_activity_description")
+                 "ended_at", "title", "last_activity_at", "last_activity_description",
+                 "cache_read_tokens", "cache_write_tokens")
                                  # the reader-facing subset of the live 65 columns;
                                  # legacy rows are the first 5 (see the CREATE TABLE)
 
@@ -341,9 +345,14 @@ def _state_db(path, rows, leases=(), *, lease_table=True, nullable_source=False)
 
     ``rows`` keeps the historical ``(id, source, started_at, input_tokens,
     output_tokens)`` shape — the columns the token tests read — padded with
-    NULLs for the v0.23 columns they do not care about. Pass the full 9-tuple
+    NULLs for the v0.23 columns they do not care about (NULL cache counts as 0
+    in every reader here, as it does on the store side). Pass the 9-tuple
     ``(id, source, started_at, input, output, ended_at, title,
-    last_activity_at, last_activity_description)`` when a test needs them.
+    last_activity_at, last_activity_description)`` when a test needs them, and
+    the full 11-tuple with ``cache_read_tokens, cache_write_tokens`` appended
+    when a test wants a non-zero cache — the measured live ratio on this host
+    is roughly 1685 M cache reads against 230 M plain input, so a token test
+    without cache rows depicts a fleet that does not exist.
 
     ``nullable_source=True`` drops the live ``NOT NULL`` on ``source``. A real
     store cannot hand the readers a NULL source (measured: ``source IS NULL`` = 0
@@ -368,6 +377,7 @@ def _state_db(path, rows, leases=(), *, lease_table=True, nullable_source=False)
               "started_at REAL NOT NULL, input_tokens INTEGER, output_tokens INTEGER, "
               "ended_at REAL, title TEXT, last_activity_at REAL, "
               "last_activity_description TEXT, "
+              "cache_read_tokens INTEGER, cache_write_tokens INTEGER, "
               "rewind_count INTEGER NOT NULL DEFAULT 0, "
               "archived INTEGER NOT NULL DEFAULT 0, "
               "hidden INTEGER NOT NULL DEFAULT 0, "
@@ -407,7 +417,7 @@ def test_attach_tokens_matches_worker_session_and_sums_24h(tmp_path):
     run = d["running"][0]
     assert (run["tok_in"], run["tok_out"]) == (18_000_000, 202_000)
     # 24h: 'mine' (5h ago) + 'old' (5h50m ago) + qa's, never cli or >24h
-    assert d["tokens_24h"] == [18_000_000 + 9 + 1_000, 202_000 + 9 + 50]
+    assert d["tokens_24h"] == [18_000_000 + 9 + 1_000, 202_000 + 9 + 50, 0]
 
 
 def test_attach_tokens_without_state_db_leaves_dashes(tmp_path):
@@ -426,7 +436,7 @@ def test_attach_tokens_without_state_db_leaves_dashes(tmp_path):
 # `owner_admitted` task_event for `tasks.current_run_id`
 # (payload keys: birth, db, pid, request_id, session_id). `task_runs` has no
 # session column, so that event is the only board-side run -> session link.
-# Cards claimed in the same second — what the operator hit on ecofire-bc with
+# Cards claimed in the same second — what the operator hit on a busy board with
 # t_a727e3b8 / t_2e818869 / t_48c90037 — are indistinguishable to a
 # started_at window, so identity is the only thing that can attribute tokens.
 
@@ -441,11 +451,11 @@ def _tri_board(db_path, run_started_at):
 
     def build(c):
         for i, (tid, run_id, sid) in enumerate(cards):
-            _run(c, run_id, tid, profile="ecofire-bc-engineer",
+            _run(c, run_id, tid, profile="sample-engineer",
                  started_at=run_started_at, last_heartbeat_at=NOW - 30)
             c.execute("INSERT INTO tasks (id,title,assignee,status,created_at,current_run_id) "
                       "VALUES (?,?,?,'running',?,?)",
-                      (tid, f"job {i}", "ecofire-bc-engineer", run_started_at, run_id))
+                      (tid, f"job {i}", "sample-engineer", run_started_at, run_id))
             c.execute("INSERT INTO task_events (task_id,run_id,kind,payload,created_at) "
                       "VALUES (?,?,?,?,?)",
                       (tid, run_id, "owner_admitted",
@@ -478,7 +488,7 @@ def test_three_cards_started_in_one_second_get_three_distinct_token_pairs(tmp_pa
     """The reported bug: all three printed `1.4M/22k` because every window
     matched the same `ORDER BY started_at LIMIT 1` session row."""
     started = NOW - 600                      # identical claim second for all three
-    db = tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db"
+    db = tmp_path / "profiles" / "sample-engineer" / "state.db"
     _state_db(db, [
         ("local-aaa", "kanban", started + 2, 1_000_000, 12_000),
         ("local-bbb", "kanban", started + 2, 2_738_286, 34_510),
@@ -498,7 +508,7 @@ def test_known_session_id_never_falls_back_to_the_window(tmp_path):
     """A run WITH an `owner_admitted` event must not be matched by time: the
     window would happily hand back the neighbouring card's session."""
     started = NOW - 600
-    db = tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db"
+    db = tmp_path / "profiles" / "sample-engineer" / "state.db"
     _state_db(db, [("local-neighbour", "kanban", started + 1, 999, 9)])   # inside the window
     d = _collect(kb=_FakeKb({"tri": _tri_board(str(db), started)}))
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
@@ -523,7 +533,7 @@ def test_owner_admitted_payload_db_wins_over_the_profile_path(tmp_path):
     started = NOW - 600
     owner = tmp_path / "elsewhere" / "state.db"
     _state_db(owner, [("local-aaa", "kanban", started + 2, 111, 1)])
-    _state_db(tmp_path / "profiles" / "ecofire-bc-engineer" / "state.db",
+    _state_db(tmp_path / "profiles" / "sample-engineer" / "state.db",
               [("local-aaa", "kanban", started + 2, 777, 7)])   # stale copy
     d = _collect(kb=_FakeKb({"tri": _tri_board(str(owner), started)}))
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
@@ -562,9 +572,12 @@ def test_render_shows_card_tokens_and_the_token_table_once():
     """
     d = _collect()
     d["running"][0].update(tok_in=18_000_000, tok_out=202_000)
-    d["tokens"] = {"workers": {"24h": [100_000_000, 3_000_000], "7d": [200_000_000, 6_000_000]},
-                   "scheduled": {"24h": [10_000_000, 1_000_000], "7d": [20_000_000, 2_000_000]},
-                   "orchestrators": {"24h": [20_000_000, 200_000], "7d": [70_000_000, 700_000],
+    d["tokens"] = {"workers": {"24h": [100_000_000, 3_000_000, 90_000_000],
+                               "7d": [200_000_000, 6_000_000, 150_000_000]},
+                   "scheduled": {"24h": [10_000_000, 1_000_000, 0],
+                                 "7d": [20_000_000, 2_000_000, 0]},
+                   "orchestrators": {"24h": [20_000_000, 200_000, 0],
+                                     "7d": [70_000_000, 700_000, 0],
                                      "since": None}}
     d["tokens_24h"] = d["tokens"]["workers"]["24h"]
     buf = io.StringIO()
@@ -577,13 +590,15 @@ def test_render_shows_card_tokens_and_the_token_table_once():
         # `parts[1] != "="` skips the note line, which also starts with "workers"
         if len(parts) > 1 and parts[0] in kanban_live.GROUPS + ("total",) and parts[1] != "=":
             body[parts[0]] = parts[1:]
-    assert body["workers"] == ["100.0M", "3.0M", "200.0M", "6.0M"]
-    assert body["scheduled"] == ["10.0M", "1.0M", "20.0M", "2.0M"]
-    assert body["orchestrators"] == ["20.0M", "200k", "70.0M", "700k"]
-    assert body["total"] == ["130.0M", "4.2M", "290.0M", "8.7M"]     # the three added
+    assert body["workers"] == ["100.0M", "3.0M", "90%", "200.0M", "6.0M", "75%"]
+    assert body["scheduled"] == ["10.0M", "1.0M", "0%", "20.0M", "2.0M", "0%"]
+    assert body["orchestrators"] == ["20.0M", "200k", "0%", "70.0M", "700k", "0%"]
+    assert body["total"] == ["130.0M", "4.2M", "69%", "290.0M", "8.7M", "52%"]   # the three added
     assert "tokens 24h in" not in "\n".join(lines)   # the fallback line is gone
-    # and the two notes say what the rows are made of
+    # the notes say what the rows are made of, and the source line is first,
+    # so the two monitors are comparable without reconciling numbers by hand
     assert "workers = kanban+subagent+oneshot" in "\n".join(lines)
+    assert "In/Out = Hermes session tokens" in "\n".join(lines)
 
 
 def test_the_partition_bills_every_measured_source_exactly_once():
@@ -659,8 +674,8 @@ def test_a_card_started_before_the_window_is_charged_to_the_window_it_worked_in(
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
     t = d["tokens"]
-    assert t["workers"]["24h"] == [1_000, 100]      # `long`, because it was active now
-    assert t["workers"]["7d"] == [3_000, 300]       # `long` + `done`, never `gone`
+    assert t["workers"]["24h"] == [1_000, 100, 0]      # `long`, because it was active now
+    assert t["workers"]["7d"] == [3_000, 300, 0]       # `long` + `done`, never `gone`
 
 
 def test_subagent_and_telegram_land_in_the_group_the_table_names(tmp_path):
@@ -689,21 +704,21 @@ def test_subagent_and_telegram_land_in_the_group_the_table_names(tmp_path):
     ], nullable_source=True)   # a live store cannot write this (0 of 7 223 rows);
                                # the row exists only to keep the complement NULL-safe
     ledger = tmp_path / "ledger.json"
-    ledger.write_text(json.dumps([[NOW - 2 * 86400, 1_000, 100],
-                                  [NOW - 3600, 5_000, 500]]))
+    ledger.write_text(json.dumps([[NOW - 2 * 86400, 1_000, 100, 0],
+                                  [NOW - 3600, 5_000, 500, 0]]))
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW, ledger_path=str(ledger))
     t = d["tokens"]
-    assert t["workers"]["24h"] == [131, 14]             # kanban + subagent + oneshot
-    assert t["scheduled"]["24h"] == [40, 4]             # cron, on its own row
-    assert t["orchestrators"]["24h"] == [4_000, 400]    # 1000 → 5000 growth, nothing else
+    assert t["workers"]["24h"] == [131, 14, 0]          # kanban + subagent + oneshot
+    assert t["scheduled"]["24h"] == [40, 4, 0]          # cron, on its own row
+    assert t["orchestrators"]["24h"] == [4_000, 400, 0]  # 1000 → 5000 growth, nothing else
     assert t["orchestrators"]["since"] == NOW - 2 * 86400
     # the sum the operator is allowed to read as "everything on this host"
     rows = {g: cells for g, cells in kanban_live.token_rows(t)}
-    assert rows["total"][0] == [131 + 40 + 4_000, 14 + 4 + 400]
+    assert rows["total"][0] == [131 + 40 + 4_000, 14 + 4 + 400, 0]
     # and the numbers that would have been there before the partition are not:
     # neither telegram's lifetime 900/90 nor the NULL row's 100/10 in workers.
-    assert rows["workers"][0] == [131, 14]
+    assert rows["workers"][0] == [131, 14, 0]
 
 
 def test_a_workers_growth_can_never_make_the_orchestrator_row_grow(tmp_path):
@@ -722,9 +737,9 @@ def test_a_workers_growth_can_never_make_the_orchestrator_row_grow(tmp_path):
     ledger = tmp_path / "ledger.json"
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW, ledger_path=str(ledger))
-    assert d["tokens"]["workers"]["24h"] == [1_500, 150]        # card + its subagent
-    assert d["tokens"]["orchestrators"]["24h"] == [0, 0]        # first sample: no history
-    assert json.loads(ledger.read_text()) == [[NOW, 0, 0]]      # worker tokens are not in it
+    assert d["tokens"]["workers"]["24h"] == [1_500, 150, 0]        # card + its subagent
+    assert d["tokens"]["orchestrators"]["24h"] == [0, 0, 0]        # first sample: no history
+    assert json.loads(ledger.read_text()) == [[NOW, 0, 0, 0]]   # worker tokens are not in it
 
     c = sqlite3.connect(db)                                     # the card keeps working
     c.execute("UPDATE sessions SET input_tokens=input_tokens+500, "
@@ -734,8 +749,8 @@ def test_a_workers_growth_can_never_make_the_orchestrator_row_grow(tmp_path):
     d2 = _collect()
     kanban_live.attach_tokens(d2, hermes_home=str(tmp_path), now=NOW + 400,
                               ledger_path=str(ledger))
-    assert d2["tokens"]["workers"]["24h"] == [2_500, 250]       # workers follow the work
-    assert d2["tokens"]["orchestrators"]["24h"] == [0, 0]       # orchestrators do not move
+    assert d2["tokens"]["workers"]["24h"] == [2_500, 250, 0]       # workers follow the work
+    assert d2["tokens"]["orchestrators"]["24h"] == [0, 0, 0]       # orchestrators do not move
 
 
 def test_a_narrower_ledger_step_costs_nothing_and_stays_non_negative(tmp_path):
@@ -747,14 +762,14 @@ def test_a_narrower_ledger_step_costs_nothing_and_stays_non_negative(tmp_path):
     it still counts — the guarantee the deleted-session test has always pinned.
     """
     ledger = tmp_path / "ledger.json"
-    ledger.write_text(json.dumps([[NOW - 7200, 60_000, 6_000],     # still included
-                                  [NOW - 3600, 55_000, 5_500]]))   # narrowed: a drop
+    ledger.write_text(json.dumps([[NOW - 7200, 60_000, 6_000, 0],    # still included
+                                  [NOW - 3600, 55_000, 5_500, 0]]))  # narrowed: a drop
     _state_db(tmp_path / "profiles" / "hscc-orch" / "state.db",
               [("r", "cli", NOW - 30 * 86400, 56_000, 5_600)])
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW, ledger_path=str(ledger))
     o = d["tokens"]["orchestrators"]
-    assert o["24h"] == [1_000, 100]          # only 55_000 → 56_000 counts; the drop is 0
+    assert o["24h"] == [1_000, 100, 0]        # only 55_000 → 56_000 counts; the drop is 0
     assert all(v >= 0 for pair in o.values() if isinstance(pair, list) for v in pair)
 
 
@@ -772,7 +787,7 @@ def test_tokens_24h_is_the_tables_own_cell_not_a_second_measurement(tmp_path):
     ])
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
-    assert d["tokens_24h"] == d["tokens"]["workers"]["24h"] == [18_004_000, 202_040]
+    assert d["tokens_24h"] == d["tokens"]["workers"]["24h"] == [18_004_000, 202_040, 0]
 
 
 def test_no_store_at_all_is_a_dash_in_every_row(tmp_path):
@@ -804,53 +819,145 @@ def test_token_windows_are_three_groups_that_add_up(tmp_path):
         ("c1", "cron", NOW - 600, 40, 4),                      # scheduler: its own row
         ("repl", "cli", NOW - 60 * 86400, 9_000, 900)])        # weeks-old REPL: ledger only
     ledger = tmp_path / "ledger.json"
-    ledger.write_text(json.dumps([[NOW - 8 * 86400, 1_000, 100],   # before the 7d window
-                                  [NOW - 2 * 86400, 5_000, 500],
-                                  [NOW - 3600, 8_000, 800]]))
+    ledger.write_text(json.dumps([[NOW - 8 * 86400, 1_000, 100, 0],   # before the 7d window
+                                  [NOW - 2 * 86400, 5_000, 500, 0],
+                                  [NOW - 3600, 8_000, 800, 0]]))
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW, ledger_path=str(ledger))
     t = d["tokens"]
-    assert t["workers"]["24h"] == [100, 10]
-    assert t["workers"]["7d"] == [1_100, 110]
-    assert t["scheduled"]["24h"] == [40, 4] == t["scheduled"]["7d"]
+    assert t["workers"]["24h"] == [100, 10, 0]
+    assert t["workers"]["7d"] == [1_100, 110, 0]
+    assert t["scheduled"]["24h"] == [40, 4, 0] == t["scheduled"]["7d"]
     # growth since the sample at/before NOW-24h (5000 → 8000 → 9000), cron not in it
-    assert t["orchestrators"]["24h"] == [4_000, 400]
+    assert t["orchestrators"]["24h"] == [4_000, 400, 0]
     # 7d: growth from the NOW-8d sample (1000 → 9000)
-    assert t["orchestrators"]["7d"] == [8_000, 800]
+    assert t["orchestrators"]["7d"] == [8_000, 800, 0]
     assert t["orchestrators"]["since"] is None      # ledger already covers 7 days
-    assert json.loads(ledger.read_text())[-1] == [NOW, 9_000, 900]
+    assert json.loads(ledger.read_text())[-1] == [NOW, 9_000, 900, 0]
     # the three rows add up to the row the operator reads as "everything"
     rows = {g: cells for g, cells in kanban_live.token_rows(t)}
     for i, (name, _span) in enumerate(kanban_live.WINDOWS):
-        assert rows["total"][i] == [rows["workers"][i][0] + rows["scheduled"][i][0]
-                                    + rows["orchestrators"][i][0],
-                                    rows["workers"][i][1] + rows["scheduled"][i][1]
-                                    + rows["orchestrators"][i][1]], name
+        assert rows["total"][i] == [
+            sum(rows[g][i][j] for g in kanban_live.GROUPS)
+            for j in range(len(rows["workers"][i]))], name
     # --json says what the numbers are, instead of the operator guessing
     assert t["meta"]["groups"]["workers"] == ["kanban", "subagent", "oneshot"]
     assert t["meta"]["groups"]["scheduled"] == ["cron"]
     assert "active in" in t["meta"]["attribution"]
     assert "reasoning" in t["meta"]["columns"]
+    # the pin the two monitors are reconciled by: a cell's `in` is defined as
+    # the full prompt, i.e. the engine's prompt_tokens_total, in --json too
+    assert "prompt_tokens_total" in t["meta"]["columns"]
+
+
+# ── 'in' = the FULL prompt (input + cache reads + cache writes) ────────────
+#
+# Measured over the window from the engine start 12-05 18:17 (all
+# state.db files, sessions started since): engine prompt 2110 M of which
+# prefix-cache hits 1846 M (uncached 264 M), gen 16.8 M; hermes sessions
+# input 230 M + cache_read 1685 M = 1915 M, output 15.2 M. The counters AGREE —
+# the two monitors were showing different QUANTITIES, because 'in' summed
+# input_tokens alone, i.e. the ~12 % uncached remainder. These cases pin the
+# definition itself, at the row, the table, and the ledger.
+
+def test_a_rows_in_is_input_plus_cache_reads_and_writes(tmp_path):
+    """Synthetic session rows carry input + cache_read + cache_write; the
+    card's tok_in is their SUM, tok_cached is the cache_read term, and the
+    window table charges the same sum (never the uncached remainder)."""
+    started = NOW - 600
+    db = tmp_path / "profiles" / "sample-engineer" / "state.db"
+    _state_db(db, [
+        # the measured live shape of one worker session: input 365 k against
+        # 3.46 M cache reads — the row a warm fleet actually leaves behind
+        ("local-aaa", "kanban", started + 2, 365_427, 28_830,
+         None, "card", NOW - 30, "working", 3_459_840, 1_000),
+    ])
+    d = _collect(kb=_FakeKb({"tri": _tri_board(str(db), started)}))
+    kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW)
+    r = next(r for r in d["running"] if r["id"] == "t_a727e3b8")
+    assert r["tok_in"] == 365_427 + 3_459_840 + 1_000      # the full prompt
+    assert r["tok_cached"] == 3_459_840
+    assert r["tok_out"] == 28_830
+    # the 24 h window charges the same sum to workers — input alone was the bug
+    assert d["tokens"]["workers"]["24h"] == [365_427 + 3_459_840 + 1_000, 28_830,
+                                            3_459_840]
+
+
+def test_cached_share_is_cache_reads_over_in(tmp_path):
+    assert kanban_live.cached_share([200, 10, 150]) == "75%"
+    assert kanban_live.cached_share([3, 1, 2]) == "67%"        # rounds, no truncation
+    assert kanban_live.cached_share([100, 10, 0]) == "0%"
+    assert kanban_live.cached_share([0, 0, 0]) == "-"          # no prompt, no %
+    assert kanban_live.cached_share(None) == "-"               # nothing readable
+    # the running table prints it per card too
+    row = {"board": "b", "id": "t_x", "worker": "w", "run_s": 60, "hb_s": 5,
+           "title": "t", "tok_in": 200, "tok_out": 10, "tok_cached": 150}
+    assert "75%" in _running_line(row)
+
+
+def test_the_new_key_ledger_never_mixes_old_key_samples(tmp_path):
+    """LEDGER KEY CHANGE, pinned.
+
+    Old samples are `[now, in_without_cache, out]`; a new sample is
+    `[now, full_prompt_in, out, cache_read]` and its in element ALREADY
+    contains the cache. Differenced across the shapes, one window would add an
+    old uncached remainder to a new full prompt and report the join as growth.
+    `_update_ledger` therefore accepts only 4-element samples, and the file name
+    changed with the key: an old-key file planted where a new-key reader runs
+    must yield NO old sample, in memory or on disk.
+    """
+    old_key = tmp_path / "kmon_orch_tokens.legacy.json"  # a pre-key-change file
+    old_key.write_text(json.dumps([[NOW - 3600, 50_000, 5_000],
+                                   [NOW - 600, 60_000, 6_000]]))
+    new_key = tmp_path / "kmon_orch_tokens_v2.json"       # LEDGER_PATH's new value
+    new_key.write_text(json.dumps([[NOW - 90_000, 10_000, 1_000, 8_000],
+                                   [NOW - 1800, 70_000, 7_000, 56_000]]))
+    _state_db(tmp_path / "profiles" / "hscc-orch" / "state.db", [
+        ("r", "cli", NOW - 30 * 86400, 75_000, 7_500,
+         None, None, None, None, 60_000, 0)])
+    d = _collect()
+    kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW,
+                              ledger_path=str(new_key))
+    # 24 h takes the last sample at/before NOW-86_400 as its BASELINE
+    # (NOW-90_000 at 10_000) and runs to NOW's cumulative 135_000. The point is
+    # NOT the number but its SOURCE — every term is a new-key sample. Coercing
+    # the old-key 50_000/60_000 rows into this difference would move all three.
+    assert d["tokens"]["orchestrators"]["24h"] == [125_000, 6_500, 52_000]
+    stored = json.loads(new_key.read_text())
+    assert all(len(s) == 4 for s in stored)
+    assert stored[-1] == [NOW, 135_000, 7_500, 60_000]   # cumulative LIFETIME, not a window
+    # the old-key file is untouched history, not a co-tenant of the new one
+    assert json.loads(old_key.read_text())[0] == [NOW - 3600, 50_000, 5_000]
+    # a reader explicitly pointed AT an old-key file restarts clean: it drops
+    # the 3-element rows, never coerces them into the new shape (it may then
+    # append to that path — an explicit path outranks the rename; what guards
+    # production is LEDGER_PATH itself, pinned just below)
+    samples = kanban_live._update_ledger(str(old_key), NOW, [61_000, 6_100, 0])
+    assert samples == [[NOW, 61_000, 6_100, 0]]
+    assert json.loads(old_key.read_text())[-1] == [NOW, 61_000, 6_100, 0]
+    # (the module default LEDGER_PATH — the NEW file name under ~/.hscc/state —
+    # cannot be asserted here: conftest's seal redirects it into the tmp home,
+    # which is itself proof the seal is wired for this module)
 
 
 def test_ledger_survives_a_deleted_session_and_reports_since(tmp_path):
     ledger = tmp_path / "ledger.json"
-    samples = [[NOW - 7200, 5_000, 500], [NOW - 3600, 1_000, 100]]   # a session got deleted
+    samples = [[NOW - 7200, 5_000, 500, 4_000], [NOW - 3600, 1_000, 100, 800]]   # a session got deleted
     ledger.write_text(json.dumps(samples))
     _state_db(tmp_path / "profiles" / "x-orch" / "state.db", [("r", "cli", NOW - 86400 * 30, 1_600, 160)])
     d = _collect()
     kanban_live.attach_tokens(d, hermes_home=str(tmp_path), now=NOW, ledger_path=str(ledger))
     o = d["tokens"]["orchestrators"]
-    assert o["24h"] == [600, 60]                    # the drop costs 0, never negative
+    assert o["24h"] == [600, 60, 0]                  # the drop costs 0, never negative
     assert o["since"] == NOW - 7200                 # less than 7 days of history
 
 
 def test_ledger_samples_at_most_every_step(tmp_path):
     ledger = tmp_path / "ledger.json"
-    kanban_live._update_ledger(str(ledger), NOW, [1, 1])
-    kanban_live._update_ledger(str(ledger), NOW + 60, [2, 2])        # too soon: not stored
-    kanban_live._update_ledger(str(ledger), NOW + 400, [3, 3])
-    assert json.loads(ledger.read_text()) == [[NOW, 1, 1], [NOW + 400, 3, 3]]
+    kanban_live._update_ledger(str(ledger), NOW, [1, 1, 0])
+    kanban_live._update_ledger(str(ledger), NOW + 60, [2, 2, 0])       # too soon: not stored
+    kanban_live._update_ledger(str(ledger), NOW + 400, [3, 3, 0])
+    assert json.loads(ledger.read_text()) == [[NOW, 1, 1, 0], [NOW + 400, 3, 3, 0]]
 
 
 # ── orchestrators: live turns from the session store (t_1f14c019) ─────────
@@ -1038,8 +1145,10 @@ def test_a_profile_dir_that_is_not_a_plain_token_never_becomes_a_path(tmp_path):
 
 def test_render_shows_orchestrators_and_7d_tokens():
     d = _collect()
-    d["tokens"] = {"workers": {"24h": [400_000_000, 6_000_000], "7d": [2_000_000_000, 30_000_000]},
-                   "orchestrators": {"24h": [20_000_000, 300_000], "7d": [90_000_000, 1_000_000],
+    d["tokens"] = {"workers": {"24h": [400_000_000, 6_000_000, 360_000_000],
+                               "7d": [2_000_000_000, 30_000_000, 1_800_000_000]},
+                   "orchestrators": {"24h": [20_000_000, 300_000, 15_000_000],
+                                     "7d": [90_000_000, 1_000_000, 63_000_000],
                                      "since": NOW - 3600}}
     d["orchestrators"] = [{"profile": "sphoin-orch", "session": "local-41d4ee6a",
                            "turn_s": 323, "tok_in": 97_000_000, "tok_out": 990_000,
@@ -1049,10 +1158,14 @@ def test_render_shows_orchestrators_and_7d_tokens():
     out = buf.getvalue()
     lines = out.splitlines()
     head = next(l for l in lines if l.startswith("Tokens"))
-    assert head.split() == ["Tokens", "24h", "in", "24h", "out", "7d", "in", "7d", "out"]
-    assert next(l for l in lines if l.startswith("workers")).split()[1:] == ["400.0M", "6.0M", "2.00G", "30.0M"]
-    assert next(l for l in lines if l.startswith("orchestrators ")).split()[1:] == ["20.0M", "300k", "90.0M", "1.0M"]
-    assert next(l for l in lines if l.startswith("total")).split()[1:] == ["420.0M", "6.3M", "2.09G", "31.0M"]
+    assert head.split() == ["Tokens", "24h", "in", "24h", "out", "24h", "cached",
+                            "7d", "in", "7d", "out", "7d", "cached"]
+    assert next(l for l in lines if l.startswith("workers")).split()[1:] == [
+        "400.0M", "6.0M", "90%", "2.00G", "30.0M", "90%"]
+    assert next(l for l in lines if l.startswith("orchestrators ")).split()[1:] == [
+        "20.0M", "300k", "75%", "90.0M", "1.0M", "70%"]
+    assert next(l for l in lines if l.startswith("total")).split()[1:] == [
+        "420.0M", "6.3M", "89%", "2.09G", "31.0M", "89%"]
     assert "orchestrators (1 running)" in out
     orch = next(l for l in lines if l.startswith("sphoin-orch")).split()
     assert orch == ["sphoin-orch", "local-41d4ee6a", "5m", "97.0M/990k",
@@ -1268,9 +1381,8 @@ def _archived_never_done(c):
 
 
 def test_done_24h_counts_a_completion_that_was_archived():
-    """The archive path keeps `completed_at` (measured: 54 archived rows across the
-    live boards still carry it — hscc 25 of 110, ecofire-app 10 of 24, flightdeck
-    5 of 19), so a card that finished today and was archived today used to leave
+    """The archive path keeps `completed_at` (measured: archived rows across
+    several live and archived boards still carry it), so a card that finished today and was archived today used to leave
     the `Done 24h` column, and could take its board out of the view with it. A card
     that never completed (measured: 212 archived rows with completed_at NULL) stays
     out."""
