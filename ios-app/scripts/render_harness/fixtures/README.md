@@ -1,0 +1,31 @@
+# render_harness fixtures — ONE sample instant
+
+These files are one fleet sample, so they name ONE instant and say so
+consistently. Not one file may carry a stamp that another contradicts.
+
+**The sample is 2026-12-06T09:12:04Z** (`1796548324.221337`), and
+`monitor.json`'s top-level `json.timestamp` IS that instant: the harness
+DERIVES its pinned clock from that one field (`harnessNow(fixturesDir:)`), so
+it is the value everything else must sit at or behind.
+
+Rule when you add or bump a stamp:
+
+- Nothing may be stamped AFTER `monitor.json json.timestamp`. An age measured
+  backwards is not negative on screen — `StaleState.ageMinutes` is
+  `max(0, …)`, so it reads `0 min`, i.e. "just now", for data that is not.
+- Nothing may be stamped so FAR before it that the surface goes stale in the
+  frame: each kind stale-flags past `2 x refreshMinutes`
+  (cluster 30, the other four 15 ⇒ 60 / 30 min).
+- Stamps inside one payload must agree with each other. `rows[].age_s` and
+  `rows[].enqueued_at` are the same fact for a live row
+  (`hscc-api/docs/WIDGET_ROUTES.md`: "seconds since enqueue for live rows"),
+  so they must differ by exactly the payload's own `generated_at`.
+
+Why the rule is enforced by a gate and not by care: a batch with a stamp past
+the pin printed `age=0min` on all five surfaces, no `stale ·` label, and
+`RENDER HARNESS PASSED` — while every one of its durations read `0s` for a
+card started 11 hours earlier. `assertPinnedClock` fails that by name now.
+
+The history window moves as ONE delta with the rest (its 60 s step, 1 h
+length and which buckets carry points are geometry, not clock: only the
+absolute base shifts, so no chart moves).
