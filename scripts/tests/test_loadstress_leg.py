@@ -37,6 +37,7 @@ from pathlib import Path
 import pytest
 
 import loadstress_leg as leg
+import pid_identity
 
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "scripts" / "run_tests.sh"
@@ -285,15 +286,39 @@ def test_the_survivor_detector_finds_and_takes_a_live_burner():
             f"tagged burner survived the leg's own reaper: {leg.survivors(tag)}")
     finally:
         for pid in leg.survivors(tag):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            # Re-resolved pids are guarded (t_ffae6728): killpg on a number
+            # a stranger now holds lands on the stranger's group.
+            pid_identity.kill_current_group_of(pid, signal.SIGKILL,
+                                               argv_needles=(tag,))
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait(timeout=10)
+
+
+def test_sweep_routes_through_the_identity_guard():
+    """Site wiring, un-fired (t_ffae6728): the sweep kills VIA the guard.
+
+    A live tagged process is a real sweep target; the injected kill_runner
+    records what WOULD have been killed, so a regression that re-resolves
+    and reaps strangers reddens here, not on a queue gate.
+    """
+    tag = f"hscc-loadstress-guard-{uuid.uuid4().hex}"
+    mine = subprocess.Popen(["/bin/sh", "-c", "sleep 30; :", tag],
+                            start_new_session=True)
+    try:
+        assert _wait_for(lambda: leg.survivors(tag)), (
+            "the tagged process was never findable — this test proves nothing")
+        calls = []
+        killed = leg.sweep(tag,
+                           kill_runner=lambda pgid, sig: calls.append((pgid, sig)))
+        assert killed == 1 and calls == [(mine.pid, 9)], (
+            f"the sweep reached {calls!r}, expected just the tagged pid")
+        assert mine.poll() is None, "an injected kill_runner delivered a signal"
+    finally:
+        mine.kill()
+        mine.wait(timeout=5)
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
@@ -337,10 +362,10 @@ def test_a_signal_to_the_leg_takes_the_burners_with_it(sig):
             proc.kill()
             proc.wait(timeout=10)
         for pid in leg.survivors(tag):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            # Re-resolved pids are guarded (t_ffae6728): killpg on a number
+            # a stranger now holds lands on the stranger's group.
+            pid_identity.kill_current_group_of(pid, signal.SIGKILL,
+                                               argv_needles=(tag,))
 
 
 # ── 9: the audit's blind spot ───────────────────────────────────────────────
