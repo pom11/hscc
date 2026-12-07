@@ -339,42 +339,78 @@ extension AppTheme {
 // it, or a light theme would paint dark-on-light text onto chrome that is
 // still dark.
 //
-// The shape: `HSCCApp` owns the one `@State var appTheme` (F1) and injects it
-// via `.environment(\.appTheme, …)`; every themed view reads it back with
-// `@Environment(\.appTheme)` and re-renders the moment the selection moves.
-// `@Environment` is read-only, so the Appearance picker writes the root
-// through the injected `setAppTheme` closure — one state, one source of
-// truth, live scheme flip, no second store and no polling. Views outside
-// this wave keep reading `Theme.Semantic` unchanged (dark-only until their
-// own wave lands).
+// The shape: one ObservableObject owns the selection (`AppThemeState` below),
+// `HSCCApp` reads it and injects the value via
+// `.environment("appTheme")`; every themed view reads it back with
+// `@Environment` and re-renders the moment the selection moves, because the
+// value it reads is derived from a published change. Views outside this wave
+// keep reading `Theme.Semantic` unchanged (dark-only until their own wave
+// lands).
 private struct AppThemeEnvironmentKey: EnvironmentKey {
     static let defaultValue: AppTheme = AppTheme.defaultValue
 }
 
 extension EnvironmentValues {
-    /// The selected app theme, injected once by `HSCCApp` at the root.
+    /// The selected app theme, injected once by `HSCCApp` at the root, read
+    /// from `AppThemeState.shared.theme`.
     var appTheme: AppTheme {
         get { self[AppThemeEnvironmentKey.self] }
         set { self[AppThemeEnvironmentKey.self] = newValue }
     }
 }
 
-/// The root's setter, injected beside the value: `@Environment` is a
-/// read-only wrapper, so the Appearance picker writes the ONE app-root
-/// `appTheme` state (F1's) through this closure rather than keeping a
-/// second copy. One write moves the value every themed view reads AND
-/// flips the window's `preferredColorScheme` in the same update.
-private struct AppThemeSetterKey: EnvironmentKey {
-    static let defaultValue: (AppTheme) -> Void = { _ in }
-}
+/// The ONE owner of "which theme is selected" for a running process.
+///
+/// WHY the write is the publish. `AppThemeSelection.save` only persists, so a
+/// call site that wanted the running app to apply its own choice had to make a
+/// SECOND call — and F1's HOLD on #861 was exactly that pair having drifted:
+/// the Appearance picker persisted Paper and nothing applied it until the next
+/// foreground entry re-read the suite. `select` below is now the only route
+/// from a control to a stored theme, and applying is not a step a caller can
+/// omit — it is what the write does.
+///
+/// WHY an ObservableObject and not `@State` at the root plus an injected
+/// setter: the root has to READ the selection and a control deep in the tree
+/// has to WRITE it, and the only shape where one object is both is an
+/// observed one. The previous wave injected the root's setter as an
+/// environment closure, which is the same two-call contract wearing a
+/// different hat — a caller who forgot it got a silent no-op.
+///
+/// WHY `.shared` and not an `EnvironmentObject`: the Appearance editor is
+/// compiled into the macOS target too, and a host that never injects the
+/// object crashes at render rather than failing to compile. `DeepLinkRouter
+/// .shared`, which `HSCCApp` already holds as a `@StateObject`, is the same
+/// shape for the same reason.
+///
+/// NOT a notification, a timer, a KVO observation of UserDefaults, or a poll:
+/// the write happens in this process, so publishing it is a direct
+/// assignment. The one thing a direct assignment cannot see is a selection
+/// written by ANOTHER process, and that is `refreshFromSelection` below.
+final class AppThemeState: ObservableObject {
+    static let shared = AppThemeState()
 
-extension EnvironmentValues {
-    /// The app-root theme write path. Empty default: a surface rendered
-    /// outside `HSCCApp` still persists its choice to the App Group; it
-    /// simply cannot move a root state that does not exist there.
-    var setAppTheme: (AppTheme) -> Void {
-        get { self[AppThemeSetterKey.self] }
-        set { self[AppThemeSetterKey.self] = newValue }
+    /// The selection every themed surface and the window's colour scheme read.
+    /// `private(set)`: the only ways to move it are the two named methods.
+    @Published private(set) var theme: AppTheme
+
+    private init() {
+        theme = AppThemeSelection.current()
+    }
+
+    /// The ONE write path. Persists for every extension, then publishes for
+    /// this process, so the re-render and the scheme flip are consequences of
+    /// the write rather than a second call someone has to remember.
+    func select(_ picked: AppTheme) {
+        AppThemeSelection.save(picked)
+        theme = picked
+    }
+
+    /// The cross-process fallback: re-reads what the App Group holds, for a
+    /// selection this process did not write. One defaults read, no
+    /// subscription — and because `select` persists before it publishes, a
+    /// foreground entry re-reads the value this process already applied.
+    func refreshFromSelection() {
+        theme = AppThemeSelection.current()
     }
 }
 

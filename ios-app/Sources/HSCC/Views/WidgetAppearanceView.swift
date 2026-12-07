@@ -19,15 +19,14 @@ import AppKit
 struct WidgetAppearanceView: View {
     @EnvironmentObject private var store: WidgetSettingsStore
 
-    // B1 wrote the picker's choice into `@State`; this wave reads the ONE
-    // app-root state (F1's `appTheme`, injected by HSCCApp) instead: tapping
-    // a row persists to the App Group AND moves the root state, so every
-    // themed view re-renders and the window's `preferredColorScheme` flips
-    // in the same update. An unset device still shows the shipped default,
+    // B1 wrote the picker's choice into `@State`; the previous wave read the
+    // app-root state and wrote it back through an injected closure — two calls
+    // per tap, where forgetting the second was the #861 HOLD. This card makes
+    // the WRITE the publish: a row tap calls `AppThemeState.select`, the one
+    // route from a control to a stored theme, and applying it is not a step
+    // that can be omitted. An unset device still shows the shipped default,
     // ember, because that is the environment key's default too.
     @Environment(\.appTheme) private var appTheme
-    /// The root write path injected by HSCCApp (see Theme.swift).
-    @Environment(\.setAppTheme) private var setAppTheme
 
     /// Themed chrome for this screen (row labels, icons, checkmarks).
     private var tokens: Theme.Tokens { appTheme.tokens }
@@ -43,16 +42,14 @@ struct WidgetAppearanceView: View {
     /// control that writes is offered.
     static let themeSuiteError = "This build cannot resolve its App Group, so a theme picked here could not reach the widgets. No choice was saved."
 
-    /// The picker's write path: the App Group persists the choice for every
-    /// extension, and the environment write moves the app-root state so the
-    /// scheme and every themed surface follow immediately.
+    /// The picker's binding: reads the published selection, writes it through
+    /// the ONE write path — `AppThemeState.select` persists for every
+    /// extension and publishes to the app root, so the scheme and every
+    /// themed surface follow from this single call.
     private func themeBinding() -> Binding<AppTheme> {
         Binding(
             get: { appTheme },
-            set: { picked in
-                AppThemeSelection.save(picked)
-                setAppTheme(picked)
-            }
+            set: { picked in AppThemeState.shared.select(picked) }
         )
     }
 
