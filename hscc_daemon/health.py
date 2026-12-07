@@ -4434,6 +4434,17 @@ def check_idle_monitor():
 _WORKER_RELATCH_FILE = os.path.expanduser("~/.hscc/worker_relaunch.json")
 _worker_relaunch_at = {}
 
+# (node, port) -> the detached relaunch client's Popen object, IN MEMORY only
+# (t_aab3403d). The timestamp above says WHEN we launched; it cannot say
+# whether that client is STILL running — a client hung inside its readiness
+# observation (the 3944 s `Job already running` shape) outlives the load-grace
+# window, so the timestamp guard expires while the client lives and the next
+# tick would pile up a second one. Liveness is `proc.poll()`, which doubles as
+# the zombie reaper for these fire-and-forget children. Not persisted: a pid
+# read across a daemon restart is pid-reuse-unsafe, so the record is per
+# daemon process by design.
+_worker_relaunch_proc = {}
+
 
 def _load_worker_relaunch_timestamps():
     """Load persisted worker relaunch timestamps from disk (best-effort)."""
@@ -4955,6 +4966,62 @@ def _record_container_served(key, node, port):
     _save_worker_container_state()
 
 
+def _sweep_reports_unit_running(node, port, status=None):
+    """Does sparkrun's own status sweep show a live job on (node, port)?
+
+    THE SKIP AUTHORITY for the gentle relaunch (t_aab3403d, adopting #852's
+    doctrine on the daemon half): `sparkrun run --ensure` against a job the
+    sweep already reports RUNNING prints `Job already running` and then blocks
+    in a readiness observation that needs a FRESH first inference token from a
+    launch that already happened — unsatisfiable by construction (observed
+    3944 s, ~/.hscc/relaunch-*.log). The call cannot change anything, so the
+    sweep verdict alone must prevent it, before the stop as much as the run.
+
+    Reads the SAME sanctioned structured status the A2 launch guard reads
+    (``_launch_guard_status_fn`` — sparkrun's ClusterStatusResult.to_dict(),
+    never a hand-rolled ssh/docker): a job is the unit's own span's previous
+    container when a group member / solo entry matches this host at this
+    exact port.
+
+    Returns True (job running), False (the sweep looked and saw nothing at
+    this host:port), or None (UNVERIFIABLE — total status failure or this
+    host's own error entry; "could not look" is neither evidence of a running
+    job nor of an empty host). The gentle-relaunch caller treats None as
+    proceed, matching this path's fail-OPEN house style (`_unit_is_still_
+    loading(fail_closed=False)`): shielding on unknown would strand every
+    dead unit for the duration of a status outage, while the failure mode on
+    the other side is one bounded-by-nothing client — now at most ONE,
+    because the live-client guard stops pile-ups regardless of this read.
+    """
+    if status is None:
+        status = _launch_guard_status_fn()
+    if status is launch_guard.NO_STATUS or not isinstance(status, dict):
+        return None
+    # This host specifically did not answer the sweep — it trivially shows no
+    # workloads, which must not read as "not running" (launch_guard applies
+    # the same rule before its empty-host pass).
+    if (status.get("errors") or {}).get(node):
+        return None
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    for group in (status.get("groups") or {}).values():
+        meta = group.get("meta") or {}
+        if meta.get("port") is None:
+            continue
+        if int(meta["port"]) == port:
+            for container in group.get("containers") or []:
+                if container.get("host") == node:
+                    return True
+    for entry in status.get("solo_entries") or []:
+        meta = entry.get("meta") or {}
+        if (entry.get("host") == node and meta.get("port") is not None
+                and int(meta["port"]) == port):
+            return True
+    return False
+
+
 # ── Worker auto-heal helper ────────────────────────────────────────────────
 # The heal ACTION is injectable (``_autoheal_worker_fn``) so tests can stub it;
 # production recreates ONLY the down unit through the sanctioned sparkrun stop +
@@ -5285,6 +5352,10 @@ def check_workers(pause_directory=None):
     # parked. They are still counted `down` (they are down); the list exists so
     # the stream can say why nothing was done about them.
     paused_labels = []
+    # t_aab3403d: the same pattern for units the SWEEP says are still running —
+    # counted `down` (true: they are not serving) with the launch skipped,
+    # because `run --ensure` against them provably hangs instead of repairing.
+    deferred_labels = []
     now_wall = time.time()
     grace_secs = VLLM_LOAD_GRACE_MINUTES * 60
     for u in units:
@@ -5397,6 +5468,29 @@ def check_workers(pause_directory=None):
         if last and now_wall - last < grace_secs:
             down.append(label)  # still within load grace — leave it
             continue
+        # LIVE CLIENT GUARD (t_aab3403d): the timestamp grace above says WHEN we
+        # launched, not whether that detached client is STILL alive. The
+        # incident shape — a client hung in the `--ensure` readiness
+        # observation, 3944 s — OUTLIVES the 20 min grace, so every later tick
+        # would otherwise stop the unit and pile up another identical client
+        # against the same job (3 such blocks, one log file, 2026-11-27).
+        # While a client lives, a second can only duplicate it: issue nothing,
+        # not even the stop. poll() doubles as the zombie reaper; a dead
+        # client is dropped here, so the next tick may launch again.
+        proc = _worker_relaunch_proc.get(key)
+        if proc is not None:
+            try:
+                alive = proc.poll() is None
+            except Exception:
+                alive = False            # unusable handle — treat as gone
+            if alive:
+                down.append(label)
+                log(f"Worker {label} ({node}:{port}) down but a relaunch "
+                    f"client (pid {getattr(proc, 'pid', '?')}) from an "
+                    f"earlier tick is still running — issuing NOTHING for a "
+                    f"second one", "WARN")
+                continue
+            _worker_relaunch_proc.pop(key, None)
         # SHARED LOAD GRACE (F1, HEAL_CASCADE 2026-10-14): the guard above only
         # knows about relaunches THIS path issued. A container started by wedge
         # recovery, `cluster up` or a template apply is invisible to it, so the
@@ -5428,6 +5522,29 @@ def check_workers(pause_directory=None):
                 f"stop and no relaunch (hscc node resume {node} lifts it)", "WARN")
             down.append(label)
             paused_labels.append(label)
+            continue
+        # SWEEP SKIP (t_aab3403d — #852's doctrine, this time on the daemon
+        # half). If sparkrun's own status reports a live job on this host:port,
+        # the relaunch command CANNOT change anything: `--ensure` reuses the
+        # running job and then hangs in a readiness observation that needs a
+        # fresh first inference token from a launch that already happened —
+        # unsatisfiable, 3944 s observed. The stop-then-run only reaches that
+        # call when the earlier stop failed or raced (`WARN ... relaunching
+        # anyway` is exactly that window), so the check must come BEFORE the
+        # stop, not instead of it. DEFER to the debounce auto-heal — the path
+        # above, which stops first and runs WITHOUT `--ensure` and is the only
+        # verb that can repair a running-but-hollow container — by leaving the
+        # streak to accrue. No lease, no strike: a tick that launches nothing
+        # does not count as something (pause-seam rule). NONE (unverifiable)
+        # proceeds — this path's fail-open house style; a status outage must
+        # not strand every dead unit.
+        if _sweep_reports_unit_running(node, port) is True:
+            down.append(label)
+            deferred_labels.append(label)
+            log(f"Worker {label} ({node}:{port}) down but sparkrun status "
+                f"reports the job still running — NOT issuing stop or "
+                f"`run --ensure` (ensure-of-running hangs on its readiness "
+                f"observation); deferred to auto-heal", "WARN")
             continue
         # ONE REPAIR AT A TIME (F2, HEAL_CASCADE 2026-10-14). This path fired on
         # a 60s tick against containers three other mechanisms were creating.
@@ -5489,11 +5606,16 @@ def check_workers(pause_directory=None):
             log_path = os.path.expanduser(f"~/.hscc/relaunch-{node}-{port}.log")
             try:
                 with open(log_path, "a") as log_file:
-                    subprocess.Popen(
+                    proc = subprocess.Popen(
                         _sparkrun_exec_argv(relaunch_cmd),
                         stdout=log_file, stderr=log_file,
                         start_new_session=True,
                     )
+                # Track the detached client (t_aab3403d) — the LIVE CLIENT
+                # GUARD above is what makes fire-and-forget bounded: at most
+                # one client per unit, reaped on its next visit. (A fake
+                # returning None simply opts out of tracking.)
+                _worker_relaunch_proc[key] = proc
                 relaunched.append(label)
             except Exception as e:
                 log(f"ERROR: failed to launch worker {label}: {e}", "ERROR")
@@ -5518,6 +5640,14 @@ def check_workers(pause_directory=None):
         workers_data["paused"] = paused_labels
         workers_data["message"] += (
             f", left down parked {paused_labels}")
+    if deferred_labels:
+        # Same truthful-stream rule (t_aab3403d): down + launch-skipped, with
+        # the skip AUTHORITY named (the sweep says the job is running) so a
+        # reader can tell "deferred by design, awaiting auto-heal" apart from
+        # a repair that silently never happened.
+        workers_data["deferred_running"] = deferred_labels
+        workers_data["message"] += (
+            f", deferred to auto-heal, job reported running {deferred_labels}")
     write_state("workers", workers_data)
     log(f"Workers check: {len(online)}/{len(units)} online"
         + (f", relaunched {relaunched}" if relaunched else "")
