@@ -167,6 +167,9 @@ struct DashboardSnapshot {
     /// Per-node run/wait keyed by the wire host string (identity only — a
     /// popover never renders a key, rule 3 of the reading file).
     var popoverQueues: [String: PopoverNodeQueue] = [:]
+    /// Per-node "orch" / "worker" from the node's own serving rows; a node
+    /// with no serving row is absent, which draws no role at all.
+    var popoverRoles: [String: String] = [:]
     /// The board line's non-zero rows, from the last good `/v1/mobile/summary`.
     var popoverBoards: [PopoverBoardRow] = []
     /// Boards the summary budget trimmed. nil = the route did not say; the
@@ -402,6 +405,7 @@ final class DashboardMonitor: ObservableObject {
             // claiming zeros, like every other stat in this loop.
             next.popoverSummary = PopoverFleetReading.summary(from: monitor)
             next.popoverQueues = PopoverFleetReading.queuesByNode(from: monitor)
+            next.popoverRoles = PopoverNodeReading.roles(from: monitor)
             anySuccess = true
             monitorOK = true
         case .failure(let failure):

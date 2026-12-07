@@ -63,11 +63,15 @@ struct DashboardHostRow: Equatable, Identifiable {
     /// (sparkrun) counts. nil = the route did not send it for this host.
     let usedSlots: Int?
     let freeSlots: Int?
+    /// The popover tile's w01 display strings and bands (mockup forms, not the
+    /// CLI cells) — projected from the same parsed wire numbers the cells use.
+    let tileReading: PopoverNodeTileReading
 
     init(node: MonitorNode, row: CLIMonitorHostRow) {
         id = row.host
         label = row.displayLabel
         cells = ClusterSmallGrid.Column.allCases.map { ClusterSmallGrid.Cell(column: $0, row: row) }
+        tileReading = PopoverNodeReading.nodeTile(from: row)
         isPaused = node.isPaused
         isDown = row.error != nil && !isPaused
         usedSlots = node.used_slots

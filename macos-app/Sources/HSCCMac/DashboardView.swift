@@ -316,11 +316,13 @@ struct DashboardView: View {
                         HStack(alignment: .top, spacing: Theme.Spacing.sm.rawValue) {
                             PopoverNodeTile(row: tiles[index],
                                             queue: dashboard.snapshot.popoverQueues[tiles[index].id],
+                                            role: dashboard.snapshot.popoverRoles[tiles[index].id],
                                             trend: sparkValues(for: tiles[index].id, theme: theme),
                                             theme: theme)
                             if index + 1 < tiles.count {
                                 PopoverNodeTile(row: tiles[index + 1],
                                                 queue: dashboard.snapshot.popoverQueues[tiles[index + 1].id],
+                                                role: dashboard.snapshot.popoverRoles[tiles[index + 1].id],
                                                 trend: sparkValues(for: tiles[index + 1].id, theme: theme),
                                                 theme: theme)
                             } else {
