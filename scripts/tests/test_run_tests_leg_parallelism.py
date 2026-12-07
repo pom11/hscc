@@ -264,11 +264,27 @@ _NONCES = (
 _DONE_RE = re.compile(r"^parallel: done leg=(\S+) elapsed=\d+s rc=(\d+) pack=\d+s$",
                       re.M)
 
+#: Two more per-run facts that belong to the run, not to the stream shape:
+#: the Summary's measured seconds (the stub's 0.5 s leg reads as 0 s or 1 s
+#: depending on scheduling — measured, the diff that reddened this pin on the
+#: post-#791 merge), and the stale-log sweep line t_34c5a3ed added, whose
+#: count legitimately MOVES between two runs because the first sweep consumes
+#: what the second would have scanned. Both fold to one token, count preserved,
+#: each anchored to its own line so no other line can hide inside them.
+_PER_RUN = (
+    (re.compile(r"^parallel: leg-log sweep: took \d+ stale leg-log dir\(s\)"
+                r" older than \d+s \(scanned \d+\)$", re.M), "<SWEEP>"),
+    (re.compile(r"^(  [✓✗] \S+) \(\d+s\)$", re.M), r"\1 (<T>)"),
+)
+
 
 def _fold_stream(log):
-    """The stream a READER sees, with per-run nonces folded and live completion
-    lines reduced to one token each (count preserved, so a lost line still shows)."""
+    """The stream a READER sees, with per-run nonces folded, the sweep count and
+    Summary seconds normalised, and live completion lines reduced to one token
+    each (counts preserved, so a lost line still shows)."""
     for pat, repl in _NONCES:
+        log = pat.sub(repl, log)
+    for pat, repl in _PER_RUN:
         log = pat.sub(repl, log)
     return _DONE_RE.sub("<DONE>", log)
 
