@@ -1,0 +1,84 @@
+{
+  "ok": true,
+  "generated_at": "2026-12-06T09:05:00+00:00",
+  "projects": {
+    "sample-a": {
+      "enabled": true,
+      "paused": false,
+      "repo": "example/sample-a",
+      "queue_len": 2,
+      "rows": [
+        {
+          "project": "sample-a",
+          "position": 1,
+          "pr": 901,
+          "card": "t_11223344",
+          "branch": "wt/t_11223344",
+          "state": "queued",
+          "age_s": 245,
+          "enqueued_at": "2026-12-06T09:00:55+00:00",
+          "last_result": null,
+          "detail": null,
+          "assignee": "worker-a",
+          "attempts": 0,
+          "is_last": false
+        },
+        {
+          "project": "sample-a",
+          "position": 2,
+          "pr": 902,
+          "card": "t_55667788",
+          "branch": "wt/t_55667788",
+          "state": "gating",
+          "age_s": 3310,
+          "enqueued_at": "2026-12-06T08:09:50+00:00",
+          "last_result": "checks-running",
+          "detail": null,
+          "assignee": "worker-b",
+          "attempts": 1,
+          "is_last": true
+        }
+      ]
+    },
+    "sample-b": {
+      "enabled": true,
+      "paused": false,
+      "repo": "example/sample-b",
+      "queue_len": 2,
+      "rows": [
+        {
+          "project": "sample-b",
+          "position": 1,
+          "pr": 903,
+          "card": "t_99aabbcc",
+          "branch": "wt/t_99aabbcc",
+          "state": "merging",
+          "age_s": 96,
+          "enqueued_at": "2026-12-06T08:57:24+00:00",
+          "last_result": "gate-green",
+          "detail": null,
+          "assignee": "worker-c",
+          "attempts": 0,
+          "is_last": false
+        },
+        {
+          "project": "sample-b",
+          "position": 2,
+          "pr": 904,
+          "card": "t_ddeeff00",
+          "branch": "wt/t_ddeeff00",
+          "state": "merged",
+          "age_s": 5428,
+          "enqueued_at": "2026-12-06T07:34:32+00:00",
+          "last_result": "merged",
+          "detail": null,
+          "assignee": "worker-a",
+          "attempts": 0,
+          "is_last": true
+        }
+      ]
+    }
+  },
+  "queued_total": 4,
+  "speak": "4 rows across 2 projects."
+}

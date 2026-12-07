@@ -1,0 +1,272 @@
+{
+ "success": true,
+ "json": {
+  "timestamp": 1796500000.221337,
+  "hosts": [
+   {
+    "host": "192.0.2.21",
+    "error": null,
+    "sample": {
+     "timestamp": "2026-12-06T09:12:04Z",
+     "hostname": "node-a",
+     "uptime_sec": "2864311",
+     "cpu_load_1m": "2.41",
+     "cpu_load_5m": "2.07",
+     "cpu_load_15m": "1.88",
+     "cpu_usage_pct": "12.6",
+     "cpu_freq_mhz": "3354",
+     "cpu_temp_c": "72.3",
+     "mem_total_mb": "124546",
+     "mem_used_mb": "118402",
+     "mem_available_mb": "6144",
+     "mem_used_pct": "95.1",
+     "swap_total_mb": "16383",
+     "swap_used_mb": "2411",
+     "gpu_name": "NVIDIA GB10",
+     "gpu_util_pct": "62",
+     "gpu_mem_used_mb": "98304",
+     "gpu_mem_total_mb": "122880",
+     "gpu_mem_used_pct": "80.0",
+     "gpu_temp_c": "68",
+     "gpu_power_w": "41.20",
+     "gpu_power_limit_w": "250",
+     "gpu_clock_mhz": "2405",
+     "gpu_mem_clock_mhz": "4200",
+     "sparkrun_jobs": "2",
+     "sparkrun_job_names": "sample-a_node_0,sample-b_node_0",
+     "gpu_encoder_pct": "12",
+     "gpu_decoder_pct": "0",
+     "gpu_fan_pct": "38",
+     "mem_bufcache_mb": "18022"
+    },
+    "workloads": [
+     {
+      "workload_id": "workload-a",
+      "containers": [
+       {
+        "status": "Up 9 days"
+       }
+      ]
+     }
+    ],
+    "used_slots": 2,
+    "free_slots": 1
+   },
+   {
+    "host": "192.0.2.22",
+    "error": null,
+    "sample": {
+     "timestamp": "2026-12-06T09:12:04Z",
+     "hostname": "node-b",
+     "uptime_sec": "4412877",
+     "cpu_load_1m": "1.92",
+     "cpu_load_5m": "2.34",
+     "cpu_load_15m": "2.11",
+     "cpu_usage_pct": "9.8",
+     "cpu_freq_mhz": "3354",
+     "cpu_temp_c": "66.4",
+     "mem_total_mb": "124546",
+     "mem_used_mb": "115027",
+     "mem_available_mb": "9520",
+     "mem_used_pct": "92.4",
+     "swap_total_mb": "16383",
+     "swap_used_mb": "1288",
+     "gpu_name": "NVIDIA GB10",
+     "gpu_util_pct": "47",
+     "gpu_mem_used_mb": "94208",
+     "gpu_mem_total_mb": "122880",
+     "gpu_mem_used_pct": "76.7",
+     "gpu_temp_c": "64",
+     "gpu_power_w": "37.85",
+     "gpu_power_limit_w": "250",
+     "gpu_clock_mhz": "2392",
+     "gpu_mem_clock_mhz": "4200",
+     "sparkrun_jobs": "1",
+     "sparkrun_job_names": "sample-c_node_0",
+     "gpu_encoder_pct": "0",
+     "gpu_decoder_pct": "8",
+     "gpu_fan_pct": "34",
+     "mem_bufcache_mb": "16007"
+    },
+    "workloads": [
+     {
+      "workload_id": "workload-a",
+      "containers": [
+       {
+        "status": "Up 9 days"
+       }
+      ]
+     }
+    ],
+    "used_slots": 1,
+    "free_slots": 2
+   },
+   {
+    "host": "192.0.2.23",
+    "error": null,
+    "sample": {
+     "timestamp": "2026-12-06T09:12:04Z",
+     "hostname": "node-c",
+     "uptime_sec": "3998104",
+     "cpu_load_1m": "5.18",
+     "cpu_load_5m": "4.62",
+     "cpu_load_15m": "3.75",
+     "cpu_usage_pct": "23.4",
+     "cpu_freq_mhz": "3354",
+     "cpu_temp_c": "88.7",
+     "mem_total_mb": "124546",
+     "mem_used_mb": "120881",
+     "mem_available_mb": "3665",
+     "mem_used_pct": "97.1",
+     "swap_total_mb": "16383",
+     "swap_used_mb": "4027",
+     "gpu_name": "NVIDIA GB10",
+     "gpu_util_pct": "98",
+     "gpu_mem_used_mb": "118784",
+     "gpu_mem_total_mb": "122880",
+     "gpu_mem_used_pct": "96.7",
+     "gpu_temp_c": "81",
+     "gpu_power_w": "96.31",
+     "gpu_power_limit_w": "250",
+     "gpu_clock_mhz": "2431",
+     "gpu_mem_clock_mhz": "4200",
+     "sparkrun_jobs": "2",
+     "sparkrun_job_names": "sample-d_node_0,sample-e_node_0",
+     "gpu_encoder_pct": "0",
+     "gpu_decoder_pct": "0",
+     "gpu_fan_pct": "61",
+     "mem_bufcache_mb": "8102"
+    },
+    "workloads": [
+     {
+      "workload_id": "workload-b",
+      "containers": [
+       {
+        "status": "Up 4 days"
+       }
+      ]
+     }
+    ],
+    "used_slots": 2,
+    "free_slots": 0
+   },
+   {
+    "host": "192.0.2.24",
+    "error": null,
+    "sample": {
+     "timestamp": "2026-12-06T09:12:04Z",
+     "hostname": "node-d",
+     "uptime_sec": "2156600",
+     "cpu_load_1m": "3.07",
+     "cpu_load_5m": "2.66",
+     "cpu_load_15m": "2.24",
+     "cpu_usage_pct": "15.2",
+     "cpu_freq_mhz": "3354",
+     "cpu_temp_c": "79.5",
+     "mem_total_mb": "124546",
+     "mem_used_mb": "112340",
+     "mem_available_mb": "12206",
+     "mem_used_pct": "90.2",
+     "swap_total_mb": "16383",
+     "swap_used_mb": "1863",
+     "gpu_name": "NVIDIA GB10",
+     "gpu_util_pct": "88",
+     "gpu_mem_used_mb": "110592",
+     "gpu_mem_total_mb": "122880",
+     "gpu_mem_used_pct": "90.0",
+     "gpu_temp_c": "76",
+     "gpu_power_w": "88.14",
+     "gpu_power_limit_w": "250",
+     "gpu_clock_mhz": "2450",
+     "gpu_mem_clock_mhz": "4200",
+     "sparkrun_jobs": "1",
+     "sparkrun_job_names": "sample-f_node_0",
+     "gpu_encoder_pct": "6",
+     "gpu_decoder_pct": "0",
+     "gpu_fan_pct": "52",
+     "mem_bufcache_mb": "13908"
+    },
+    "workloads": [
+     {
+      "workload_id": "workload-b",
+      "containers": [
+       {
+        "status": "Up 4 days"
+       }
+      ]
+     }
+    ],
+    "used_slots": 1,
+    "free_slots": 1
+   }
+  ]
+ },
+ "serving": [
+  {
+   "node": "192.0.2.21",
+   "port": "8001",
+   "model": "org/sample-alpha",
+   "routes": [
+    "sample-alpha"
+   ],
+   "running": 2,
+   "waiting": 1,
+   "kv": 0.42,
+   "gen_tps": 28.6,
+   "prompt_tps": 214.0,
+   "prompt_total": 184220.0,
+   "gen_total": 24610.0,
+   "error": null
+  },
+  {
+   "node": "192.0.2.22",
+   "port": "8001",
+   "model": "org/sample-alpha",
+   "routes": [
+    "sample-alpha"
+   ],
+   "running": 1,
+   "waiting": 0,
+   "kv": 0.31,
+   "gen_tps": 26.9,
+   "prompt_tps": 198.5,
+   "prompt_total": 176905.0,
+   "gen_total": 23118.0,
+   "error": null
+  },
+  {
+   "node": "192.0.2.23",
+   "port": "8002",
+   "model": "org/sample-beta",
+   "routes": [
+    "sample-beta"
+   ],
+   "running": 4,
+   "waiting": 2,
+   "kv": 0.58,
+   "gen_tps": 31.2,
+   "prompt_tps": 232.8,
+   "prompt_total": 199412.0,
+   "gen_total": 26604.0,
+   "error": null
+  },
+  {
+   "node": "192.0.2.24",
+   "port": "8002",
+   "model": "org/sample-beta",
+   "routes": [
+    "sample-beta"
+   ],
+   "running": 3,
+   "waiting": 0,
+   "kv": 0.49,
+   "gen_tps": 29.8,
+   "prompt_tps": 221.4,
+   "prompt_total": 190760.0,
+   "gen_total": 25402.0,
+   "error": null
+  }
+ ],
+ "serving_proxy_error": null,
+ "speak": "Fleet snapshot: 4 hosts sampled."
+}
