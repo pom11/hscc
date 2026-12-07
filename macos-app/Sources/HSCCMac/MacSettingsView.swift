@@ -47,7 +47,10 @@ struct MacSettingsView: View {
                 .tabItem { Label("Appearance", systemImage: "paintpalette") }
         }
         .frame(width: 780, height: 700)
-        .preferredColorScheme(.dark)
+        // t_2afea412: no `.preferredColorScheme(.dark)` here. A hard `.dark`
+        // was the literal hardcoded fallback wave B exists to remove; the
+        // Settings scene now drives the window's scheme from the injected
+        // app-root `appTheme` (see HSCCMacApp), exactly like HSCCApp:83.
         .onAppear {
             guard !didLoad else { return }
             didLoad = true

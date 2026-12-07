@@ -84,7 +84,11 @@ struct WidgetAppearanceView: View {
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
                             Text("App theme")
-                            Text(theme.displayName)
+                             // The selection is the injected root state, not a
+                             // ForEach-local name: on macOS this sidebar is
+                             // compiled but `AppThemeRows`' `theme` loop is a
+                             // different view's scope.
+                             Text(appTheme.displayName)
                                 .font(.caption)
                                 .foregroundColor(tokens.tx2)
                         }
