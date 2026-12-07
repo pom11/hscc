@@ -53,6 +53,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      "$IOS/Sources/HSCCWidgets/ClusterWidgetViews.swift" \
      "$IOS/Sources/HSCCWidgets/ClusterWidgetMetrics.swift" \
      "$IOS/Sources/HSCCWidgets/NativeStyleKit.swift" \
+     "$IOS/Sources/HSCC/Views/HSCCMark.swift" \
      "$IOS/Sources/HSCCWidgets/ClusterWidget.swift" \
      "$IOS/Sources/HSCCWidgets/ClusterSmallGrid.swift" \
      "$IOS/Sources/HSCCWidgets/CLIMonitorTableReading.swift" \

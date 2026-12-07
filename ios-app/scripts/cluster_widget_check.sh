@@ -171,7 +171,7 @@ report "the small ring draws no ink inside itself (no dark 4/4 on ember)" \
 fail_when_absent "the number half of tok/s stays owned by the text model" "$METRICS" \
   'var tokValueText: String'
 
-# t_90125915 — the w02/w07 render pass, verbatim from Claude's eyeball.
+# t_90125915 — the w02/w07 render pass, verbatim from the render review pass.
 fail_when_absent "the small ring encodes slots busy/total, not the node pair" "$VIEWS" \
   'ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,'
 fail_when_absent "both status lines are the ONE tally + waiting string" "$VIEWS" \
