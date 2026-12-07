@@ -145,16 +145,21 @@ struct Tile<Content: View>: View {
     }
 }
 
-/// The 2026-12-06 mockup's `.hd` line: a 16 pt accent H mark, the UPPERCASE
-/// caption beside it, and an optional right slot (`.r`: medium weight, not
-/// uppercased, a shade lighter). Every Home Screen family re-styled to that
-/// mockup set opens with this header — a restyled widget title is never a
-/// plain label any more. Both colours are tokens: the mark is
-/// `NativeStyle.accent` under `Theme.Semantic.onAccent`, the caption is the
-/// system secondary.
+/// The 2026-12-06 mockup's `.hd` line: a 16 pt THEME-ACCENT H mark, the
+/// UPPERCASE caption beside it, and an optional right slot (`.r`: medium
+/// weight, not uppercased, the muted role dimmed one step further — the
+/// mockup's `--tx3` step, which the widget token layer carries as a step of
+/// `secondaryText` until `WidgetStyle` grows a tertiary role of its own).
+/// Every Home Screen family re-styled to that mockup set opens with this
+/// header — a restyled widget title is never a plain label any more. The
+/// mark is `style.accent` (the selected theme's `--acc`: orange on ember)
+/// under `Theme.Semantic.onAccent`, NOT the Native system blue — the w03/w08
+/// mockups mark the header with the THEME accent, and a fixed blue rendered
+/// identical on all five themes, which is how the review caught it.
 struct NativeHeader: View {
     let title: String
     var right: String? = nil
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         HStack(spacing: 6) {
@@ -162,7 +167,7 @@ struct NativeHeader: View {
                 .font(.system(size: 10, weight: .heavy, design: .rounded))
                 .foregroundStyle(Theme.Semantic.onAccent)
                 .frame(width: 16, height: 16)
-                .background(NativeStyle.accent,
+                .background(style.accentColor,
                             in: RoundedRectangle(cornerRadius: 4, style: .continuous))
             Text(title)
                 .font(.system(size: 11, weight: .semibold))
@@ -176,7 +181,7 @@ struct NativeHeader: View {
                 Text(right)
                     .font(.system(size: 11, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(style.secondaryTextColor.opacity(0.65))
                     .lineLimit(1)
             }
         }

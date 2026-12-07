@@ -480,6 +480,7 @@ struct NeedsMeRectangular: View {
 
 struct SmallNeedsMe: View {
     let entry: NeedsMeEntry
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         Group {
@@ -490,17 +491,22 @@ struct SmallNeedsMe: View {
             } else if entry.isAllClear {
                 NeedsMeAllClearView(entry: entry, compact: true)
             } else if let newest = entry.newest {
-                // w03-S: H-mark header (no right slot), one big ACCENT count,
+                // w03-S: H-mark header (no right slot), one big THEME-ACCENT
+                // count (`style.accent`, orange on ember — not the Native
+                // system blue, which rendered identical on all five themes),
                 // its caption, the top alert's title clamped to two lines,
-                // then its age. w03 draws no clock anywhere, so this branch
-                // ends at the age line — a stale or offline read still
-                // surfaces its "stale · HH:mm" via .stale() bottom-trailing.
+                // then the mockup's `oldest · <age>` line: the age the queue
+                // has been WAITING, taken from the OLDEST unacked row, not a
+                // per-title "ago" suffix. w03 draws no clock anywhere, so
+                // this branch ends at that line — a stale or offline read
+                // still surfaces its "stale · HH:mm" via .stale()
+                // bottom-trailing.
                 VStack(alignment: .leading, spacing: 6) {
                     NativeHeader(title: "Needs you")
                     Text("\(entry.count)")
                         .font(NativeStyle.hero(42))
                         .monospacedDigit()
-                        .foregroundStyle(NativeStyle.accent)
+                        .foregroundStyle(style.accentColor)
                         .lineLimit(1)
                         .minimumScaleFactor(0.6)
                     Text(entry.count == 1 ? "item waiting on you" : "items waiting on you")
@@ -512,10 +518,12 @@ struct SmallNeedsMe: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("\(newest.ageLabel(now: entry.date)) ago")
-                        .font(NativeStyle.small())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if let oldest = entry.items.last {
+                        Text("oldest · \(oldest.ageLabel(now: entry.date))")
+                            .font(NativeStyle.small())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -570,11 +578,19 @@ struct MediumNeedsMe: View {
 private struct NeedsMeListRow: View {
     let entry: NeedsMeEntry
     let item: NeedsMeItem
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
+            // The info dot is the MUTED ROLE's token, not the `.secondary`
+            // ShapeStyle: a ShapeStyle resolves against the process
+            // appearance, and a CLI render (the harness) resolves it to
+            // dark-on-dark — the w08 review saw a black, invisible dot.
+            // Token colours are explicit and read the same everywhere.
             Circle()
-                .fill(NeedsMeRowView.color(item.level))
+                .fill(item.level == .info
+                        ? style.secondaryTextColor
+                        : NeedsMeRowView.color(item.level))
                 .frame(width: 7, height: 7)
                 .padding(.top, 4)
             VStack(alignment: .leading, spacing: 1) {
