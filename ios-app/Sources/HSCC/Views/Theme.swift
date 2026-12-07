@@ -9,10 +9,13 @@ import SwiftUI
 /// semantic colours (ok green, warn amber, bad red), retuned to stay readable
 /// on black — status must never collapse into the orange accent.
 ///
-/// The app is DARK ONLY. `HSCCApp` pins `.preferredColorScheme(.dark)` and every
-/// Info.plist sets `UIUserInterfaceStyle=Dark`; the palette has no light
-/// variants to fall back to, so a trait change can never repaint a light
-/// screen. Widgets and Live Activities compile this same file.
+/// App-wide colour scheme is driven by the five-theme selection (A1 rule,
+/// wired by F1): Paper is the one LIGHT theme, the other four stay dark, and
+/// `HSCCApp` applies `AppTheme.preferredColorScheme` at the window level.
+/// The Info.plist `UIUserInterfaceStyle=Dark` keys stay as the launch default
+/// behind that window override. This palette has no light variants to fall
+/// back to, so a themed surface must carry its own colours, never a system
+/// semantic. Widgets and Live Activities compile this same file.
 ///
 /// Every color at a call site must come from the semantic roles below (or the
 /// raw `Palette` slots), never from an ad-hoc hex or a hardcoded `.red` /
