@@ -69,7 +69,11 @@ func fixtureSnapshot(fixturesDir: String, now: Date) -> DashboardSnapshot {
         let ids = Set(hosts.flatMap { $0.workloads ?? [] }.compactMap { $0.cluster_id })
         snap.modelCount = ids.count
     }
-    let view = ClusterMonitorViewModel.project(monitor)
+    // Pinned like every other projection in either arm (t_b77aabd9): `now`
+    // reaches `CLIMonitorServingRow(row:parked:now:)`; no host here is
+    // parked, so this changes no pixel today — it removes the one way a
+    // future parked-host fixture could age against the wall clock.
+    let view = ClusterMonitorViewModel.project(monitor, now: now)
     snap.monitorResponse = monitor
     // The tile's parked-node verdicts age against `now`; passed explicitly so
     // the dropdown cannot state a parked minute count against the wall clock.
