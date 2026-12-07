@@ -137,8 +137,40 @@ struct ClusterC1Node: Equatable, Identifiable {
     let tempC: Double?
     let powerW: Double?
     let genTps: Double?
+    /// Requests running on this node's backend (its serving row), nil when the
+    /// node has no serving row to ask — the left half of the mockup's
+    /// `2/5 · 15W` tile footer.
+    let running: Int?
+    /// This node's busy / free slots (the route's `used_slots` /
+    /// `free_slots`), nil when the route did not say.
+    let usedSlots: Int?
+    let freeSlots: Int?
 
     var id: String { label }
+
+    /// The mockup's identity label (w02/w07): the octet with a leading dot.
+    /// Only a digits-only label gets the dot — a hostname fallback (a node
+    /// with no IPv4, `MonitorNode.nodeLabel`) is printed as the name it is.
+    var dottedLabel: String {
+        (!label.isEmpty && label.allSatisfy(\.isNumber)) ? ".\(label)" : label
+    }
+
+    /// The frame's slots when this row reported both halves, nil otherwise —
+    /// `free_slots` without `used_slots` is not a known total.
+    var totalSlots: Int? {
+        guard let usedSlots, let freeSlots else { return nil }
+        return usedSlots + freeSlots
+    }
+
+    /// The mockup's ONE tile footer line (w07): `run/slots · watts` —
+    /// `2/5 · 15W`. Each half that the route did not answer is an em dash,
+    /// never a formatted 0.
+    var tileFootLine: String {
+        let run = running.map(String.init) ?? "—"
+        let slots = totalSlots.map(String.init) ?? "—"
+        let watts = powerW.map { "\(Int($0.rounded()))W" } ?? "—"
+        return "\(run)/\(slots) · \(watts)"
+    }
 
     init(_ node: FleetNodeLine) {
         self.label = node.label
@@ -152,6 +184,9 @@ struct ClusterC1Node: Equatable, Identifiable {
         // An engine that answers with nothing running reports no rate; that is
         // an idle 0 tok/s, not an unknown.
         self.genTps = node.genTps ?? ((node.model != nil && node.running == 0) ? 0 : nil)
+        self.running = node.running
+        self.usedSlots = node.usedSlots
+        self.freeSlots = node.freeSlots
     }
 }
 
@@ -262,6 +297,51 @@ struct ClusterC1: Equatable {
         return "Hottest \(Int(hottestC.rounded()))°"
     }
 
+    /// Requests waiting across the serving table (`ServingSummary.waiting`),
+    /// nil when the read had no serving section to add up.
+    let waiting: Int?
+
+    /// The mockup's one status line (w02 footer, w07 header right):
+    /// `4/4 up · 0 waiting`. The tally is `FleetVerdict`'s; a waiting count
+    /// the route never sent prints `— waiting`, never a confident 0.
+    var statusLine: String {
+        let w = waiting.map { "\($0) waiting" } ?? "— waiting"
+        return "\(tally) up · \(w)"
+    }
+
+    /// Slots busy across the frame — the route's `used_slots` summed, but only
+    /// when EVERY listed row answered for its slots. One silent row would
+    /// turn a partial sum into a wrong total, and a wrong total is exactly
+    /// what the ring would then draw as a fill (w02).
+    var slotsBusy: Int? {
+        let reported = nodes.compactMap(\.usedSlots)
+        guard !nodes.isEmpty, reported.count == nodes.count else { return nil }
+        return reported.reduce(0, +)
+    }
+
+    /// Slots total across the frame — `used + free` per row, summed only when
+    /// every row reported both halves. Parked machines keep their slots in
+    /// the denominator: a parked machine's slots are still frame-listed
+    /// sparkrun capacity, and the ring measures the frame the route named.
+    var slotsTotal: Int? {
+        let totals = nodes.compactMap(\.totalSlots)
+        guard !nodes.isEmpty, totals.count == nodes.count else { return nil }
+        return totals.reduce(0, +)
+    }
+
+    /// The w02 big number (the busy half) and its caption's total, unit
+    /// printed by the caller. Unknown is a dash, never a 0.
+    var slotsBusyText: String { slotsBusy.map(String.init) ?? "—" }
+    var slotsTotalText: String { slotsTotal.map { "/\($0)" } ?? "/—" }
+
+    /// The ring's fill as a 0...100 load, so the slots ring takes the SAME
+    /// load band as the bars and the tiles' %s. Nil (or a zero-sized frame)
+    /// is not a 0 % load — it draws no ring at all.
+    var slotsLoadPercent: Double? {
+        guard let busy = slotsBusy, let total = slotsTotal, total > 0 else { return nil }
+        return Double(busy) / Double(total) * 100
+    }
+
     // MARK: L2 Lock Screen copy
     //
     // The three accessory families read these values. They are computed here
@@ -343,6 +423,7 @@ struct ClusterC1: Equatable {
         }
         self.nodes = entry.fleet?.nodes.map { ClusterC1Node($0) } ?? []
         self.hottestC = nodes.compactMap(\.tempC).max()
+        self.waiting = entry.fleet?.serving.waiting
         self.modelNames = entry.fleet?.serving.modelNames ?? []
         self.daemonRunning = entry.daemonHost?.daemon_running
         self.dataAt = entry.dataAt

@@ -128,10 +128,12 @@ fail_when_absent "a busy machine paints the brand accent, not the Native blue" "
 echo ""
 echo "w02/w07 cluster corrections"
 
-fail_when_absent "every Home Screen header is the H mark + the CLUSTER caption" "$VIEWS" \
+fail_when_absent "every Home Screen header is the H chip + the CLUSTER caption" "$VIEWS" \
   'ClusterHeader()'
-fail_when_absent "the header reuses the shipped mark, not a widget-local drawing" "$VIEWS" \
-  'HSCCMark(size: 14)'
+fail_when_absent "the header is the FILLED accent chip with the white mark (w02/w07)" "$VIEWS" \
+  'HSCCMarkChip(size: 14)'
+fail_when_absent "the chip keeps the shipped mark geometry" "$KIT" \
+  'HSCCMark(size: size, color: .white)'
 report "no body prints a lowercase 'Cluster' label — every header is the caption" \
   "$(grep -n 'ClusterC1Label(text: "Cluster")' "$VIEWS")"
 
@@ -153,12 +155,41 @@ fail_when_absent "a node with no trend keeps the single-sample bar" "$VIEWS" \
 fail_when_absent "the big GPU % paints the load colour" "$VIEWS" \
   '.foregroundStyle(NativeStyle.load(node.gpuPct))'
 
-fail_when_absent "the small headline is throughput, not the ring's own pair" "$VIEWS" \
-  'Text(c1.tokValueText)'
-fail_when_absent "the ring speaks its own pair (it is the only copy)" "$VIEWS" \
-  'nodes up'
-fail_when_absent "the number half of tok/s is owned by the text model" "$METRICS" \
+fail_when_absent "the small big number is the slots pair, unit in the caption (w02)" "$VIEWS" \
+  'Text(c1.slotsBusyText)'
+
+# The ring is SILENT since t_90125915: the old inner `4/4` printed in a dark
+# default ink and was unreadable on ember. Nothing may sit between the small
+# ring's currentValueLabel braces. Scoped to the slots ring by awk — the
+# Large family's own ring keeps its value label by design (w17).
+slotsRing=$(awk '/struct ClusterSlotsRing/,/^}/' "$VIEWS")
+report "the small ring draws no ink inside itself (no dark 4/4 on ember)" \
+  "$(printf '%s\n' "$slotsRing" | grep -A2 'currentValueLabel: {' \
+      | grep -v 'currentValueLabel' | grep -vF 'EmptyView()' | grep -v '^--' \
+      | grep -vE '^[[:space:]]*}[[:space:]]*$' | grep '[^[:space:]]')"
+
+fail_when_absent "the number half of tok/s stays owned by the text model" "$METRICS" \
   'var tokValueText: String'
+
+# t_90125915 — the w02/w07 render pass, verbatim from Claude's eyeball.
+fail_when_absent "the small ring encodes slots busy/total, not the node pair" "$VIEWS" \
+  'ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,'
+fail_when_absent "both status lines are the ONE tally + waiting string" "$VIEWS" \
+  'Text(c1.statusLine)'
+fail_when_absent "the status sentence is owned by the text model" "$METRICS" \
+  'var statusLine: String'
+fail_when_absent "a node label is the dotted octet (.244), owner in the text model" "$METRICS" \
+  'var dottedLabel: String'
+fail_when_absent "every node label a cluster body prints is the dotted one" "$VIEWS" \
+  'Text(node.dottedLabel)'
+fail_when_absent "a tile bottom is the ONE run/slots · W line (w07)" "$VIEWS" \
+  'Text(node.tileFootLine)'
+fail_when_absent "the run/slots/watts join is owned by the text model" "$METRICS" \
+  'var tileFootLine: String'
+report "no ◆ role glyph survives a cluster tile (the mockup prints none)" \
+  "$(grep -n '◆' "$VIEWS")"
+fail_when_absent "the slots pair sums only over rows that all answered" "$METRICS" \
+  'reported.count == nodes.count'
 
 # The spark's data is a real read, not an invented curve: the per-host series
 # has to be asked for, and the sizes that draw a tile are the sizes that pay.
@@ -205,6 +236,7 @@ xcrun swiftc -sdk "$SDK" -o "$TMP/cluster_widget_check" \
   Sources/Shared/WidgetSurfaceKind.generated.swift \
   Sources/Shared/WidgetDataClient.swift \
   scripts/model_decode_check/ThemeStub.swift \
+  Sources/HSCC/Views/HSCCMark.swift \
   scripts/cluster_widget_check/main.swift \
   2> "$TMP/compile.err"
 if [ -s "$TMP/compile.err" ]; then

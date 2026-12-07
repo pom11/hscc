@@ -10,6 +10,9 @@ import SwiftUI
 
 struct HSCCMark: View {
     var size: CGFloat = 28
+    /// The ink. Default is the icon's own accent; `HSCCMarkChip` passes white
+    /// so the mark can sit INSIDE a filled accent square (w02/w07 headers).
+    var color: Color = Theme.Semantic.accent
 
     /// Left bar, right bar and crossbar, in unit-square coordinates. These are
     /// the icon's measured rectangles normalised by 1024: left bar x 254–346,
@@ -29,7 +32,7 @@ struct HSCCMark: View {
                                     height: bar.height * size))
             }
         }
-        .fill(Theme.Semantic.accent)
+        .fill(color)
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }

@@ -13,11 +13,12 @@ import WidgetKit
 // cluster_widget_check.sh refuses a cluster body reaching kanban data, and
 // an invented curve is forbidden.
 //
-// small  — header + clock, a system ring on the answered/judged pair with
-//          the big tally, one util bar per node with its label, and a
-//          dot + state-word + tok/s footer.
-// medium — a header naming the fleet pair, then four node tiles: name and
-//          temperature, the big GPU %, a util bar, power and tok/s.
+// small  — header + clock, a slots ring (busy/total, silent inside) beside
+//          the big busy number, one util bar per node with its dotted-octet
+//          label, and a dot + `4/4 up · 0 waiting` footer.
+// medium — a header naming the fleet pair and carrying the status line, then
+//          four node tiles: dotted name and temperature, the big GPU %, an
+//          area spark, and one `run/slots · W` line. No clock footer (w07).
 // large  — header, a ring + verdict block (state word, tally · tok/s ·
 //          hottest, models and daemon), the node tiles as a 2x2 grid, and
 //          the 2 h total-throughput chart this size pays for.
@@ -106,15 +107,15 @@ private struct ClusterC1Label: View {
     }
 }
 
-/// The mockup's header row (w02/w07/w17/w19): the app icon's H mark and the
-/// surface's name in CAPS. The mark is the SHIPPED `HSCCMark` — the same three
-/// rectangles the app icon and every in-app brand surface draw, not a
-/// widget-local re-drawing of them — and it is the only non-system colour this
-/// kit carries, because it is the brand rather than a state band.
+/// The mockup's header row (w02/w07/w17/w19): the brand chip and the
+/// surface's name in CAPS. The chip is the shipped mark as a FILLED accent
+/// rounded square with a WHITE H (w07, and the popover header before it) —
+/// the `HSCCMark` geometry is still the app icon's three rectangles, drawn by
+/// the shared `HSCCMarkChip` rather than re-drawn here.
 private struct ClusterHeader: View {
     var body: some View {
         HStack(spacing: 4) {
-            HSCCMark(size: 14)
+            HSCCMarkChip(size: 14)
             Text("CLUSTER")
                 .font(NativeStyle.label())
                 .foregroundStyle(.secondary)
@@ -193,9 +194,36 @@ private struct ClusterFleetTallyRing: View {
     }
 }
 
-/// One mockup node tile (w07/w17): name and temperature across the top, the
-/// big GPU % in its load colour, the recorder's per-node area spark, and
-/// power · tok/s along the bottom.
+/// The mockup's small-tile ring (w02): the frame's SLOTS busy/total, not the
+/// node tally — the tally moved to the footer, where the mockup prints it.
+/// The ring draws nothing inside itself: the big number beside it speaks the
+/// pair, and a `4/4` printed DARK inside the ring was unreadable on ember
+/// (t_90125915). No answered slots is no ring — a ring around nothing is an
+/// invented circle.
+private struct ClusterSlotsRing: View {
+    let busy: Int?
+    let total: Int?
+    let loadPercent: Double?
+
+    var body: some View {
+        if let busy, let total, total > 0 {
+            Gauge(value: Double(busy), in: 0...Double(total)) {
+                // EmptyView: a non-nil label is drawn OUTSIDE the ring and
+                // collides with the big number beside it (render-probe rule).
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
+            .gaugeStyle(.accessoryCircular)
+            .tint(NativeStyle.load(loadPercent))
+            .accessibilityLabel("\(busy) of \(total) slots busy")
+        }
+    }
+}
+
+/// One mockup node tile (w07/w17): the dotted-octet name and temperature
+/// across the top, the big GPU % in its load colour, the recorder's per-node
+/// area spark, and the ONE `run/slots · watts` line along the bottom (w07).
 ///
 /// The spark is the SAME reduced series the small grid's GPU cell draws
 /// (`ClusterNodeTrends`); a node the recorder cannot answer for keeps the
@@ -208,7 +236,7 @@ private struct ClusterNodeTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
-                Text(node.isOrchestrator ? "\(node.label)◆" : node.label)
+                Text(node.dottedLabel)
                     .font(NativeStyle.sub())
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -235,14 +263,12 @@ private struct ClusterNodeTile: View {
                          tint: NativeStyle.load(node.gpuPct),
                          height: 4)
             }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(node.powerW.map { "\(Int($0.rounded())) W" } ?? "— W")
-                Text(node.genTps.map { "\(Int($0.rounded())) tok/s" } ?? "— tok/s")
-            }
-            .font(NativeStyle.small())
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+            Text(node.tileFootLine)
+                .font(NativeStyle.small())
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -363,19 +389,26 @@ struct SmallClusterWidget: View {
             }
 
             HStack(spacing: 8) {
-                ClusterFleetTallyRing(c1: c1)
-                    .frame(width: 44, height: 44)
+                // w02: the ring encodes the frame's SLOTS busy/total and says
+                // nothing inside itself; the BIG number sits to its right and
+                // the footer carries the node tally. No slots answer is no
+                // ring, never a ring around nothing.
+                ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,
+                                 loadPercent: c1.slotsLoadPercent)
+                    .frame(width: 46, height: 46)
                 VStack(alignment: .leading, spacing: 0) {
-                    // w02: the ring IS the `4/4`, so the big number is the
-                    // other metric — throughput, unit in the caption. Printing
-                    // the tally here drew the same pair twice (t_e143a67c).
-                    Text(c1.tokValueText)
-                        .font(NativeStyle.hero(30))
-                        .monospacedDigit()
-                        .foregroundStyle(ClusterC1Ink.headline(c1))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                    ClusterC1Label(text: "tok/s")
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(c1.slotsBusyText)
+                            .font(NativeStyle.hero(30))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        Text(c1.slotsTotalText)
+                            .font(NativeStyle.small())
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    ClusterC1Label(text: "slots busy")
                 }
                 Spacer(minLength: 0)
             }
@@ -386,7 +419,7 @@ struct SmallClusterWidget: View {
                         MeterBar(value: node.gpuPct.map { $0 / 100 },
                                  tint: NativeStyle.load(node.gpuPct),
                                  height: 4)
-                        Text(node.label)
+                        Text(node.dottedLabel)
                             .font(NativeStyle.small())
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -398,15 +431,17 @@ struct SmallClusterWidget: View {
 
             Spacer(minLength: 0)
 
-            // Mockup w02 footer: status dot + word only. tok/s stays out of
-            // this line — it would reach into the corner the
-            // StaleModifier label owns bottom-trailing (visible in every
-            // stale render), and the mockup keeps this footer short.
+            // Mockup w02 footer: status dot + the `4/4 up · 0 waiting` line,
+            // in secondary grey — the dot alone carries the state colour, so
+            // the sentence stays legible on every theme. tok/s stays out of
+            // this line: it would reach into the corner the StaleModifier
+            // label owns bottom-trailing (visible in every stale render).
             HStack(spacing: 4) {
                 ClusterStatusDot(color: ClusterC1Ink.headline(c1))
-                Text(c1.headline)
+                Text(c1.statusLine)
                     .font(NativeStyle.small())
-                    .foregroundStyle(ClusterC1Ink.headline(c1))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
@@ -436,11 +471,15 @@ struct MediumClusterWidget: View {
             HStack(alignment: .firstTextBaseline) {
                 ClusterHeader()
                 Spacer(minLength: 0)
-                Text("\(c1.tally) up · \(c1.tokText)")
+                // w07: the header right is the `4/4 up · 0 waiting` status
+                // line — the one sentence this surface prints. tok/s left it
+                // with the de-dup pass; the time went next (w07 shows none).
+                Text(c1.statusLine)
                     .font(NativeStyle.small())
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
 
             HStack(spacing: 6) {
@@ -457,7 +496,9 @@ struct MediumClusterWidget: View {
             }
 
             Spacer(minLength: 0)
-            AsOfStamp(date: c1.dataAt)
+            // w07 has NO clock footer row under the tiles: the mockup's only
+            // line here is the header's status sentence, and StaleModifier
+            // still owns the bottom-trailing corner when the data is old.
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)

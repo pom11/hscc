@@ -144,6 +144,25 @@ struct MeterBar: View {
     }
 }
 
+// The mockup's brand chip (w02/w07 header, and the popover header's
+// `NativeHeader` before it): the H mark in WHITE inside a rounded square
+// filled with the brand accent — not a bare glyph on the surface. This lives
+// in the kit, not a widget body, because it is the shared header brand.
+struct HSCCMarkChip: View {
+    var size: CGFloat = 14
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(Theme.Semantic.accent)
+            HSCCMark(size: size, color: .white) // theme-allow: white is the chip's fixed brand ink on the accent fill, not a surface colour
+                .padding(size * 0.22)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 /// A 12 pt rounded content tile on the system quaternary fill.
 struct Tile<Content: View>: View {
     @ViewBuilder var content: Content
