@@ -42,6 +42,7 @@ MONITOR_FIXTURE=$IOS/scripts/model_decode_check/fixtures/v1_cluster_monitor.json
 THEME_FIXTURE=$IOS/scripts/render_probe_check/fixtures/theme-sample.json
 for f in "$HARNESS" "$MONITOR_FIXTURE" "$THEME_FIXTURE" \
          $IOS/Sources/HSCC/Views/Theme.swift \
+         $IOS/Sources/HSCC/Views/HSCCMark.swift \
          $IOS/Sources/HSCCWidgets/ClusterWidgetViews.swift; do
   [ -f "$f" ] || { echo "error: $f missing" >&2; exit 1; }
 done
@@ -89,6 +90,7 @@ echo "compiling the shared widget body + theme from the macOS app root..."
 
 if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_probe_check" \
      "$IOS/Sources/HSCC/Views/Theme.swift" \
+     "$IOS/Sources/HSCC/Views/HSCCMark.swift" \
      "$IOS/Sources/HSCCWidgets/ClusterWidgetViews.swift" \
      "$IOS/Sources/HSCCWidgets/ClusterWidgetMetrics.swift" \
      "$IOS/Sources/HSCCWidgets/NativeStyleKit.swift" \
