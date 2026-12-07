@@ -1,0 +1,98 @@
+{
+ "projects": [
+  {
+   "name": "sample-a",
+   "board": "board-1",
+   "health": "ok",
+   "counts": {
+    "todo": 14,
+    "ready": 5,
+    "running": 3,
+    "blocked": 1,
+    "done": 392,
+    "archived": 47,
+    "total": 462
+   },
+   "last_activity": 1796547600,
+   "orchestrator": {
+    "profile": "worker-a",
+    "session": "s-8813",
+    "state": "executing",
+    "turn_s": 214
+   }
+  },
+  {
+   "name": "sample-b",
+   "board": "board-2",
+   "health": "ok",
+   "counts": {
+    "todo": 7,
+    "ready": 2,
+    "running": 2,
+    "blocked": 1,
+    "done": 218,
+    "archived": 26,
+    "total": 256
+   },
+   "last_activity": 1796546880,
+   "orchestrator": {
+    "profile": "worker-b",
+    "session": "s-9207",
+    "state": "planning",
+    "turn_s": 47
+   }
+  },
+  {
+   "name": "sample-c",
+   "board": "board-3",
+   "health": "ok",
+   "counts": {
+    "todo": 9,
+    "ready": 4,
+    "running": 1,
+    "blocked": 2,
+    "done": 155,
+    "archived": 19,
+    "total": 190
+   },
+   "last_activity": 1796544900
+  },
+  {
+   "name": "sample-d",
+   "board": "board-1",
+   "health": "partial",
+   "counts": {
+    "todo": 3,
+    "ready": 1,
+    "running": 1,
+    "blocked": 1,
+    "done": 64,
+    "archived": 8,
+    "total": 78
+   },
+   "last_activity": 1796541200
+  },
+  {
+   "name": "sample-e",
+   "board": "board-2",
+   "health": "ok",
+   "counts": {
+    "todo": 11,
+    "ready": 3,
+    "running": 2,
+    "blocked": 1,
+    "done": 503,
+    "archived": 71,
+    "total": 591
+   },
+   "last_activity": 1796537760
+  },
+  {
+   "name": "sample-f",
+   "health": "absent",
+   "last_activity": 1796461200
+  }
+ ],
+ "count": 6,
+ "speak": "6 projects registered."
+}

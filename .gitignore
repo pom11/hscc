@@ -4,6 +4,14 @@ agent-workspaces/
 *.jsonl
 agents.json
 projects.json
+# RE-INCLUDE one exact path swallowed by the bare rules above: the generic
+# render-harness fixture (the rule targets a repo-root runtime file, but a
+# slashless pattern matches at ANY depth — this is how projects.json shipped
+# missing from #860: `git add` skipped the fixture silently). Anchored to the
+# one file on purpose: any OTHER projects.json/serving.json/v1_projects-name
+# collision stays ignored, and a future fixture under a matching name needs its
+# own explicit negation here, not a broader exemption.
+!ios-app/scripts/render_harness/fixtures/projects.json
 serving.json
 vllm.json
 cluster.json
