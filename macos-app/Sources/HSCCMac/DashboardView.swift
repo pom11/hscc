@@ -83,6 +83,21 @@ struct DashboardView: View {
 
     // MARK: - Theme plumbing (one owner)
 
+    /// The clock every age chip in this pane ages against: the snapshot's
+    /// own data clock — the same instant the header prints — never the
+    /// machine's. An alert's timestamp is the moment the ROUTE observed it,
+    /// so "how old is this alert" honestly means "how old was it when this
+    /// data was fetched"; aging it against the wall clock adds the time
+    /// since the fetch, which no route measured. It is also the iOS rule
+    /// (`NeedsMeWidget` draws `item.ageLabel(now: entry.date)` against the
+    /// timeline date), and the only shape a fixture-fed render can reach:
+    /// the harness feeds `snap.lastRefresh` and cannot inject a default
+    /// argument through a shipped view. The `Date()` tail keeps a live
+    /// dropdown honest when a snapshot somehow carries no clock at all.
+    static func dataClock(in snap: DashboardSnapshot) -> Date {
+        snap.lastRefresh ?? snap.menuBarDataAt ?? Date()
+    }
+
     /// A font at the given text style, in THIS theme's typeface
     /// (`--wfont`). Every Text in the popover gets its font through this —
     /// phosphor's monospaced design can otherwise only be honoured by
@@ -262,7 +277,7 @@ struct DashboardView: View {
                             .foregroundColor(tokens.tx)
                             .lineLimit(1)
                         Spacer(minLength: Theme.Spacing.sm.rawValue)
-                        Text(item.ageLabel())
+                        Text(item.ageLabel(now: Self.dataClock(in: dashboard.snapshot)))
                             .font(themeFont(.caption2, theme).monospacedDigit())
                             .foregroundColor(item.level.isUrgent ? tokens.bad : tokens.tx3)
                     }

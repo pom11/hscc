@@ -75,6 +75,14 @@ report "the desktop widget target builds the iOS widget sources" \
 report "the harness re-declares no subject type" \
   "$(grep -nE '^(struct|enum|class|extension) +(WidgetStyle|WidgetColor|ClusterEntry|Cluster[A-Z]|FleetProjection|MonitorResponse|Small[A-Z]|Fleet[A-Z]|MenuBar[A-Z]|Dashboard[A-Z])' \
       "$HARNESS" || true)"
+# The dropdown's alert chips age against the snapshot's own data clock
+# (t_c7100c8d): a zero-arg `ageLabel()` reads the machine's clock from
+# inside a shipped view, which no fixture-fed render can reach, and prints
+# a chip that drifts with the render day. The default argument is for
+# callers with genuinely no data clock — this pane is not one of them.
+report "the dropdown draws no wall-clock age chip" \
+  "$(grep -nE 'ageLabel\(\)' Sources/HSCCMac/DashboardView.swift \
+      Sources/HSCCMac/DashboardDetailSections.swift || true)"
 
 echo ""
 echo "compiling the shared widget body + theme from the macOS app root..."

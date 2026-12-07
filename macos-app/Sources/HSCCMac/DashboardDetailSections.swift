@@ -67,7 +67,11 @@ extension DashboardView {
                             }
                         }
                         Spacer(minLength: 0)
-                        Text(item.ageLabel())
+                        // Same clock as the trimmed row above (t_c7100c8d):
+                        // the one deliberate delta from "byte-identical to
+                        // what shipped" in this file, so B3 moves a fixed
+                        // surface, not one that re-ships the wall-clock bug.
+                        Text(item.ageLabel(now: Self.dataClock(in: dashboard.snapshot)))
                             .font(.caption2.monospacedDigit())
                             .foregroundColor(item.level.isUrgent
                                              ? Theme.Semantic.accent : Theme.Semantic.onSurfaceMuted)
