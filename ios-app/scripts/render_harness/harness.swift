@@ -193,6 +193,7 @@ struct Fixtures {
     let alerts: AlertsLite
     let mergeQueue: MergeQueueLite
     let summary: MobileSummaryResponse
+    let orchpad: OrchpadLite
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -217,7 +218,8 @@ struct Fixtures {
             running: decode(KanbanRunningLite.self, "running_cards.json"),
             alerts: decode(AlertsLite.self, "alerts.json"),
             mergeQueue: decode(MergeQueueLite.self, "merge_queue.json"),
-            summary: decode(MobileSummaryResponse.self, "mobile_summary.json"))
+            summary: decode(MobileSummaryResponse.self, "mobile_summary.json"),
+            orchpad: decode(OrchpadLite.self, "orchpad.json"))
     }
 }
 
@@ -272,6 +274,13 @@ func mergeQueueEntry(_ f: Fixtures) -> MergeQueueEntry {
                     ageMinutes: nil, refreshMinutes: 15, paused: false)
 }
 
+func orchpadEntry(_ f: Fixtures) -> OrchpadEntry {
+    OrchpadEntry(date: FIXED_DATE, configured: true,
+                 feed: OrchpadFeed.from(f.orchpad),
+                 failure: nil, partialReason: nil,
+                 ageMinutes: nil, refreshMinutes: 30, paused: false)
+}
+
 // ---------------------------------------------------------------------------
 // The five shipped widget kinds x the platform's sizes x the five themes.
 //
@@ -289,6 +298,7 @@ func widgetVariants(_ f: Fixtures) -> [(name: String, bySlug: [String: AnyView])
     let k = kanbanEntry(f)
     let n = needsMeEntry(f)
     let m = mergeQueueEntry(f)
+    let o = orchpadEntry(f)
     return [
         ("cluster", [
             "s": AnyView(SmallClusterWidget(entry: c)),
@@ -319,6 +329,12 @@ func widgetVariants(_ f: Fixtures) -> [(name: String, bySlug: [String: AnyView])
             "m": AnyView(MediumMergeQueue(entry: m)),
             "l": AnyView(LargeMergeQueue(entry: m)),
             "xl": AnyView(LargeMergeQueue(entry: m)),
+        ]),
+        ("orchpad", [
+            "s": AnyView(SmallOrchpad(entry: o)),
+            "m": AnyView(MediumOrchpad(entry: o)),
+            "l": AnyView(LargeOrchpad(entry: o)),
+            "xl": AnyView(LargeOrchpad(entry: o)),
         ]),
     ]
 }

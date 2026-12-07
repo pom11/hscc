@@ -650,7 +650,7 @@ extension WidgetSurfaceKind {
     var isLiveActivity: Bool {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
-             .widgetNeedsMe, .widgetMergeQueue:
+             .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -673,7 +673,7 @@ extension WidgetSurfaceKind {
         switch self {
         case .widgetKanbanMonitor: return [.board]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
-             .widgetMergeQueue, .liveActivityClusterHealth:
+             .widgetMergeQueue, .widgetOrchpad, .liveActivityClusterHealth:
             return []
         }
     }
@@ -732,6 +732,10 @@ extension WidgetSurfaceKind {
         // position, PR, card, branch, state, age and last result ARE the row.
         // A section toggle would either empty the surface or do nothing.
         case .widgetMergeQueue: return []
+        // The orchpad pad is one list (pad rows, pinned first) with no
+        // optional part: title and note ARE the row. A section toggle would
+        // either empty the surface or do nothing.
+        case .widgetOrchpad: return []
         // Only the tally is optional here. The serving state is this
         // activity's HEADLINE — every region of the Island and the Lock
         // Screen row draws from it — and there is no honest rendering of a

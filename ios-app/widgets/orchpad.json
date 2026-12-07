@@ -1,0 +1,30 @@
+{
+  "order": 10,
+  "bundle_order": 10,
+  "kind": "widget",
+  "surface_case": "widgetOrchpad",
+  "surface_raw": "widget.orchpad",
+  "display_name": "Orchpad",
+  "icon": "list.bullet.clipboard",
+  "widget_type": "OrchpadWidget",
+  "sources": [
+    "Sources/HSCCWidgets/OrchpadWidget.swift"
+  ],
+  "coverage_ios": [
+    "declared-and-renders (`SmallOrchpad`)",
+    "declared-and-renders (`MediumOrchpad`)",
+    "declared-and-renders (`LargeOrchpad`)",
+    "absent",
+    "absent",
+    "absent"
+  ],
+  "coverage_macos": [
+    "declared-and-renders (`SmallOrchpad`)",
+    "declared-and-renders (`MediumOrchpad`)",
+    "declared-and-renders (`LargeOrchpad`)",
+    "absent"
+  ],
+  "coverage_source": "`ios-app/Sources/HSCCWidgets/OrchpadWidget.swift`",
+  "decode_hook": "checkOrchpadWidget",
+  "id": "orchpad"
+}
