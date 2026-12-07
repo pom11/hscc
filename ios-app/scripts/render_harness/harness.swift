@@ -221,55 +221,159 @@ struct Fixtures {
     }
 }
 
-let FIXED_DATE = Date(timeIntervalSince1970: 1_796_500_000)
+// ---------------------------------------------------------------------------
+// The harness clock — DERIVED from the fixture, never restated as a literal.
+//
+// A fixture is a frozen sample, and it already says when: `monitor.json`'s
+// `json.timestamp` is the instant it was sampled, and `ClusterWidget`'s own
+// `dataDate(of:)` reads that very field as the data's clock. The harness pins
+// its "now" to it for every arm, so staleness and the `stale ·` label are
+// computed against the sample's own instant.
+//
+// This used to be `let FIXED_DATE = Date(timeIntervalSince1970: 1_796_500_000)`
+// — and it was passed to some projections but NOT to the staleness rule, which
+// read the wall clock inside `StaleState`. So the morning after these fixtures
+// landed, all 75 iOS frames drew `stale · 21:46` at half opacity: a dimmed
+// frame is not a colour sample, and every colour score of that batch was wrong.
+//
+// Production ships none of this. The views' staleness still reads the real
+// clock unless a caller hands an ENTRY a different one, and no shipped provider
+// does — only this file and the popover arm below pass the argument at all.
+// ---------------------------------------------------------------------------
 
-func clusterEntry(_ f: Fixtures) -> ClusterEntry {
-    let fleet = FleetProjection(projecting: f.monitor)
-    let monitor = ClusterMonitorViewModel.project(f.monitor)
-    return ClusterEntry(date: FIXED_DATE,
-                        fleet: fleet,
-                        monitor: monitor,
-                        tableData: ClusterMonitorTables.project(f.monitor),
-                        configured: true,
-                        paused: false,
-                        lockScreen: CLILockScreenMetrics(f.monitor),
-                        history: f.history,
-                        dataAt: FIXED_DATE,
-                        refreshMinutes: 30,
-                        throughput: ClusterThroughput.series(f.history))
+/// The pin, read off the same `monitor.json` every arm draws from. Both mains
+/// call this ONCE, so the two legs of the macOS run cannot disagree about the
+/// instant the batch was rendered at.
+func harnessNow(fixturesDir: String) -> Date {
+    let path = "\(fixturesDir)/monitor.json"
+    guard let data = FileManager.default.contents(atPath: path) else {
+        print("FATAL: fixture monitor.json not readable at \(path)")
+        exit(2)
+    }
+    let monitor: MonitorResponse
+    do {
+        monitor = try JSONDecoder().decode(MonitorResponse.self, from: data)
+    } catch {
+        print("FATAL: fixture monitor.json did not decode: \(error)")
+        exit(2)
+    }
+    // No usable sample stamp is a FIXTURE defect, not a licence to fall back to
+    // the wall clock — that fallback is precisely the defect below.
+    guard let raw = monitor.json?.timestamp, raw > 1_000_000_000 else {
+        print("FATAL: monitor.json answers with no usable `json.timestamp`, so "
+              + "there is no fixture instant to pin to. Refusing the wall "
+              + "clock: re-include the sampled timestamp instead.")
+        exit(2)
+    }
+    let now = Date(timeIntervalSince1970: raw)
+    print("now: pinned to the fixture's own monitor.json json.timestamp "
+          + "(\(raw)) = \(stamp(now)) — NOT the wall clock")
+    return now
 }
 
-func cardsRunningEntry(_ f: Fixtures) -> CardsRunningEntry {
-    CardsRunningEntry(date: FIXED_DATE, updatedAt: FIXED_DATE,
-                      projection: CardsRunningProjection(running: f.running,
-                                                         blocked: nil, now: FIXED_DATE),
-                      ageMinutes: nil, failure: nil,
-                      configured: true, paused: false, refreshMinutes: 10)
+/// A fixture-comparable timestamp (UTC, seconds). Deliberately finer than the
+/// `HH:mm` a surface prints: the printed assertion has to be checkable against
+/// the JSON by eye.
+func stamp(_ date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(identifier: "UTC")
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss 'UTC'"
+    return formatter.string(from: date)
 }
 
-func kanbanEntry(_ f: Fixtures) -> KanbanMonitorEntry {
-    KanbanMonitorEntry(date: FIXED_DATE, configured: true,
-                       rows: KanbanBoardRow.rows(from: f.summary),
-                       boardCount: f.summary.board_count,
-                       unreadableBoards: nil,
-                       maxInProgress: f.summary.max_in_progress,
-                       generatedAtRaw: f.summary.generated_at,
-                       failure: nil, partialReason: nil,
-                       ageMinutes: nil, refreshMinutes: 15, paused: false)
+/// The five shipped entries, each carrying the pinned clock. One type so the
+/// render loop, the stale guard below and `widgetVariants` all draw from the
+/// SAME entries — a guard that asked a second builder would prove nothing.
+struct HarnessEntries {
+    let cluster: ClusterEntry
+    let cardsRunning: CardsRunningEntry
+    let kanban: KanbanMonitorEntry
+    let needsMe: NeedsMeEntry
+    let mergeQueue: MergeQueueEntry
+
+    init(_ f: Fixtures, now: Date) {
+        cluster = ClusterEntry(date: now,
+                               fleet: FleetProjection(projecting: f.monitor),
+                               monitor: ClusterMonitorViewModel.project(f.monitor,
+                                                                        now: now),
+                               tableData: ClusterMonitorTables.project(f.monitor,
+                                                                       now: now),
+                               configured: true,
+                               paused: false,
+                               lockScreen: CLILockScreenMetrics(f.monitor),
+                               history: f.history,
+                               dataAt: now,
+                               refreshMinutes: 30,
+                               throughput: ClusterThroughput.series(f.history),
+                               now: now)
+        cardsRunning = CardsRunningEntry(
+            date: now, updatedAt: now,
+            projection: CardsRunningProjection(running: f.running, blocked: nil,
+                                               now: now),
+            ageMinutes: nil, failure: nil,
+            configured: true, paused: false, refreshMinutes: 10, now: now)
+        kanban = KanbanMonitorEntry(date: now, configured: true,
+                                    rows: KanbanBoardRow.rows(from: f.summary),
+                                    boardCount: f.summary.board_count,
+                                    unreadableBoards: nil,
+                                    maxInProgress: f.summary.max_in_progress,
+                                    generatedAtRaw: f.summary.generated_at,
+                                    failure: nil, partialReason: nil,
+                                    ageMinutes: nil, refreshMinutes: 15,
+                                    paused: false, now: now)
+        needsMe = NeedsMeEntry(date: now, configured: true,
+                               feed: NeedsMeFeed.from(f.alerts),
+                               failure: nil, partialReason: nil,
+                               ageMinutes: nil, refreshMinutes: 15,
+                               paused: false, now: now)
+        mergeQueue = MergeQueueEntry(date: now, configured: true,
+                                     feed: MergeQueueFeed.from(f.mergeQueue),
+                                     failure: nil, partialReason: nil,
+                                     ageMinutes: nil, refreshMinutes: 15,
+                                     paused: false, now: now)
+    }
+
+    /// Each kind's OWN staleness verdict, asked of the shipped entry — the
+    /// anti-mirror rule: nothing here recomputes a stale rule to check itself.
+    var staleness: [(name: String, state: StaleState?)] {
+        [("cluster", cluster.c1.stale),
+         ("cards-running", cardsRunning.staleState),
+         ("kanban-monitor", kanban.staleState),
+         ("needs-me", needsMe.staleState),
+         ("merge-queue", mergeQueue.staleState)]
+    }
 }
 
-func needsMeEntry(_ f: Fixtures) -> NeedsMeEntry {
-    NeedsMeEntry(date: FIXED_DATE, configured: true,
-                 feed: NeedsMeFeed.from(f.alerts),
-                 failure: nil, partialReason: nil,
-                 ageMinutes: nil, refreshMinutes: 15, paused: false)
-}
-
-func mergeQueueEntry(_ f: Fixtures) -> MergeQueueEntry {
-    MergeQueueEntry(date: FIXED_DATE, configured: true,
-                    feed: MergeQueueFeed.from(f.mergeQueue),
-                    failure: nil, partialReason: nil,
-                    ageMinutes: nil, refreshMinutes: 15, paused: false)
+/// THE GUARD. With the clock pinned to the sample's own instant there is no
+/// age left to be stale about, so a `stale ·`/`offline ·` label here is never a
+/// data condition — it is the harness losing its clock, most plausibly a future
+/// fixture bump that moved a surface's stamp past the derivation. It fails the
+/// run and prints which surface, because 75 silently dimmed frames are
+/// otherwise indistinguishable from 75 good ones: the batch still "PASSED",
+/// and the colour scoring that consumes it goes quietly wrong.
+func assertPinnedClock(_ entries: HarnessEntries) -> Bool {
+    var flagged = 0
+    for surface in entries.staleness {
+        guard let state = surface.state else {
+            print("clock: \(surface.name) — no StaleState (a gated surface)")
+            continue
+        }
+        if state.label != nil { flagged += 1 }
+        print("clock: \(surface.name) age=\(state.ageMinutes)min "
+              + "stale=\(state.isStale) offline=\(state.isOffline) "
+              + "dataAt=\(stamp(state.referenceDate)) "
+              + "label=\(state.label ?? "none")")
+    }
+    guard flagged == 0 else {
+        print("FAIL: \(flagged) of \(entries.staleness.count) surfaces would "
+              + "render a stale/offline label while pinned to the fixture "
+              + "clock — the pin and the fixture stamps no longer agree.")
+        return false
+    }
+    print("stale-flagged surfaces: 0 of \(entries.staleness.count) against the "
+          + "pinned clock — nothing in this batch is dimmed")
+    return true
 }
 
 // ---------------------------------------------------------------------------
@@ -283,12 +387,12 @@ func mergeQueueEntry(_ f: Fixtures) -> MergeQueueEntry {
 // ---------------------------------------------------------------------------
 
 @MainActor
-func widgetVariants(_ f: Fixtures) -> [(name: String, bySlug: [String: AnyView])] {
-    let c = clusterEntry(f)
-    let cr = cardsRunningEntry(f)
-    let k = kanbanEntry(f)
-    let n = needsMeEntry(f)
-    let m = mergeQueueEntry(f)
+func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: AnyView])] {
+    let c = e.cluster
+    let cr = e.cardsRunning
+    let k = e.kanban
+    let n = e.needsMe
+    let m = e.mergeQueue
     return [
         ("cluster", [
             "s": AnyView(SmallClusterWidget(entry: c)),
@@ -324,9 +428,14 @@ func widgetVariants(_ f: Fixtures) -> [(name: String, bySlug: [String: AnyView])
 }
 
 @MainActor
-func renderWidgets(platform: String, fixturesDir: String, outRoot: String) -> Int32 {
+func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
+                   now: Date) -> Int32 {
     let f = Fixtures.load(from: fixturesDir)
-    let kinds = widgetVariants(f)
+    let entries = HarnessEntries(f, now: now)
+    // Before a single frame: the batch is stale-free BY ASSERTION, not by the
+    // eye of whoever inspects the PNGs.
+    guard assertPinnedClock(entries) else { return 1 }
+    let kinds = widgetVariants(entries)
     let sizes = renderSizes()[platform] ?? []
 
     let themesDir = "\(outRoot)/\(platform)"

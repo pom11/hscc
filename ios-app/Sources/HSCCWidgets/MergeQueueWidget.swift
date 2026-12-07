@@ -30,6 +30,13 @@ struct MergeQueueEntry: TimelineEntry {
     let ageMinutes: Int?
     let refreshMinutes: Int
     let paused: Bool
+    /// The clock this entry's staleness ages against, so a frozen entry can be
+    /// aged against its own instant. The shipped providers all pass the real
+    /// clock; only the render harness passes anything else (`StaleState.now`).
+    /// Declared with the real clock as its default because this struct has no
+    /// explicit init: an omitted argument then means exactly what it meant
+    /// before the field existed.
+    var now: Date = Date()
 
     static let unconfigured = MergeQueueEntry(
         date: .now, configured: false, feed: .empty, failure: nil,
@@ -59,7 +66,7 @@ struct MergeQueueEntry: TimelineEntry {
 
     var dataAt: Date? {
         if let ageMinutes {
-            return Date().addingTimeInterval(-Double(ageMinutes) * 60)
+            return now.addingTimeInterval(-Double(ageMinutes) * 60)
         }
         if let generated = Self.parseStamp(feed.generatedAt) { return generated }
         if failure != nil || feed.isUnavailable { return nil }
@@ -88,9 +95,10 @@ struct MergeQueueEntry: TimelineEntry {
 
     var staleState: StaleState? {
         guard configured, !paused else { return nil }
-        return StaleState(dataAt: dataAt, fetchedAt: Date(),
+        return StaleState(dataAt: dataAt, fetchedAt: now,
                           refreshMinutes: refreshMinutes,
-                          failed: isOffline || ageMinutes != nil)
+                          failed: isOffline || ageMinutes != nil,
+                          now: now)
     }
 
     // MARK: The values the families draw
