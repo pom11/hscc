@@ -1,0 +1,15 @@
+{
+  "background": "#1E3A8AFF",
+  "primaryText": "#F2F7FFFF",
+  "secondaryText": "#8FA6C8FF",
+  "accent": "#FFB300FF",
+  "statusOk": "#2BD9A0FF",
+  "statusWarn": "#FFC857FF",
+  "statusBad": "#FF6B6BFF",
+  "fontDesign": "monospaced",
+  "fontWeight": "semibold",
+  "textScale": 1.15,
+  "density": "compact",
+  "showHeader": true,
+  "showIcons": true
+}
