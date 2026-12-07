@@ -210,12 +210,15 @@ enum PopoverFleetReading {
     /// The footer's left sentence: the merge queue's state and the autodown
     /// switch's. Every part is tri-state (on / off / not-told renders `-`),
     /// owned here as one Copy site so the popover says it exactly once.
-    static func footerStatus(mergeQueue: MergeQueueFeed?,
+    /// `mergeQueueQueued` is nil when the feed never answered (a view passes
+    /// `snapshot.mergeQueue.map(\.queued)`, never the feed object — this file
+    /// stays free of the WidgetDataClient type graph).
+    static func footerStatus(mergeQueueQueued: Int?,
                              mergeQueueFailure: String?,
                              autodownEnabled: Bool?) -> String {
         let queue: String
-        if let feed = mergeQueue, mergeQueueFailure == nil {
-            queue = feed.queued > 0 ? "merge queue \(feed.queued)" : "merge queue empty"
+        if let queued = mergeQueueQueued, mergeQueueFailure == nil {
+            queue = queued > 0 ? "merge queue \(queued)" : "merge queue empty"
         } else {
             queue = "merge queue -"
         }

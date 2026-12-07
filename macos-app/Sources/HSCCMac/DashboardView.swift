@@ -407,7 +407,7 @@ struct DashboardView: View {
         return VStack(alignment: .leading, spacing: Theme.Spacing.xs.rawValue) {
             Divider().overlay(tokens.line)
             HStack {
-                Text(PopoverFleetReading.footerStatus(mergeQueue: dashboard.snapshot.mergeQueue,
+                Text(PopoverFleetReading.footerStatus(mergeQueueQueued: dashboard.snapshot.mergeQueue.map(\.queued),
                                                       mergeQueueFailure: dashboard.snapshot.mergeQueueFailure,
                                                       autodownEnabled: dashboard.snapshot.autodownEnabled))
                     .font(themeFont(.caption2, theme).monospacedDigit())
