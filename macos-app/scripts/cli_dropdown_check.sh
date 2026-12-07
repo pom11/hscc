@@ -64,6 +64,7 @@ real_sources=(
   ../ios-app/Sources/Shared/ClusterNodeTally.swift
   "${grid_sources[@]}"
   Sources/HSCCMac/DashboardFleetReading.swift
+  Sources/HSCCMac/DashboardPopoverReading.swift
 )
 harness=(
   ../ios-app/scripts/model_decode_check/ThemeStub.swift

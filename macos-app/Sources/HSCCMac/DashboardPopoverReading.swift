@@ -52,6 +52,100 @@ struct PopoverBoardRow: Equatable, Identifiable {
     var id: String { board }
 }
 
+// MARK: - Node-tile display projection (mockup w01)
+
+/// GPU load band — the mockup's `gcol`: busy from 90 %, warn from 50 %,
+/// calm below. Paint only: the number is always printed beside the colour.
+/// `.unknown` is the not-told reading (§6 rule 1) and paints muted, never calm.
+enum PopoverLoadBand: Equatable {
+    case calm, warn, busy, unknown
+}
+
+/// Temperature band — the mockup's `tcol`: hot from 75 °, warn from 65 °,
+/// cool below. Same paint-only rule as `PopoverLoadBand`.
+enum PopoverHeatBand: Equatable {
+    case cool, warn, hot, unknown
+}
+
+/// One tile's DISPLAY strings, formatted by the popover's own w01 shapes
+/// ("96%", "68°", "15 W", ".244") rather than the CLI cells: the CLI prints
+/// "96", "68 C" and "41.20 W", forms the 360 pt pane's mockup rejects. The
+/// numbers are still the wire's (`CLIMonitorHostRow`'s parsed doubles), never
+/// re-derived from a formatted string (rule 1).
+struct PopoverNodeTileReading: Equatable {
+    /// The `.NNN` tail (`MonitorNode.shortTail`) — the mockup names a tile by
+    /// the dot-prefixed octet, the same tail the serving-row pairing uses.
+    let name: String
+    let gpuText: String
+    let loadBand: PopoverLoadBand
+    let tempText: String
+    let heatBand: PopoverHeatBand
+    let wattsText: String
+}
+
+enum PopoverNodeReading {
+    // The mockup's band boundaries, named so the view never carries a
+    // threshold. Display bands, not hardware specs.
+    static let loadWarnPct = 50.0
+    static let loadBusyPct = 90.0
+    static let heatWarnC = 65.0
+    static let heatHotC = 75.0
+
+    static func nodeTile(from row: CLIMonitorHostRow) -> PopoverNodeTileReading {
+        PopoverNodeTileReading(
+            name: MonitorNode.shortTail(row.host),
+            gpuText: value(row.gpuUtilPct) { String(format: "%.0f%%", $0) },
+            loadBand: loadBand(row.gpuUtilPct),
+            tempText: value(row.gpuTempC) { String(format: "%.0f°", $0) },
+            heatBand: heatBand(row.gpuTempC),
+            wattsText: value(row.gpuPowerW) { String(format: "%.0f W", $0) })
+    }
+
+    static func loadBand(_ pct: Double?) -> PopoverLoadBand {
+        guard let pct else { return .unknown }
+        if pct >= loadBusyPct { return .busy }
+        if pct >= loadWarnPct { return .warn }
+        return .calm
+    }
+
+    static func heatBand(_ c: Double?) -> PopoverHeatBand {
+        guard let c else { return .unknown }
+        if c >= heatHotC { return .hot }
+        if c >= heatWarnC { return .warn }
+        return .cool
+    }
+
+    /// Per-node role, from that node's own serving rows (rule 1 — read, not
+    /// invented): a node running the orchestrator backend is `orch`, a node
+    /// serving any other model is `worker`, and a node with no serving row
+    /// has NO answer and prints nothing — the rule `FleetNodeLine.isOrchestrator`
+    /// states ("no match means no mark, never an invented role").
+    /// Keyed by the wire host string, identity only (rule 3), exactly like
+    /// `queuesByNode`.
+    static func roles(from monitor: MonitorResponse?) -> [String: String] {
+        guard let monitor, !monitor.isDegraded, let rows = monitor.serving else { return [:] }
+        var serving: Set<String> = []
+        var orchestrators: Set<String> = []
+        for row in rows {
+            guard let node = row.node, !node.isEmpty else { continue }
+            serving.insert(node)
+            if row.model?.lowercased().contains("orchestrator") == true {
+                orchestrators.insert(node)
+            }
+        }
+        var roles: [String: String] = [:]
+        for node in serving {
+            roles[node] = orchestrators.contains(node) ? "orch" : "worker"
+        }
+        return roles
+    }
+
+    /// nil is the dash, never a formatted zero (§6 rule 1).
+    private static func value(_ v: Double?, _ format: (Double) -> String) -> String {
+        v.map(format) ?? CLIMonitorFormat.dash
+    }
+}
+
 enum PopoverFleetReading {
     /// The fleet line. Slots count only hosts the route gave BOTH halves of a
     /// slot pair for (busy without a denominator would be a bare count; a
@@ -116,12 +210,15 @@ enum PopoverFleetReading {
     /// The footer's left sentence: the merge queue's state and the autodown
     /// switch's. Every part is tri-state (on / off / not-told renders `-`),
     /// owned here as one Copy site so the popover says it exactly once.
-    static func footerStatus(mergeQueue: MergeQueueFeed?,
+    /// `mergeQueueQueued` is nil when the feed never answered (a view passes
+    /// `snapshot.mergeQueue.map(\.queued)`, never the feed object — this file
+    /// stays free of the WidgetDataClient type graph).
+    static func footerStatus(mergeQueueQueued: Int?,
                              mergeQueueFailure: String?,
                              autodownEnabled: Bool?) -> String {
         let queue: String
-        if let feed = mergeQueue, mergeQueueFailure == nil {
-            queue = feed.queued > 0 ? "merge queue \(feed.queued)" : "merge queue empty"
+        if let queued = mergeQueueQueued, mergeQueueFailure == nil {
+            queue = queued > 0 ? "merge queue \(queued)" : "merge queue empty"
         } else {
             queue = "merge queue -"
         }

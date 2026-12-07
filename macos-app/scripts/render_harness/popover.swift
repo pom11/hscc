@@ -85,6 +85,7 @@ func fixtureSnapshot(fixturesDir: String, now: Date) -> DashboardSnapshot {
     snap.autodownEnabled = autoscale.enabled
     snap.popoverSummary = PopoverFleetReading.summary(from: monitor)
     snap.popoverQueues = PopoverFleetReading.queuesByNode(from: monitor)
+    snap.popoverRoles = PopoverNodeReading.roles(from: monitor)
     snap.popoverBoards = PopoverFleetReading.boardRows(from: summary)
     snap.popoverBoardsOmitted = summary.omitted_boards
     snap.running = CardsRunningProjection(running: running, blocked: nil,

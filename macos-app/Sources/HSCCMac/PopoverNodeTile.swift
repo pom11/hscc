@@ -1,13 +1,16 @@
 import SwiftUI
 
 // ===========================================================================
-// The trimmed popover's node tile (wave B2): one machine as GPU %, a 1 h
-// GPU trend, temperature, this node's run/wait, and watts — the mockup's
-// 2 x 2 grid. Every number arrives already projected (the row is the
-// CLI-parity `DashboardHostRow`, the queue the wire-row sum from
-// `PopoverFleetReading`, the trend the shared chart layer's reduction of the
-// ONE /v1/cluster/history read); this file assembles, formats nothing, and
-// paints only through `Theme.Tokens`.
+// The trimmed popover's node tile (wave B2, restyled to mockup w01): one
+// machine as `.NNN` + role, a banded GPU %, a 1 h GPU area spark, temperature,
+// this node's run/wait, and watts — the mockup's 2 x 2 grid.
+//
+// The tile used to print the CLI cells verbatim ("96", "68 C", "41.20 W").
+// The w01 pane rejects those forms, so the display strings are the
+// popover's own projection — `PopoverNodeReading` (in
+// DashboardPopoverReading.swift) owns every format and band, still reading
+// only the wire's parsed numbers. This file assembles and paints through
+// `Theme.Tokens` only.
 // ===========================================================================
 
 /// One node tile. Two are drawn per row, `tilesShown` per pane — the old
@@ -18,38 +21,46 @@ struct PopoverNodeTile: View {
 
     let row: DashboardHostRow
     let queue: PopoverNodeQueue?
+    /// "orch" / "worker" from the node's own serving rows, or nil when the
+    /// route gave this node no serving row — no mark, never an invented role.
+    let role: String?
     let trend: [Double]?
     let theme: AppTheme
 
     var body: some View {
         let tokens = theme.tokens
+        let reading = row.tileReading
         VStack(alignment: .leading, spacing: Theme.Spacing.xxs.rawValue) {
             HStack(spacing: Theme.Spacing.xs.rawValue) {
-                Text(row.label)
+                Text(reading.name)
                     .font(font(.caption, .semibold))
                     .foregroundColor(row.isPaused ? tokens.warn : tokens.tx)
                     .lineLimit(1)
+                if let role {
+                    Text(role)
+                        .font(font(.caption2))
+                        .foregroundColor(tokens.tx2)
+                        .layoutPriority(-1)
+                }
                 Spacer(minLength: Theme.Spacing.xs.rawValue)
-                Text(cellText(.gpuUtil))
+                Text(reading.gpuText)
                     .font(font(.caption, .semibold).monospacedDigit())
-                    .foregroundColor(levelColor(cellLevel(.gpuUtil)))
+                    .foregroundColor(loadColor(reading.loadBand))
             }
             sparkline
-            // The queue gets its own line rather than a third item in the
-            // bottom row: a clipped "2 run · 1…" says less than a full
-            // "2 run · 1 wait", and the tile's width is fixed at half the
-            // 360 pt pane. Temperature and watts — the two CLI cells that
-            // never share a wide string — keep the space-between row.
+            // The queue keeps its own line (the #865 ruling): a clipped
+            // "2 run · 1…" says less than a full "2 run · 1 wait", and the
+            // tile's width is fixed at half the 360 pt pane.
             Text("\(ClusterSmallGrid.countText(queue?.run)) run · "
                  + "\(ClusterSmallGrid.countText(queue?.wait)) wait")
                 .font(font(.caption2).monospacedDigit())
                 .foregroundColor(queueColor(queue))
                 .lineLimit(1)
             HStack(spacing: Theme.Spacing.sm.rawValue) {
-                Text(cellText(.gpuTemp))
-                    .foregroundColor(levelColor(cellLevel(.gpuTemp)))
+                Text(reading.tempText)
+                    .foregroundColor(heatColor(reading.heatBand))
                 Spacer(minLength: 0)
-                Text(cellText(.gpuPower))
+                Text(reading.wattsText)
                     .foregroundColor(tokens.tx2)
             }
             .font(font(.caption2).monospacedDigit())
@@ -60,20 +71,36 @@ struct PopoverNodeTile: View {
         .background(RoundedRectangle(cornerRadius: tokens.radius).fill(tokens.bg2))
         .overlay(RoundedRectangle(cornerRadius: tokens.radius).stroke(tokens.line, lineWidth: 1))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(row.accessibilityLabel
-                            + ", \(ClusterSmallGrid.countText(queue?.run)) run, "
-                            + "\(ClusterSmallGrid.countText(queue?.wait)) wait")
+        .accessibilityLabel(accessibleSummary)
+    }
+
+    /// The spoken tile: name, role if told, and every number the eye gets.
+    private var accessibleSummary: String {
+        let reading = row.tileReading
+        var parts = [reading.name]
+        if let role { parts.append(role) }
+        if row.isPaused { parts.append("paused — see the node pauses list") }
+        parts.append("GPU \(reading.gpuText)")
+        parts.append("\(ClusterSmallGrid.countText(queue?.run)) run, "
+                     + "\(ClusterSmallGrid.countText(queue?.wait)) wait")
+        parts.append(reading.tempText)
+        parts.append(reading.wattsText)
+        return parts.joined(separator: ", ")
     }
 
     /// The 1 h GPU trend, or the dash: no panel, no samples, or an errored
-    /// host all draw `-` — a flat line at zero for data that never arrived
+    /// host all draw `-` — a flat area at zero for data that never arrived
     /// is the false green this app's §6 rule 1 refuses everywhere else.
+    /// The fill is the load colour at low opacity, exactly like the mockup's
+    /// filled area, so a rising trend is legible as a shape, not only a line.
     @ViewBuilder
     private var sparkline: some View {
         let tokens = theme.tokens
         if let trend {
+            // Same load colour as the GPU % figure above — the mockup paints
+            // value and area with one `gcol` of the node's current reading.
             PopoverSparkline(values: trend,
-                             color: levelColor(cellLevel(.gpuUtil)) ?? tokens.tx3)
+                             color: loadColor(row.tileReading.loadBand))
                 .frame(height: 22)
         } else {
             Text("-")
@@ -84,32 +111,32 @@ struct PopoverNodeTile: View {
         }
     }
 
-    /// Cell lookup by CLI column NAME — the same rule `DashboardFleetReading`
-    /// enforces (rename a column and the cell falls back to the dash, it
-    /// cannot silently mislabel the neighbour's number).
-    private func cellText(_ column: ClusterSmallGrid.Column) -> String {
-        row.cells.first { $0.column == column }?.text ?? CLIMonitorFormat.dash
-    }
-
-    private func cellLevel(_ column: ClusterSmallGrid.Column) -> ClusterMetricLevel? {
-        row.cells.first { $0.column == column }?.level
-    }
-
     private func font(_ style: Font.TextStyle, _ weight: Font.Weight = .regular) -> Font {
         .system(style, design: theme.tokens.fontDesign).weight(weight)
     }
 
-    /// The view-model's verdict, painted through the theme: an `ok` cell is
-    /// primary ink (exactly like `host_table`, which colours neither
-    /// temperature nor wattage), a warn is warn, a critical is bad.
-    private func levelColor(_ level: ClusterMetricLevel?) -> Color? {
+    /// The mockup's load colour: calm is `ok`, warn is `warn`, the busy band
+    /// is the theme accent (NOT `bad` — a busy machine is working, not wrong),
+    /// and not-told is muted.
+    private func loadColor(_ band: PopoverLoadBand) -> Color {
         let tokens = theme.tokens
-        switch level {
-        case .critical: return tokens.bad
+        switch band {
+        case .calm: return tokens.ok
         case .warn: return tokens.warn
-        case .ok: return tokens.tx
-        case .dim: return tokens.tx2
-        case .unknown, .none: return tokens.tx3
+        case .busy: return tokens.acc
+        case .unknown: return tokens.tx3
+        }
+    }
+
+    /// The mockup's heat colour: cool is `ok`, warn is `warn`, hot is `bad`,
+    /// not-told is muted.
+    private func heatColor(_ band: PopoverHeatBand) -> Color {
+        let tokens = theme.tokens
+        switch band {
+        case .cool: return tokens.ok
+        case .warn: return tokens.warn
+        case .hot: return tokens.bad
+        case .unknown: return tokens.tx3
         }
     }
 
@@ -123,12 +150,14 @@ struct PopoverNodeTile: View {
     }
 }
 
-/// The 1 h spark: the reduced series as a polyline, normalised to its OWN
+/// The 1 h spark, drawn like the mockup's: a line plus a translucent FILLED
+/// AREA of the same colour to its base. Values are normalised to their OWN
 /// min/max so a host hovering at 4 % GPU still shows a trend instead of a
-/// dead-flat line at the floor of a fixed 0-100 axis. The numeric cells
+/// dead-flat area at the floor of a fixed 0-100 axis. The numeric cells
 /// beside it stay the wire's real values, so the shape can never restate a
 /// number — it is a trend, not a gauge. A perfectly flat hour draws one
-/// centred line (a flat line pinned to the floor would read as a stall).
+/// centred line with no area (a flat area pinned to the floor would read as
+/// a stall the data never showed).
 struct PopoverSparkline: View {
     let values: [Double]
     let color: Color
@@ -139,16 +168,31 @@ struct PopoverSparkline: View {
             let hi = values.max() ?? 0
             let flat = hi - lo < 0.0001
             let stepX = values.count > 1 ? geo.size.width / CGFloat(values.count - 1) : geo.size.width
-            Path { path in
-                for (index, value) in values.enumerated() {
-                    let x = CGFloat(index) * stepX
-                    let y = flat ? geo.size.height / 2
-                        : geo.size.height * (1 - CGFloat((value - lo) / (hi - lo)))
-                    if index == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                    else { path.addLine(to: CGPoint(x: x, y: y)) }
-                }
+            let points: [CGPoint] = values.enumerated().map { index, value in
+                CGPoint(x: CGFloat(index) * stepX,
+                        y: flat ? geo.size.height / 2
+                            : geo.size.height * (1 - CGFloat((value - lo) / (hi - lo))))
             }
-            .stroke(color, lineWidth: 1.5)
+            if flat, let first = points.first, let last = points.last {
+                Path { path in
+                    path.move(to: first)
+                    path.addLine(to: last)
+                }
+                .stroke(color, lineWidth: 1.5)
+            } else {
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: geo.size.height))
+                    for point in points { path.addLine(to: point) }
+                    path.addLine(to: CGPoint(x: geo.size.width, y: geo.size.height))
+                    path.closeSubpath()
+                }
+                .fill(color.opacity(0.14))
+                Path { path in
+                    if let first = points.first { path.move(to: first) }
+                    for point in points.dropFirst() { path.addLine(to: point) }
+                }
+                .stroke(color, lineWidth: 1.5)
+            }
         }
         .accessibilityHidden(true)
     }
