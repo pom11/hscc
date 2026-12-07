@@ -39,7 +39,7 @@ esac
 FIX="${2:-$PWD/scripts/render_harness/fixtures}"
 case "$FIX" in /*) ;; *) FIX="$PWD/$FIX" ;; esac
 [ -d "$FIX" ] || { echo "error: fixtures dir not found: $FIX" >&2; exit 1; }
-for f in monitor.json history.json running_cards.json alerts.json \
+for f in monitor.json history.json running_cards.json kanban_blocked.json alerts.json \
          merge_queue.json mobile_summary.json; do
   [ -f "$FIX/$f" ] || { echo "error: fixture missing: $FIX/$f" >&2; exit 1; }
 done
