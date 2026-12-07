@@ -588,7 +588,8 @@ private struct ClusterThroughputChart: View {
             let x = CGFloat((point.t - first) / span) * size.width
             let y = size.height - CGFloat(point.value / maxValue) * (size.height - 2) - 1
             if index == 0 {
-                if closed { path.move(to: CGPoint(x: x, y: size.height)) }
+                // An open path must move explicitly — an addLine without a current point is dropped.
+                path.move(to: closed ? CGPoint(x: x, y: size.height) : CGPoint(x: x, y: y))
                 path.addLine(to: CGPoint(x: x, y: y))
             } else {
                 path.addLine(to: CGPoint(x: x, y: y))
