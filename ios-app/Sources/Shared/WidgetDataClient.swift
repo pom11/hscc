@@ -87,6 +87,10 @@ enum WidgetDataPath {
     /// (`GET /v1/merge-queue`, card MQ4). The daemon owns the queue; this is
     /// the same projection `hscc kanban monitor` draws.
     static let mergeQueue = "/v1/merge-queue"
+    /// Dataset 9 — the single configured orchpad pad as widget-safe item
+    /// rows (`GET /v1/orchpad`, t_24bcd722). The server caps notes at 200
+    /// chars and drops urls to booleans, so one read always fits a tile.
+    static let orchpad = "/v1/orchpad"
 
     /// Every path this client will fetch. Additive only, and only for a read.
     static let all: Set<String> = [
@@ -95,6 +99,7 @@ enum WidgetDataPath {
         clusterMonitor, clusterStatus, clusterHistory,
         daemonHost, autodownStatus,
         alerts, mergeQueue,
+        orchpad,
     ]
 
     static func isReadPath(_ path: String) -> Bool { all.contains(path) }
@@ -393,6 +398,19 @@ struct WidgetDataClient {
         }
         return await load(WidgetDataPath.mergeQueue, as: MergeQueueLite.self,
                           queryItems: query)
+    }
+
+    /// Dataset 9 — `GET /v1/orchpad`, the single configured orchpad pad
+    /// projected into widget-safe rows (t_24bcd722). One request, no query:
+    /// WHICH pad is answered is the server's own orchpad configuration
+    /// (`$ORCHPAD_HOME`, else `~/.orchpad`) — the route takes no pad path and
+    /// this client must never invent one. `notes` arrive already capped at
+    /// 200 characters (server-side hard rule) and urls arrive as booleans,
+    /// so the payload is render-safe at every widget size without further
+    /// trimming; an `ok: false` answer is the same six keys with empty
+    /// collections — render it as "pad unavailable", not as an empty pad.
+    func orchpadPad() async -> Result<OrchpadLite, WidgetDataFailure> {
+        await load(WidgetDataPath.orchpad, as: OrchpadLite.self)
     }
 
     // MARK: - Core read

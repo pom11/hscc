@@ -642,3 +642,48 @@ that fetched it. Rules:
   55 % filled (a full store is ≈ 1.8× the figures shown), and `window=15m`
   returns **zero rows** from this process (`recorder_ring_absent`), so its
   1,253 B is a caption, not a payload.
+
+## 10. Dataset 9 — orchpad pad (`GET /v1/orchpad`, t_24bcd722)
+
+The single configured orchpad pad projected into widget-safe item rows.
+Server source is the standalone orchpad CLI's own `show --json` for the pad
+**orchpad itself resolves** (`$ORCHPAD_HOME`, else `~/.orchpad`); the route
+takes no pad path, so no surface can steer it at a directory the operator's
+terminal would never read. Decoders: `OrchpadLite` / `OrchpadItemLite`
+(`Sources/Shared/SharedModels.swift`), read via
+`WidgetDataClient.orchpadPad()` — one request, no query items.
+
+Envelope — the server answers these six keys on **every** return path
+(healthy, empty pad, missing/failing orchpad), so the decode never branches
+on shape:
+
+| key | type | render rule |
+|---|---|---|
+| `ok` | bool | `false` = "pad unavailable" (read `error`); never render it as an empty pad |
+| `boards` | `[String]` | board names, server order |
+| `items` | 15-key rows | see below |
+| `stats` | `{String: Int}` | orchpad's own histogram, verbatim — look up by name, show `—` for absent keys, never recompute |
+| `error` | string \| null | reason when `ok: false` |
+| `speak` | string | server-sanitised one-liner, safe to render, not to persist (§7) |
+
+Item rows are exactly 15 keys: `id, kind, description, boards, status,
+priority, due, tags, parent, subtasks, has_notes, has_url, notes, created,
+updated`. Three wire promises bind every renderer:
+
+* **orchpad ids are integers** (`1`, `2`, … — measured against a real pad):
+  `id`/`parent`/`subtasks` are the Int-family end to end; the server passes
+  them through uncoerced, so a client must not stringify for display math.
+* **HARD RULE — `notes` never exceeds 200 characters.** The server truncates
+  (it is the only truncation point; a client re-trimming is a second rule to
+  drift). Render it whole; do not budget-wrap it and do not promise a
+  detail view — full notes never cross the wire.
+* **`url` never ships.** `has_url` says a link exists; there is nothing to
+  open, so draw a badge, not a link.
+
+Budget: §2's ≤2 requests per surface is met with **one** request, and the
+row count is capped client-side by the surface like every other dataset
+(§5.3 precedent: counts + ≤5 rows). `subtasks` is a derived child-id list;
+`created`/`updated` are the item's ISO timestamps (`created_at`/`updated_at`
+renamed at projection so the row keys match what a tile labels them).
+Read-only by construction: the route spawns only `orchpad show`; every
+orchpad mutating verb stays off this surface, matching the CLI's own rule.

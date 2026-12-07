@@ -6,7 +6,7 @@ import Foundation
 // real SharedModels.swift + SharedStore.swift) through a stubbed transport and
 // asserts the four promises the pivot rests on:
 //
-//   1. READ-ONLY: the fetch allowlist is exactly the eleven audited read
+//   1. READ-ONLY: the fetch allowlist is exactly the twelve audited read
 //      routes, a mutating-looking path is refused BEFORE the transport sees
 //      anything, and every request that does go out is a GET with the app's
 //      headers.
@@ -275,7 +275,7 @@ func runAll() async {
         "/v1/kanban/running", "/v1/kanban/blocked", "/v1/kanban/stale",
         "/v1/cluster/monitor", "/v1/cluster/status", "/v1/cluster/history",
         "/v1/daemon/host", "/v1/autodown/status",
-        "/v1/alerts", "/v1/merge-queue",
+        "/v1/alerts", "/v1/merge-queue", "/v1/orchpad",
     ]
     check("allowlist is exactly the audited reads", WidgetDataPath.all == audited)
     check("the audited set carries exactly one history read",
@@ -668,6 +668,84 @@ func runAll() async {
     _ = await client.clusterHistory(node: "192.0.2.10", tier: 9)
     check("an out-of-range tier is clamped, not forwarded",
           StubTransport.requests.last?.url?.absoluteString.contains("tier=2") == true)
+
+    // 10c. Dataset 9 — the orchpad pad (t_24bcd722). One request, no query:
+    //      WHICH pad is answered is the server's own $ORCHPAD_HOME
+    //      configuration, so a pad path invented by this client would be a
+    //      second source of truth. The wire promises that bind every renderer:
+    //      ids are Integers, notes arrive already capped server-side, and a
+    //      `url` on the wire has NO CodingKey — it must not survive decoding.
+    let orchpadBody = Data(#"""
+    {"ok":true,"boards":["general"],
+     "stats":{"pads":1,"total":2},
+     "items":[{"id":1,"kind":"task","description":"Wire the pad","boards":["general"],
+       "status":"ready","priority":2,"due":null,"tags":["ui"],"parent":null,
+       "subtasks":[2],"has_notes":true,"has_url":true,"notes":"capped notes",
+       "url":"https://example.invalid/never-ships",
+       "created":"2026-12-01T00:00:00Z","updated":"2026-12-06T00:00:00Z"},
+      {"id":2,"kind":"subtask","description":"Child row","boards":["general"],
+       "status":"todo","priority":null,"due":null,"tags":[],"parent":1,
+       "subtasks":[],"has_notes":false,"has_url":false,"notes":null,
+       "created":null,"updated":null}],
+     "error":null,"speak":"2 items on the pad."}
+    """#.utf8)
+    StubTransport.arm(.http(status: 200, body: orchpadBody))
+    let padRead = await client.orchpadPad()
+    check("orchpad built exactly one GET with no body",
+          StubTransport.requests.count == 1
+            && StubTransport.requests.first?.httpMethod == "GET"
+            && StubTransport.requests.first?.httpBody == nil)
+    check("orchpad path stayed clean and unqueried",
+          StubTransport.requests.first?.url?.path == "/v1/orchpad"
+            && (StubTransport.requests.first?.url?.query ?? "").isEmpty)
+    if case .success(let pad) = padRead {
+        check("the ok/boards/stats envelope decodes with the pad's own histogram",
+              pad.ok == true && pad.boards == ["general"]
+                && pad.stats == ["pads": 1, "total": 2])
+        check("ids stay Integers: id, parent and subtasks decode as the Int family",
+              pad.items?.first?.id == 1 && pad.items?[1].parent == 1
+                && pad.items?.first?.subtasks == [2])
+        check("the 15-key row decodes every key the contract ships",
+              pad.items?.first?.kind == "task"
+                && pad.items?.first?.priority == 2
+                && pad.items?.first?.tags == ["ui"]
+                && pad.items?.first?.hasNotes == true
+                && pad.items?.first?.hasUrl == true
+                && pad.items?.first?.notes == "capped notes")
+        check("a url on the wire never ships to the surface",
+              !String(reflecting: pad.items ?? []).contains("example.invalid"))
+        check("an explicit has_notes:false stays false and notes stays nil",
+              pad.items?[1].hasNotes == false && pad.items?[1].notes == nil)
+    } else {
+        check("the canonical pad answer should decode, got \(String(reflecting: padRead))", false)
+    }
+    // An ok:false answer is data on the same six keys, not a decode surprise:
+    // a surface renders "pad unavailable" from the payload itself, so it must
+    // decode — raising a failure here would erase the route's own reason.
+    let orchpadDownBody = Data(#"""
+    {"ok":false,"boards":[],"items":[],"stats":{"pads":0,"total":0},
+     "error":"orchpad not found","speak":"Pad unavailable."}
+    """#.utf8)
+    StubTransport.arm(.http(status: 200, body: orchpadDownBody))
+    if case .success(let down) = await client.orchpadPad() {
+        check("ok:false with empty collections decodes as data, not a failure",
+              down.ok == false && down.items == []
+                && down.error == "orchpad not found")
+    } else {
+        check("the ok:false pad answer should decode as data", false)
+    }
+    // A server regression that strings the ids must surface as .decoding,
+    // never as an empty pad: an empty pad is a renderable answer, a wrong id
+    // type means the route lies about its contract.
+    let orchpadStringIdBody = Data(#"""
+    {"ok":true,"boards":[],"items":[{"id":"1"}],"stats":{},"error":null,"speak":""}
+    """#.utf8)
+    StubTransport.arm(.http(status: 200, body: orchpadStringIdBody))
+    if case .failure(.decoding) = await client.orchpadPad() {
+        check("a string id is a decode failure, never an empty pad", true)
+    } else {
+        check("a string id should be rejected as .decoding, not accepted", false)
+    }
 
     // 11. The nil-shim the two pre-pivot providers still use keeps working.
     StubTransport.arm(.http(status: 200, body: kanbanRunningBody))
