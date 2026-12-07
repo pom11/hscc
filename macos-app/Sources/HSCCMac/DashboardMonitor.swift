@@ -238,6 +238,15 @@ final class DashboardMonitor: ObservableObject {
         }
     }
 
+    /// The render-harness seam (t_55290d99): a snapshot fixed at construction,
+    /// NO polling task and no client. The dropdown draws whatever it is given;
+    /// the harness gives it a fixture snapshot, so a harness render is
+    /// deterministic and spends zero requests. The app never uses this init.
+    init(fixedSnapshot: DashboardSnapshot) {
+        _snapshot = Published(initialValue: fixedSnapshot)
+        _isRefreshing = Published(initialValue: false)
+    }
+
     private func runLoop() async {
         while !Task.isCancelled {
             // The always-visible label only needs the one dataset its chosen
