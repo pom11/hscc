@@ -34,6 +34,13 @@ struct OrchpadEntry: TimelineEntry {
     let ageMinutes: Int?
     let refreshMinutes: Int
     let paused: Bool
+    /// The clock this entry's staleness ages against, so a frozen entry can be
+    /// aged against its own instant. The shipped providers all pass the real
+    /// clock; only the render harness passes anything else (`StaleState.now`).
+    /// Declared with the real clock as its default because this struct has no
+    /// explicit init: an omitted argument then means exactly what it meant
+    /// before the field existed (the #870 seam, same as NeedsMeEntry).
+    var now: Date = Date()
 
     static let unconfigured = OrchpadEntry(
         date: .now, configured: false, feed: .empty, failure: nil,
@@ -63,7 +70,7 @@ struct OrchpadEntry: TimelineEntry {
 
     var dataAt: Date? {
         if let ageMinutes {
-            return Date().addingTimeInterval(-Double(ageMinutes) * 60)
+            return now.addingTimeInterval(-Double(ageMinutes) * 60)
         }
         if failure != nil { return nil }
         return date
@@ -78,9 +85,10 @@ struct OrchpadEntry: TimelineEntry {
 
     var staleState: StaleState? {
         guard configured, !paused else { return nil }
-        return StaleState(dataAt: dataAt, fetchedAt: Date(),
+        return StaleState(dataAt: dataAt, fetchedAt: now,
                           refreshMinutes: refreshMinutes,
-                          failed: isOffline || ageMinutes != nil)
+                          failed: isOffline || ageMinutes != nil,
+                          now: now)
     }
 
     // MARK: The values the families draw
@@ -375,6 +383,7 @@ private struct OrchpadRowView: View {
 
 struct SmallOrchpad: View {
     let entry: OrchpadEntry
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         Group {
@@ -393,7 +402,10 @@ struct SmallOrchpad: View {
                         Spacer(minLength: 0)
                         Text("\(entry.count)")
                             .font(NativeStyle.number(13, weight: .bold))
-                            .foregroundStyle(NativeStyle.accent)
+                            // Theme accent, like every other hero number —
+                            // NativeStyle.accent is the fixed system tint and
+                            // stayed blue under all five themes.
+                            .foregroundStyle(style.accentColor)
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(entry.items.prefix(OrchpadReading.smallRowLimit)) { item in
