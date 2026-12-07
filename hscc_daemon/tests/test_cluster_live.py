@@ -5,6 +5,7 @@ Everything network-facing is faked; nothing here touches the fleet.
 
 import io
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -24,6 +25,8 @@ vllm:num_requests_waiting{{engine="0",model_name="{MODEL}"}} 1.0
 vllm:kv_cache_usage_perc{{engine="0",model_name="{MODEL}"}} 0.5
 vllm:generation_tokens_total{{engine="0",model_name="{MODEL}"}} 1000.0
 vllm:prompt_tokens_total{{engine="0",model_name="{MODEL}"}} 5000.0
+vllm:prefix_cache_hits_total{{engine="0",model_name="{MODEL}"}} 2400.0
+vllm:process_start_time_seconds{{engine="0",model_name="{MODEL}"}} 1764065820.0
 vllm:num_preemptions_total{{engine="0",model_name="{MODEL}"}} 2.0
 """
 
@@ -46,7 +49,8 @@ def _render(renderable):
 def test_parse_vllm_metrics_reads_load_gauges_and_counters():
     m = cl.parse_vllm_metrics(METRICS)[MODEL]
     assert m == {"running": 3.0, "waiting": 1.0, "kv": 0.5,
-                 "gen_total": 1000.0, "prompt_total": 5000.0}
+                 "gen_total": 1000.0, "prompt_total": 5000.0,
+                 "cache_total": 2400.0, "start_times": [1764065820.0]}
 
 
 def test_parse_vllm_metrics_sums_engines_and_averages_kv():
@@ -479,3 +483,129 @@ def test_fmt_tokens():
     assert [cl.fmt_tokens(x) for x in (None, 999, 1_500, 202_000, 18_000_000,
                                        1_234_000_000)] == [
         "-", "999", "2k", "202k", "18.0M", "1.23G"]
+
+
+# ── Cached column + engine-start window (t_6761dd4e) ──────────────────────
+#
+# vllm:prompt_tokens_total INCLUDES prefix-cache hits — measured on the fleet:
+# 1846M of 2110M prompt were cache hits — so 'In' alone can never be
+# reconciled against the kanban monitor's Hermes-session counters, and the
+# window these engine counters cover ('since each engine started') was
+# invisible. Everything below is SYNTHETIC counter snapshots of the shapes
+# vLLM's /metrics exposes; nothing here is fleet data.
+
+def _cache_row(node, port, prompt, cached=None, **kw):
+    r = {"node": node, "port": port, "model": MODEL, "routes": ["worker-model"],
+         "running": 1, "waiting": 0, "kv": 0.1, "gen_tps": None,
+         "prompt_tps": None, "prompt_total": prompt, "gen_total": 2_000_000.0}
+    if cached is not None:
+        r["cache_total"] = cached
+    r.update(kw)
+    return r
+
+
+def test_parse_vllm_metrics_start_times_are_per_engine_never_summed():
+    text = (f'vllm:process_start_time_seconds{{engine="0",model_name="{MODEL}"}} 200.0\n'
+            f'vllm:process_start_time_seconds{{engine="1",model_name="{MODEL}"}} 100.0\n'
+            f'vllm:process_start_time_seconds{{engine="2",model_name="{MODEL}"}} 100.0\n')
+    m = cl.parse_vllm_metrics(text)[MODEL]
+    assert m["start_times"] == [100.0, 200.0]   # sorted, deduped, NOT summed
+    assert set(m) == {"start_times"}           # a lone gauge invents no other key
+
+
+def test_parse_vllm_metrics_survives_a_backend_without_the_new_gauges():
+    text = f'vllm:prompt_tokens_total{{model_name="{MODEL}"}} 5000.0\n'
+    m = cl.parse_vllm_metrics(text)[MODEL]
+    assert m == {"prompt_total": 5000.0}       # keys stay ABSENT, not 0/None
+    assert m.get("cache_total") is None and m.get("start_times") is None
+
+
+def test_fmt_cached_pct():
+    assert cl.fmt_cached_pct(1_846_000_000.0, 2_110_000_000.0) == "87.5%"
+    assert cl.fmt_cached_pct(None, 5000.0) == "-"     # unknown, never 0%
+    assert cl.fmt_cached_pct(10.0, None) == "-"
+    assert cl.fmt_cached_pct(10.0, 0.0) == "-"        # no In yet: no share
+    assert cl.fmt_cached_pct(10.0, "junk") == "-"
+
+
+def test_fmt_engine_start_roundtrips_local_wall_clock():
+    # mktime(strptime) round-trips through localtime(strftime) in ANY
+    # timezone, so the pin is the FORMAT, not this machine's offset.
+    epoch = time.mktime(time.strptime("2025-12-05 18:17:00", "%Y-%m-%d %H:%M:%S"))
+    assert cl.fmt_engine_start(epoch) == "12-05 18:17"
+    assert cl.fmt_engine_start(None) == "-"
+    assert cl.fmt_engine_start("not-a-number") == "-"
+
+
+def test_engine_start_note_dedups_replicas_and_disambiguates_short_labels():
+    a = {"node": "192.0.2.244", "port": "8000", "start_times": [100.0, 100.0]}
+    b = {"node": "192.0.2.244", "port": "8001", "start_times": [200.0]}
+    def ts(e):
+        return time.strftime("%m-%d %H:%M", time.localtime(e))
+    # a replica pair collapses to one window; the shared short label '244'
+    # on two backends gains its port rather than print two '244' entries.
+    assert cl.engine_start_note([a, a, b]) == (f"(244:8000 {ts(100.0)}, "
+                                               f"244:8001 {ts(200.0)})")
+    assert cl.engine_start_note([]) == ""
+    assert cl.engine_start_note([{"node": "x", "port": "1"}]) == ""
+
+
+def test_poller_rows_carry_cache_total_and_start_times():
+    net, clock = FakeNet(), [0.0]
+    rows = _poller(net, clock).poll()
+    assert rows[0]["cache_total"] == 2400.0
+    assert rows[0]["start_times"] == [1764065820.0]
+
+
+def test_serving_table_cached_column_and_total_pct():
+    rows = [
+        _cache_row("192.0.2.244", "8000", 2_110_000_000.0, 1_846_000_000.0),
+        _cache_row("192.0.2.247", "8001", 500_000_000.0, 400_000_000.0),
+    ]
+    out = _render(cl.serving_table(rows, width=200))
+    head = next(line for line in out.splitlines() if line.startswith("Node"))
+    assert " In " in head and " Cached " in head and " Out " in head
+    # per-engine cells are the RAW gauge (tokens), same shape as In/Out
+    assert "1.85G" in out and "400.0M" in out
+    # fmt_tokens renders millions with one decimal, so 400M reads '400.0M' —
+    # the raw-gauge shape is the contract, not a hand-picked string.
+    total = next(line for line in out.splitlines() if line.startswith("total"))
+    # the TOTAL row is the one that reads as a share of In
+    assert "2.61G" in total and "86.1%" in total   # (1846M+400M) / (2110M+500M)
+
+
+def test_serving_table_cached_degrades_when_a_backend_lacks_the_gauge():
+    rows = [
+        _cache_row("192.0.2.244", "8000", 2_110_000_000.0, 1_846_000_000.0,
+                   gen_tps=5.0),
+        _cache_row("192.0.2.247", "8001", 500_000_000.0, gen_tps=5.0),  # no gauge
+    ]
+    out = _render(cl.serving_table(rows, width=200))
+    assert "1.85G" in out               # the engine that HAS it still reads
+    total = next(line for line in out.splitlines() if line.startswith("total"))
+    # no %-off-a-partial-sum lie: the total Cached cell is the honest '-'.
+    # gen_tps is set on both rows so '-' appears ONLY as the Cached cell.
+    assert "%" not in total
+    assert total.split().count("-") == 1
+
+
+def test_render_header_carries_legend_and_engine_start_window():
+    t1 = time.mktime(time.strptime("2025-12-05 18:17:00", "%Y-%m-%d %H:%M:%S"))
+    t2 = time.mktime(time.strptime("2025-12-06 15:10:00", "%Y-%m-%d %H:%M:%S"))
+    rows = [
+        _cache_row("192.0.2.244", "8000", 5000.0, 2400.0, start_times=[t1]),
+        _cache_row("192.0.2.247", "8001", 4000.0, 3000.0, start_times=[t2]),
+    ]
+    out = _render(cl.render({"hosts": []}, rows, 2, snapshot=True, width=200))
+    line = next(l for l in out.splitlines() if "proxy :" in l)
+    assert "In/Out = vLLM engine counters since engine start" in line
+    assert f"244 {time.strftime('%m-%d %H:%M', time.localtime(t1))}" in line
+    assert f"247 {time.strftime('%m-%d %H:%M', time.localtime(t2))}" in line
+
+
+def test_render_header_without_the_gauge_prints_no_empty_window():
+    rows = [_cache_row("192.0.2.244", "8000", 5000.0, 2400.0)]
+    out = _render(cl.render({"hosts": []}, rows, 2, snapshot=True, width=200))
+    line = next(l for l in out.splitlines() if "proxy :" in l)
+    assert "In/Out = vLLM engine counters since engine start" in line
+    assert line.rstrip().endswith("since engine start")   # no '()' noise

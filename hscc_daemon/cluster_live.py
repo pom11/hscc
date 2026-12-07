@@ -45,7 +45,13 @@ _METRICS = {
     "vllm:gpu_cache_usage_perc": "kv",  # older vLLM name for the same gauge
     "vllm:generation_tokens_total": "gen_total",
     "vllm:prompt_tokens_total": "prompt_total",
+    # prompt_tokens_total INCLUDES prefix-cache hits; this is how much of that
+    # In was never actually recomputed (measured 2026-12-07: 1846M of 2110M).
+    "vllm:prefix_cache_hits_total": "cache_total",
 }
+# Per-engine, never summed across engines: it is a start TIME, not a count.
+# One entry per `engine` label, kept so the header can name each window.
+_START_TIME = "vllm:process_start_time_seconds"
 _PROM_LINE = re.compile(r'^([a-zA-Z_:][\w:]*)(\{[^}]*\})?\s+(\S+)')
 _MODEL_LABEL = re.compile(r'model_name="([^"]*)"')
 
@@ -53,20 +59,26 @@ _MODEL_LABEL = re.compile(r'model_name="([^"]*)"')
 # ── parsing ────────────────────────────────────────────────────────────────
 
 def parse_vllm_metrics(text: str) -> dict:
-    """Prometheus text -> {model_name: {running, waiting, kv, gen_total, prompt_total}}.
+    """Prometheus text -> {model_name: {running, waiting, kv, gen_total,
+    prompt_total, cache_total, start_times}}.
 
     Values are summed across engines (data-parallel replicas expose one series
-    per ``engine`` label) except ``kv``, which is averaged.
+    per ``engine`` label) except ``kv``, which is averaged, and
+    ``start_times``, which is kept as the sorted set of per-engine
+    ``process_start_time_seconds`` values — summing start times would be
+    nonsense, and the header names one window per engine.
     """
     out: dict[str, dict] = {}
     kv_n: dict[str, int] = {}
+    starts: dict[str, set] = {}
     for line in text.splitlines():
         if not line or line[0] == "#":
             continue
         m = _PROM_LINE.match(line)
         if not m:
             continue
-        key = _METRICS.get(m.group(1))
+        is_start = m.group(1) == _START_TIME
+        key = "start_times" if is_start else _METRICS.get(m.group(1))
         if key is None:
             continue
         try:
@@ -76,12 +88,17 @@ def parse_vllm_metrics(text: str) -> dict:
         mm = _MODEL_LABEL.search(m.group(2) or "")
         model = mm.group(1) if mm else "?"
         row = out.setdefault(model, {})
+        if is_start:
+            starts.setdefault(model, set()).add(val)
+            continue
         row[key] = row.get(key, 0.0) + val
         if key == "kv":
             kv_n[model] = kv_n.get(model, 0) + 1
     for model, n in kv_n.items():
         if n > 1:
             out[model]["kv"] /= n
+    for model, vals in starts.items():
+        out[model]["start_times"] = sorted(vals)
     return out
 
 
@@ -118,6 +135,69 @@ def fmt_tokens(n) -> str:
     if n < 1e9:
         return f"{n / 1e6:.1f}M"
     return f"{n / 1e9:.2f}G"
+
+
+def fmt_cached_pct(cached, prompt) -> str:
+    """Cached share of In: '87.5%'; '-' unless BOTH are known and prompt > 0.
+
+    A missing side reads '-' and never 0% — an unknown share is not a zero
+    share, and the column's whole point is honesty about In.
+    """
+    try:
+        if cached is None or prompt is None or float(prompt) <= 0:
+            return "-"
+        return f"{100.0 * float(cached) / float(prompt):.1f}%"
+    except (TypeError, ValueError, OverflowError):
+        return "-"
+
+
+def fmt_engine_start(ts) -> str:
+    """epoch seconds -> 'MM-DD HH:MM' in the machine's local time; '-' unknown.
+
+    Local time on purpose: the operator reads the header next to the wall
+    clock, and the kanban monitor's session timestamps are local too.
+    """
+    try:
+        return time.strftime("%m-%d %H:%M", time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return "-"
+
+
+def _short_node(node: str) -> str:
+    """The label the operator names a node by: the last octet of its address
+    ('192.0.2.244' -> '244'); a hostname keeps its full name."""
+    tail = str(node or "").rsplit(".", 1)[-1]
+    return tail if tail.isdigit() else str(node or "?")
+
+
+def engine_start_note(rows) -> str:
+    """'(244 12-05 18:17, 247 12-06 15:10)' — each engine's start time, so the
+    reader knows the window the In/Out totals cover. '' when no engine exposed
+    ``process_start_time_seconds`` (never an empty pair of parentheses).
+
+    One entry per (backend, start time): data-parallel replicas launched
+    together share a timestamp and read as one window; two distinct timestamps
+    on one node each get their own. A short label shared by two backends
+    (different ports) gains its port to stay unambiguous.
+    """
+    hps: dict = {}
+    for r in rows or []:
+        for ts in r.get("start_times") or ():
+            hps.setdefault((r.get("node") or "?", r.get("port") or "?"),
+                           set()).add(ts)
+    if not hps:
+        return ""
+    counts: dict[str, int] = {}
+    for node, _port in hps:
+        short = _short_node(node)
+        counts[short] = counts.get(short, 0) + 1
+    parts = []
+    for (node, port), tss in sorted(hps.items()):
+        label = _short_node(node)
+        if counts[label] > 1:
+            label = f"{label}:{port}"
+        parts += [f"{label} {fmt_engine_start(ts)}" for ts in sorted(tss)]
+    return "(" + ", ".join(parts) + ")"
 
 
 def rates(prev: dict | None, cur: dict, dt: float) -> tuple:
@@ -484,7 +564,11 @@ class ServingPoller:
                              "kv": m.get("kv"), "gen_tps": gen, "prompt_tps": prompt,
                              # cumulative since the engine started (vLLM counters)
                              "prompt_total": m.get("prompt_total"),
-                             "gen_total": m.get("gen_total")})
+                             "gen_total": m.get("gen_total"),
+                             # how much of prompt_total was a prefix-cache hit
+                             "cache_total": m.get("cache_total"),
+                             # per-engine start epochs — the window above covers
+                             "start_times": m.get("start_times")})
             self._prev[hp] = (now, metrics)
         return rows
 
@@ -545,6 +629,14 @@ def _load_style(running: int, waiting: int) -> str:
 
 WIDE_MIN = 110  # below this the route and prompt-rate columns are dropped
 
+# One-line legend for the In/Out/Cached columns. It names the SOURCE (vLLM
+# engine counters) and the WINDOW (since engine start, printed per engine by
+# engine_start_note), so the kanban monitor's Hermes-session counters can be
+# reconciled against these at a glance. NOTE: the iOS mirror
+# (`ClusterMonitorViewModel.tokensNote`) still carries the old string — the
+# API/iOS mirrors move in a later card, per operator.
+COUNTER_LEGEND = "In/Out = vLLM engine counters since engine start"
+
 
 def _alias(name: str) -> str:
     # 'orchestrator-model' -> 'orchestrator': every proxy alias ends in -model.
@@ -586,7 +678,8 @@ def serving_table(rows: list, width: int | None = None,
     if wide:
         cols.append(("Routes", "left", None))
     cols += [("Run", "right", 3), ("Wait", "right", 4), ("KV%", "right", 5),
-             ("In", "right", 6), ("Out", "right", 6), ("Gen t/s", "right", 7)]
+             ("In", "right", 6), ("Cached", "right", 6), ("Out", "right", 6),
+             ("Gen t/s", "right", 7)]
     if wide:
         cols.append(("Prompt t/s", "right", 10))
     t = _plain_table()
@@ -596,14 +689,15 @@ def serving_table(rows: list, width: int | None = None,
                      min_width=w, max_width=None if w else 26)
 
     def row(node, port, model, routes, *rest):
-        cells = [node, port, model] + ([routes] if wide else []) + list(rest[:6])
+        cells = [node, port, model] + ([routes] if wide else []) + list(rest[:7])
         if wide:
-            cells.append(rest[6])
+            cells.append(rest[7])
         t.add_row(*cells)
 
     from hscc_daemon.cluster_render import pause_for_node
 
     totals: dict[str, list] = {}
+    cache_gaps: set[str] = set()   # model groups missing the cache gauge on >=1 row
     for r in rows:
         routes = ", ".join(_alias(a) for a in r["routes"] if a != r["model"]) or "-"
         # 'org/Model-Name' -> 'Model-Name': the org prefix eats the column.
@@ -614,29 +708,41 @@ def serving_table(rows: list, width: int | None = None,
                 Text(parked, style="warn") if parked
                 else Text("down", style="error"),
                 esc(routes),
-                Text(esc(r["error"])[:30], style="error"), "", "", "", "", "", "")
+                Text(esc(r["error"])[:30], style="error"), "", "", "", "", "", "", "")
             continue
         run, wait = r["running"], r["waiting"]
-        tot = totals.setdefault(short, [0, 0, None, 0, None, None])
+        tot = totals.setdefault(short, [0, 0, None, 0, None, None, None])
         tot[0] += run
         tot[1] += wait
         if r["gen_tps"] is not None:
             tot[2] = (tot[2] or 0.0) + r["gen_tps"]
         tot[3] += 1
-        for i, key in ((4, "prompt_total"), (5, "gen_total")):
+        for i, key in ((4, "prompt_total"), (5, "gen_total"), (6, "cache_total")):
             if r.get(key) is not None:
                 tot[i] = (tot[i] or 0.0) + r[key]
+        if r.get("cache_total") is None:
+            cache_gaps.add(short)
         row(esc(r["node"]), esc(r["port"]), esc(short), esc(routes),
             Text(str(run), style=_load_style(run, wait)),
             Text(str(wait), style="warn" if wait else "dim"),
             _cell(None if r["kv"] is None else 100 * r["kv"], "{:.1f}"),
             Text(fmt_tokens(r.get("prompt_total")), style="dim"),
+            Text(fmt_tokens(r.get("cache_total")), style="dim"),
             Text(fmt_tokens(r.get("gen_total")), style="dim"),
             _cell(r["gen_tps"], "{:.1f}"), _cell(r["prompt_tps"], "{:.0f}"))
-    for model, (run, wait, gen, n, tin, tout) in sorted(totals.items()):
+    for model, (run, wait, gen, n, tin, tout, tcache) in sorted(totals.items()):
+        # The % is only honest when EVERY row of this group reported the gauge
+        # (cache_gaps records the ones that did not): a share built on a
+        # partial cache sum UNDER-states, and understating a cache share is the
+        # exact error this column was added to kill. Otherwise the cell reads
+        # '-' while the per-engine cells keep showing whatever each engine did
+        # report.
+        complete = model not in cache_gaps
         row(Text(f"total ({n})", style="label"), "", esc(model), "",
             Text(str(run), style="label"), Text(str(wait), style="label"), "",
-            Text(fmt_tokens(tin), style="label"), Text(fmt_tokens(tout), style="label"),
+            Text(fmt_tokens(tin), style="label"),
+            Text(fmt_cached_pct(tcache if complete else None, tin), style="label"),
+            Text(fmt_tokens(tout), style="label"),
             Text("-" if gen is None else f"{gen:.1f}", style="label"), "")
     return t
 
@@ -661,8 +767,15 @@ def render(frame, rows, interval, proxy_error=None, host_error=None,
     if host_error:
         parts.append(Text(esc(host_error), style="error"))
     parts.append(Text(""))
+    # The legend names the SOURCE, so this window is comparable to the kanban
+    # monitor's Hermes-session counters at a glance; the note then prints the
+    # window itself — each engine's start time — because these counters never
+    # reset while the engine runs.
     head = Text(f"serving — proxy :{PROXY_PORT}", style="title")
-    head.append("   In/Out = tokens since each engine started", style="dim")
+    head.append("   " + COUNTER_LEGEND, style="dim")
+    note = engine_start_note(rows)
+    if note:
+        head.append(" " + note, style="dim")
     parts.append(head)
     if proxy_error:
         parts.append(Text(f"proxy /v1/model/info unreachable: {esc(proxy_error)}"
