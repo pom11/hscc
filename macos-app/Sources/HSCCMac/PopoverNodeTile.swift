@@ -178,7 +178,7 @@ struct PopoverSparkline: View {
                     path.move(to: first)
                     path.addLine(to: last)
                 }
-                .stroke(color, style: Stroke(lineWidth: 1.5, lineJoin: .round))
+                .stroke(color, lineWidth: 1.5)
             } else {
                 Path { path in
                     path.move(to: CGPoint(x: 0, y: geo.size.height))
@@ -191,7 +191,7 @@ struct PopoverSparkline: View {
                     if let first = points.first { path.move(to: first) }
                     for point in points.dropFirst() { path.addLine(to: point) }
                 }
-                .stroke(color, style: Stroke(lineWidth: 1.5, lineJoin: .round))
+                .stroke(color, lineWidth: 1.5)
             }
         }
         .accessibilityHidden(true)

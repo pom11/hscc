@@ -205,9 +205,9 @@
   {
    "node": "192.0.2.21",
    "port": "8001",
-   "model": "org/sample-alpha",
+   "model": "org/orchestrator-model",
    "routes": [
-    "sample-alpha"
+    "orchestrator"
    ],
    "running": 2,
    "waiting": 1,
