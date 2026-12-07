@@ -1298,6 +1298,20 @@ class TestSweepReportsUnitRunning:
         assert health._sweep_reports_unit_running(
             "192.0.2.2", 8000, status={}) is False
 
+    def test_solo_entry_at_other_port_is_false(self):
+        """The port is the unit's identity on a co-located node — a solo entry
+        on the SAME host at ANOTHER port is a different unit, and must not
+        defer this one. Without this case the group arm is pinned for a wrong
+        port and the solo arm is not: broadening the solo match to host-only
+        (so a busy neighbour freezes a dead unit's supervision for good) keeps
+        the whole daemon leg green. Reviewer-added pin for t_aab3403d.
+        """
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status={"solo_entries": [{"host": "192.0.2.2",
+                                      "meta": {"port": 8001}}]}) is False
+
     def test_no_status_and_host_error_are_none(self):
         from hscc_daemon import health, launch_guard
         # NO_STATUS is the sentinel 'we could not look' — it must read as
