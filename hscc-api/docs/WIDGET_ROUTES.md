@@ -27,6 +27,7 @@ with no server route now fails CI instead of reaching a phone as a 404.
 | `POST /v1/alerts` | `hscc notify` (main orchestrator, daemon, operators) | `routes_alerts.handle_post_alert` | `hscc_daemon.alerts.post_alert` — the same store/rules `hscc notify` reaches over HTTP |
 | `GET /v1/alerts?since=<id>` | "Needs me" widget, macOS menu bar dropdown (`NeedsMeWidget.swift` / `DashboardView.swift`) | `routes_alerts.handle_list_alerts` | `hscc_daemon.alerts.list_alerts` |
 | `GET /v1/merge-queue` | widget/extension read of the local queue; `hscc kanban monitor`'s per-project tables | `routes_merge_queue.handle_merge_queue` | `hscc_daemon.merge_queue.view` — exactly the rows `hscc kanban monitor` renders (and `hscc project review --queue` reads for its `merge` column) |
+| `GET /v1/orchpad` | dataset 9 — the orchpad pad surface (contract §10); decoded by `WidgetDataClient.orchpadPad()` | `routes_orchpad.handle_orchpad` | `hscc_daemon.orchpad_pad.run_pad_view` — the same `orchpad show --json` the operator's terminal runs on the configured pad, projected to 15-key rows with notes capped at 200 chars server-side |
 | `POST /v1/alerts/<id>/ack` | CLI only (`hscc notify ack`); the apps are read-only | `routes_alerts.handle_ack_alert` | `hscc_daemon.alerts.ack_alert` |
 
 

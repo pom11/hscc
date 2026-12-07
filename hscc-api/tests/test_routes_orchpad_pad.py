@@ -32,8 +32,8 @@ def _raw_item(item_id, **over):
 
 _SEED = {"pads": [{"name": "pad-a", "path": "/pad/pad-a",
                    "boards": [{"name": "board-1", "items": [
-                       _raw_item("t1", notes="n" * 500),
-                       _raw_item("t2", status="done",
+                       _raw_item(1, notes="n" * 500),
+                       _raw_item(2, status="done",
                                  url="https://example.invalid/doc")]}],
                    "stats": {"total": 2}}],
         "stats": {"pads": 1, "total": 2}}
@@ -69,7 +69,7 @@ def test_route_serves_the_backend_projection(tmp_path, monkeypatch):
     assert payload["ok"] is True
     assert set(payload) == {"ok", "boards", "items", "stats", "error", "speak"}
     assert payload["boards"] == ["board-1"]
-    assert [i["id"] for i in payload["items"]] == ["t1", "t2"]
+    assert [i["id"] for i in payload["items"]] == [1, 2]
     # parity: byte-for-byte the backend's direct answer
     direct = opp.run_pad_view()
     assert {k: payload[k] for k in direct} == direct

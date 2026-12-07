@@ -281,6 +281,9 @@ EXPECTED_EXTENSION_ROUTES = {
     # Card MQ4: the local merge queue's read-only rows, the same projection
     # `hscc kanban monitor` draws. Queue steering stays CLI-only.
     ("GET", "/v1/merge-queue"),
+    # t_24bcd722: dataset 9 — the single configured orchpad pad as
+    # widget-safe rows. Read-only: the route spawns only `orchpad show`.
+    ("GET", "/v1/orchpad"),
 }
 
 

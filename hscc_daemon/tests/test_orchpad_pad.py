@@ -56,13 +56,13 @@ def _seeded(tmp_path, payload):
 
 
 def test_projection_is_the_fifteen_key_row():
-    raw = _raw_item("t1")
+    raw = _raw_item(1)
     [row] = op.project_items([raw])
     assert set(row) == set(op.ITEM_KEYS) == {
         "id", "kind", "description", "boards", "status", "priority", "due",
         "tags", "parent", "subtasks", "has_notes", "has_url", "notes",
         "created", "updated"}
-    assert row["id"] == "t1" and row["description"] == "Sample item"
+    assert row["id"] == 1 and row["description"] == "Sample item"
     assert row["created"] == "2026-01-01T00:00:00+00:00"  # created_at renamed
     assert row["updated"] == "2026-01-02T00:00:00+00:00"
     assert row["subtasks"] == [] and row["has_notes"] is False
@@ -72,7 +72,7 @@ def test_projection_is_the_fifteen_key_row():
 def test_long_notes_are_truncated_to_exactly_200_chars():
     """The HARD RULE: a 500-char note leaves the projection 200 chars long."""
     long_notes = "n" * 500
-    [row] = op.project_items([_raw_item("t1", notes=long_notes)])
+    [row] = op.project_items([_raw_item(1, notes=long_notes)])
     assert len(row["notes"]) == op.NOTES_CAP == 200
     assert row["notes"] == long_notes[:200]
     assert row["has_notes"] is True  # truncated, not dropped
@@ -80,12 +80,12 @@ def test_long_notes_are_truncated_to_exactly_200_chars():
 
 def test_notes_exactly_200_chars_pass_through_untouched():
     exact = "x" * 200
-    [row] = op.project_items([_raw_item("t1", notes=exact)])
+    [row] = op.project_items([_raw_item(1, notes=exact)])
     assert row["notes"] == exact and len(row["notes"]) == 200
 
 
 def test_has_url_is_boolean_and_the_url_itself_never_ships():
-    [row] = op.project_items([_raw_item("t1", url="https://example.invalid/x")])
+    [row] = op.project_items([_raw_item(1, url="https://example.invalid/x")])
     assert row["has_url"] is True
     assert "url" not in row
     assert "example.invalid" not in json.dumps(row)
@@ -93,23 +93,24 @@ def test_has_url_is_boolean_and_the_url_itself_never_ships():
 
 def test_subtasks_are_the_derived_child_index():
     rows = op.project_items([
-        _raw_item("p1"),
-        _raw_item("c1", parent="p1"),
-        _raw_item("c2", parent="p1"),
+        _raw_item(1),
+        _raw_item(2, parent=1),
+        _raw_item(3, parent=1),
     ])
     by_id = {r["id"]: r for r in rows}
-    assert by_id["p1"]["subtasks"] == ["c1", "c2"]
-    assert by_id["c1"]["parent"] == "p1" and by_id["c1"]["subtasks"] == []
+    # ids stay INTEGERS end to end (measured: a real orchpad pad numbers 1, 2)
+    assert by_id[1]["subtasks"] == [2, 3]
+    assert by_id[2]["parent"] == 1 and by_id[2]["subtasks"] == []
 
 
 def test_success_path_serves_the_projection(tmp_path, monkeypatch):
-    payload = _show_payload([_raw_item("t1", notes="z" * 300),
-                             _raw_item("t2", status="done")])
+    payload = _show_payload([_raw_item(1, notes="z" * 300),
+                             _raw_item(2, status="done")])
     monkeypatch.setenv("PATH", _fake_orchpad(tmp_path, _seeded(tmp_path, payload)))
     got = op.run_pad_view(pad_dir=str(tmp_path / "pad-a"))
     assert got["ok"] is True
     assert got["boards"] == ["board-1"]
-    assert [r["id"] for r in got["items"]] == ["t1", "t2"]
+    assert [r["id"] for r in got["items"]] == [1, 2]
     assert [r["status"] for r in got["items"]] == ["todo", "done"]
     assert len(got["items"][0]["notes"]) == 200
     assert got["stats"] == {"pads": 1, "total": 2}

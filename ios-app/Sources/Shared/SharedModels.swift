@@ -1252,3 +1252,60 @@ struct AutodownStatusResponse: Decodable, Speakable {
     let active_cron_model: [String]?
     let speak: String
 }
+
+// MARK: - GET /v1/orchpad — dataset 9 (t_24bcd722)
+
+/// The envelope of `GET /v1/orchpad`: one configured orchpad pad projected
+/// into widget-safe rows. The server promises the SAME six keys on every
+/// return path (healthy, empty pad, missing/failing orchpad), so a `false`
+/// `ok` with empty `items` is data to render, never a decode surprise;
+/// `error` carries the reason only in that case.
+///
+/// `stats` is orchpad's own histogram (`{"pads": Int, "total": Int}` today)
+/// passed through verbatim — render only what you look up by name, and show
+/// "—" for a key that is absent rather than recomputing from `items`.
+struct OrchpadLite: Decodable, Equatable, Sendable {
+    let ok: Bool?
+    let boards: [String]?
+    let items: [OrchpadItemLite]?
+    let stats: [String: Int]?
+    let error: String?
+    let speak: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, boards, items, stats, error, speak
+    }
+}
+
+/// One pad row — the 15-key server contract, key set unconditional. Three
+/// wire promises bind every renderer: orchpad ids are INTEGERS (`1`, `2`, …
+/// — measured against a real pad), so `id`/`parent`/`subtasks` decode as the
+/// Int-family and never as strings; `notes` is ALREADY truncated server-side
+/// to at most 200 characters (do not re-wrap a budget; render it whole); and
+/// the item's full notes and `url` NEVER ship — only `hasNotes`/`hasUrl` say
+/// they exist, so a link glyph is honest and a notes tap into a detail view
+/// the extension does not have is not.
+struct OrchpadItemLite: Decodable, Equatable, Identifiable, Sendable {
+    let id: Int
+    let kind: String?
+    let description: String?
+    let boards: [String]?
+    let status: String?
+    let priority: Int?
+    let due: String?
+    let tags: [String]?
+    let parent: Int?
+    let subtasks: [Int]?
+    let hasNotes: Bool?
+    let hasUrl: Bool?
+    let notes: String?
+    let created: String?
+    let updated: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, description, boards, status, priority, due, tags,
+             parent, subtasks, notes, created, updated
+        case hasNotes = "has_notes"
+        case hasUrl = "has_url"
+    }
+}

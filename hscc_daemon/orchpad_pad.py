@@ -114,16 +114,19 @@ def project_items(raw_items: list) -> list:
     """Project orchpad item dicts into the 15-key widget rows, pad order kept.
 
     ``subtasks`` is derived here (children point at parents in the store;
-    the reverse index is a read-side concern). Notes are capped to
+    the reverse index is a read-side concern). IDENTITY is passed through
+    UNCOERCED: orchpad ids are integers (measured — 1, 2, …), and a
+    ``str()`` anywhere here would ship rows whose ``id`` and ``subtasks``
+    disagree on type and break a typed decoder. Notes are capped to
     ``NOTES_CAP`` — the hard rule — and only the derived booleans reveal a
     url's existence.
     """
     subtasks: dict = {}
     for raw in raw_items:
         parent = raw.get("parent")
-        if parent:
-            subtasks.setdefault(str(parent), []).append(str(raw.get("id", "")))
-    return [_project_item(raw, subtasks.get(str(raw.get("id", "")), []))
+        if parent is not None:
+            subtasks.setdefault(parent, []).append(raw.get("id"))
+    return [_project_item(raw, subtasks.get(raw.get("id"), []))
             for raw in raw_items]
 
 
