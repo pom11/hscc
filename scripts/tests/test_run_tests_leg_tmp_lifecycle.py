@@ -18,7 +18,7 @@ the whole answer; the fix that closes it is the bounded sweep at runner start.
 The trap family closes the catchable half (QUIT) and stops the untrapped fatal
 signals orphaning N pytests on a host that runs the fleet control plane.
 
-Two rules this file holds, both learned the expensive way:
+Three rules this file holds, all learned the expensive way:
 
   * **Nothing here globs `/tmp/hscc-legs-*` to decide anything.** Every assertion
     names a path this file created or a path the runner PRINTED in its banner.
@@ -38,6 +38,14 @@ Two rules this file holds, both learned the expensive way:
     A fixture that vanished although its pack provably never swept is an environment
     fact about a host-global namespace, and says so as a skip (`_blame_the_host`),
     never as a red gate blaming code it never touched.
+  * **A recorded pid is killed only while the kernel still vouches that it is the
+    same process.** The trace pids are exactly the "re-resolved later" shape that
+    killed the #876 queue gate (t_6d8f3c14, and the guard's module docstring in
+    `scripts/pid_identity.py`): pids recycle on this host, an existence check
+    cannot tell "still ours" from "a stranger holds it", and the killpg that
+    follows lands on the stranger's group. So the stub stamps its own `lstart`
+    into the trace at spawn — a process cannot change it — and every kill
+    re-asks identity before signalling. A mismatch is the already-dead case: skip.
 """
 
 import os
@@ -49,6 +57,8 @@ import time
 from pathlib import Path
 
 import pytest
+
+import pid_identity
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 REPO = SCRIPTS.parent
@@ -84,7 +94,12 @@ for entry in $STUB_PLAN; do
   name="${entry%%:*}"; rest="${entry#*:}"
   if [ "$name" = "$leg" ]; then secs="${rest%%:*}"; rc="${rest#*:}"; break; fi
 done
-echo "start $leg $$" >> "$STUB_TRACE"
+# The stub stamps its own lstart into the trace at spawn: the ONLY moment
+# anything outside the process can be sure it is looking at the process that
+# just started. At cleanup the guard re-asks — a recorded pid that answers
+# with a different lstart, no lstart, or a zombie, is a pid a stranger now
+# holds (or a corpse), and killing it is the #876-gate reaper (t_6d8f3c14).
+echo "start $leg $$ $(ps -o lstart= -p $$)" >> "$STUB_TRACE"
 sleep "$secs"
 echo "end $leg $$" >> "$STUB_TRACE"
 if [ "$rc" -ne 0 ]; then
@@ -100,10 +115,11 @@ def _plan(spec):
     return " ".join(f"{leg}:{secs}:{rc}" for leg, secs, rc in spec)
 
 
-def _alive(pid):
-    st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
-                        capture_output=True, text=True).stdout.strip()
-    return st not in ("", "Z")
+# The one argv token every recorded leg provably carries: the pack execs the
+# stub AS pytest (`$HSCC_TEST_PY -m pytest …`), so a pid answering without
+# "pytest" in its command line is not one of this file's legs, no matter
+# what its number says. Identity is (lstart, this), re-asked at kill time.
+LEG_ARGV_NEEDLE = "pytest"
 
 
 #: The sweep's own report — printed by `run_tests.sh` whenever the sweep RUNS,
@@ -186,6 +202,20 @@ class Pack:
                                      cwd=str(REPO), start_new_session=True)
         return self
 
+    def starts(self):
+        """The trace's `start` lines as (leg, pid, lstart-at-spawn) records.
+
+        The pid alone is a lottery ticket (see the module docstring); the
+        tuple is what a kill may be attempted on.
+        """
+        rows = []
+        for line in self.trace.read_text().splitlines():
+            parts = line.split()
+            if parts[:1] == ["start"] and len(parts) >= 3:
+                rows.append((parts[1], int(parts[2]),
+                             " ".join(parts[3:])))
+        return rows
+
     def wait_for_live_legs(self, n=2, timeout=60):
         """Block until the banner names the dir and n legs reported in."""
         deadline = time.time() + timeout
@@ -218,12 +248,21 @@ class Pack:
             self.own_dirs.append(p)
         return p
 
-    def starts(self):
-        return [l.split()[-1] for l in self.trace.read_text().splitlines()
-                if l.startswith("start")]
-
     def orphaned_legs(self):
-        return [int(p) for p in self.starts() if _alive(int(p))]
+        """Pids of recorded legs that the kernel still vouches are our legs.
+
+        The pre-fix filter was an existence check (`_alive`): pids recycle on
+        this host, existence is not identity, and the killpg that used to
+        follow reaped a stranger's group — the #876 queue gate, three times
+        in an hour (t_6d8f3c14; output signature: a stream ending
+        mid-progress with zero FAILED lines and zero trap lines). A recorded
+        pid counts here only while BOTH faces of its identity answer — the
+        lstart it stamped at spawn, and the pytest argv the runner exec'd
+        into it. Anything else is already-dead and skipped, never retried.
+        """
+        return [pid for _leg, pid, lstart in self.starts()
+                if pid_identity.identity_confirms(
+                    pid, lstart, (LEG_ARGV_NEEDLE,))]
 
     # ── killing ─────────────────────────────────────────────────────────────
     def kill(self, signame, timeout=45):
@@ -243,37 +282,26 @@ class Pack:
         return self.proc.returncode if self.proc.returncode >= 0 else 128 - self.proc.returncode
 
     # ── cleanup, strictly inside what this test caused ──────────────────────
-    def fabricate(self, *, age_s, holder=False, files=("legs.tsv", "0-hscc-commands.log")):
-        """A plausible leg-log dir, backdated by `age_s`, owned by this test."""
-        d = LEG_ROOT / f"{LEG_PREFIX}{os.urandom(3).hex()}"
-        d.mkdir(parents=True)
-        for name in files:
-            (d / name).write_text("")
-        stamp = time.time() - age_s
-        os.utime(d, (stamp, stamp))
-        self.faked.append(d)
-        if holder:
-            # A live process holding a file open inside it: what a sibling
-            # worker's pack looks like to anything that asks about liveness.
-            self._holder = subprocess.Popen(
-                ["bash", "-c", f"exec 9>> '{d}/0-hscc-commands.log'; sleep 60"],
-                start_new_session=True)
-        return d
-
-    def cleanup(self):
+    def cleanup(self, kill_runner=None, kill_single_runner=None):
+        # The two RETAINED-HANDLE kills (our own unreaped children) need no
+        # identity guard — the kernel cannot recycle the pid of a child we
+        # have not reaped, and `poll() is None` is exactly that check.
+        # Everything recorded-and-re-resolved goes through the guard.
+        # `kill_runner`/`kill_single_runner` are the merge_queue-style
+        # injection seam: a test pins "mismatch ⇒ the weapon was never
+        # reached" without arming it (test_cleanup_never_signals_a_recorded_
+        # pid_that_changed_hands).
         if self.proc is not None and self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
-        for pid in self.orphaned_legs():
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        for _leg, pid, lstart in self.starts():
+            pid_identity.kill_recorded_group(
+                pid, signal.SIGKILL, expected_lstart=lstart,
+                argv_needles=(LEG_ARGV_NEEDLE,),
+                kill_runner=kill_runner,
+                kill_single_runner=kill_single_runner)
         holder = getattr(self, "_holder", None)
         if holder is not None and holder.poll() is None:
             try:
@@ -294,6 +322,23 @@ class Pack:
             self._fh.close()
         except Exception:
             pass
+
+    def fabricate(self, *, age_s, holder=False, files=("legs.tsv", "0-hscc-commands.log")):
+        """A plausible leg-log dir, backdated by `age_s`, owned by this test."""
+        d = LEG_ROOT / f"{LEG_PREFIX}{os.urandom(3).hex()}"
+        d.mkdir(parents=True)
+        for name in files:
+            (d / name).write_text("")
+        stamp = time.time() - age_s
+        os.utime(d, (stamp, stamp))
+        self.faked.append(d)
+        if holder:
+            # A live process holding a file open inside it: what a sibling
+            # worker's pack looks like to anything that asks about liveness.
+            self._holder = subprocess.Popen(
+                ["bash", "-c", f"exec 9>> '{d}/0-hscc-commands.log'; sleep 60"],
+                start_new_session=True)
+        return d
 
 
 @pytest.fixture
@@ -602,3 +647,60 @@ def test_the_sweep_never_compares_a_candidate_against_id_u():
         "the helper was called inside a command substitution: it answers through "
         "shell variables, which die with the subshell, and the caller then runs a "
         "bare `stat` whose prose output skips every candidate silently")
+
+
+# ── the guard, pinned without a live fire (t_ffae6728) ─────────────────────
+
+
+def _record_into(sink):
+    def kill(pgid, sig):
+        sink.append((pgid, sig))
+    return kill
+
+
+def _sleeper_with_argv(token):
+    """A live, unreaped child whose argv carries `token` (burner-shaped $0)."""
+    return subprocess.Popen(["/bin/sh", "-c", "sleep 30; :", token],
+                            start_new_session=True)
+
+
+def test_cleanup_never_signals_a_recorded_pid_that_changed_hands(tmp_path):
+    """The #876 gate reaper, pinned as a gate property (t_6d8f3c14).
+
+    A trace line claiming "pid X is my leg" is worth exactly the identity
+    behind it. Here both recorded pids are REAL and live — the only defect
+    is the one the race leaves behind, a recorded identity that no longer
+    matches — and the injected kill-runners pin that a mismatch is never
+    handed a weapon. The second line is the non-vacuity control: a
+    recorded pid whose identity still answers (lstart + the pytest argv
+    face) must reach the runner. Both are fakes, so nothing is signalled
+    and both children are ours to reap.
+    """
+    def_true = "Tue Jan 1 00:00:00 2001"   # a mismatch, not a format error
+    stranger = _sleeper_with_argv("hscc-stranger-not-a-leg")
+    control = _sleeper_with_argv("pytest-under-guard")
+    try:
+        s_ident = pid_identity.identity_of(stranger.pid)
+        c_ident = pid_identity.identity_of(control.pid)
+        assert s_ident and c_ident, "children died before they could be recorded"
+
+        pack = Pack(tmp_path)
+        pack.trace.write_text(
+            "start hscc-commands %d %s\n" % (stranger.pid, def_true)
+            + "start sparkrun-hermes %d %s\n" % (control.pid, c_ident[0]))
+
+        killpg_calls, kill_calls = [], []
+        pack.cleanup(kill_runner=_record_into(killpg_calls),
+                     kill_single_runner=_record_into(kill_calls))
+
+        assert killpg_calls == [(control.pid, signal.SIGKILL)], (
+            "a mismatched recorded pid was handed the group kill, or the "
+            "matched control was skipped — either reopens t_6d8f3c14")
+        assert kill_calls == [], (
+            "the fallback kill ran even though killpg answered")
+        assert stranger.poll() is None and control.poll() is None
+    finally:
+        for proc in (stranger, control):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)

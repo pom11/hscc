@@ -55,19 +55,27 @@ def _ps(fields, pid):
 
 
 def identity_of(pid):
-    """``(lstart, command)`` of the live process at pid; None if none lives there.
+    """``(lstart, command)`` of the LIVE process at pid; None unless one lives there.
 
     ``lstart`` cannot change during a process's life, so a pid answering with
     a different one is a different process. ``command`` is the full argv —
     stable identity for anything spawned with a unique token in it.
+
+    A ZOMBIE answers as None. It exists in the kernel and ps still prints its
+    fields, but a kill is a no-op against it and its pid is released on the
+    very next reap — the moment a stale-kill could fire. "Not killable now,
+    pid about to be recycled" is the already-dead case, so the guard says no
+    (this is what the pre-guard `_alive()` already got right).
     """
-    s = _ps("lstart=,command=", pid)
+    s = _ps("stat=,lstart=,command=", pid)
     if s is None:
         return None
-    toks = s.split(None, 5)  # lstart is exactly 5 tokens; argv is the rest
-    if len(toks) < 5:
+    toks = s.split(None, 6)  # stat, 5 lstart tokens, then the argv
+    if not toks or toks[0].startswith("Z"):
+        return None
+    if len(toks) < 6:
         return None  # not a ps we can read as identity — treat as unknown
-    return _norm_lstart(" ".join(toks[:5])), (toks[5] if len(toks) > 5 else "")
+    return _norm_lstart(" ".join(toks[1:6])), (toks[6] if len(toks) > 6 else "")
 
 
 def identity_confirms(pid, expected_lstart=None, argv_needles=()):

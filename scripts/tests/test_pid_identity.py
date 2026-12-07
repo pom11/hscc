@@ -14,8 +14,10 @@ import datetime
 import os
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
+from pathlib import Path
 
 import pid_identity
 
@@ -177,6 +179,31 @@ def test_current_group_kill_skips_a_pid_that_died_before_getpgid():
     assert pid_identity.kill_current_group_of(
         gone.pid, signal.SIGKILL, argv_needles=(),
         kill_runner=lambda pgid, sig: None) is False
+
+
+def test_a_zombie_pid_is_dead_to_the_guard():
+    """State Z: a kill is a no-op and the pid is one reap away from reuse.
+
+    Pinned while migrating from the pre-guard `_alive()`, which excluded Z
+    for the same reason: every observed victim of the #876 reaper started
+    as a pid whose "liveness" was really a corpse awaiting a reap.
+    """
+    marker = Path(tempfile.mkdtemp(prefix="hscc-pidguard-")) / "born"
+    proc = subprocess.Popen(["/bin/sh", "-c", ": > '%s'; exit 0" % marker])
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not marker.exists():
+            time.sleep(0.02)
+        assert marker.exists(), "the child never reached its marker"
+        time.sleep(0.2)  # reach the exit; never polled, so the child stays Z
+        calls = []
+        assert pid_identity.identity_of(proc.pid) is None, (
+            "a zombie must answer as gone, not with a killable identity")
+        assert pid_identity.kill_recorded_group(
+            proc.pid, signal.SIGKILL, kill_runner=_recorder(calls)) is False
+        assert calls == []
+    finally:
+        proc.wait(timeout=5)
 
 
 def _shift_year(lstart):
