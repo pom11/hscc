@@ -472,6 +472,16 @@ struct ServingRow: Codable, Identifiable {
     let gen_tps: Double?
     let prompt_tps: Double?
     let prompt_total: Double?
+    /// How much of `prompt_total` was a prefix-cache hit
+    /// (`vllm:prefix_cache_hits_total`). nil means THIS BACKEND LACKS THE
+    /// GAUGE — it is not zero, and a 0 would read as "0% cached" (#879's
+    /// honesty rule, mirrored by the CLI's `fmt_cached_pct`). Declared with
+    /// a default so every pre-#879 construction site still compiles.
+    let cache_total: Double? = nil
+    /// Per-engine `process_start_time_seconds` epochs — the window
+    /// `prompt_total`/`cache_total`/`gen_total` cover. Absent when the
+    /// backend exposed no start gauge.
+    let start_times: [Double]? = nil
     let gen_total: Double?
     let error: String?
 
