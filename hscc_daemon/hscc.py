@@ -441,6 +441,12 @@ def _get_help_text():
                 "resume enable disable"),
         *_entry("cards monitor [--live]",
                 "One live panel per running card, streaming its worker"),
+        # orchpad monitor (t_b702f04f): dispatched, in COMMAND_HELP and in
+        # TOP_LEVEL_COMMANDS, so the primary banner names it too (F5
+        # surface-honesty rule). Names the external tool because the frames
+        # are orchpad's own rendering, not hscc's.
+        *_entry("orchpad monitor [--live]",
+                "Orchestrator pad frames, rendered by the orchpad tool"),
         # main group (M4/M5): the main orchestrator's own pane + wake-ups.
         *_entry("main start|status|wakeups",
                 "Main orchestrator pane and daemon wake-up schedule"),
@@ -688,6 +694,20 @@ COMMAND_HELP = {
              "    one panel per running card streaming its transcript; waiting\n"
              "    cards at the bottom; keys tab/enter/t/p/q in --live\n"
              "  Usage: hscc cards monitor [args]",
+    # orchpad group (card t_b702f04f): the pad-monitor door over the external
+    # orchpad tool. Every line authored <=76 for the (B) gate's 78 budget
+    # (only the FIRST line receives _handle_help's 2-space prefix). The route
+    # pointer is the established disambiguation shape: the CLI frames are the
+    # same read GET /v1/orchpad/overview answers as JSON, for a caller with
+    # no TTY. A new orchpad verb is named here in the same change that
+    # dispatches it (gate 1 of test_surface_coverage_gates_t_c13de3cc.py).
+    "orchpad": "Orchestrator pad view — rendered by the orchpad tool.\n"
+               "  monitor [--live]: one frame of every orchestrator pad;\n"
+               "    --live refreshes until Ctrl-C. Read-only; needs the\n"
+               "    orchpad tool installed (`hscc doctor` shows its row).\n"
+               "  Route parity: GET /v1/orchpad/overview answers the same\n"
+               "    read as JSON for a caller with no TTY.\n"
+               "  Usage: hscc orchpad monitor [--live]",
     # orch group (card t_5da7fd56): the unified-CLI surface for the cluster
     # engine's cmd_orch router. Every line authored <=76 for the (B) gate's
     # 78 budget (only the FIRST line receives _handle_help's 2-space prefix),
@@ -802,7 +822,7 @@ TOP_LEVEL_COMMANDS = (
     "start", "stop", "status", "check", "watch", "triggers", "notify",
     "plist", "install", "uninstall", "log", "bootstrap", "update",
     "cluster", "template", "profiles", "project", "api", "autodown",
-    "kanban", "cards", "orch", "main", "node", "verify", "stats",
+    "kanban", "cards", "orchpad", "orch", "main", "node", "verify", "stats",
     "throughput", "autoscale", "escalate", "start-daemon", "heal-clear",
     "heal-status", "merge-queue", "clean",
 )
@@ -3272,6 +3292,16 @@ def main():
     if cmd == "cards":
         from hscc_daemon.cards_live import cmd_cards
         rc = cmd_cards(args[1:])
+        sys.exit(rc)
+
+    # 'orchpad' group (t_b702f04f) — pad-monitor door over the external
+    # orchpad tool. Help is intercepted INSIDE cmd_orchpad (before any binary
+    # or pad resolution), so `hscc orchpad monitor --help` prints usage even
+    # where orchpad is not installed; the run path only ever spawns orchpad's
+    # own read commands (show / watch) against the configured pad root.
+    if cmd == "orchpad":
+        from hscc_daemon.orchpad_cli import cmd_orchpad
+        rc = cmd_orchpad(args[1:])
         sys.exit(rc)
 
     # 'orch' group — orchestrator verbs (t_5da7fd56). The VERB lives in the

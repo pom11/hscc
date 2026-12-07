@@ -184,7 +184,8 @@ def _group_dispatch_verbs() -> dict[str, set[str]]:
     """Every leaf verb each group dispatcher accepts, from its own registry."""
     import hscc_daemon.hscc as unified
     from hscc_daemon import (api_cli, autodown_cli, kanban_blocked,
-                             kanban_cli, main_cli, merge_queue_cli)
+                             kanban_cli, main_cli, merge_queue_cli,
+                             orchpad_cli)
 
     return {
         # Two tables: the dispatched set and the per-verb help keys. Union them
@@ -200,6 +201,8 @@ def _group_dispatch_verbs() -> dict[str, set[str]]:
                   | set(kanban_blocked.SUBCOMMAND_HELP),
         "main": set(main_cli.VALID_SUBCOMMANDS),
         "merge-queue": set(merge_queue_cli.SUBCOMMAND_HELP),
+        # orchpad (t_b702f04f): one verb, named by the module's own constant.
+        "orchpad": set(orchpad_cli.VALID_SUBCOMMANDS),
         # No verb constant in these two: read the dispatch branches directly.
         "cards": _branches_on(_function(CARDS_PY, "cmd_cards"), ("argv",)),
         "orch": _branches_on(_function(CLUSTER_PY, "cmd_orch"), ("argv",)),
