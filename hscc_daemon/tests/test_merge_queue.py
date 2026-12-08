@@ -3529,6 +3529,127 @@ def test_ci_pending_timeout_releases_to_the_rechecked_wait_list(tmp_path):
     assert mq.outcome_state("ci-timeout") == "waiting"
 
 
+# ── merge-step draft guard (t_c1ec3cfb) ────────────────────────────────────
+#
+# Incident: DRAFT PRs were merged through the queue. Every readiness gate has
+# always honoured isDraft; the hole was the LAST window — the readiness read
+# that authorises a merge can be minutes old (the whole CI wait runs between
+# it and the merge), and the merge call itself answered to no final read.
+# These tests drive a VALIDATED pushed-head claim directly, so they assert
+# the merge step alone.
+
+
+def _plant_pushed_claim(tmp_path, pair, pr):
+    """Plant a VALIDATED pushed-head claim: gates passed, head pushed.
+
+    Exactly the ci-pending shape the CI-timeout tests plant, so the next tick
+    is a pure merge-decision tick — no rebase, no gate, no push.
+    """
+    state = _state(tmp_path)
+    doc = mq.load_state(state)
+    ps = mq._project_state(doc, "alpha")
+    ps["in_flight"] = {
+        "pr": pr, "card": "t_draft_guard", "assignee": "worker",
+        "branch": pair["branch"], "stage": "ci-pending",
+        "pushed_sha": pair["head"], "ci_base": "main",
+        "ci_since": "2999-01-01T00:00:00+00:00",
+        "enqueued_at": "2999-01-01T00:00:00+00:00",
+    }
+    mq.save_state(doc, state)
+    return state
+
+
+def _tick_alpha(tmp_path, registry, gh, state):
+    return mq.tick(state_path=state, root=str(tmp_path / "queue"),
+                   registry_path=registry, gh_runner=gh,
+                   git_runner=subprocess.run)
+
+
+def test_merge_step_refuses_a_pr_became_draft_after_the_gate(tmp_path):
+    """DRAFT at the merge step: no merge call at all, entry waits, reason 'draft'."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    # The claim-time re-read is non-draft; the guard's OWN read at the merge
+    # step answers isDraft=true.
+    gh = FakeGh({31: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={31: [{}, {"isDraft": True}]})
+    state = _plant_pushed_claim(tmp_path, pair, 31)
+
+    result = _tick_alpha(tmp_path, registry, gh, state)
+
+    assert result["processed"][0]["result"] == "waiting", result
+    assert gh.merged == []
+    assert not [c for c in gh.calls if c[:3] == ["gh", "pr", "merge"]]
+    ps = mq.load_state(state)["projects"]["alpha"]
+    assert ps["in_flight"] is None
+    assert [e["pr"] for e in ps["waiting"]] == [31]
+    assert ps["waiting"][0].get("waiting_reason") == "draft"
+    rows = [r for r in mq.view(state_path=state,
+                               registry_path=registry)["rows"]
+            if r["pr"] == 31]
+    assert [r["state"] for r in rows] == ["waiting"], rows
+    assert rows[0]["waiting_reason"] == "draft"
+
+
+def test_merge_step_guard_read_failure_holds_never_merges(tmp_path,
+                                                          monkeypatch):
+    """A draft state that cannot be READ is not a green light: hold the claim."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    gh = FakeGh({32: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    state = _plant_pushed_claim(tmp_path, pair, 32)
+
+    # The claim-time re-read answers normally; the guard's own read cannot.
+    real = mq.pr_view_settled
+    calls = {"n": 0}
+
+    def _settled_view(repo, pr, runner=None):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            return None
+        return real(repo, pr, runner=runner)
+
+    monkeypatch.setattr(mq, "pr_view_settled", _settled_view)
+
+    result = _tick_alpha(tmp_path, registry, gh, state)
+
+    assert calls["n"] == 2, calls        # the guard really made its own read
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert gh.merged == []
+    assert not [c for c in gh.calls if c[:3] == ["gh", "pr", "merge"]]
+    ps = mq.load_state(state)["projects"]["alpha"]
+    assert ps["in_flight"]["pr"] == 32   # claim held, not released
+    assert ps["waiting"] == []
+
+
+def test_merge_step_guard_answers_before_a_normal_merge(tmp_path,
+                                                        monkeypatch):
+    """isDraft=false on the guard's own read: the merge proceeds as today."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    gh = FakeGh({33: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    state = _plant_pushed_claim(tmp_path, pair, 33)
+
+    guard_calls = []
+    real_guard = mq._merge_draft_guard
+
+    def _spy_guard(repo, pr, runner=None):
+        ok, info = real_guard(repo, pr, runner=runner)
+        guard_calls.append(ok)
+        return ok, info
+
+    monkeypatch.setattr(mq, "_merge_draft_guard", _spy_guard)
+
+    result = _tick_alpha(tmp_path, registry, gh, state)
+
+    assert guard_calls == [True], guard_calls
+    assert result["processed"][0]["result"] == "merged", result
+    assert gh.merged == [33]
+
+
 def test_ci_pending_budget_defaults_and_is_the_projects_to_set():
     """The CI-pending budget is 3600 s unless a valid registry line moves it."""
     assert mq.CI_PENDING_TIMEOUT_S == 3600
