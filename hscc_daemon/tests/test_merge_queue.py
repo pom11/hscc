@@ -83,7 +83,7 @@ def _repo_pair(tmp_path, *, shared=False, base="main"):
 
 def _registry(tmp_path, repo, *, name="alpha", enabled=True, gates=None,
               base_branch=None, timeout_s=None, waiting_max_age_s=None,
-              ci_pending_timeout_s=None):
+              ci_pending_timeout_s=None, gate_comments=None):
     path = tmp_path / "registry.yaml"
     mq_cfg = {}
     if enabled is not None:
@@ -98,6 +98,8 @@ def _registry(tmp_path, repo, *, name="alpha", enabled=True, gates=None,
         mq_cfg["waiting_max_age_s"] = waiting_max_age_s
     if ci_pending_timeout_s is not None:
         mq_cfg["ci_pending_timeout_s"] = ci_pending_timeout_s
+    if gate_comments is not None:
+        mq_cfg["gate_comments"] = gate_comments
     body = {
         "projects": [{
             "name": name,
@@ -454,7 +456,8 @@ def test_one_pr_per_project_per_tick_is_fifo(tmp_path):
 
 def test_conflict_comments_pr_and_hands_card_back(tmp_path):
     pair = _repo_pair(tmp_path, shared=True)
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     gh = FakeGh({9: {"headRefName": pair["branch"],
                      "headRefOid": pair["head"]}})
     handed = []
@@ -499,7 +502,8 @@ def test_resolve_instructions_name_the_card_branch():
 def test_red_gate_comments_tail_and_hands_card_back(tmp_path):
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"],
-                         gates=["sh -c 'echo BOOM >&2; exit 7'"])
+                         gates=["sh -c 'echo BOOM >&2; exit 7'"],
+                         gate_comments=True)
     gh = FakeGh({11: {"headRefName": pair["branch"],
                       "headRefOid": pair["head"]}})
     handed = []
@@ -613,11 +617,13 @@ def _exit_popem(code, stderr="", stdout=""):
     return build
 
 
-def _tick_that_timed_out(tmp_path, monkeypatch, *, pr, card):
+def _tick_that_timed_out(tmp_path, monkeypatch, *, pr, card,
+                         gate_comments=None):
     """One tick whose single gate leg exhausts a 42 s budget."""
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"],
-                         gates=["sh -c 'sleep 999'"], timeout_s=42)
+                         gates=["sh -c 'sleep 999'"], timeout_s=42,
+                         gate_comments=gate_comments or None)
     gh = FakeGh({pr: {"headRefName": pair["branch"],
                       "headRefOid": pair["head"]}})
     handed = []
@@ -1254,7 +1260,8 @@ def test_gate_timeout_handback_names_the_budget_and_blames_nobody(
         tmp_path, monkeypatch):
     """The author must be told it is a budget, not a broken PR."""
     _result, _pair, gh, handed, _registry_path = _tick_that_timed_out(
-        tmp_path, monkeypatch, pr=32, card="t_slow2")
+        tmp_path, monkeypatch, pr=32, card="t_slow2",
+        gate_comments=True)
 
     assert handed, "a handed-back gate must still say something"
     card, assignee, body = handed[0]
@@ -1455,7 +1462,8 @@ def test_the_red_gate_handback_names_the_test_the_leg_and_the_attempt(
     """
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"],
-                         gates=["bash scripts/run_tests.sh"], timeout_s=42)
+                         gates=["bash scripts/run_tests.sh"], timeout_s=42,
+                         gate_comments=True)
     gh = FakeGh({34: {"headRefName": pair["branch"],
                       "headRefOid": pair["head"]}})
     handed = []
@@ -3456,7 +3464,8 @@ def test_post_push_unknown_mergeable_keeps_the_claim_not_waiting(
 def test_ci_red_on_the_pushed_head_hands_the_card_back(tmp_path):
     """A red CI is a real verdict, unlike a pending one: resolve, not wait."""
     pair = _repo_pair(tmp_path)
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     red = [{"__typename": "CheckRun", "status": "COMPLETED",
             "conclusion": "FAILURE"}]
     gh = FakeGh(
@@ -3947,7 +3956,8 @@ def test_a_failed_pr_comment_logs_a_warn_and_does_not_raise(tmp_path):
         raise OSError("gh missing")
 
     mq._handback({"pr": 26, "card": "t_x"},
-                 {"repo": str(pair["repo"])}, "body",
+                 {"repo": str(pair["repo"]), "gate_comments": True},
+                 "body",
                  lambda card, assignee, msg: True, failing_gh,
                  log=lambda msg, level="INFO", **kwargs:
                      logged.append((msg, level)))
@@ -4413,7 +4423,8 @@ def _handback_recorder(seen):
 def test_a_conflicted_base_update_is_commented_on_and_handed_back_once(tmp_path):
     """A conflict is the queue's dead end: it says so, once, and keeps waiting."""
     pair = _repo_pair(tmp_path)
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     cfg = mq.project_config("alpha", registry_path=registry)
     gh = FakeGh({9: {"headRefName": pair["branch"],
                      "headRefOid": pair["head"]}},
@@ -4457,7 +4468,8 @@ def test_a_conflicted_base_update_is_commented_on_and_handed_back_once(tmp_path)
 def test_a_red_check_on_the_refreshed_base_hands_the_card_back_once(tmp_path):
     """Red on the base the queue itself moved it onto is the author's verdict."""
     pair = _repo_pair(tmp_path)
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     cfg = mq.project_config("alpha", registry_path=registry)
     gh = FakeGh({9: {"headRefName": pair["branch"],
                      "headRefOid": pair["head"]}}, rollup=_named_red("unit", "lint"))
@@ -4539,7 +4551,8 @@ def test_a_waiting_entry_with_no_card_is_handed_back_to_its_branch_card(
     """`wt/t_x` IS the card: a manually added PR still reaches its author."""
     pair = _repo_pair(tmp_path)
     branch = _new_branch(pair["repo"], "wt/t_branch_card")
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     cfg = mq.project_config("alpha", registry_path=registry)
     cfg["board"] = "alpha"
     _board_seam(monkeypatch, _board_with_cards(
@@ -4576,7 +4589,8 @@ def test_hand_back_through_the_production_default_runner_shape(tmp_path):
     this proves the wiring without touching a live card.)
     """
     pair = _repo_pair(tmp_path)
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     cfg = mq.project_config("alpha", registry_path=registry)
     gh = FakeGh({9: {"headRefName": pair["branch"],
                      "headRefOid": pair["head"]}}, rollup=_named_red("scripts"))
@@ -4671,7 +4685,8 @@ def test_the_drain_never_hands_a_none_runner_downward(tmp_path, monkeypatch):
     on card 2's, not just on whichever one happens to run.
     """
     pair = _repo_pair(tmp_path)
-    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
     cfg = mq.project_config("alpha", registry_path=registry)
     gh = FakeGh({9: {"headRefName": pair["branch"],
                      "headRefOid": pair["head"]},
@@ -5726,6 +5741,7 @@ def _gh_comment_runner(seen):
 
 def _parked_cfg(**fix_card):
     return {"name": "alpha", "repo": "/tmp/project", "board": "alpha",
+            "gate_comments": True,
             "fix_card": {"assignee": "coder", "park": True, **fix_card}}
 
 
