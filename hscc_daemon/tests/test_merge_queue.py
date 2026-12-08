@@ -6311,3 +6311,101 @@ def test_identity_gate_is_lenient_when_gh_api_fails(tmp_path, monkeypatch):
 
     assert result["processed"][0]["result"] == "merged", result
     assert gh.merged == [7]
+
+
+# ── gate-failure comments default to LOCAL-only (t_365efb81) ───────────────
+#
+# Every gate-failure comment is a GitHub POST of captured command output
+# (HOME-seal lines, tmp paths, host fragments); redaction on the way out is
+# best-effort, so the class is stopped at the SOURCE: posting is opt-in via
+# the registry key `merge_queue.gate_comments`, read LIVE from the tick's
+# cfg (`tick` -> `config_loader`/`project_config` -> `load_projects` ->
+# `load_registry`, a fresh registry file read EVERY tick — never a startup
+# snapshot). These cases pin BOTH halves: silence by default with the local
+# record intact, and a registry flip taking effect without a restart.
+
+def test_a_default_gate_failure_posts_no_gh_body_and_records_locally(tmp_path):
+    """Default OFF: NO `gh ... --body` call; the local record still lands."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"],
+                         gates=["sh -c 'echo BOOM >&2; exit 7'"])
+    gh = FakeGh({41: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    handed = []
+    mq.add_to_queue("alpha", 41, card="t_quiet", assignee="worker",
+                    path=_state(tmp_path))
+
+    result = mq.tick(
+        state_path=_state(tmp_path), root=str(tmp_path / "queue"),
+        registry_path=registry, gh_runner=gh, git_runner=subprocess.run,
+        handback=lambda card, assignee, msg: handed.append(
+            (card, assignee, msg)) or True)
+
+    # The leak class itself: no PR-comment call, and no gh call carries a
+    # --body at all (a comment attempt cannot hide behind a failed POST).
+    assert result["processed"][0]["result"] == "red-gate", result
+    assert gh.comments == []
+    assert [c for c in gh.calls if "--body" in c] == []
+    # The verdict is LOCAL and complete: ledger `last` (with the gate
+    # command), the board hand-back body, the entry dropped from the FIFO.
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["last"]["result"] == "red-gate", ps["last"]
+    assert "exit 7" in ps["last"]["gate"], ps["last"]
+    assert ps["queue"] == [] and ps["in_flight"] is None
+    assert handed and handed[0][0] == "t_quiet"
+    assert "BOOM" in handed[0][2], handed
+
+
+def test_gate_comments_flipped_on_in_the_registry_posts_without_a_restart(
+        tmp_path):
+    """A LIVE registry flip between two ticks changes the next verdict's path.
+
+    Tick 1 runs the default (no key): silence. The registry FILE is then
+    rewritten with the key on — no restart, no code change — and tick 2's
+    red gate posts. That is the per-cycle `config_loader` read, not a
+    startup snapshot: the only way an upgrade fleet can flip the default
+    without rework.
+    """
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 7'"])
+    gh = FakeGh({42: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    state = _state(tmp_path)
+    mq.add_to_queue("alpha", 42, card="t_flip", assignee="worker",
+                    path=state)
+
+    first = mq.tick(state_path=state, root=str(tmp_path / "queue"),
+                    registry_path=registry, gh_runner=gh,
+                    git_runner=subprocess.run)
+    assert first["processed"][0]["result"] == "red-gate", first
+    assert gh.comments == []
+
+    _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 7'"],
+              gate_comments=True)          # same path, key now ON
+    mq.add_to_queue("alpha", 42, card="t_flip", assignee="worker",
+                    path=state)
+
+    second = mq.tick(state_path=state, root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run)
+    assert second["processed"][0]["result"] == "red-gate", second
+    assert gh.comments, "the explicit key did not re-open the PR comment"
+    assert gh.comments[0][:3] == ["gh", "pr", "comment"]
+
+
+def test_the_gate_comments_key_parses_leniently_and_defaults_off():
+    """Absent/False/false-y strings are OFF; only an explicit true is ON.
+
+    Strings are accepted so a hand-written registry cannot turn "false"
+    into True (the same trap `_overlap_ci_enabled` documents).
+    """
+    off = [{}, {"gate_comments": None}, {"gate_comments": False},
+           {"gate_comments": 0}, {"gate_comments": ""},
+           {"gate_comments": "false"}, {"gate_comments": "False"},
+           {"gate_comments": "no"}, {"gate_comments": "off"},
+           {"gate_comments": "0"}, {"gate_comments": "  off "}]
+    assert [k for k in off if mq._gate_comments_enabled(k)] == []
+    on = [{"gate_comments": True}, {"gate_comments": "true"},
+          {"gate_comments": "1"}, {"gate_comments": 1}]
+    assert [k for k in on if not mq._gate_comments_enabled(k)] == []
+    assert mq._gate_comments_enabled(None) is False
