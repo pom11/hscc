@@ -85,6 +85,24 @@ def test_the_heavy_compile_moved_to_its_own_macos_job():
     assert "bash ios-app/scripts/build_check.sh" in apple
 
 
+def test_the_heavy_job_carries_a_measured_timeout_budget():
+    """An unset timeout bills 6 h of a macos-latest runner to a hung compile;
+    an explicit budget must instead be sized from the measured pass
+    distribution, or it cancels real builds (t_fd557d4c). Measured
+    2026-12-08: 20 completed apple passes ran 7m07s..25m20s, so the floor
+    of a safe budget is 30 min; the file carries 45. The 45-vs-pool
+    distinction — the day's four macos deaths were needs-result
+    `abandoned`, a hosted-runner-loss state no timeout knob prevents —
+    is in the YAML comment."""
+    apple = _jobs()["apple"]
+    m = re.search(r"^    timeout-minutes: (\d+)\s*$", apple, re.MULTILINE)
+    assert m, "the compile job must carry an explicit timeout-minutes"
+    assert int(m.group(1)) >= 30, (
+        "the slowest measured apple-compile pass was 25m20s; a budget under "
+        "30 min starts cancelling passes, which is the bug being prevented"
+    )
+
+
 def test_both_pr_and_push_triggers_stay():
     """A workflow that stops reporting on the PR head blocks every PR forever;
     push is the main-only backstop in pytest-legs, and here it ALSO means every
