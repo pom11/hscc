@@ -9,8 +9,9 @@ task: t_ffe4edc1
   to `_WORKER_OPS`, single-source like the anti-churn rules): write title and
   body to temp files outside the repo, scan each with
   `scripts/ai_name_guard.py --message-file` and `scripts/address_guard.py
-  --message-file` (message mode is file-only for both guards), delete the
-  files, all scans exit 0 — and scan the body again after any later
+  --message-file` (address_guard has no bare-string mode, so both scans
+  take files), delete the files, all scans exit 0 — and scan the body
+  again after any later
   `gh pr edit`. `hscc-roles/tests/test_pr_pre_create_guard.py` pins the
   block's presence in every tracked worker spec's composed SOUL, its
   phrasing, and that the prescribed flags still exist on both guards.
