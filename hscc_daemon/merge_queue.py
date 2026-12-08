@@ -1336,6 +1336,15 @@ def _git(args, cwd, runner, timeout=DEFAULT_PROCESS_TIMEOUT_S):
 #: tests/test_merge_queue_redaction.py.
 _USER_MARKER = "[user]"
 _HOST_MARKER = "[host]"
+_NAME_MARKER = "[name]"
+
+#: The mDNS suffix macOS `gethostname()` appends; gate text historically
+#: also carried the BARE name, so both spellings are redaction values.
+_LOCAL_SUFFIX = ".local"
+
+#: `scutil --get LocalHostName` is a local read; a hang must never hold a
+#: comment open (a timeout, like every other failure, means '' = skip).
+_SCUTIL_TIMEOUT_S = 5
 
 
 def _privacy_values():
@@ -1361,6 +1370,82 @@ def _privacy_values():
     return home, user, host
 
 
+def _local_host_name():
+    """``scutil --get LocalHostName`` on darwin; ``''`` whenever the answer
+    is not readable: other platforms, absent binary, non-zero exit, timeout.
+
+    Tolerant by design: this feeds redaction, and a redactor that raises
+    would BLOCK the very comment it exists to sanitize.
+    """
+    if sys.platform != "darwin":
+        return ""
+    try:
+        proc = subprocess.run(["scutil", "--get", "LocalHostName"],
+                              capture_output=True, text=True,
+                              timeout=_SCUTIL_TIMEOUT_S)
+    except Exception:
+        return ""
+    if getattr(proc, "returncode", 1) != 0:
+        return ""
+    return (getattr(proc, "stdout", "") or "").strip()
+
+
+def _host_forms(host):
+    """Every spelling of the build host that gate text has been seen to
+    carry, deduped, order-preserving: the value as returned by
+    ``gethostname`` (which on macOS ends in ``.local``), its short form
+    with that suffix stripped, and the darwin ``LocalHostName``.
+    """
+    forms = []
+    short = ""
+    if host.endswith(_LOCAL_SUFFIX) and len(host) > len(_LOCAL_SUFFIX):
+        short = host[: -len(_LOCAL_SUFFIX)]
+    for value in (host, short, _local_host_name()):
+        if value and value not in forms:
+            forms.append(value)
+    return forms
+
+
+def _guard_names_path():
+    """The runtime private-names file — the SAME file the commit-msg hook
+    passes to the address guard (#892's mechanism): ``~/.hscc/
+    guard-banned-names.txt``, one name per line, blank lines and ``#``
+    comments ignored. The LOCATION is public repo fact; the CONTENTS are
+    never read into a constant, logged, or reported anywhere here.
+    """
+    return os.path.join(os.path.expanduser("~"), ".hscc",
+                        "guard-banned-names.txt")
+
+
+def _private_name_patterns():
+    """Word-bounded, case-insensitive patterns for the runtime names file.
+
+    Mirrors the guard's loader (#892 ``load_names_file`` /
+    ``private_name_patterns``) with the commit-msg hook's LENIENCY: an
+    absent or unreadable file yields NO patterns — redaction degrades to
+    its pre-#892 behaviour rather than blocking a comment (the guard
+    fails CLOSED on a named-but-missing file because its job is to
+    refuse; a redactor's job is to clean, so it skips). Boundaries match
+    the guard's: a name mid-word is prose, but a ``-``-joined compound
+    still leaks the identity and so still fires.
+    """
+    try:
+        with open(_guard_names_path(), encoding="utf-8",
+                  errors="replace") as handle:
+            raw = handle.read()
+    except OSError:
+        return []
+    patterns = []
+    for line in raw.splitlines():
+        name = line.strip()
+        if not name or name.startswith("#"):
+            continue
+        patterns.append(re.compile(
+            r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])",
+            re.IGNORECASE))
+    return patterns
+
+
 def redact_github_text(text):
     """Strip this machine's identity from ANY string posted to GitHub.
 
@@ -1371,24 +1456,35 @@ def redact_github_text(text):
 
     * ``$HOME`` -> ``~``
     * the local account name -> ``[user]``
-    * the build host's hostname -> ``[host]``
+    * the build host's hostname, in EVERY form ``_host_forms`` knows
+      (as-returned, ``.local``-stripped, darwin ``LocalHostName``) ->
+      ``[host]``
+    * each name in the runtime guard-names file (the #892 list) ->
+      ``[name]``
 
-    Substitutions run longest-first, so a home path is replaced whole
-    before one of its own components (typically the account name) can
-    claim it. Values come from ``_privacy_values`` at call time and are
-    never logged. Non-strings pass through untouched.
+    String substitutions run longest-first, so a home path is replaced
+    whole before one of its own components (typically the account name)
+    can claim it, and a ``.local``-suffixed host is replaced whole before
+    its bare short form can half-claim it. Name patterns run after the
+    strings, word-bounded and case-insensitive. All values come from
+    their sources at call time and are never logged. Non-strings pass
+    through untouched.
     """
     if not isinstance(text, str) or not text:
         return text
     home, user, host = _privacy_values()
+    pairs = [(home, "~"), (user, _USER_MARKER)]
+    pairs += [(form, _HOST_MARKER) for form in _host_forms(host)]
     out = text
     for value, marker in sorted(
-        ((home, "~"), (user, _USER_MARKER), (host, _HOST_MARKER)),
+        pairs,
         key=lambda pair: len(pair[0]),
         reverse=True,
     ):
         if value:
             out = out.replace(value, marker)
+    for pattern in _private_name_patterns():
+        out = pattern.sub(_NAME_MARKER, out)
     return out
 
 
