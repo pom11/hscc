@@ -72,6 +72,11 @@ real_models=(
   Sources/Shared/MergeQueueReading.swift
   Sources/Shared/OrchpadReading.swift
   Sources/Shared/OrchpadStats.swift
+  # The single-node projection (w04 "Node"): Foundation-only by design, so
+  # the pick, the role rule, the integer formats and the history join are
+  # RUN by scripts/model_decode_check/widgets/node_widget.swift, not
+  # restated as prose by a grep gate.
+  Sources/HSCCWidgets/NodeReading.swift
   # The history series model (t_2681d3de): the tile's GPU% trend is built from
   # ClusterHistorySeriesSet + the pixel-column downsampler, both Foundation-only,
   # so the join, the reduction and the extremes-preserving property are executed

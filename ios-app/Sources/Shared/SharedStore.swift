@@ -656,7 +656,7 @@ extension WidgetSurfaceKind {
     var isLiveActivity: Bool {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
-             .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
+             .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats:
             return false
         case .liveActivityClusterHealth: return true
@@ -679,6 +679,11 @@ extension WidgetSurfaceKind {
     var scopeLevels: Set<WidgetScopeLevel> {
         switch self {
         case .widgetKanbanMonitor: return [.board]
+        // The Node surface IS a single node — the operator picks which, and
+        // the shared WidgetScopeNodeQuery fills the picker from the same
+        // monitor route the widget reads, so the choice is never a dead
+        // control: the provider's NodeReading.project filters by exactly it.
+        case .widgetNode: return [.node]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
              .liveActivityClusterHealth:
@@ -721,6 +726,11 @@ extension WidgetSurfaceKind {
         // surface or do nothing, and every entry here renders a Toggle — so an
         // invented id is a dead control the operator can touch.
         case .widgetCardsRunning, .widgetKanbanMonitor: return []
+        // The node tile is one block drawn together — label + role, the hero
+        // metric, the sparkline, the footer — and neither `NodeSmallView` nor
+        // `NodeReading` reads `showSections` at all, so a toggle here would be
+        // a control nothing consumes.
+        case .widgetNode: return []
         // The "Needs me" tile is one list (unacknowledged alerts) with no
         // optional part: level, title, body first line and age are the row.
         // A section toggle here would either empty the surface or do nothing.
