@@ -237,6 +237,7 @@ xcrun swiftc -sdk "$SDK" -o "$TMP/cluster_widget_check" \
   Sources/Shared/WidgetDataClient.swift \
   scripts/model_decode_check/ThemeStub.swift \
   Sources/HSCC/Views/HSCCMark.swift \
+  scripts/cluster_widget_check/StyleBridge.swift \
   scripts/cluster_widget_check/main.swift \
   2> "$TMP/compile.err"
 if [ -s "$TMP/compile.err" ]; then

@@ -1,6 +1,7 @@
 import Foundation
 import WidgetKit
 
+
 // ===========================================================================
 // cluster_widget_check — the executed half of the cluster widget gate.
 //
