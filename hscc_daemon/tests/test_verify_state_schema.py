@@ -1,4 +1,5 @@
-"""RED tests for GAP-F-1 + GAP-F-2 in hscc_daemon/verify.py::check_daemon_streams.
+"""RED tests for GAP-F-1 + GAP-F-2 in hscc_daemon/verify.py::check_daemon_streams,
+plus the non-stream exclusions (launch records, token ledgers).
 
 Fixtures are copied shape-for-shape from the operator's REAL ~/.hscc/state
 (values redacted: IPs -> the sanctioned 10.0.0.x placeholder, token numbers
@@ -12,7 +13,7 @@ Run (fail-then-pass evidence lives in the card workspace):
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -69,10 +70,40 @@ def _now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def _iso_ago(seconds):
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+
+def _write_stream(path, name, *, age_s=0, ok=True):
+    """Write one real daemon stream, stamped `age_s` seconds in the past.
+
+    Shape-for-shape what the live dir carries: ``ok`` + ``timestamp`` +
+    ``last_check`` (the reader accepts either timestamp key).
+    """
+    ts = _iso_ago(age_s)
+    doc = {"timestamp": ts, "stream": name, "ok": ok, "message": "ok",
+           "last_check": ts}
+    target = os.path.join(path, f"{name}.json")
+    with open(target, "w") as fh:
+        json.dump(doc, fh)
+    return target
+
+
+def _backdate(path, seconds):
+    """Push a file's mtime `seconds` into the past (records age by mtime too)."""
+    past = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).timestamp()
+    os.utime(path, (past, past))
+
+
 def build_live_state_dir(path, *, with_ledger=True, with_ok_less=True,
-                         streams=True):
+                         streams=True, ledger_name="kmon_orch_tokens.json",
+                         with_launch_record=True):
     """Populate ``path`` with the exact shapes the operator's ~/.hscc/state
-    holds. Returns the dir path."""
+    holds. Returns the dir path.
+
+    ``ledger_name`` names the token-ledger file: the KNOWN name is excluded by
+    name, an unknown one exercises the GAP-F-1 crash class.
+    """
     os.makedirs(path, exist_ok=True)
     if streams:
         for name in LIVE_STREAM_NAMES:
@@ -90,8 +121,21 @@ def build_live_state_dir(path, *, with_ledger=True, with_ok_less=True,
         with open(os.path.join(path, "dgx.json"), "w") as fh:
             json.dump(dgx, fh)
     if with_ledger:
-        with open(os.path.join(path, "kmon_orch_tokens.json"), "w") as fh:
+        with open(os.path.join(path, ledger_name), "w") as fh:
             json.dump(LIVE_KMON_TOKENS, fh)
+    if with_launch_record:
+        # The live proxy_launch.json: written ONCE PER PROXY START by
+        # health.record_proxy_launch_argv, so it is days old on a healthy
+        # fleet. argv values redacted to the sanctioned fixture home.
+        record = {"argv": ["/Users/hscc-fixture/.venv/bin/sparkrun", "proxy",
+                           "start", "--port", "4000"],
+                  "recorded_at": _iso_ago(6 * 86400),
+                  "stream": "proxy_launch",
+                  "timestamp": _iso_ago(6 * 86400)}
+        target = os.path.join(path, "proxy_launch.json")
+        with open(target, "w") as fh:
+            json.dump(record, fh)
+        _backdate(target, 6 * 86400)
     if with_ok_less:
         with open(os.path.join(path, "orch_waker.json"), "w") as fh:
             json.dump(LIVE_ORCH_WAKER, fh)
@@ -107,17 +151,24 @@ class TestCheckDaemonStreamsSchemaTolerance:
     reported healthy). See card t_9ece1a8d / audit F."""
 
     def test_f1_list_shaped_state_file_never_crashes(self, tmp_path):
-        """GAP-F-1: a LIST-shaped state file (the real kmon_orch_tokens.json)
-        must be reported, not crash the whole verify table."""
+        """GAP-F-1: a LIST-shaped state file this check has NEVER SEEN must be
+        reported, not crash the whole verify table.
+
+        (t_a3636f8f: the cards-monitor ledger's own name is now excluded
+        upstream as the known non-stream file it is, so this case names an
+        unknown list file — the crash class has to stay covered for the next
+        writer nobody has met, and the exclusion must not become a shape rule.)
+        """
         from hscc_daemon.verify import check_daemon_streams
         state_dir = build_live_state_dir(
-            tmp_path / "state", with_ok_less=False)
+            tmp_path / "state", with_ok_less=False,
+            ledger_name="unknown_tokens.json")
 
         result = check_daemon_streams(state_dir=str(state_dir))  # pre-fix: AttributeError
 
         assert result["name"] == "daemon_streams"
         detail = result["detail"]
-        assert "kmon_orch_tokens.json" in detail
+        assert "unknown_tokens.json" in detail
         assert "unrecognized schema" in detail
         # Per-check isolation: the crash used to kill every OTHER verify row.
         # The remaining 13 healthy streams must still have been evaluated.
@@ -179,9 +230,16 @@ class TestCheckDaemonStreamsSchemaTolerance:
         assert "checked=13" in detail
 
     def test_live_state_dir_verdict_is_never_green(self, tmp_path):
-        """The exact live directory (ledger + ok-less files + healthy streams):
-        survive it (no crash) and report non-green, naming every file the
-        check could not assert anything about."""
+        """The exact live directory (ledger + launch record + ok-less files +
+        healthy streams): survive it (no crash) and report non-green, naming
+        every file the check could not assert anything about.
+
+        t_a3636f8f splits that list in two, which is the whole point of the
+        card: a file this check has never seen stays NAMED (un-verifiable is a
+        verdict the operator has to see), while a KNOWN non-stream writer — the
+        token ledger, the proxy's launch record — is excluded by name and says
+        nothing at all. The ok-less files below are still in that first group.
+        """
         from hscc_daemon.verify import check_daemon_streams
         state_dir = build_live_state_dir(tmp_path / "state")
 
@@ -189,9 +247,14 @@ class TestCheckDaemonStreamsSchemaTolerance:
 
         assert result["ok"] is not True          # never "all healthy"
         assert result["ok"] is not False         # unrecognised != a fault
-        for fn in ("kmon_orch_tokens.json", "orch_waker.json",
-                   "kanban_paused.json", "reasoning_policy.json"):
+        for fn in ("orch_waker.json", "kanban_paused.json",
+                   "reasoning_policy.json"):
             assert fn in result["detail"]
+        # The two known non-stream files are gone from the verdict entirely:
+        # neither a false red (the launch record's age) nor a permanent
+        # UNVERIFIED (the ledger's list shape).
+        assert "kmon_orch_tokens.json" not in result["detail"]
+        assert "proxy_launch.json" not in result["detail"]
 
     def test_run_all_survives_live_shaped_state_and_other_rows_report(
             self, tmp_path):
@@ -234,4 +297,204 @@ class TestCheckDaemonStreamsSchemaTolerance:
         assert "profile_endpoints" in names
         row = [c for c in result["checks"] if c["name"] == "daemon_streams"][0]
         assert row["ok"] is not True
-        assert "kmon_orch_tokens.json" in row["detail"]
+        # An UNKNOWN ok-less file is still named; the known ledger, excluded by
+        # name upstream (t_a3636f8f), is not.
+        assert "orch_waker.json" in row["detail"]
+
+
+class TestCheckDaemonStreamsNonStreamExclusions:
+    """t_a3636f8f — a LAUNCH RECORD and a token LEDGER are not daemon streams.
+
+    Both false-reds were reproduced from the operator's real stream dir before
+    the fix, on a fleet with nothing wrong with it:
+
+      proxy_launch.json      dict, timestamp 2026-12-06T07:23Z (6 days old)
+                             -> ``proxy_launch.json: stale (...)``     ok=False
+      kmon_orch_tokens.json  list len=1864 (the ledger, 5-min samples)
+                             -> ``unrecognized schema (list len=1864)`` ok=None
+
+    A freshness window asks "did this stream refresh inside ~2 of its own
+    ticks?". A record written once per proxy start has NO ticks, so it can only
+    ever answer "no" — the row is red forever and the operator learns to
+    ignore it. A ledger has the same problem in the other direction: it is a
+    known non-stream shape, and reporting it kept the row UNVERIFIED on every
+    healthy fleet while teaching nothing.
+
+    The fix is the GAP-B-4 mechanism, not a new one: ONE exclusion set
+    (``verify._non_stream_state_names()``) behind ONE predicate, already
+    proven on the cron-watcher stamps.
+    """
+
+    # ── the card's green case ───────────────────────────────────────────────
+
+    def test_launch_record_plus_ledger_plus_one_fresh_stream_is_green(
+            self, tmp_path):
+        """The card's DoD: old proxy_launch.json + a list-shaped
+        kmon_orch_tokens.json + ONE fresh real stream -> ok=True.
+
+        Pre-fix this reads ok=False (the record's age) with the ledger as a
+        second complaint; the fresh stream alone was never enough to clear it.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        record = state_dir / "proxy_launch.json"
+        record.write_text(json.dumps({
+            "argv": ["/Users/hscc-fixture/.venv/bin/sparkrun", "proxy",
+                     "start", "--port", "4000"],
+            "stream": "proxy_launch",
+            "timestamp": _iso_ago(6 * 86400)}))
+        _backdate(str(record), 6 * 86400)
+        (state_dir / "kmon_orch_tokens.json").write_text(
+            json.dumps(LIVE_KMON_TOKENS))
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is True, result["detail"]
+        # The two excluded files are not counted, not checked, not named.
+        assert result["detail"] == "all 1 streams healthy"
+        assert "proxy_launch" not in result["detail"]
+        assert "kmon_orch_tokens" not in result["detail"]
+
+    def test_a_stale_real_stream_still_goes_red_next_to_the_exclusions(
+            self, tmp_path):
+        """NEGATIVE CONTROL. The exclusion must not become an amnesty: a real
+        stream that stopped publishing still fails the row, in the same
+        directory that holds the excluded record and ledger."""
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        record = state_dir / "proxy_launch.json"
+        record.write_text(json.dumps({"stream": "proxy_launch",
+                                      "timestamp": _iso_ago(6 * 86400)}))
+        _backdate(str(record), 6 * 86400)
+        (state_dir / "kmon_orch_tokens.json").write_text(
+            json.dumps(LIVE_KMON_TOKENS))
+        _write_stream(str(state_dir), "nas", age_s=99999)
+
+        result = check_daemon_streams(state_dir=str(state_dir),
+                                      stream_intervals={"nas": 900})
+
+        assert result["ok"] is False, result["detail"]
+        assert "nas.json: stale" in result["detail"]
+        assert "proxy_launch" not in result["detail"]
+        assert "kmon_orch_tokens" not in result["detail"]
+
+    def test_a_failing_real_stream_still_goes_red_next_to_the_exclusions(
+            self, tmp_path):
+        """Same control for the other failure mode: an ok=False stream sits in
+        the same dir as an excluded record and still reads ok=False."""
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "proxy_launch.json").write_text(json.dumps(
+            {"stream": "proxy_launch", "timestamp": _iso_ago(6 * 86400)}))
+        _write_stream(str(state_dir), "workers", ok=False)
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is False, result["detail"]
+        assert "workers.json: ok=False" in result["detail"]
+
+    # ── the exclusion is by NAME, never by shape or prefix ──────────────────
+
+    def test_an_unknown_list_file_is_still_reported(self, tmp_path):
+        """The fix must not degrade into "skip anything list-shaped".
+
+        A name that is NOT in the exclusion set stays GAP-F-1 territory: named,
+        ``unrecognized schema``, and the row stays UNVERIFIED rather than
+        silently green.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "some_other_ledger.json").write_text(json.dumps(
+            LIVE_KMON_TOKENS))
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is None, result["detail"]
+        assert "some_other_ledger.json: unrecognized schema" in result["detail"]
+
+    def test_an_unknown_old_record_is_still_judged(self, tmp_path):
+        """And not into "skip anything that looks like a record".
+
+        ``proxy_launch_extra.json`` has the launch record's exact shape and a
+        six-day-old timestamp. One character of name is the ONLY thing that
+        separates it from the excluded file, and the reader judges by name.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "proxy_launch_extra.json").write_text(json.dumps(
+            {"stream": "proxy_launch_extra",
+             "timestamp": _iso_ago(6 * 86400)}))
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is False, result["detail"]
+        assert "proxy_launch_extra.json: stale" in result["detail"]
+
+    def test_only_excluded_files_yet_says_so_and_stays_green(self, tmp_path):
+        """A dir holding NOTHING but excluded files is "no daemon stream files
+        yet", green, with the exclusion counted — never 'no state files found'
+        (which would read as a daemon that has never written anything)."""
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "proxy_launch.json").write_text(json.dumps(
+            {"stream": "proxy_launch", "timestamp": _iso_ago(6 * 86400)}))
+        (state_dir / "kmon_orch_tokens.json").write_text(
+            json.dumps(LIVE_KMON_TOKENS))
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is True, result["detail"]
+        assert "no daemon stream files yet" in result["detail"]
+        assert "2 non-stream file(s) excluded" in result["detail"]
+
+    def test_the_current_v2_ledger_name_is_excluded_too(self, tmp_path):
+        """The current key's ledger (kanban_live LEDGER_PATH) is a list too.
+
+        Skipping only the retired name would have shipped a fix that goes red
+        again the first time a monitor tick samples.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "kmon_orch_tokens_v2.json").write_text(json.dumps(
+            [[1793267614, 7173789216, 46372840, 0]]))
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is True, result["detail"]
+        assert result["detail"] == "all 1 streams healthy"
+
+    # ── the drift guard: the names follow the WRITERS ───────────────────────
+
+    def test_the_exclusion_names_are_the_current_writer_names(self):
+        """Pin the literal set against the two writers' own constants.
+
+        The exclusion is by name, so a rename on either side silently re-opens
+        the false red: ``check_daemon_streams`` cannot know a file is a launch
+        record unless its stem is listed. This case is what fails instead.
+        """
+        from hscc_daemon import health, kanban_live, verify
+
+        assert health.PROXY_LAUNCH_STREAM in verify._NON_STREAM_STATE_NAMES
+        ledger_stem = os.path.basename(kanban_live.LEDGER_PATH)[:-len(".json")]
+        assert ledger_stem in verify._NON_STREAM_STATE_NAMES
+
+    def test_the_cron_watcher_stamps_ride_the_same_predicate(self):
+        """One list, one code path: the GAP-B-4 exclusions are a SUBSET of the
+        combined predicate, not a second filter that can drift out of it."""
+        from hscc_daemon import verify
+
+        watchers = verify._watcher_stream_names()
+        assert watchers, "cron_watchers.STREAMS must be importable"
+        assert watchers <= verify._non_stream_state_names()
+        assert verify._NON_STREAM_STATE_NAMES <= verify._non_stream_state_names()
