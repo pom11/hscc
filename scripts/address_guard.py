@@ -72,6 +72,7 @@ commit, so anything it costs gets paid by every commit in the repo.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import subprocess
@@ -790,12 +791,244 @@ def report(offenders, scope="staged tree"):
 
 
 
+# ── message/body mode (t_8354ff9e) ───────────────────────────────────────────
+#
+# The tracked-file gates judge file CONTENT. This mode judges one blob of
+# PROSE: a commit message, a PR title, a PR body. It is a separate mode with a
+# separate pattern set because the leak class differs: the merge queue squashes
+# every commit message into public `main`, and a message can carry an identity
+# no file ever contains — an AI/reviewer name, a private profile name, a private
+# project name, an attribution trailer whose email GitHub maps to an account.
+#
+# ONE DETECTOR PER CLASS: the AI-name class is NOT detected here. It belongs to
+# scripts/ai_name_guard.py, the repo's single AI-name authority (#889), and this
+# mode only DELEGATES to it (`_ai_hits`). A second AI-name list here would be a
+# second authority disagreeing with the first about which names exist — the
+# exact two-detectors-one-class failure this repo keeps being reminded of.
+# What this mode owns, and #889 does not have: the attribution-trailer shape,
+# the address/home-path/hostname classes applied to MESSAGES (not just files),
+# and private names sourced from a RUNTIME names file.
+#
+# THE OFFENDER LINES NEVER CARRY THE MATCHED VALUE. For a real address the
+# local gates print the value (you need it to scrub) and CI pipes the report
+# through ``redact_guard_report.py``. Here that split is impossible: a banned
+# NAME is unredactably the offence itself — a name-specific redactor would have
+# to know the private list, and the private list must not live anywhere CI
+# could print it. So this mode reports WHERE and WHY, never WHAT, at every
+# caller, locally and in CI alike. The author already has the text in front of
+# them; the gate owes them the line number, not an echo.
+#
+# Enforcement has no advisory tier BY DESIGN: the advisory mechanism exists for
+# a committed baseline that predates the rule (HOME_PATHS_ENFORCE's comment).
+# There is no baseline of banned names in PROSPECTIVE PRs and commits — a
+# message is written after this lands — so every hit blocks, the same posture
+# the docs-index lint step took ("Never ship a red-by-default gate" is about
+# baselines; an empty one is already scrubbed).
+
+_AI_NAME_GUARD = None
+
+
+def _ai_name_guard():
+    """Load scripts/ai_name_guard.py ONCE — the single AI-name authority.
+
+    importlib, the repo's convention for script-dir siblings (no package to
+    install, the module is a standalone stdlib script). LAZY on purpose: the
+    tree gates (--staged / --tracked) never run an AI-name scan, so a broken
+    sibling must not break them, and the cost is paid only by a message scan.
+
+    Fail-CLOSED: an unloadable authority raises GuardError, exactly the CI
+    driver's posture for its own guard load — a message scan that silently
+    lost the AI-name class would be a gate going green while missing leaks.
+    """
+    global _AI_NAME_GUARD
+    if _AI_NAME_GUARD is None:
+        path = Path(__file__).resolve().parent / "ai_name_guard.py"
+        spec = importlib.util.spec_from_file_location("ai_name_guard", path)
+        if spec is None or spec.loader is None:
+            raise GuardError("AI-name authority cannot be loaded")
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            # TYPE name only — an exception str could carry source text.
+            raise GuardError(
+                f"AI-name authority load raised {type(exc).__name__}") from exc
+        _AI_NAME_GUARD = module
+    return _AI_NAME_GUARD
+
+
+def _ai_hits(line):
+    """True if the AI-name authority flags ``line``.
+
+    Uses the authority's ``find()`` and DISCARDS its line numbers, reporting
+    only a class suffix — the value-free report of this mode is preserved at
+    the source, which is what lets the CI step skip the redactor.
+    """
+    return bool(_ai_name_guard().find(line))
+
+
+# The attribution-trailer branch — the SAME names the ``.githooks/commit-msg``
+# hook strips (there is one list, in that hook; this is the gate for the paths
+# that bypass the hook: ``core.hooksPath=/dev/null`` internal git calls,
+# ``--no-verify``, and PR bodies, which no local hook ever sees).
+ATTRIBUTION_TRAILER = re.compile(
+    r"(?i)^[ \t]*(?:Co-Authored-By|Generated-By|Assisted-By)\s*:[: \t]*")
+
+# Private names (reviewer/AI-persona names, private profile names, private
+# PROJECT names) are NEVER enumerated here. They arrive at call time from a
+# file the caller names: one name per line, blank lines and `#` comments
+# ignored. NO default path: a stdlib guard that silently discovered a
+# machine-local config would make this gate's verdict differ per machine, and a
+# gate whose verdict depends on a file pytest never sees is a leg that is green
+# on one host and red on another. CI materialises the GitHub secret
+# GUARD_BANNED_NAMES into a 0600 file and passes --names-file; the commit-msg
+# hook passes the operator's own file only when it exists.
+PRIVATE_NAME_COMMENT = "#"
+
+
+def private_name_patterns(names):
+    """Compile banned names to word-bounded, case-insensitive patterns.
+
+    Bounded on the LEFT by ``[A-Za-z0-9_]`` (a banned name mid-word is prose:
+    a name ``gem`` must not fire on `management`) and NOT bounded by `-` on
+    the right (``quiltworks-lead`` as a banned profile name must still fire on
+    ``quiltworks-lead-sandbox``, which leaks the same identity).
+    """
+    return [
+        re.compile(r"(?<![A-Za-z0-9_])" + re.escape(n) + r"(?![A-Za-z0-9_])",
+                   re.IGNORECASE)
+        for n in names if n.strip()
+    ]
+
+
+def load_names_file(path):
+    """Names for the message mode. An explicit missing/unreadable file RAISES
+    GuardError: a caller that names a names file and gets a scan WITHOUT the
+    names is a fail-open CI step wearing a pass."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise GuardError(f"names file does not exist: {p.name}")
+    try:
+        raw = p.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        # {p.name} only — the directory of a private list is itself a fact.
+        raise GuardError(f"names file unreadable: {p.name} ({type(exc).__name__})") from exc
+    return [n.strip() for n in raw.splitlines()
+            if n.strip() and not n.strip().startswith(PRIVATE_NAME_COMMENT)]
+
+
+# Offender classes for this mode. One suffix each; the suffix IS the report
+# line (there is no value to prepend), so classification never re-parses.
+MSG_CLASS_TRAILER = "attribution trailer — repo rule: no co-author lines (value withheld)"
+MSG_CLASS_AI_NAME = "public AI name — name actors generically ('the reviewer', 'worker-a') (value withheld)"
+MSG_CLASS_PRIVATE_NAME = "private name — replace with a generic term (value withheld)"
+MSG_CLASS_ADDRESS = "real operator address — use 10.0.0.x / 100.64.0.1 (value withheld)"
+MSG_CLASS_HOME_PATH = f"absolute home path — use {HOME_PLACEHOLDER} (value withheld)"
+MSG_CLASS_HOSTNAME = f"machine hostname — use {HOSTNAME_PLACEHOLDER} (value withheld)"
+
+
+def message_findings(text, name_patterns=()):
+    """Every offender in a message/body: [(line_no, class_suffix), ...].
+
+    All four detectors run per line and EVERY hit on a line is reported —
+    the same all-matches posture ``all_hits`` argues for: a first-match-wins
+    scan of a line carrying a home path AND a banned name reports one and
+    hides the other.
+    """
+    findings = []
+    for i, line in enumerate(text.split("\n"), 1):
+        for suffix in (MSG_CLASS_AI_NAME if _ai_hits(line) else None,
+                       MSG_CLASS_TRAILER if ATTRIBUTION_TRAILER.search(line) else None):
+            if suffix:
+                findings.append((i, suffix))
+        for pat in name_patterns:
+            if pat.search(line):
+                findings.append((i, MSG_CLASS_PRIVATE_NAME))
+        for m in FORBIDDEN.finditer(line):
+            if is_home_occurrence(m.group(0)):
+                findings.append((i, MSG_CLASS_HOME_PATH))
+            elif is_hostname_occurrence(m.group(0)):
+                findings.append((i, MSG_CLASS_HOSTNAME))
+            else:
+                findings.append((i, MSG_CLASS_ADDRESS))
+    return [(i, s) for i, s in sorted(findings, key=lambda f: f[0])]
+
+
+def message_offenders(text, name_patterns=(), scope="message"):
+    """Formatted offenders ``<scope>:<line>: <class>`` — never the value."""
+    return [f"{scope}:{line}: {suffix}"
+            for line, suffix in message_findings(text, name_patterns)]
+
+
+def message_report(offenders, scope="message"):
+    """The failure text. Every line is value-free by construction, so THIS
+    text is what the CI job may echo — no redactor, no second layer."""
+    lines = [
+        f"BANNED IDENTITY in the {scope} — this repo is PUBLIC; "
+        "the commit/PR is blocked.",
+        "",
+    ]
+    lines += [f"  {o}" for o in offenders[:40]]
+    if len(offenders) > 40:
+        lines.append(f"  ... and {len(offenders) - 40} more")
+    lines += [
+        "",
+        "Values are withheld from every report (local and CI alike): a job log",
+        "in a PUBLIC repo is public, and a banned name is the leak itself.",
+        "Open the flagged line, and scrub it to the generic form named above —",
+        "for a private name, the list of banned names lives OUTSIDE this repo",
+        "(never in a committed file); CI reads it from the GUARD_BANNED_NAMES",
+        "secret, the local hook from the operator's own names file.",
+    ]
+    return "\n".join(lines)
+
+
+def scan_message_text(text, names_file=None, scope="message"):
+    """One-call verdict for a caller holding the text (the CI driver)."""
+    patterns = private_name_patterns(
+        load_names_file(names_file) if names_file else ())
+    return message_offenders(text, patterns, scope)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Block real operator addresses from commits.")
     ap.add_argument("--staged", action="store_true", help="scan the staged tree (pre-commit default)")
     ap.add_argument("--tracked", action="store_true", help="scan every tracked file on disk")
     ap.add_argument("--repo", default=None, help="repo/worktree to inspect (default: cwd)")
+    ap.add_argument("--message-file", default=None, metavar="PATH",
+                    help="scan ONE message/body text instead of a tree "
+                         "('-' reads stdin): commit messages, PR title+body")
+    ap.add_argument("--names-file", default=None, metavar="PATH",
+                    help="with --message-file: private banned names, one per "
+                         "line (no default — an explicit missing file is rc=2)")
     args = ap.parse_args(argv)
+
+    if args.message_file is not None:
+        try:
+            if args.names_file is not None:
+                patterns = private_name_patterns(load_names_file(args.names_file))
+            else:
+                patterns = []
+            if args.message_file == "-":
+                text = sys.stdin.read()
+            else:
+                text = Path(args.message_file).read_text(encoding="utf-8",
+                                                         errors="replace")
+            # INSIDE the try: the scan lazily loads the AI-name authority, and
+            # an unloadable authority is GuardError -> rc=2, never a traceback
+            # and never a name-less pass (fail closed).
+            offenders = message_offenders(text, patterns)
+        except GuardError as exc:
+            print(f"address_guard: CANNOT RUN — {exc}", file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"address_guard: CANNOT RUN — message file is "
+                  f"{type(exc).__name__}", file=sys.stderr)
+            return 2
+        if offenders:
+            print(message_report(offenders), file=sys.stderr)
+            return 1
+        return 0
 
     try:
         repo = Path(args.repo).resolve() if args.repo else Path(
