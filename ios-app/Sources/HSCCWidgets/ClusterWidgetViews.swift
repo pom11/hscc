@@ -167,26 +167,41 @@ private struct ClusterStatusDot: View {
     }
 }
 
-/// The mockup's ring, drawn with the SYSTEM circular gauge (the kit's rule:
-/// no custom rings): the answered/judged pair the whole app tallies. No
+/// The mockup's Large ring (w17): the answered/judged pair the whole app
+/// tallies, printed INSIDE the ring (w17 keeps the value centered). No
 /// judged nodes is no ring — a ring around nothing is an invented circle.
+///
+/// The system `accessoryCircular` gauge is retired here (w17 render pass,
+/// t_77c710c6): on a themed card it drew its value label in the default
+/// primary — near-black on all four dark themes — and its own track never
+/// picked the surface's colours up. This is the kit's second sanctioned
+/// custom ring, the same two-stroke shape as `ClusterSlotsRing`: a full
+/// `NativeStyle.track` circle under a trimmed load arc, clockwise from
+/// 12 o'clock, with the tally in `NativeStyle.text` — every ink a role
+/// from the resolved surface style, nothing system-default.
 private struct ClusterFleetTallyRing: View {
     let c1: ClusterC1
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         if let answered = c1.answered, let judged = c1.judged, judged > 0 {
-            Gauge(value: Double(answered), in: 0...Double(judged)) {
-                // EmptyView: .accessoryCircular still draws a non-nil label
-                // outside the ring — the caller prints the caption itself.
-                EmptyView()
-            } currentValueLabel: {
+            let fraction = Double(answered) / Double(judged)
+            ZStack {
+                Circle()
+                    .stroke(style: StrokeStyle(lineWidth: 4))
+                    .foregroundStyle(NativeStyle.track(style))
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .rotation(.degrees(-90))
+                    .foregroundStyle(ClusterC1Ink.headline(c1))
                 Text(c1.tally)
                     .font(NativeStyle.number(12, weight: .bold))
+                    .foregroundStyle(NativeStyle.text(style))
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
             }
-            .gaugeStyle(.accessoryCircular)
-            .tint(ClusterC1Ink.headline(c1))
+            .accessibilityElement(children: .ignore)
             // The ring is the only place this pair is printed (w02), so the
             // ring has to speak it rather than defer to a neighbour.
             .accessibilityLabel("\(answered) of \(judged) nodes up")
@@ -200,6 +215,14 @@ private struct ClusterFleetTallyRing: View {
 /// pair, and a `4/4` printed DARK inside the ring was unreadable on ember
 /// (t_90125915). No answered slots is no ring — a ring around nothing is an
 /// invented circle.
+///
+/// The w02 ring is a FULL circle (mockup review, w02 pass): a thin ring on a
+/// complete dark track. The system `accessoryCircular` gauge cannot draw it —
+/// it always leaves its gap at the bottom and a thicker ring — so this is the
+/// kit's one sanctioned custom ring: two plain `Circle().stroke` layers, no
+/// literal colour (track = system `.quaternary`, the same token `MeterBar`'s
+/// empty track uses; progress = the caller's load colour). Clockwise from
+/// 12 o'clock, like a gauge.
 private struct ClusterSlotsRing: View {
     let busy: Int?
     let total: Int?
@@ -207,15 +230,17 @@ private struct ClusterSlotsRing: View {
 
     var body: some View {
         if let busy, let total, total > 0 {
-            Gauge(value: Double(busy), in: 0...Double(total)) {
-                // EmptyView: a non-nil label is drawn OUTSIDE the ring and
-                // collides with the big number beside it (render-probe rule).
-                EmptyView()
-            } currentValueLabel: {
-                EmptyView()
+            let fraction = Double(busy) / Double(total)
+            ZStack {
+                Circle()
+                    .stroke(style: StrokeStyle(lineWidth: 3))
+                    .foregroundStyle(.quaternary)
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotation(.degrees(-90))
+                    .foregroundStyle(NativeStyle.load(loadPercent))
             }
-            .gaugeStyle(.accessoryCircular)
-            .tint(NativeStyle.load(loadPercent))
             .accessibilityLabel("\(busy) of \(total) slots busy")
         }
     }
@@ -247,12 +272,22 @@ private struct ClusterNodeTile: View {
                     .foregroundStyle(ClusterC1Ink.temperature(node.tempC))
                     .lineLimit(1)
             }
-            Text(node.gpuPct.map { "\(Int($0.rounded()))%" } ?? "—")
-                .font(NativeStyle.hero(24))
-                .monospacedDigit()
-                .foregroundStyle(NativeStyle.load(node.gpuPct))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+            // w07: the '%' is a SMALL unit after the number, not part of the
+            // hero string — two Texts, the unit at caption size and secondary,
+            // the number keeping its full hero size and load colour.
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                Text(node.gpuPct.map { String(Int($0.rounded())) } ?? "—")
+                    .font(NativeStyle.hero(24))
+                    .monospacedDigit()
+                    .foregroundStyle(NativeStyle.load(node.gpuPct))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Text("%")
+                    .font(NativeStyle.sub())
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel(node.gpuPct.map { "\(Int($0.rounded())) percent" } ?? "no GPU reading")
             if let trend {
                 ClusterNodeSparkline(segments: trend.segments,
                                      color: NativeStyle.load(node.gpuPct))
@@ -395,7 +430,7 @@ struct SmallClusterWidget: View {
                 // ring, never a ring around nothing.
                 ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,
                                  loadPercent: c1.slotsLoadPercent)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 44, height: 44)
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(c1.slotsBusyText)
@@ -521,7 +556,16 @@ struct LargeClusterWidget: View {
     private var largeBody: some View {
         let c1 = entry.c1
         let rows = clusterNodePairs(c1.nodes)
-        return VStack(alignment: .leading, spacing: 8) {
+        // The 338x354 L frame has 330pt of content after the 12pt chrome
+        // padding, and the w17 stack (header, ring row, TWO node rows, chart
+        // label, 2 h chart) overflowed it: the VStack centred the overflow,
+        // so the header was pushed half above the top edge on every theme
+        // (t_77c710c6 render proof: the 14pt brand chip sat at y=0px, and a
+        // height sweep showed the old stack needs ~46pt more than the
+        // frame). The budget that fits: spacing 5, grid pitch 6, chart 36
+        // with no axis row (XL keeps 58 + axis; the window name is already
+        // the caption above the chart).
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 ClusterHeader()
                 Spacer(minLength: 0)
@@ -530,7 +574,7 @@ struct LargeClusterWidget: View {
 
             HStack(spacing: 10) {
                 ClusterFleetTallyRing(c1: c1)
-                    .frame(width: 56, height: 56)
+                    .frame(width: 50, height: 50)
                 VStack(alignment: .leading, spacing: 2) {
                     let hot = c1.hottestC.map { "hottest \(Int($0.rounded()))°" } ?? "hottest —"
                     HStack(spacing: 5) {
@@ -559,7 +603,8 @@ struct LargeClusterWidget: View {
                 }
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+            // L's grid runs 6pt vertical pitch — the t_77c710c6 budget.
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                 ForEach(rows, id: \.first?.label) { row in
                     GridRow {
                         ForEach(row) { node in
@@ -577,7 +622,8 @@ struct LargeClusterWidget: View {
             }
 
             ClusterC1Label(text: "Throughput · 2 h")
-            ClusterThroughputChart(points: entry.throughput)
+            ClusterThroughputChart(points: entry.throughput, height: 36,
+                                   showsAxis: false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)
@@ -687,6 +733,13 @@ struct ExtraLargeClusterWidget: View {
 /// at the recorder's own timestamps; a missing point stays a gap.
 private struct ClusterThroughputChart: View {
     let points: [ClusterThroughputPoint]
+    /// The plot height. XL has the room and 58; the L budget
+    /// (t_77c710c6) passes 36.
+    var height: CGFloat = 58
+    /// The `2 h ago … now` axis. XL prints it; the L budget (t_77c710c6)
+    /// drops it — the caption above the chart already names the window,
+    /// so at 338x354 the axis row is the row the frame cannot pay for.
+    var showsAxis: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -705,17 +758,19 @@ private struct ClusterThroughputChart: View {
                             .stroke(NativeStyle.accent, lineWidth: 1.6)
                     }
                 }
-                .frame(height: 58)
-                HStack {
-                    Text("2 h ago").font(NativeStyle.small()).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    Text("now").font(NativeStyle.small()).foregroundStyle(.secondary)
+                .frame(height: height)
+                if showsAxis {
+                    HStack {
+                        Text("2 h ago").font(NativeStyle.small()).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Text("now").font(NativeStyle.small()).foregroundStyle(.secondary)
+                    }
                 }
             } else {
                 Text("No 2 h chart")
                     .font(NativeStyle.small())
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: height, alignment: .center)
             }
         }
     }
