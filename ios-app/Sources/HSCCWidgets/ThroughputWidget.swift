@@ -265,7 +265,7 @@ struct SmallThroughput: View {
             ThroughputStateText(text: "no throughput in the \(ThroughputReading.windowLabel)")
         } else {
             VStack(alignment: .leading, spacing: style.spacing(3)) {
-                NativeHeader("Tokens")
+                NativeHeader(title: "Tokens")
                 ThroughputHero(entry: entry)
                 Text("decode, whole fleet")
                     .font(style.font(size: NativeStyle.smallSize))
@@ -301,7 +301,7 @@ struct MediumThroughput: View {
             ThroughputStateText(text: "no throughput in the \(ThroughputReading.windowLabel)")
         } else {
             VStack(alignment: .leading, spacing: style.spacing(5)) {
-                NativeHeader("Throughput", right: ThroughputReading.windowLabel)
+                NativeHeader(title: "Throughput", right: ThroughputReading.windowLabel)
                 HStack(alignment: .top, spacing: style.spacing(12)) {
                     VStack(alignment: .leading, spacing: style.spacing(3)) {
                         ThroughputHero(entry: entry)
