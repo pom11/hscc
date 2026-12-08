@@ -40,7 +40,8 @@ FIX="${2:-$PWD/scripts/render_harness/fixtures}"
 case "$FIX" in /*) ;; *) FIX="$PWD/$FIX" ;; esac
 [ -d "$FIX" ] || { echo "error: fixtures dir not found: $FIX" >&2; exit 1; }
 for f in monitor.json history.json running_cards.json alerts.json \
-         merge_queue.json mobile_summary.json orchpad.json orchpad_stats.json; do
+         merge_queue.json mobile_summary.json orchpad.json orchpad_stats.json \
+         orchpad_next_due.json; do
   [ -f "$FIX/$f" ] || { echo "error: fixture missing: $FIX/$f" >&2; exit 1; }
 done
 
@@ -62,6 +63,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/HSCCWidgets/MergeQueueWidget.swift \
      Sources/HSCCWidgets/OrchpadWidget.swift \
      Sources/HSCCWidgets/OrchpadStatsWidget.swift \
+     Sources/HSCCWidgets/OrchpadNextDueWidget.swift \
      Sources/Shared/ClusterMonitorViewModel.swift \
      Sources/Shared/ClusterMonitorTables.swift \
      Sources/Shared/ClusterNodeTally.swift \
@@ -71,6 +73,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/Shared/MergeQueueReading.swift \
      Sources/Shared/OrchpadReading.swift \
      Sources/Shared/OrchpadStats.swift \
+     Sources/Shared/OrchpadNextDue.swift \
      Sources/Shared/CardsRunningProjection.swift \
      Sources/Shared/SharedModels.swift \
      Sources/Shared/SharedStore.swift \

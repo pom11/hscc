@@ -170,7 +170,10 @@ struct SmallOrchpadNextDue: View {
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 HSCCMarkChip(size: 12)
-                Text("NEXT DUE")
+                // The mockup's header word is 'DUE' — and it has to FIT next
+                // to the right-hand 'tomorrow' at 158 pt: 'NEXT DUE'
+                // truncated to 'NEXT D…' in the first render. One word wins.
+                Text("DUE")
                     .font(NativeStyle.small().weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -220,7 +223,7 @@ struct SmallOrchpadNextDue: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 HSCCMarkChip(size: 12)
-                Text("NEXT DUE")
+                Text("DUE")
                     .font(NativeStyle.small().weight(.bold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
