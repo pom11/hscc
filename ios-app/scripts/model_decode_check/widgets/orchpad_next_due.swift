@@ -121,4 +121,51 @@ func checkOrchpadNextDueWidget(_ c: DecodeCheck) {
                                             locale: Locale(identifier: "en_GB")) == "Mon",
                  "weekday=\(OrchpadNextDue.weekdayText(selDay, calendar: utc, locale: Locale(identifier: "en_GB")))")
     }
+
+    c.assertions("copy rules", "the formatter prints the day the CALENDAR means, never the day TimeZone.current rolls it to (#915 review round)") {
+        // A DateFormatter's own timeZone defaults to the process TimeZone.current
+        // and OVERRIDES the calendar it was given at print time — the #903 class,
+        // formatter side. `dueDay` is a day-START of the passed calendar, so a
+        // formatter still reading the host zone prints the neighbouring day
+        // whenever host ≠ calendar. Asia/Tokyo DISCRIMINATES: its day-start is
+        // 15:00Z of the PRECEDING day, so an unfixed formatter prints '9 Feb' on
+        // any host west of +9 (this gate's host is Europe/Bucharest; UTC hosts
+        // too). Bucharest and New_York pin the other zones' correctness.
+        // All 2026-02-10 — a Tuesday; the zones' offsets are DST-stable in Feb.
+        let gb = Locale(identifier: "en_GB")
+        func zoneCal(_ zoneID: String) -> Calendar {
+            var c = Calendar(identifier: .gregorian)
+            c.timeZone = TimeZone(identifier: zoneID)!
+            return c
+        }
+        let tokyo = zoneCal("Asia/Tokyo")        // +9 all year
+        let buc = zoneCal("Europe/Bucharest")    // +2 in February
+        let ny = zoneCal("America/New_York")     // -5 in February
+        let row = OrchpadItemRow(lite: OrchpadItemLite(
+            id: 98, kind: "task", description: "Zone pin", boards: ["board-1"],
+            status: "todo", priority: nil, due: "2026-02-10", tags: [],
+            parent: nil, subtasks: nil, hasNotes: false, hasUrl: false,
+            notes: nil, created: nil, updated: nil))
+        func sel(_ calendar: Calendar) -> OrchpadNextDueSelection {
+            OrchpadNextDueSelection(item: row,
+                                    dueDay: OrchpadStats.dueDate("2026-02-10", calendar: calendar)!,
+                                    dayDelta: 0)
+        }
+        c.expect("copy rules",
+                 "Tokyo day-start (15:00Z of 02-09) prints '10 Feb' — not the host zone's '9 Feb'",
+                 OrchpadNextDue.dateLineText(sel(tokyo), calendar: tokyo, locale: gb) == "10 Feb",
+                 "dateLine=\(OrchpadNextDue.dateLineText(sel(tokyo), calendar: tokyo, locale: gb))")
+        c.expect("copy rules",
+                 "Tokyo day-start weekday is 'Tue' — the day the calendar means, not the rolled one",
+                 OrchpadNextDue.weekdayText(sel(tokyo).dueDay, calendar: tokyo, locale: gb) == "Tue",
+                 "weekday=\(OrchpadNextDue.weekdayText(sel(tokyo).dueDay, calendar: tokyo, locale: gb))")
+        c.expect("copy rules",
+                 "Bucharest day-start (22:00Z of 02-09) prints '10 Feb' — a host west of +2 used to roll it",
+                 OrchpadNextDue.dateLineText(sel(buc), calendar: buc, locale: gb) == "10 Feb",
+                 "dateLine=\(OrchpadNextDue.dateLineText(sel(buc), calendar: buc, locale: gb))")
+        c.expect("copy rules",
+                 "New_York day-start (05:00Z of 02-10) prints '10 Feb' — west-side day-starts stay too",
+                 OrchpadNextDue.dateLineText(sel(ny), calendar: ny, locale: gb) == "10 Feb",
+                 "dateLine=\(OrchpadNextDue.dateLineText(sel(ny), calendar: ny, locale: gb))")
+    }
 }
