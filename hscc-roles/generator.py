@@ -472,6 +472,42 @@ def _worker_compaction(existing_compression=None):
 CLUSTER_ACTIONS_RULE = (
     "cluster actions go through the main orchestrator (board card or orch message)")
 
+# Pre-create PR guard scan (operator 2026-12-09, t_ffe4edc1). ONE block,
+# appended to every worker SOUL: the CI guard checks a PR title/body only
+# AFTER the PR exists, and GitHub keeps every revision of a public PR's edit
+# history forever — a private name or a real address caught late is already
+# public and cannot be taken back (the incident PR for this rule had to ask
+# the operator to delete the surviving first revision). Same detectors CI
+# runs, run BEFORE creation instead. `compose_soul` formats the ops block,
+# so this text must carry no brace characters, like _ANTI_CHURN_RULES.
+_PRE_CREATE_GUARD_SCAN = (
+    "\n## Guard-scan a PR title and body before you create or edit them\n\n"
+    "The CI guard checks a PR's title and body only AFTER the PR exists, and\n"
+    "GitHub keeps every revision of a public PR's edit history forever — an\n"
+    "offender caught late is already public, so scanning before creation is\n"
+    "the only fix that works. Before ANY `gh pr create` — and the body AGAIN\n"
+    "after any later `gh pr edit`, whose revision is published the same way —\n"
+    "run the same scans CI runs, from the repo root: write the title and the\n"
+    "body to temp files OUTSIDE the repo, scan each with both guards, then\n"
+    "delete the files. Both message scans take a file, never a bare\n"
+    "string — address_guard has no bare-string mode, so the file form\n"
+    "is used for both:\n"
+    "\n"
+    "```\n"
+    "d=$(mktemp -d)   # write title.txt and body.md into it first\n"
+    "python3 scripts/ai_name_guard.py --message-file \"$d/title.txt\"\n"
+    "python3 scripts/ai_name_guard.py --message-file \"$d/body.md\"\n"
+    "python3 scripts/address_guard.py --message-file \"$d/title.txt\"\n"
+    "python3 scripts/address_guard.py --message-file \"$d/body.md\"\n"
+    "rm -rf \"$d\"\n"
+    "```\n"
+    "\n"
+    "All four scans must exit 0. A non-zero rc means the title or body\n"
+    "carries a banned name or a real address: scrub the text, re-scan, and\n"
+    "only then touch `gh pr create` / `gh pr edit`. Never substitute a\n"
+    "lighter check — these two scripts are the CI detectors themselves.\n"
+)
+
 _WORKER_OPS = (
     "## Operational\n\n"
     "You run as the **{name}** role on a worker GPU node of the cluster, "
@@ -503,7 +539,7 @@ _WORKER_OPS = (
     "3. **Never finish with uncommitted work.** Half-done and not green? "
     "Commit it on your branch as `wip: ...`, say so under LEFT, and the next "
     "worker starts from it.\n"
-)
+) + _PRE_CREATE_GUARD_SCAN
 
 _ORCH_OPS = (
     "## Operational\n\n"
