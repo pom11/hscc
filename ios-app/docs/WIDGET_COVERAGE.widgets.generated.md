@@ -20,6 +20,7 @@ different widgets never share a row here.
 | Merge Queue | declared-and-renders (`SmallMergeQueue`) | declared-and-renders (`MediumMergeQueue`) | declared-and-renders (`LargeMergeQueue`) | declared-and-renders (`Text(entry.inlineLine)` — `⇢ #485 gates · 2 waiting`) | declared-and-renders (`MergeQueueCircular` — queued count) | declared-and-renders (`MergeQueueRectangular` — head PR + stage + waiting) | `ios-app/Sources/HSCCWidgets/MergeQueueWidget.swift` |
 | Orchpad | declared-and-renders (`SmallOrchpad`) | declared-and-renders (`MediumOrchpad`) | declared-and-renders (`LargeOrchpad`) | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadWidget.swift` |
 | Orchpad stats | declared-and-renders (`SmallOrchpadStats`) | absent | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadStatsWidget.swift` |
+| Orchpad next due | declared-and-renders (`SmallOrchpadNextDue`) | absent | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadNextDueWidget.swift` |
 <!-- END iOS WIDGET ROWS -->
 
 ## 3. macOS desktop widgets × family
@@ -34,4 +35,5 @@ different widgets never share a row here.
 | Merge Queue | declared-and-renders (`SmallMergeQueue`) | declared-and-renders (`MediumMergeQueue`) | declared-and-renders (`LargeMergeQueue`) | absent | `ios-app/Sources/HSCCWidgets/MergeQueueWidget.swift` |
 | Orchpad | declared-and-renders (`SmallOrchpad`) | declared-and-renders (`MediumOrchpad`) | declared-and-renders (`LargeOrchpad`) | absent | `ios-app/Sources/HSCCWidgets/OrchpadWidget.swift` |
 | Orchpad stats | declared-and-renders (`SmallOrchpadStats`) | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadStatsWidget.swift` |
+| Orchpad next due | declared-and-renders (`SmallOrchpadNextDue`) | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadNextDueWidget.swift` |
 <!-- END macOS WIDGET ROWS -->

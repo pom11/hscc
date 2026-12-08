@@ -30,6 +30,7 @@ WIDGET_VIEWS=(
   Sources/HSCCWidgets/MergeQueueWidget.swift
   Sources/HSCCWidgets/OrchpadWidget.swift
   Sources/HSCCWidgets/OrchpadStatsWidget.swift
+  Sources/HSCCWidgets/OrchpadNextDueWidget.swift
   Sources/HSCCLiveActivityMonitor/ClusterHealthLiveActivity.swift
 )
 
@@ -110,6 +111,7 @@ else
       widgetMergeQueue) native_file=Sources/HSCCWidgets/MergeQueueWidget.swift ;;
       widgetOrchpad) native_file=Sources/HSCCWidgets/OrchpadWidget.swift ;;
       widgetOrchpadStats) native_file=Sources/HSCCWidgets/OrchpadStatsWidget.swift ;;
+      widgetOrchpadNextDue) native_file=Sources/HSCCWidgets/OrchpadNextDueWidget.swift ;;
       *) native_file="" ;;
     esac
     if [ -n "$native_file" ]; then
@@ -204,7 +206,7 @@ for f in "${WIDGET_VIEWS[@]}"; do
     continue
   fi
   case "$(basename "$f")" in
-    CardsRunningWidget.swift|NeedsMeWidget.swift|MergeQueueWidget.swift|OrchpadWidget.swift|OrchpadStatsWidget.swift)
+    CardsRunningWidget.swift|NeedsMeWidget.swift|MergeQueueWidget.swift|OrchpadWidget.swift|OrchpadStatsWidget.swift|OrchpadNextDueWidget.swift)
       if grep -q 'NativeStyle' "$f" && grep -q 'AsOfStamp' "$f" \
          && grep -q 'StaleState' "$f" && grep -q 'containerBackground(NativeStyle.surface' "$f"; then
         ok "$(basename "$f"): native kit components are wired"

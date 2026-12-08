@@ -658,6 +658,8 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats:
+             .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
+             .widgetOrchpadStats, .widgetOrchpadNextDue:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -686,7 +688,7 @@ extension WidgetSurfaceKind {
         case .widgetNode: return [.node]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
-             .liveActivityClusterHealth:
+             .widgetOrchpadNextDue, .liveActivityClusterHealth:
             return []
         }
     }
@@ -759,6 +761,10 @@ extension WidgetSurfaceKind {
         // the rest read as a complete picture — a toggle that empties a
         // partial claim into a false one is worse than a dead control.
         case .widgetOrchpadStats: return []
+        // The same ruling again for the next-due tile: it draws ONE item, and
+        // every line on it (due, title, tags) is part of naming that item —
+        // toggling any off leaves a tile that no longer says which item it is.
+        case .widgetOrchpadNextDue: return []
         // Only the tally is optional here. The serving state is this
         // activity's HEADLINE — every region of the Island and the Lock
         // Screen row draws from it — and there is no honest rendering of a
