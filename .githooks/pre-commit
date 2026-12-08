@@ -51,6 +51,21 @@ fi
   exit 1
 }
 
+# Commit identity (hscc_daemon/commit_identity.py via
+# scripts/commit_identity_guard.py): author AND committer must be pom11 or a
+# fleet role name. A squash-merge publishes a Co-authored-by line for every
+# distinct commit author, so a foreign identity on a branch commit reaches
+# PUBLIC main (PR #880 — authored through an inline `-c user.name=...`
+# override, which is why the resolved identity, not a config file, is read).
+if [ -f "$TOP/scripts/commit_identity_guard.py" ]; then
+  "$PY" "$TOP/scripts/commit_identity_guard.py" --repo "$TOP"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "pre-commit (identity guard): BLOCKED (guard exit $rc)." >&2
+    exit "$rc"
+  fi
+fi
+
 # --staged reads the INDEX (staged blobs), never the working tree: the 2026-08-30
 # audit's pre-push check grepped the working tree, which had already been scrubbed
 # while the committed blob still carried the address.

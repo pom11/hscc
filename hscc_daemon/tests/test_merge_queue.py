@@ -161,13 +161,18 @@ class FakeGh:
     """
 
     def __init__(self, heads, *, views=None, required_checks=None,
-                 rollup=None, update_results=None, closed=None):
+                 rollup=None, update_results=None, closed=None,
+                 commit_authors=None):
         self.heads = heads          # pr -> {headRefName, headRefOid}
         self.views = {pr: list(seq) for pr, seq in (views or {}).items()}
         self.required_checks = required_checks
         self.rollup = rollup
         self.update_results = list(update_results or [])
         self.closed = list(closed or [])   # PRs GitHub answers CLOSED for
+        # pr -> [(name, email)] for the pre-merge identity gate; a PR not
+        # listed answers with NO commits, which the gate reads as lenient —
+        # every pre-existing test therefore merges exactly as before.
+        self.commit_authors = dict(commit_authors or {})
         self.calls = []
         self.merged = []
         self.merge_calls = []
@@ -244,6 +249,13 @@ class FakeGh:
                     returncode=1, stdout="",
                     stderr="gh: Not Found (HTTP 404)")
             body = {"contexts": list(self.required_checks), "checks": []}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(body),
+                                   stderr="")
+        if (argv[:2] == ["gh", "api"] and "/pulls/" in str(argv[2])
+                and str(argv[2]).endswith("/commits")):
+            pr = int(str(argv[2]).split("/pulls/")[1].split("/")[0])
+            body = [{"commit": {"author": {"name": name, "email": email}}}
+                    for name, email in self.commit_authors.get(pr, [])]
             return SimpleNamespace(returncode=0, stdout=json.dumps(body),
                                    stderr="")
         raise AssertionError(f"unexpected gh call: {argv}")
@@ -6214,3 +6226,72 @@ def test_the_engine_clock_separates_a_healthy_idle_from_a_stalled_engine(
     assert eng["ledger_age_s"] >= 4 * 3600 - 5, eng
     assert eng["in_flight"]["pr"] == 7, eng
     assert eng["in_flight"]["stage"] == "gating", eng
+
+
+# ── pre-merge identity gate (t_94624773) ───────────────────────────────────
+
+def test_merge_withheld_when_pr_carries_a_non_fleet_author(tmp_path):
+    """A PR whose commits were authored outside pom11+roles never squashes."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    gh = FakeGh({7: {"headRefName": pair["branch"], "headRefOid": pair["head"]}},
+                commit_authors={7: [
+                    ("pom11", "parsecoriginalmastercraft@gmail.com"),
+                    ("worker", "worker@hscc.local"),
+                    ("someone", "someone@users.noreply.github.com")]})
+    mq.add_to_queue("alpha", 7, card="t_card", assignee="worker",
+                    path=_state(tmp_path))
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run)
+
+    assert result["processed"][0]["result"] == "waiting", result
+    assert gh.merged == []
+
+
+def test_identity_gate_merges_when_authors_are_all_fleet(tmp_path):
+    """pom11 + role authors pass the gate and merge as before."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    gh = FakeGh({7: {"headRefName": pair["branch"], "headRefOid": pair["head"]}},
+                commit_authors={7: [
+                    ("pom11", "60760299+pom11@users.noreply.github.com"),
+                    ("backend-engineer", "backend-engineer@hscc.local")]})
+    mq.add_to_queue("alpha", 7, card="t_card", assignee="worker",
+                    path=_state(tmp_path))
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run)
+
+    assert result["processed"][0]["result"] == "merged", result
+    assert gh.merged == [7]
+
+
+def test_identity_gate_is_lenient_when_gh_api_fails(tmp_path, monkeypatch):
+    """A gh hiccup on the commits read must not park the FIFO."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    gh = FakeGh({7: {"headRefName": pair["branch"], "headRefOid": pair["head"]}})
+    real_call = gh.__call__
+
+    def flaky(argv, **kwargs):
+        if argv[:2] == ["gh", "api"] and str(argv[2]).endswith("/commits"):
+            return SimpleNamespace(returncode=1, stdout="",
+                                   stderr="gh: HTTP 502")
+        return real_call(argv, **kwargs)
+
+    monkeypatch.setattr(gh, "__call__", flaky)
+    mq.add_to_queue("alpha", 7, card="t_card", assignee="worker",
+                    path=_state(tmp_path))
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=flaky,
+                     git_runner=subprocess.run)
+
+    assert result["processed"][0]["result"] == "merged", result
+    assert gh.merged == [7]
