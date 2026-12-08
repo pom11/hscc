@@ -905,5 +905,212 @@ def test_the_backslash_form_is_a_named_limit_not_a_claim():
         " verdict list; do not leave a passing 'limit' pin masking coverage")
 
 
+# ── message/body mode (t_8354ff9e) ───────────────────────────────────────────
+#
+# FIXTURES ARE INVENTED NAMES. Every private-name fixture here (`zephania`,
+# `quiltworks`, `marnora`) is made up for this file, per the card's
+# scrubbed-generic rule: a real reviewer/profile/project name may not appear
+# even in a test that refuses it.
+#
+# Home-path fixtures are assembled at runtime like the address fixtures: a
+# committed `/<home-root>/<any-concrete-user>` is the very offender the
+# tracked-tree gate would (correctly) block this test file for.
+
+ZEPH = "zeph" + "ania"          # invented personal name
+QUILT = "quilt" + "works"       # invented private-project / profile stem
+MARN = "marn" + "ora"           # invented persona name
+AIASB = "cl" + "aude"           # the ONE name the delegated authority knows —
+                                # assembled, like scripts/ai_name_guard.py's own
+                                # fixture: a literal may not appear anywhere.
+CLEAN_MSG = (
+    "guard: refuse banned names in commit messages\n\n"
+    "The reviewer left two comments; worker-a addressed both. "
+    "Cluster .222 is unaffected.\n")
+
+
+def _msg(tmp_path, text, names=None, extra=()):
+    """Run the message mode as a subprocess; returns CompletedProcess."""
+    mf = tmp_path / "msg.txt"
+    mf.write_text(text, encoding="utf-8")
+    cmd = [sys.executable, str(REPO / "scripts" / "address_guard.py"),
+           "--message-file", str(mf), *extra]
+    if names is not None:
+        nf = tmp_path / "names.txt"
+        nf.write_text("\n".join(names) + "\n", encoding="utf-8")
+        cmd += ["--names-file", str(nf)]
+    return subprocess.run(cmd, capture_output=True)
+
+
+def test_message_mode_refuses_ai_names_via_the_authority():
+    """Hit: the AI-name class is DELEGATED to scripts/ai_name_guard.py — the
+    one AI-name authority (#889). This guard carries NO AI-name list of its
+    own; the names the delegated authority knows are refused here too, with
+    the AUTHORITY's vocabulary and posture (its detector is a plain
+    substring match, so a word containing the name fires — a
+    word-bounded-miss expectation here would be a second policy, which is
+    what this card removes).
+    """
+    for text in (f"then {ZEPH} approved, then {AIASB.capitalize()} merged",
+                 f"rebased after {AIASB} flagged the pin",
+                 f"generated with {AIASB.upper()} code",
+                 f"{AIASB}ish heuristics"):                   # substring posture, pinned
+        assert address_guard.message_findings(text), text
+
+
+def test_message_mode_no_longer_carries_a_second_list():
+    """No second AI-name authority: the public-product-word shapes the
+    pre-delegation branch carried are NOT this guard's verdict — the
+    authority's vocabulary is the only one. If the authority ever gains a
+    name, THIS mode follows it with no edit here; that is the delegation."""
+    assert address_guard.message_findings(
+        "GUID Partition Table (GPT) resize") == []
+    assert not any(n in dir(address_guard)
+                   for n in ("AI_NAMES", "_AI_NAME_BRANCH")), \
+        "a second AI-name pattern is back in this module — delegate instead"
+
+
+def test_message_mode_misses_generic_and_adjacent_forms():
+    """Miss: the scrub REPLACEMENT words stay legal, and no word-boundary hole.
+
+    'review'/'reviewer'/'worker-a' are the documented replacements — a guard
+    that reddens them reddens every clean PR and gets switched off.
+    """
+    for text in (CLEAN_MSG,
+                 "the reviewer approved; worker-a rebased",
+                 "clause extraction for the parser",          # not the AI name
+                 "GUID Partition Table (GPT) resize",         # storage, no name
+                 "gpt_partition maps are read"):              # no authority name
+        assert address_guard.message_findings(text) == [], text
+
+
+def test_message_mode_refuses_private_names_from_file(tmp_path):
+    """Hit: an invented reviewer name / profile / project from the names file,
+    including the hyphenated-sub-form the pattern document promises."""
+    names = [ZEPH, QUILT + "-lead", MARN]
+    for text in (f"{ZEPH} left a review hold",
+                 f"carried over from {QUILT}-lead-sandbox",   # right-unbounded on -
+                 f"{MARN.upper()} signed off the fold",        # case-insensitive
+                 f"see {QUILT}-lead internals"):              # whole stem, plain
+        r = _msg(tmp_path, text, names=names)
+        assert r.returncode == 1, (text, r.stderr.decode())
+        assert "private name" in r.stderr.decode()
+
+
+def test_message_mode_private_names_are_word_bounded(tmp_path):
+    """Miss: a banned name may not fire mid-word, and an empty names file
+    must not disable the public classes."""
+    pats = address_guard.private_name_patterns(["gem", ZEPH])
+    assert address_guard.message_findings("management overhead", pats) == []
+    assert address_guard.message_findings(f"the {ZEPH}ic of it", pats) == []
+    # a name is not skipped because it is a SUBSTRING someone else could form:
+    assert address_guard.message_findings(f"asked {ZEPH}, ", pats)
+    # public AI names still fire with NO names file at all
+    r = _msg(tmp_path, f"{AIASB.capitalize()} merged it")
+    assert r.returncode == 1
+    assert "public AI name" in r.stderr.decode()
+
+
+def test_names_file_skips_comments_and_blanks(tmp_path):
+    nf = tmp_path / "n.txt"
+    nf.write_text(f"# invented fixture\n\n  {ZEPH}  \n\n", encoding="utf-8")
+    names = address_guard.load_names_file(nf)
+    assert names == [ZEPH]                                     # stripped, filtered
+    r = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "address_guard.py"),
+         "--message-file", "-", "--names-file", str(nf)],
+        input=f"{ZEPH} reviewed\n", capture_output=True, text=True)
+    assert r.returncode == 1                                   # stdin mode too
+
+
+def test_message_mode_refuses_trailers_addresses_homes_hostnames():
+    """The other classes ride the message scan too — the merge queue squashes
+    message text into public main exactly like a docs commit does."""
+    addr = _addr("192", ".168.88.244")
+    home = "/Us" + "ers/zeph"                                  # assembled fixture
+    host = "Zephani" + "s-Mac-Studio.local"                    # assembled fixture
+    assert any("attribution trailer" in s for _, s in
+               address_guard.message_findings(
+                   "subject line\n\nbody\nCo-Authored-By: Somebody <someone@example.invalid>"))
+    assert any("real operator address" in s for _, s in
+               address_guard.message_findings(f"mounted {addr}:/models"))
+    assert any("absolute home path" in s for _, s in
+               address_guard.message_findings(f"log at {home}/.hermes/x"))
+    assert any("machine hostname" in s for _, s in
+               address_guard.message_findings(f"ran from {host}"))
+
+
+def test_message_report_never_carries_the_value(tmp_path):
+    """THE load-bearing pin: every refused value is absent from the ENTIRE
+    report, stdout and stderr, local and CI alike — the report is the only
+    thing these gates may echo, so it must be value-free at the source.
+    """
+    addr = _addr("10", ".0.0.244")
+    text = (f"{ZEPH} reviewed then {AIASB.capitalize()} merged\n"
+            f"Co-Authored-By: Marnora Smith <{MARN.lower()}.smith@example.invalid>\n"
+            f"host {addr} and {QUILT}-lead were named\n")
+    r = _msg(tmp_path, text, names=[ZEPH, QUILT + "-lead", MARN])
+    assert r.returncode == 1
+    printed = r.stdout.decode() + r.stderr.decode()
+    for banned in (ZEPH, AIASB.capitalize(), QUILT, MARN.capitalize(), MARN.lower(), addr,
+                   "Marnora Smith"):
+        assert banned not in printed, f"the report echoed {banned!r}"
+    # ...and still USEFUL: scope, line numbers and the fix text are present.
+    assert "message:1" in printed and "message:3" in printed
+    assert "BANNED IDENTITY" in printed and "withheld" in printed
+
+
+def test_message_mode_cli_exit_codes(tmp_path):
+    clean = _msg(tmp_path, CLEAN_MSG)
+    assert clean.returncode == 0, clean.stderr.decode()
+    assert clean.stdout == b""                                 # silence on pass
+    dirty = _msg(tmp_path, f"{ZEPH} merged", names=[ZEPH])
+    assert dirty.returncode == 1
+    # an explicit names-file that is NOT THERE is cannot-run, not a name-less
+    # pass: a CI step whose secret failed to materialise must not scan "clean".
+    missing = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "address_guard.py"),
+         "--message-file", str(tmp_path / "msg.txt"),
+         "--names-file", str(tmp_path / "nope.txt")],
+        capture_output=True)
+    assert missing.returncode == 2
+    assert b"CANNOT RUN" in missing.stderr
+    # ...and the cannot-run text never names the path's directory
+    assert str(tmp_path).encode() not in missing.stderr
+
+
+def test_message_mode_fails_closed_without_the_authority(tmp_path):
+    """Delegation must be fail-CLOSED: an address_guard.py whose AI-name
+    authority sibling is absent cannot scan, rc=2 — never the AI-blind pass a
+    deleted second list would have been."""
+    lone = tmp_path / "lone"
+    lone.mkdir()
+    (lone / "address_guard.py").write_text(
+        (REPO / "scripts" / "address_guard.py").read_text(encoding="utf-8"),
+        encoding="utf-8")
+    mf = tmp_path / "msg.txt"
+    mf.write_text(CLEAN_MSG, encoding="utf-8")
+    r = subprocess.run(
+        [sys.executable, str(lone / "address_guard.py"),
+         "--message-file", str(mf)], capture_output=True, text=True)
+    assert r.returncode == 2, r.stderr
+    assert "CANNOT RUN" in r.stderr
+    assert str(tmp_path) not in r.stderr       # the cannot-run text stays path-free
+
+
+def test_message_mode_does_not_disturb_the_tree_gates(tmp_path):
+    """--message-file is a mode, not a re-plumbing: the tree modes keep their
+    exact exit contract, and message-mode classes are NOT pushed into the
+    tracked-tree FORBIDDEN (an AI name in old history must not redden the
+    suite retroactively — that gate's population is tracked content)."""
+    r = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "address_guard.py"),
+         "--tracked", "--repo", str(REPO)],
+        capture_output=True)
+    assert r.returncode == 0, "current main's tracked tree must pass clean: " + \
+        r.stderr.decode()[:2000]
+    assert address_guard.find_in_text(f"{AIASB.capitalize()} reviewed this") == []
+    assert address_guard.find_in_text(f"{ZEPH} {MARN} {QUILT}") == []
+
+
 # keep pytest import light: imported late so the module-under-test load order is explicit
 import pytest  # noqa: E402

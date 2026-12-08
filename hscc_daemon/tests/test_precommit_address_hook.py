@@ -353,7 +353,7 @@ def test_guard_is_dependency_free_and_bounded(repo):
         s = line.strip()
         if s.startswith("import "):
             imported |= {t.strip().split(" ")[0].split(".")[0] for t in s[len("import "):].split(",")}
-    allowed = {"argparse", "re", "subprocess", "sys", "pathlib", "__future__", "json", "os"}
+    allowed = {"argparse", "re", "subprocess", "sys", "pathlib", "__future__", "json", "os", "importlib"}
     assert imported <= allowed, f"non-stdlib/unknown import in the guard: {imported - allowed}"
 
     # One batched blob read: at most a handful of git calls regardless of file count.
