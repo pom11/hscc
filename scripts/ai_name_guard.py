@@ -9,17 +9,24 @@ rule: no AI attribution anywhere, ever. This module is the one detector; its
 callers are
 
   * ``.githooks/pre-commit``  -- ``--staged``: files in the index
-  * ``.githooks/commit-msg``  -- ``--message FILE``: the commit message
+  * ``.githooks/commit-msg``  -- ``--message-file FILE``: the commit message
+    file git hands the hook (``$1``)
   * ``.github/workflows/address-guard.yml`` -- ``--tracked`` on every push and
     PR, plus ``--stdin`` over the PR title, body and every commit message
   * ``scripts/tests/test_ai_name_guard.py`` -- the pytest gate
+  * humans / orchestrators, pre-push -- ``--message TEXT``: TEXT *is* the
+    message, scanned as content, never opened as a path (t_72da91e1: the old
+    shape opened it as a path, so every real multi-line message died with
+    rc=2 "cannot run" and the check silently never ran)
 
 The names are assembled from fragments so this file never carries them
 literally (a guard that matches itself cannot be enforced). Write "the
 reviewer" or "the operator" instead of an assistant's name.
 
 Stdlib only, no network: the hooks run it on every commit.
-Exit codes: 0 clean, 1 offender found, 2 cannot run.
+Exit codes: 0 clean, 1 offender found, 2 cannot run. rc=2 is a file/git read
+failure only (``--tracked`` / ``--staged`` / ``--message-file``): a message
+given to ``--message`` is scanned directly and can never "cannot run".
 """
 
 from __future__ import annotations
@@ -80,28 +87,39 @@ def scan_text(label: str, text: str) -> list[str]:
     return [f"{label}:{n}" for n in find(text)]
 
 
+def _strip_comments(text: str) -> str:
+    """Drop ``#``-comment lines: git strips them, so they are never committed."""
+    return "\n".join(l for l in text.splitlines() if not l.startswith("#"))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--tracked", action="store_true", help="scan every tracked file")
     g.add_argument("--staged", action="store_true", help="scan the files in the index")
-    g.add_argument("--message", metavar="FILE", help="scan a commit message file")
-    g.add_argument("--stdin", metavar="LABEL", help="scan stdin (PR title/body, commit log)")
+    g.add_argument("--message", metavar="TEXT", help="scan this commit message STRING as content (never a path)")
+    g.add_argument("--message-file", metavar="FILE", help="scan a commit message file (what the commit-msg hook passes)")
+    g.add_argument("--stdin", action="store_true", help="scan stdin")
     a = ap.parse_args(argv)
-    try:
-        if a.tracked:
-            hits = scan_tracked()
-        elif a.staged:
-            hits = scan_staged()
-        elif a.message:
-            with open(a.message, encoding="utf-8", errors="replace") as fh:
-                text = "\n".join(l for l in fh.read().splitlines() if not l.startswith("#"))
-            hits = scan_text("commit message", text)
-        else:
-            hits = scan_text(a.stdin, sys.stdin.read())
-    except (OSError, subprocess.CalledProcessError) as exc:
-        print(f"ai_name_guard: cannot run: {exc}", file=sys.stderr)
-        return 2
+    # --message reads no file, so a real message can never land in the
+    # rc=2 "cannot run" branch: before t_72da91e1 it opened its argument as
+    # a path and every multi-line message exited 2 -- a silent no-check.
+    if a.message is not None:
+        hits = scan_text("commit message", _strip_comments(a.message))
+    else:
+        try:
+            if a.tracked:
+                hits = scan_tracked()
+            elif a.staged:
+                hits = scan_staged()
+            elif a.message_file is not None:
+                with open(a.message_file, encoding="utf-8", errors="replace") as fh:
+                    hits = scan_text("commit message", _strip_comments(fh.read()))
+            else:
+                hits = scan_text("stdin", sys.stdin.read())
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"ai_name_guard: cannot run: {exc}", file=sys.stderr)
+            return 2
     if hits:
         print("ai_name_guard: AI-assistant name found (public repo: write 'the reviewer'):", file=sys.stderr)
         for h in hits:

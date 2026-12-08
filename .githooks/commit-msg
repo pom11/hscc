@@ -30,7 +30,7 @@ fi
 top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 py=$(command -v python3 || command -v python) || exit 0
 if [ -f "$top/scripts/ai_name_guard.py" ]; then
-  if ! "$py" "$top/scripts/ai_name_guard.py" --message "$msg_file"; then
+  if ! "$py" "$top/scripts/ai_name_guard.py" --message-file "$msg_file"; then
     echo "commit-msg: BLOCKED - public repo, no AI-assistant names in commit messages; write 'the reviewer'." >&2
     exit 1
   fi

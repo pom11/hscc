@@ -157,11 +157,13 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
+          # --stdin takes no argument (t_72da91e1): the content is stdin, the
+          # step name below is the label.
           python3 -c 'import json,os; e=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]; print(e.get("title") or ""); print(e.get("body") or "")' \
-            | python3 scripts/ai_name_guard.py --stdin "PR title/body"
+            | python3 scripts/ai_name_guard.py --stdin
           git fetch --no-tags --depth=200 origin "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true
           git log --format='%H%n%B' "$BASE_SHA..$HEAD_SHA" \
-            | python3 scripts/ai_name_guard.py --stdin "commit messages"
+            | python3 scripts/ai_name_guard.py --stdin
 
       # ── docs-index lint (t_2895cb8e) ─────────────────────────────────────
       # Rule (4) of scripts/readme_lint.py compares every file git tracks
