@@ -71,6 +71,17 @@ jobs:
     # Apple clients; `compile` below turns that skip into the required check.
     if: needs.changes.outputs.apps == 'true'
     runs-on: macos-latest
+    # A hung compile must not burn a macos runner for the 6 h an unset
+    # timeout bills by default (the same rule alone-sweep carries). The
+    # number is measured, not guessed: 2026-12-08, n=20 completed
+    # apple-compile runs measured 7m07s min / 11m56s median / 25m20s max,
+    # so any round budget at or below 25 would kill real passes — 45 is
+    # ~1.8x the slowest pass observed. That day's four macos deaths read
+    # conclusion=cancelled with needs-result `abandoned` (GitHub's
+    # hosted-runner-loss state, one of them a concurrency supersede from a
+    # second push to main), i.e. pool infra, not a timeout — this knob is
+    # hang hygiene, not a pool fix.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:

@@ -359,6 +359,24 @@ def test_the_concurrency_comment_records_the_rule_that_actually_applies():
     )
 
 
+def test_the_leg_matrix_carries_a_measured_timeout_budget():
+    """alone-sweep got an explicit timeout for "a hung pytest must not burn a
+    macOS runner for 6 h"; the leg matrix has the same exposure and had no
+    budget (t_fd557d4c). Pin one, and pin the value above the measured pass
+    distribution — 2026-12-08, the slowest leg passing was hscc_daemon at
+    11m22s (13 passes, 9m15s min), the next-slowest leg peaked at 7m42s —
+    because a too-tight budget converts a cache-miss venv build into a
+    cancelled required check."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  legs:\n    name: legs")]
+    m = re.search(r"^    timeout-minutes: (\d+)\s*$", leg_job, re.MULTILINE)
+    assert m, "a hung leg pytest must not burn a runner for the 6 h default"
+    assert int(m.group(1)) >= 20, (
+        "the slowest measured passing leg was 11m22s; a budget under 20 min "
+        "leaves no room for a cache-miss venv build"
+    )
+
+
 def _sweep_job() -> str:
     """The `alone-sweep` job block (t_4447d736), up to the required-check job."""
     text = _text()
