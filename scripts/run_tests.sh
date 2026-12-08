@@ -468,23 +468,15 @@ _leg_tmp_cleanup() {
   fi
   LEG_TMP=""
 }
-_kill_live_legs() {
-  # With a bounded pack (t_6c2123f9) a kill that only stops the shell leaves the
-  # legs in flight: they would keep burning CPU on a host running the fleet
-  # control plane and keep the log's write end open. Kill the ones we started,
-  # by pid, in the range the cursors describe — never by name (the RULE above).
-  # `set -m` in the pack gives every leg its own process group, so the group kill
-  # reaches the pytest AND the children IT spawned (a leg that shells out to
-  # bootstrap.sh leaves a grandchild behind otherwise).
-  if [ "${PARALLEL_MODE:-0}" -eq 1 ] 2>/dev/null; then
-    _k="${P_HEAD:-0}"
-    while [ "$_k" -lt "${P_NEXT:-0}" ]; do
-      kill -- "-${P_PID[$_k]}" 2>/dev/null
-      kill "${P_PID[$_k]}" 2>/dev/null
-      _k=$((_k+1))
-    done
-  fi
-}
+# The kill loop and its identity check live in their own sourced file,
+# scripts/leg_kill.sh (t_0e2c7728): a window-walk kill belongs before the
+# traps, and it must also be sourceable on its own so a test can SYNTHESIZE
+# the exact PID-reuse posture — a stale pid in the window, a stranger holding
+# that number — and assert the stranger survives. Sourcing it here, not
+# inlining it, keeps both true. Sourced before ANY trap is armed: this is
+# what a dying shell still has to be able to call (t_b94a2b39's rule above).
+# shellcheck source=leg_kill.sh
+. "$ROOT/scripts/leg_kill.sh"
 _on_fatal_signal() {
   # $1 = signal NAME, $2 = the code to fall back on.
   #
@@ -531,16 +523,13 @@ on_sigterm() {
 on_sigint() {
   # A pack puts each leg in its OWN process group (set -m), so a Ctrl-C at the
   # terminal no longer reaches pytest the way it does on the serial path. The
-  # trap restores what the serial path gives for free.
+  # trap restores what the serial path gives for free. t_0e2c7728: the group
+  # kill this used to issue inline was the same unverified window-walk that
+  # killed the queue gates; one verified path now serves INT, TERM, HUP, QUIT
+  # and EXIT.
   echo
   echo "!! run_tests.sh RECEIVED SIGINT at $(date '+%Y-%m-%d %H:%M:%S') — elapsed ${SECONDS}s, during suite: ${CURRENT_SUITE:-unknown}"
-  if [ "${PARALLEL_MODE:-0}" -eq 1 ] 2>/dev/null; then
-    _k="${P_HEAD:-0}"
-    while [ "$_k" -lt "${P_NEXT:-0}" ]; do
-      kill -- "-${P_PID[$_k]}" 2>/dev/null
-      _k=$((_k+1))
-    done
-  fi
+  _kill_live_legs
   exit 130
 }
 trap on_sigterm TERM
@@ -984,7 +973,7 @@ else
   # concatenated blocks stay ROSTER order (index order) — which is the digest
   # contract, and is why everything is keyed by index and never by a cursor into
   # a shifting list.
-  declare -a P_PID P_NAME P_LOG P_T0S P_CODE P_DONE P_END
+  declare -a P_PID P_START P_NAME P_LOG P_T0S P_CODE P_DONE P_END
   P_N="${#LEGS[@]}"
   P_NEXT=0; P_HEAD=0; P_LIVE=0; P_REAPED=0
   P_T0="$(date +%s)"
@@ -1090,6 +1079,14 @@ else
         exit "$rc_inner"
       ) > "$logf" 2>&1 &
       P_PID[$P_NEXT]=$!
+      # t_0e2c7728: a pid alone is not authorization to kill. Record WHAT the
+      # pid was at launch — its `ps -o lstart=`, whitespace-squeezed so the
+      # later read compares exact — and every kill in leg_kill.sh must find
+      # that same answer before it fires. An empty answer (the child died
+      # between `$!` and `ps`) records as unverifiable, which the kill loop
+      # reads as never-killable: a never-launched leg has nothing of ours to
+      # leak, and a stranger is never worth a gate.
+      P_START[$P_NEXT]="$(ps -o lstart= -p $! 2>/dev/null | tr -s ' ')"
       printf '%s\t%s\t%s\n' "$d" "$!" "${P_T0S[$P_NEXT]}" >> "$LEG_PIDFILE"
       P_NEXT=$((P_NEXT+1)); P_LIVE=$((P_LIVE+1))
       _live_suite
