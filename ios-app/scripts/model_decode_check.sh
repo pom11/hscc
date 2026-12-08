@@ -71,6 +71,7 @@ real_models=(
   # `hscc_daemon/kanban_live.py::merge_queue_table`.
   Sources/Shared/MergeQueueReading.swift
   Sources/Shared/OrchpadReading.swift
+  Sources/Shared/OrchpadStats.swift
   # The history series model (t_2681d3de): the tile's GPU% trend is built from
   # ClusterHistorySeriesSet + the pixel-column downsampler, both Foundation-only,
   # so the join, the reduction and the extremes-preserving property are executed

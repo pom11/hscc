@@ -25,9 +25,10 @@ extension WidgetSurfaceKind {
             return "Lock Screen: circular · rectangular · inline"
         case .liveActivityClusterHealth:
             return nil
-        case .widgetOrchpad:
-            // Ships systemSmall/Medium/Large only — no accessory families,
-            // so the Lock Screen line is omitted exactly like Live Activities.
+        case .widgetOrchpad, .widgetOrchpadStats:
+            // systemSmall/Medium/Large at most, no accessory families for
+            // either orchpad surface, so the Lock Screen line is omitted
+            // exactly like Live Activities.
             return nil
         }
     }

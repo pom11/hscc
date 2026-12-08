@@ -14,6 +14,7 @@ extension WidgetSurfaceKind {
         case .widgetNeedsMe: return "Needs Me"
         case .widgetMergeQueue: return "Merge Queue"
         case .widgetOrchpad: return "Orchpad"
+        case .widgetOrchpadStats: return "Orchpad stats"
         case .liveActivityClusterHealth: return "Cluster watch"
         }
     }
@@ -27,6 +28,7 @@ extension WidgetSurfaceKind {
         case .widgetNeedsMe: return "bell.badge"
         case .widgetMergeQueue: return "arrow.triangle.merge"
         case .widgetOrchpad: return "list.bullet.clipboard"
+        case .widgetOrchpadStats: return "chart.bar.fill"
         case .liveActivityClusterHealth: return "heart.text.square"
         }
     }

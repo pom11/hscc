@@ -248,8 +248,12 @@ struct OrchpadWidgetView: View {
 }
 
 // MARK: - Shared panes
+//
+// Internal, not private: OrchpadStatsWidget.swift renders the SAME gate,
+// offline and clear copy, so "Set up", "Paused", "unavailable" and "Pad is
+// clear" cannot drift between the two orchpad surfaces.
 
-private struct OrchpadGateView: View {
+struct OrchpadGateView: View {
     let entry: OrchpadEntry
 
     var body: some View {
@@ -274,7 +278,7 @@ private struct OrchpadGateView: View {
     }
 }
 
-private struct OrchpadOfflineView: View {
+struct OrchpadOfflineView: View {
     let entry: OrchpadEntry
     var detailed = false
 
@@ -304,7 +308,7 @@ private struct OrchpadOfflineView: View {
     }
 }
 
-private struct OrchpadClearView: View {
+struct OrchpadClearView: View {
     let entry: OrchpadEntry
     var compact = false
 

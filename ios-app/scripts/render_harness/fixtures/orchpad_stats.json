@@ -1,0 +1,401 @@
+{
+  "ok": true,
+  "boards": [
+    "board-1"
+  ],
+  "items": [
+    {
+      "id": 1,
+      "kind": "task",
+      "description": "Sample stat 1",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 3,
+      "due": "2026-01-28",
+      "tags": [
+        "sample",
+        "late"
+      ],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 2,
+      "kind": "task",
+      "description": "Sample stat 2",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 2,
+      "due": "2027-06-01",
+      "tags": [
+        "sample"
+      ],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 3,
+      "kind": "task",
+      "description": "Sample stat 3",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 2,
+      "due": "2027-06-01",
+      "tags": [
+        "sample"
+      ],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 4,
+      "kind": "task",
+      "description": "Sample stat 4",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 2,
+      "due": "2027-06-01",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 5,
+      "kind": "task",
+      "description": "Sample stat 5",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 2,
+      "due": "2027-06-01",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 6,
+      "kind": "task",
+      "description": "Sample stat 6",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 7,
+      "kind": "task",
+      "description": "Sample stat 7",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 8,
+      "kind": "task",
+      "description": "Sample stat 8",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 9,
+      "kind": "task",
+      "description": "Sample stat 9",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 10,
+      "kind": "task",
+      "description": "Sample stat 10",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 11,
+      "kind": "task",
+      "description": "Sample stat 11",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 12,
+      "kind": "task",
+      "description": "Sample stat 12",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 13,
+      "kind": "task",
+      "description": "Sample stat 13",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 14,
+      "kind": "task",
+      "description": "Sample stat 14",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 15,
+      "kind": "task",
+      "description": "Sample stat 15",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 16,
+      "kind": "task",
+      "description": "Sample stat 16",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 17,
+      "kind": "task",
+      "description": "Sample stat 17",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 18,
+      "kind": "task",
+      "description": "Sample stat 18",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 1,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 19,
+      "kind": "task",
+      "description": "Sample stat 19",
+      "boards": [
+        "board-1"
+      ],
+      "status": "done",
+      "priority": null,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    },
+    {
+      "id": 20,
+      "kind": "task",
+      "description": "Sample stat 20",
+      "boards": [
+        "board-1"
+      ],
+      "status": "done",
+      "priority": null,
+      "due": null,
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-05T09:00:00+00:00",
+      "updated": "2026-01-05T09:00:00+00:00"
+    }
+  ],
+  "stats": {
+    "pads": 1,
+    "total": 20
+  },
+  "error": null,
+  "speak": "Pad view for pad-a: 20 items."
+}

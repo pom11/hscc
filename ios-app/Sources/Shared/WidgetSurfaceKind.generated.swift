@@ -9,5 +9,6 @@ enum WidgetSurfaceKind: String, CaseIterable, Codable {
     case widgetNeedsMe = "widget.needsMe"
     case widgetMergeQueue = "widget.mergeQueue"
     case widgetOrchpad = "widget.orchpad"
+    case widgetOrchpadStats = "widget.orchpadStats"
     case liveActivityClusterHealth = "liveActivity.clusterHealth"
 }
