@@ -40,6 +40,7 @@ READING=Sources/HSCCWidgets/CLIMonitorTableReading.swift
 for f in "$SUBJECT" "$VIEWS" "$KIT" "$METRICS" "$MODEL" "$TALLY" "$GRID" "$HIST" \
          "$STORE" "$LOCK" "$NEEDS" "$MERGE" "$READING" \
          Sources/Shared/ClusterMonitorTables.swift \
+         scripts/cluster_widget_check/StyleBridge.swift \
          scripts/cluster_widget_check/main.swift; do
   [ -f "$f" ] || { echo "error: $f missing" >&2; exit 1; }
 done
@@ -264,6 +265,7 @@ xcrun swiftc -sdk "$SDK" -o "$TMP/cluster_widget_check" \
   Sources/Shared/WidgetSurfaceKind.generated.swift \
   Sources/Shared/WidgetDataClient.swift \
   scripts/model_decode_check/ThemeStub.swift \
+  scripts/cluster_widget_check/StyleBridge.swift \
   Sources/HSCC/Views/HSCCMark.swift \
   scripts/cluster_widget_check/main.swift \
   2> "$TMP/compile.err"
