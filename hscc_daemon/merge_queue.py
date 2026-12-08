@@ -74,12 +74,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import getpass
 import hashlib
 import inspect
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1329,8 +1331,84 @@ def _git(args, cwd, runner, timeout=DEFAULT_PROCESS_TIMEOUT_S):
                   timeout=timeout)
 
 
+#: Markers for the two identity values that have no natural short form
+#: ($HOME becomes the familiar ``~``).  Pinned verbatim by
+#: tests/test_merge_queue_redaction.py.
+_USER_MARKER = "[user]"
+_HOST_MARKER = "[host]"
+
+
+def _privacy_values():
+    """``(home, account, host)`` for this machine, computed at CALL time.
+
+    Never hardcoded: the queue runs under whatever account and host build
+    the gate, and a test seam must be able to swap the values without
+    reimporting the module. These are the values redaction EXISTS to hide
+    — callers must never log or embed them (t_6554fc49).
+    """
+    try:
+        home = os.path.expanduser("~")
+    except Exception:
+        home = ""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    try:
+        host = socket.gethostname()
+    except Exception:
+        host = ""
+    return home, user, host
+
+
+def redact_github_text(text):
+    """Strip this machine's identity from ANY string posted to GitHub.
+
+    Gate text carried into queue comments — HOME-seal lines, pytest tmp
+    paths, leg-heartbeat child command lines — leaked the home path, the
+    local account name and the build host hostname into public PR
+    comments. On the way out, substitute:
+
+    * ``$HOME`` -> ``~``
+    * the local account name -> ``[user]``
+    * the build host's hostname -> ``[host]``
+
+    Substitutions run longest-first, so a home path is replaced whole
+    before one of its own components (typically the account name) can
+    claim it. Values come from ``_privacy_values`` at call time and are
+    never logged. Non-strings pass through untouched.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    home, user, host = _privacy_values()
+    out = text
+    for value, marker in sorted(
+        ((home, "~"), (user, _USER_MARKER), (host, _HOST_MARKER)),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    ):
+        if value:
+            out = out.replace(value, marker)
+    return out
+
+
+def _redact_gh_bodies(args):
+    """Redact every ``--body`` value in a ``gh`` argv.
+
+    All free text this queue posts to GitHub travels in a ``--body``
+    argument (today: only ``_comment_pr``), so the redaction lives at the
+    gh boundary itself — a future call site cannot forget it.
+    """
+    argv = list(args)
+    for i, arg in enumerate(argv):
+        if arg == "--body" and i + 1 < len(argv):
+            argv[i + 1] = redact_github_text(argv[i + 1])
+    return argv
+
+
 def _gh(args, cwd, runner, timeout=DEFAULT_PROCESS_TIMEOUT_S):
-    return runner(["gh", *args], cwd=cwd, capture_output=True, text=True,
+    return runner(["gh", *_redact_gh_bodies(args)],
+                  cwd=cwd, capture_output=True, text=True,
                   timeout=timeout)
 
 
@@ -2617,6 +2695,10 @@ def default_handback(card, assignee, message, *, board=None, parked=False):
 
 
 def _comment_pr(repo, pr, body, gh_runner, log=None):
+    """Post a PR comment.  Redaction is NOT here: ``_gh`` rewrites every
+    ``--body`` on the way to the runner, so no call site can leak a local
+    identity value into GitHub text (t_6554fc49).
+    """
     log = log or (lambda *a, **k: None)
     try:
         _gh(["pr", "comment", str(pr), "--body", body], repo, gh_runner)
