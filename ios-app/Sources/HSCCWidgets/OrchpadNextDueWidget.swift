@@ -195,7 +195,7 @@ struct SmallOrchpadNextDue: View {
                 Spacer(minLength: 0)
             }
             Text(sel.item.title)
-                .font(.system(size: 13, weight: .bold))
+                .font(NativeStyle.sub()) // 13 pt semibold — the kit's 13-pt rung
                 .foregroundStyle(.primary)
                 .lineLimit(2)
                 .truncationMode(.tail)
@@ -249,7 +249,7 @@ private struct TagChip: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .truncationMode(.tail)
-            .frame(maxWidth: 56, alignment: .leading)
+            .frame(maxWidth: 44, alignment: .leading)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
             .background(.quaternary, in: Capsule())
