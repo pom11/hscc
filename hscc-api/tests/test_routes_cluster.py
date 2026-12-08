@@ -195,6 +195,42 @@ def test_cluster_monitor_shape(running, token, stub_cluster):
     assert payload["serving_proxy_error"] is None
 
 
+def test_cluster_monitor_serving_rows_pass_cached_and_window_fields_through(
+        running, token, stub_cluster):
+    """#879's row fields reach the wire verbatim; a missing one stays missing.
+
+    The route is a pure passthrough of one `ServingPoller.poll()` sample, and
+    that pass-through is the whole contract of this card's /v1 half: an engine
+    that reported `vllm:prefix_cache_hits_total` ships `cache_total`, one that
+    lacks the gauge ships it as None (or no key at all), and the route never
+    substitutes a 0 — a fabricated 0 reads as "0% cached", the exact error the
+    CLI's honest '-' exists to prevent (`fmt_cached_pct`). `start_times` is the
+    window the three counters cover and is likewise optional.
+    """
+    stub_cluster(
+        monitor={"success": True, "output": "{}", "json": {"nodes": [1]}},
+        serving={"rows": [
+            {"node": "192.0.2.10", "port": "8000", "model": "m", "running": 1,
+             "prompt_total": 1000.0, "cache_total": 875.0,
+             "start_times": [1796000000.0]},
+            {"node": "192.0.2.11", "port": "8000", "model": "m", "running": 0,
+             "prompt_total": 500.0, "cache_total": None},
+            {"node": "192.0.2.12", "port": "8000", "model": "m", "running": 0,
+             "prompt_total": 500.0},
+        ], "proxy_error": None},
+    )
+    status, payload = _request(running, token, "/v1/cluster/monitor")
+    assert status == 200
+    rows = payload["serving"]
+    assert rows[0]["cache_total"] == 875.0
+    assert rows[0]["start_times"] == [1796000000.0]
+    # Gauge answered-but-absent and key-absent both stay honest: None/missing,
+    # never 0.0.
+    assert rows[1]["cache_total"] is None
+    assert "start_times" not in rows[1]
+    assert "cache_total" not in rows[2]
+
+
 def test_cluster_monitor_failure_names_the_cause(running, token, stub_cluster):
     """A degraded monitor is NOT HTTP 200 with a missing `json` (W5).
 

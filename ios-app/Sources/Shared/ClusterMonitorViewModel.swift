@@ -114,6 +114,17 @@ enum CLIMonitorFormat {
         return String(format: "%.2fG", value / 1e9)
     }
 
+    /// `fmt_cached_pct(cached, prompt)` — the Cached share of In on a
+    /// `total (n)` row: `'87.5%'`. `-` unless BOTH sides are known and
+    /// `prompt > 0`: an unknown share is not a zero share, and the column's
+    /// whole point is honesty about In. The caller passes a nil `cached` for
+    /// a model group where ANY row lacked the gauge — a % off a partial sum
+    /// UNDER-states, the exact error this column exists to kill.
+    static func cachedPct(cached: Double?, prompt: Double?) -> String {
+        guard let cached, let prompt, prompt > 0 else { return dash }
+        return String(format: "%.1f%%", 100.0 * cached / prompt)
+    }
+
     /// `_alias(name)` — `orchestrator-model` → `orchestrator`. Every proxy
     /// alias ends in `-model`, and the CLI strips that ONE suffix (not every
     /// occurrence) to keep the `Routes` column narrow.
@@ -346,8 +357,8 @@ extension MonitorSample {
 ///
 /// `cells(wide:)` is the row, and width is part of the ROW and not a filter on
 /// it: the CLI builds both shapes through one `row(node, port, model, routes,
-/// *rest)` helper that splices `rest[:6]` in after `routes` (only when wide) and
-/// appends `rest[6]` (only when wide). So the columns the narrow shape drops are
+/// *rest)` helper that splices `rest[:7]` in after `routes` (only when wide) and
+/// appends `rest[7]` (only when wide). So the columns the narrow shape drops are
 /// `Routes` and `Prompt t/s`, and nothing moves position within `rest`.
 ///
 /// For a `down` backend that means the reason is `rest[0]` — the RUN column — in
@@ -361,9 +372,9 @@ struct CLIMonitorServingRow: Equatable, Identifiable {
     /// Wide: every column. Narrow (`width < WIDE_MIN`): the same minus
     /// `Routes` and `Prompt t/s`, in the CLI's order.
     static let wideColumns = ["Node", "Port", "Model", "Routes", "Run", "Wait",
-                              "KV%", "In", "Out", "Gen t/s", "Prompt t/s"]
+                              "KV%", "In", "Cached", "Out", "Gen t/s", "Prompt t/s"]
     static let narrowColumns = ["Node", "Port", "Model", "Run", "Wait",
-                                "KV%", "In", "Out", "Gen t/s"]
+                                "KV%", "In", "Cached", "Out", "Gen t/s"]
 
     let node: String
     let port: String
@@ -373,6 +384,11 @@ struct CLIMonitorServingRow: Equatable, Identifiable {
     let wait: String
     let kvPct: String
     let tokensIn: String
+    /// The `Cached` column (#879): the raw `cache_total` count on a backend
+    /// row, and the % of In on a `total (n)` row — `-` where the gauge (or,
+    /// for the % , any row of the group) is missing. One formatter per
+    /// shape, and which one applies is the CLI's choice, mirrored here.
+    let tokensCached: String
     let tokensOut: String
     let genTps: String
     let promptTps: String
@@ -403,8 +419,8 @@ struct CLIMonitorServingRow: Equatable, Identifiable {
 
     /// The row as `Table.add_row(...)` receives it, for the requested width.
     func cells(wide: Bool) -> [String] {
-        wide ? [node, port, model, routes, run, wait, kvPct, tokensIn, tokensOut, genTps, promptTps]
-             : [node, port, model, run, wait, kvPct, tokensIn, tokensOut, genTps]
+        wide ? [node, port, model, routes, run, wait, kvPct, tokensIn, tokensCached, tokensOut, genTps, promptTps]
+             : [node, port, model, run, wait, kvPct, tokensIn, tokensCached, tokensOut, genTps]
     }
 
     /// The same, from a terminal width — the CLI's own `WIDE_MIN` rule.
@@ -441,11 +457,12 @@ struct CLIMonitorServingRow: Equatable, Identifiable {
         if down {
             // The dead-backend row: the verdict in Model — `down`, or the paused
             // string when the operator parked this machine — the reason
-            // truncated to 30 characters in the next slot, and six empty
+            // truncated to 30 characters in the next slot, and seven empty
             // numeric cells.
             model = paused.map { $0.statusText(now: now) } ?? "down"
             let reason = String((row.error ?? "").prefix(30))
-            run = reason; wait = ""; kvPct = ""; tokensIn = ""; tokensOut = ""
+            run = reason; wait = ""; kvPct = ""; tokensIn = ""
+            tokensCached = ""; tokensOut = ""
             genTps = ""; promptTps = ""
             loadLevel = .unknown
             return
@@ -462,6 +479,10 @@ struct CLIMonitorServingRow: Equatable, Identifiable {
         // KV is a 0…1 fraction on the wire and a percentage in the table.
         kvPct = CLIMonitorFormat.cell(row.kv.map { $0 * 100 }, places: 1)
         tokensIn = CLIMonitorFormat.tokens(row.prompt_total)
+        // A backend's own Cached cell is the raw count, not a %: the % only
+        // means anything against a group total, and this row has no complete
+        // group to divide by. `-` when this engine lacks the gauge.
+        tokensCached = CLIMonitorFormat.tokens(row.cache_total)
         tokensOut = CLIMonitorFormat.tokens(row.gen_total)
         genTps = CLIMonitorFormat.cell(row.gen_tps, places: 1)
         promptTps = CLIMonitorFormat.cell(row.prompt_tps, places: 0)
@@ -483,6 +504,14 @@ struct CLIMonitorServingRow: Equatable, Identifiable {
         wait = String(total.waiting)
         kvPct = ""
         tokensIn = CLIMonitorFormat.tokens(total.promptTotal)
+        // The total row's Cached is a % of In — and only when EVERY row of
+        // this group reported the gauge. `cacheGap` is the CLI's
+        // `cache_gaps` membership, passed through as a nil numerator, which
+        // `fmt_cached_pct` renders `-`; per-engine cells keep showing
+        // whatever each engine did report.
+        tokensCached = CLIMonitorFormat.cachedPct(
+            cached: total.cacheGap ? nil : total.cacheTotal,
+            prompt: total.promptTotal)
         tokensOut = CLIMonitorFormat.tokens(total.genTotal)
         genTps = total.genTps.map { String(format: "%.1f", $0) } ?? CLIMonitorFormat.dash
         // The CLI passes "" here, not "-": summing a rate across rows that
@@ -506,34 +535,48 @@ struct CLIMonitorServingTotal: Equatable, Identifiable {
     let backends: Int
     let promptTotal: Double?
     let genTotal: Double?
+    /// Summed `cache_total` over the rows that reported one (nil when none
+    /// did). Meaningful as a % ONLY when `cacheGap` is false — see there.
+    let cacheTotal: Double?
+    /// True when ANY row of this group lacked the cache gauge. The CLI's
+    /// `cache_gaps` set, kept: a % built on a partial cache sum UNDER-states,
+    /// and understating a cache share is the exact error the column was
+    /// added to kill, so the total row then prints `-`.
+    let cacheGap: Bool
 
     var id: String { model }
 }
 
 extension CLIMonitorServingTotal {
     /// `serving_table`'s accumulator: `[run, wait, gen, n, prompt_total,
-    /// gen_total]` keyed by SHORT model name, over the rows that answered —
-    /// an errored row is `continue`d before it, so it adds nothing. A rate or
-    /// a total that is nil on every row stays nil; a partial sum of the rows
-    /// that reported one is what the CLI prints.
+    /// gen_total, cache_total]` keyed by SHORT model name, over the rows that
+    /// answered — an errored row is `continue`d before it, so it adds nothing.
+    /// A rate or a total that is nil on every row stays nil; a partial sum of
+    /// the rows that reported one is what the CLI prints. `cacheGap` records
+    /// the CLI's `cache_gaps.add(short)`: any answering row without the gauge
+    /// flags the whole group.
     static func summing(rows: [ServingRow]) -> [CLIMonitorServingTotal] {
-        var acc: [String: (run: Int, wait: Int, gen: Double?, n: Int, pin: Double?, pout: Double?)] = [:]
+        var acc: [String: (run: Int, wait: Int, gen: Double?, n: Int, pin: Double?,
+                           pout: Double?, cache: Double?, cacheGap: Bool)] = [:]
         for row in rows where row.error == nil {
             let short = CLIMonitorFormat.shortModel(row.model ?? "-")
-            var a = acc[short] ?? (0, 0, nil, 0, nil, nil)
+            var a = acc[short] ?? (0, 0, nil, 0, nil, nil, nil, false)
             a.run += row.running ?? 0
             a.wait += row.waiting ?? 0
             if let gen = row.gen_tps { a.gen = (a.gen ?? 0) + gen }
             a.n += 1
             if let pin = row.prompt_total { a.pin = (a.pin ?? 0) + pin }
             if let pout = row.gen_total { a.pout = (a.pout ?? 0) + pout }
+            if let cache = row.cache_total { a.cache = (a.cache ?? 0) + cache }
+            else { a.cacheGap = true }
             acc[short] = a
         }
         return acc.keys.sorted { CLIMonitorFormat.codePointBefore($0, $1) }.map { key in
             let a = acc[key]!
             return CLIMonitorServingTotal(model: key, running: a.run, waiting: a.wait,
                                           genTps: a.gen, backends: a.n,
-                                          promptTotal: a.pin, genTotal: a.pout)
+                                          promptTotal: a.pin, genTotal: a.pout,
+                                          cacheTotal: a.cache, cacheGap: a.cacheGap)
         }
     }
 }
@@ -560,8 +603,15 @@ enum CLIMonitorNote: Equatable {
     /// The CLI's dim note beside the serving header. Not a state, so it is not
     /// part of `servingBlock`'s decision: it is the header's own caption, owned
     /// here so no platform re-words it. Its exact bytes are pinned against the
-    /// CLI's rendered text in `monitor_tables.swift`.
-    static let tokensNote = "In/Out = tokens since each engine started"
+    /// CLI's own rendered text in `monitor_tables.swift`.
+    ///
+    /// #879 renamed it from `In/Out = tokens since each engine started`: the
+    /// window is right in the old string, the SOURCE was not — `In` is the
+    /// vLLM ENGINE counter (`prompt_tokens_total`), which INCLUDES
+    /// prefix-cache hits, not the tokens this app measured. The window itself
+    /// prints per engine by the CLI's `engine_start_note`, which no surface
+    /// here mirrors (the wire's `start_times` is where it lives).
+    static let tokensNote = "In/Out = vLLM engine counters since engine start"
 
     /// The proxy route map could not be refreshed. `showingLastKnownRoutes` is
     /// the CLI's ` (showing last known routes)` suffix, which it prints only when

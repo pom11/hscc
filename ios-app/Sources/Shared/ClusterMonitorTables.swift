@@ -203,11 +203,11 @@ enum ClusterMonitorHostColumn: String, CaseIterable, Equatable {
     }
 }
 
-/// The serving table's eleven columns — the same eleven, in the same order, as
+/// The serving table's twelve columns — the same twelve, in the same order, as
 /// `CLIMonitorServingRow.wideColumns`. A plan selects a subset; nothing here
 /// renames or reformats a cell.
 enum ClusterMonitorServingColumn: String, CaseIterable, Equatable {
-    case node, port, model, routes, run, wait, kvPct, tokensIn, tokensOut, genTps, promptTps
+    case node, port, model, routes, run, wait, kvPct, tokensIn, tokensCached, tokensOut, genTps, promptTps
 
     /// The CLI's header word, verbatim. The harness asserts
     /// `header == CLIMonitorServingRow.wideColumns[index]`.
@@ -221,6 +221,7 @@ enum ClusterMonitorServingColumn: String, CaseIterable, Equatable {
         case .wait: return "Wait"
         case .kvPct: return "KV%"
         case .tokensIn: return "In"
+        case .tokensCached: return "Cached"
         case .tokensOut: return "Out"
         case .genTps: return "Gen t/s"
         case .promptTps: return "Prompt t/s"

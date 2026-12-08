@@ -258,6 +258,10 @@
    "gen_tps": null,
    "prompt_tps": null,
    "prompt_total": 811218399.0,
+   "cache_total": 710000000.0,
+   "start_times": [
+    1796487420.0
+   ],
    "gen_total": 7071094.0
   },
   {
@@ -275,6 +279,10 @@
    "gen_tps": null,
    "prompt_tps": null,
    "prompt_total": 1033625591.0,
+   "cache_total": 904000000.0,
+   "start_times": [
+    1796487540.0
+   ],
    "gen_total": 9288100.0
   },
   {
@@ -292,6 +300,10 @@
    "gen_tps": null,
    "prompt_tps": null,
    "prompt_total": 1135211131.0,
+   "cache_total": 993000000.0,
+   "start_times": [
+    1796487660.0
+   ],
    "gen_total": 9115881.0
   },
   {
@@ -309,6 +321,10 @@
    "gen_tps": null,
    "prompt_tps": null,
    "prompt_total": 1027257706.0,
+   "cache_total": 894000000.0,
+   "start_times": [
+    1796487780.0
+   ],
    "gen_total": 8902542.0
   }
  ],
