@@ -1,0 +1,114 @@
+{
+  "ok": true,
+  "boards": [
+    "board-1"
+  ],
+  "items": [
+    {
+      "id": 21,
+      "kind": "task",
+      "description": "Sample done decoy",
+      "boards": [
+        "board-1"
+      ],
+      "status": "done",
+      "priority": 1,
+      "due": "2026-01-05",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-02T09:00:00+00:00",
+      "updated": "2026-01-09T09:00:00+00:00"
+    },
+    {
+      "id": 22,
+      "kind": "task",
+      "description": "Sample malformed due",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 2,
+      "due": "01/10",
+      "tags": [
+        "sample"
+      ],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-02T09:00:00+00:00",
+      "updated": "2026-01-02T09:00:00+00:00"
+    },
+    {
+      "id": 23,
+      "kind": "task",
+      "description": "Sample next due first",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 3,
+      "due": "2026-01-10",
+      "tags": [
+        "ops",
+        "sample"
+      ],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": true,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-02T09:00:00+00:00",
+      "updated": "2026-01-02T09:00:00+00:00"
+    },
+    {
+      "id": 24,
+      "kind": "task",
+      "description": "Sample next due tie",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 1,
+      "due": "2026-01-10",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-01-02T09:00:00+00:00",
+      "updated": "2026-01-02T09:00:00+00:00"
+    },
+    {
+      "id": 25,
+      "kind": "task",
+      "description": "Sample later due",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 2,
+      "due": "2026-01-15",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": true,
+      "notes": null,
+      "created": "2026-01-02T09:00:00+00:00",
+      "updated": "2026-01-02T09:00:00+00:00"
+    }
+  ],
+  "stats": {
+    "pads": 1,
+    "total": 5
+  },
+  "error": null,
+  "speak": "Sample: 5 items"
+}

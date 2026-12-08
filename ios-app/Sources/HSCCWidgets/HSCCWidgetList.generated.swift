@@ -17,5 +17,6 @@ struct HSCCWidgetList: WidgetBundle {
         MergeQueueWidget()
         OrchpadWidget()
         OrchpadStatsWidget()
+        OrchpadNextDueWidget()
     }
 }

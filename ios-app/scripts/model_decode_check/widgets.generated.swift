@@ -8,4 +8,5 @@ func checkWidgetDecodeFixtures(_ c: DecodeCheck) {
     checkMergeQueueWidget(c)
     checkOrchpadWidget(c)
     checkOrchpadStatsWidget(c)
+    checkOrchpadNextDueWidget(c)
 }
