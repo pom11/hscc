@@ -105,6 +105,7 @@ else
     fi
     case "$kind" in
       widgetCardsRunning) native_file=Sources/HSCCWidgets/CardsRunningWidget.swift ;;
+      widgetNode) native_file=Sources/HSCCWidgets/NodeWidget.swift ;;
       widgetNeedsMe) native_file=Sources/HSCCWidgets/NeedsMeWidget.swift ;;
       widgetMergeQueue) native_file=Sources/HSCCWidgets/MergeQueueWidget.swift ;;
       widgetOrchpad) native_file=Sources/HSCCWidgets/OrchpadWidget.swift ;;
@@ -112,10 +113,10 @@ else
       *) native_file="" ;;
     esac
     if [ -n "$native_file" ]; then
-      # R3 running, N3 needs-me, M1 merge queue and the orchpad pad (#873) are
-      # Native redesign surfaces: they take tokens, the data clock and the
-      # stale rule from the one kit instead of resolving a per-surface
-      # WidgetStyle.
+      # R3 running, N3 needs-me, M1 merge queue, the orchpad pad (#873) and the
+      # w04 node tile are Native redesign surfaces: they take tokens, the data
+      # clock and the stale rule from the one kit instead of resolving a
+      # per-surface WidgetStyle.
       if grep -q 'NativeStyle' "$native_file" \
          && grep -q 'AsOfStamp' "$native_file" \
          && grep -q 'StaleState' "$native_file" \

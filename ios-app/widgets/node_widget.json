@@ -1,0 +1,31 @@
+{
+  "order": 6,
+  "bundle_order": 6,
+  "kind": "widget",
+  "surface_case": "widgetNode",
+  "surface_raw": "widget.node",
+  "display_name": "Node",
+  "icon": "cpu",
+  "widget_type": "NodeWidget",
+  "sources": [
+    "Sources/HSCCWidgets/NodeWidget.swift",
+    "Sources/HSCCWidgets/NodeReading.swift"
+  ],
+  "coverage_ios": [
+    "declared-and-renders (`NodeSmallView`)",
+    "not offered (systemSmall only)",
+    "not offered (systemSmall only)",
+    "not offered",
+    "not offered",
+    "not offered"
+  ],
+  "coverage_macos": [
+    "declared-and-renders (`NodeSmallView`)",
+    "not offered",
+    "not offered",
+    "not offered"
+  ],
+  "coverage_source": "`ios-app/Sources/HSCCWidgets/NodeWidget.swift`",
+  "decode_hook": "checkNodeWidget",
+  "id": "node_widget"
+}
