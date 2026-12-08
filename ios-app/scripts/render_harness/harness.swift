@@ -374,7 +374,7 @@ struct HarnessEntries {
          ("needs-me", needsMe.staleState),
          ("merge-queue", mergeQueue.staleState),
          ("orchpad", orchpad.staleState),
-         ("orchpad-stats", orchpadStats.staleState)]
+         ("orchpad-stats", orchpadStats.staleState),
          ("node", node.staleState)]
     }
 }
@@ -497,6 +497,7 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
             "l": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
             "xl": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
+        ]),
         // systemSmall is the ONLY shipped Node family. The other slugs render
         // the same small body the widget's own `default:` arm renders —
         // honest, because that arm is what would answer any other ask.
