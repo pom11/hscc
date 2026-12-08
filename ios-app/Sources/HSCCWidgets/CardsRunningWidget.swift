@@ -277,9 +277,7 @@ private struct CardsRunningGateView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Running")
-                .font(NativeStyle.label())
-                .foregroundStyle(.secondary)
+            NativeHeader(title: "Cards")
             Spacer(minLength: 0)
             Text(entry.shortGateLabel)
                 .font(NativeStyle.hero(24))
@@ -303,6 +301,7 @@ private struct CardsRunningFailureView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            NativeHeader(title: "Cards")
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(NativeStyle.bad)
@@ -442,30 +441,69 @@ struct CardsRunningSmallView: View {
                 CardsRunningGateView(entry: entry)
             } else if entry.projection == nil {
                 CardsRunningFailureView(entry: entry)
-            } else if entry.isCalmEmpty {
-                CardsRunningEmptyView(entry: entry)
-            } else if let row = entry.longestRow {
+            } else {
+                // w06-S: H-mark header (no right slot), the running count as a
+                // big green number with its caption beside it, a divider, then
+                // the label/value rows. TWO rows are drawn, not the mockup's
+                // three: "Ready" is the kanban boards' todo count and "Cap"
+                // is the orchestrator's concurrency limit — neither is a read
+                // this surface makes, and an invented 0 or 10 is forbidden.
+                // 0 draws only when the route's own count said zero (a
+                // complete live answer), a not-told count draws em, per the
+                // optional-count rule this file has always held. w06-S draws
+                // no clock, so this branch ends at the rows — a stale or
+                // offline read still surfaces its stamp via .stale().
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Longest running")
-                        .font(NativeStyle.label())
-                        .foregroundStyle(.secondary)
-                    Text(row.heroAgeText)
-                        .font(NativeStyle.hero())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
-                    Text(row.headline(max: 34))
-                        .font(NativeStyle.small())
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
+                    NativeHeader(title: "Cards")
+                    HStack(alignment: .lastTextBaseline, spacing: 5) {
+                        Text(runningNumberText)
+                            .font(NativeStyle.hero(42))
+                            .monospacedDigit()
+                            .foregroundStyle(NativeStyle.ok)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        Text("running")
+                            .font(NativeStyle.small())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Divider()
+                    statRow("Blocked", blockedValueText,
+                            warn: (entry.projection?.blockedCount ?? 0) > 0)
                     Spacer(minLength: 0)
-                    HeartbeatView(row: row)
-                    AsOfStamp(date: entry.dataAt)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .stale(entry.staleState)
             }
+        }
+    }
+
+    /// The server's count when it sent one; the rows' own count when they are
+    /// the whole set; em for a refresh that was not told. Never a guess.
+    private var runningNumberText: String {
+        guard let count = entry.runningCount else { return "—" }
+        return "\(count)"
+    }
+
+    /// The blocked read's own count, or em when that route did not answer —
+    /// the same rule `CardsRunningCopy.blockedText` prints.
+    private var blockedValueText: String {
+        guard let projection = entry.projection else { return "—" }
+        guard let blocked = projection.blockedCount else { return "—" }
+        return "\(blocked)"
+    }
+
+    /// One mockup stat line: gray label left, tabular value right.
+    private func statRow(_ label: String, _ value: String, warn: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .font(NativeStyle.small())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(NativeStyle.number(13))
+                .foregroundStyle(warn ? NativeStyle.warn : Color.primary)
         }
     }
 }

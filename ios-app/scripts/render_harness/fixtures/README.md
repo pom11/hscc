@@ -40,3 +40,12 @@ per timestamp mirror `monitor.json serving`: same identity, model and
 (116.5 tok/s) equals the headline the same tile prints. `counts` counts
 identities, not rows — a stylisation the shipped `speak` line shares; the
 live route counts points.
+
+`kanban_blocked.json` is cards-running's SECOND read
+(`GET /v1/kanban/blocked`, byte-identical to the same payload committed for
+`model_decode_check`). It carries no absolute stamps at all — its rows age
+by `age_days`, a relative fact the route computes — so it cannot disagree
+with the sample instant, and the harness may feed it to the projection
+without a clock claim. Before it, the harness passed `blocked: nil` and
+every cards-running frame drew the blocked row as em: honest, but no pixel
+proof of the surface's own second read.
