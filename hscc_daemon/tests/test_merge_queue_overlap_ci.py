@@ -25,10 +25,14 @@ RED = [{"__typename": "CheckRun", "status": "COMPLETED",
 
 
 def _registry(tmp_path, repo, *, name="hscc", gates=("true",),
-              overlap_ci=None):
+              overlap_ci=None, gate_comments=None):
     cfg = {"enabled": True, "gates": list(gates)}
     if overlap_ci is not None:
         cfg["overlap_ci"] = overlap_ci
+    if gate_comments is not None:
+        # t_365efb81: gate-failure PR comments are OFF unless the registry
+        # key says so. Tests that assert the POST must opt in.
+        cfg["gate_comments"] = gate_comments
     path = tmp_path / f"registry-{name}.yaml"
     path.write_text(yaml.safe_dump(
         {"projects": [{"name": name, "repo": str(repo),
@@ -154,7 +158,8 @@ def test_ci_red_cancels_the_gate_through_the_cancel_check_path(
         tmp_path, monkeypatch):
     """CI red beside a running leg cancels it; the CI verdict is the outcome."""
     pair = _repo_pair(tmp_path)
-    registry = _registry(tmp_path, pair["repo"], name="hscc")
+    registry = _registry(tmp_path, pair["repo"], name="hscc",
+                         gate_comments=True)
     gh = FakeGh(
         {PR: {"headRefName": pair["branch"], "headRefOid": pair["head"]}},
         views={PR: [{},
