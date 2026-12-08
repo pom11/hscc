@@ -743,6 +743,31 @@ def _overlap_ci_enabled(cfg):
     return bool(raw)
 
 
+def _gate_comments_enabled(cfg):
+    """True when a gate-failure comment may be POSTED to GitHub.
+
+    ``merge_queue.gate_comments`` is the switch; the default is OFF.  Every
+    failure comment the queue used to post is a GitHub POST of captured
+    command output (HOME-seal lines, tmp paths, host fragments); redaction on
+    the way out is best-effort, so the class is stopped at the SOURCE: with no
+    key (or any false-ish string) the verdict stays local — the ledger
+    (``last``), the health stream, the fix card and the board hand-back all
+    still carry it.  Strings are accepted, same lenient shape as
+    :func:`_overlap_ci_enabled`, so a hand-written registry cannot turn
+    "false" into True.
+
+    The decision is made per hand-back from the tick's ``cfg``, which
+    :func:`tick` re-reads from the registry EVERY cycle (:func:`project_config`
+    -> :func:`load_projects` -> ``load_registry``, a fresh file read per
+    tick — never a startup snapshot). A registry flip therefore takes effect
+    from the next processed entry without touching any code.
+    """
+    raw = (cfg or {}).get("gate_comments")
+    if isinstance(raw, str):
+        return raw.strip().lower() not in ("", "0", "false", "no", "off")
+    return bool(raw)
+
+
 def _git_checkout(repo):
     """The expanded ``repo`` path when it is a git work-tree root, else None.
 
@@ -3071,11 +3096,19 @@ def _handback(entry, cfg, body, handback, gh_runner, log=None, *,
 
     ``create`` is false for a non-verdict hand-back (a gate timeout): there is
     nothing for a fix card's worker to do, so the queue must not cut one.
+
+    The GitHub PR comment is OFF by default (``merge_queue.gate_comments``,
+    read LIVE from this tick's cfg — see :func:`_gate_comments_enabled`).
+    Skipped or not, the failure is already LOCAL at this point: every caller
+    has stamped the ledger verdict (``last``) before calling, and the fix card
+    plus ``handback`` carry the same body to the board. Only with the key
+    explicitly enabled does the captured-output body also go to GitHub.
     """
     log = log or (lambda *a, **k: None)
     parked, _ = _fix_card_policy(cfg)
+    post_pr_comment = _gate_comments_enabled(cfg)
     card, assignee = entry.get("card"), entry.get("assignee")
-    if not parked:
+    if not parked and post_pr_comment:
         _comment_pr(cfg["repo"], entry["pr"], body, gh_runner, log=log)
     if create:
         try:
@@ -3086,7 +3119,7 @@ def _handback(entry, cfg, body, handback, gh_runner, log=None, *,
         except Exception as exc:
             log(f"merge-queue: PR #{entry.get('pr')} card hand-back failed: "
                 f"{type(exc).__name__}: {exc}", "WARN")
-    if parked:
+    if parked and post_pr_comment:
         pr_body = body
         if card:
             pr_body = (f"{body.rstrip()}\n\n"

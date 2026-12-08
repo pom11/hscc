@@ -22,16 +22,22 @@ from hscc_daemon.tests.test_merge_queue import (
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
-def _registry(tmp_path, repo, *, batch_size=1, enabled=True, gates=None):
+def _registry(tmp_path, repo, *, batch_size=1, enabled=True, gates=None,
+              gate_comments=None):
     path = tmp_path / "registry-batch.yaml"
+    mq_cfg = {
+        "enabled": enabled,
+        "gates": list(gates or ["true"]),
+        "batch_size": batch_size,
+    }
+    if gate_comments is not None:
+        # t_365efb81: gate-failure PR comments are OFF unless the registry
+        # key says so. Tests that assert the POST must opt in.
+        mq_cfg["gate_comments"] = gate_comments
     body = {"projects": [{
         "name": "alpha",
         "repo": str(repo),
-        "merge_queue": {
-            "enabled": enabled,
-            "gates": list(gates or ["true"]),
-            "batch_size": batch_size,
-        },
+        "merge_queue": mq_cfg,
     }]}
     import yaml
     path.write_text(yaml.safe_dump(body, sort_keys=False))
@@ -151,7 +157,8 @@ def test_stack_conflict_drops_only_that_pr(tmp_path, monkeypatch):
     pair = _repo_pair(tmp_path)
     eighth = _conflicting_branch(pair["repo"], "wt/t_eight", "eight")
     ninth = _conflicting_branch(pair["repo"], "wt/t_nine", "nine")
-    registry = _registry(tmp_path, pair["repo"], batch_size=3)
+    registry = _registry(tmp_path, pair["repo"], batch_size=3,
+                         gate_comments=True)
     gh = FakeGh(_heads(pair, {
         8: ("wt/t_eight", eighth),
         9: ("wt/t_nine", ninth),
@@ -185,7 +192,8 @@ def test_red_batch_falls_back_to_singles_and_names_the_culprit(
         _new_branch(pair["repo"], name)
     second = _git(pair["repo"], "rev-parse", "wt/t_second")
     third = _git(pair["repo"], "rev-parse", "wt/t_third")
-    registry = _registry(tmp_path, pair["repo"], batch_size=3)
+    registry = _registry(tmp_path, pair["repo"], batch_size=3,
+                         gate_comments=True)
     gh = FakeGh(_heads(pair, {
         8: ("wt/t_second", second),
         9: ("wt/t_third", third),
