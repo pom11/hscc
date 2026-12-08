@@ -630,7 +630,7 @@ def _json_shape_name(value):
 #: stamps (see :func:`_watcher_stream_names`), because the freshness sweep
 #: judges a stream — it asks "did this refresh inside ~2 of its own ticks?" —
 #: and a record a writer refreshes on some other schedule is not stale for
-#: sitting still, it is a record doing its job. Two writers live in the state
+#: sitting still, it is a record doing its job. Four writers live in the state
 #: dir today:
 #:
 #: * ``proxy_launch`` — the proxy's recorded start argv
@@ -646,15 +646,46 @@ def _json_shape_name(value):
 #:   it as ``unrecognized schema``, which held the whole row UNVERIFIED
 #:   (``ok=None``) on every healthy fleet. It is a known ledger, not an unknown
 #:   shape, so it is skipped BY NAME and says nothing.
+#: * ``kanban_paused`` — the paused-board POLICY document
+#:   (``kanban_pause.PAUSED_FILENAME``, written by ``save_state`` on operator
+#:   ``pause``/``resume`` and by ``enforce`` when a hold re-blocks a card).
+#:   Literally ``{}`` when nothing is paused: a policy written on operator
+#:   action has no ticks, and GAP-F-2 was right to refuse to call ``{}``
+#:   healthy — the fix is that the freshness sweep has no business judging it
+#:   either. Its liveness is ALREADY a real stream two doors down:
+#:   ``kanban_enforce`` (``kanban_pause.enforce_tick`` stamps it through
+#:   ``state.write_state`` on EVERY 60 s tick, deliberately-idle included),
+#:   and this sweep judges that stream like any other — so the pause feature
+#:   is covered HERE as a stream, while the policy document's own content is
+#:   judged directly by ``kanban_pause.doctor_check``, which reads the
+#:   document and calls a paused entry without a cards list incoherent.
+#:   Stamping the document itself is the option the FEATURE already rejected
+#:   (``kanban_pause.STREAM_NAME``: the document's non-``_`` keys are
+#:   enumerated as BOARD NAMES, so an ``ok`` key would read as a paused board
+#:   named "ok", and a second full-document writer on a CLI-owned file is the
+#:   t_fa9a2faf collision shape).
+#: * ``reasoning_policy`` — the template's reasoning-tier CONFIG SNAPSHOT
+#:   (``cluster_template._apply_reasoning_declaration`` writing
+#:   ``{template, tiers}`` at ``hscc template apply``, only when it differs).
+#:   One write per template apply, idempotent between applies, so an
+#:   unchanged template is a months-old file by design: a stream contract
+#:   would stamp an ``ok`` nobody asserts (GAP-F-2 again) or a timestamp the
+#:   freshness math would call stale on a healthy fleet — the exact
+#:   proxy_launch false red above. What needs the policy reads it directly
+#:   and always: ``generator.load_reasoning_policy`` at role generate and the
+#:   ``reasoning-sync`` report at apply.
 #:
 #: Names are literal, not derived from the writers, and
-#: ``tests/test_verify_state_schema.py`` pins that the CURRENT ledger path and
-#: the current proxy-launch stream name are both in this set — a rename that
-#: forgets to add the new name fails there instead of re-opening the false red.
+#: ``tests/test_verify_state_schema.py`` pins that the CURRENT ledger path, the
+#: current proxy-launch stream name, the pause document's name and the current
+#: reasoning-policy path are ALL in this set — a rename that forgets to add the
+#: new name fails there instead of re-opening the false red.
 _NON_STREAM_STATE_NAMES = frozenset({
     "proxy_launch",
     "kmon_orch_tokens",
     "kmon_orch_tokens_v2",
+    "kanban_paused",
+    "reasoning_policy",
 })
 
 
@@ -837,7 +868,11 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
             # GAP-F-2 (assert-nothing is not green). Live shapes this used to
             # wave through as "healthy" while asserting nothing at all:
             # orch_waker.json (stopgap {last,pending,sent}), kanban_paused.json
-            # ({}), reasoning_policy.json (config snapshot). No `ok`, no
+            # ({}), reasoning_policy.json (config snapshot). Of those, the two
+            # non-stream writers are now excluded BY NAME upstream (see
+            # _NON_STREAM_STATE_NAMES, t_a889dbee) — this arm is what GAP-F-2
+            # was for and stays exactly that: a dict nobody has declared a
+            # non-stream that still asserts nothing. No `ok`, no
             # timestamp ⇒ nothing here is verifiable ⇒ the row goes
             # UNVERIFIED (ok=None) and names the file — "could not check
             # this", never a false green.
