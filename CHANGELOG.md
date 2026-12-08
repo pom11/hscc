@@ -11,6 +11,592 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.17.10] - 2026-12-08
+
+### Added
+- **AI-name guard.** `scripts/ai_name_guard.py` refuses AI-assistant names in
+  this public repository: the pre-commit hook scans staged files, the
+  commit-msg hook refuses such a commit message, and the `address-guard` CI
+  job scans every tracked file plus each PR's title, body and commit messages
+  (the merge queue squashes commit messages into `main`, so they are as public
+  as the code). The tracked tree was scrubbed to zero first: neutral model ids
+  in test fixtures, a scratch path and two design-mock meta tags removed from
+  docs, and the attribution-marker lists assembled from fragments so the
+  guards never spell the names they refuse.
+- **Appearance now asks which theme you want.** A new App Theme section
+  lists the five `AppTheme` cases in ramp order — ember first, because it
+  is the shipped look and the default — one row per case, each labelled by
+  the case name capitalised off the raw value, so a future sixth case
+  cannot arrive with a stale label list. Tapping a row moves the checkmark
+  and persists the `AppTheme.rawValue` string through a new
+  `AppThemeSelection` in `SharedStore.swift`: the one Foundation-only home
+  for reading and writing `AppGroup.themeKey`, so the picker and wave B's
+  themed surfaces can never disagree on what "unset" means — an absent
+  key, or a stored string no case knows, answers
+  `AppTheme.defaultValue` (ember), never nil. An unset device therefore
+  renders exactly today's look. The macOS Settings window gets the same
+  rows as its own sidebar section; both shells draw one shared row view
+  and one shared caption line (only Paper is light, and it follows light
+  mode). Nothing restyles in this release: no surface reads the key yet —
+  the consumers are their own cards — so the write path deliberately
+  carries no reload hook, and a refresh would reload nothing.
+* `GET /v1/orchpad`: new read-only route projecting the configured orchpad pad
+  (`orchpad show --json`; pad resolution stays orchpad's own — `$ORCHPAD_HOME`,
+  else `~/.orchpad`, never a request parameter, never a server-side path) into
+  widget-safe rows. Six top-level keys (`ok, boards, items, stats, error,
+  speak`) on EVERY return path — healthy, empty pad, missing/failing orchpad —
+  and exactly 15 keys per item (`id, kind, description, boards, status,
+  priority, due, tags, parent, subtasks, has_notes, has_url, notes, created,
+  updated`), one row per id: a multi-board item that `show --json` emits once
+  per board is collapsed to its first occurrence (every copy already names all
+  its boards, measured with the writer). HARD RULE: `notes` truncates
+  server-side to at most 200 characters; full notes and the url itself never
+  ship. Read-only by construction: `show` is the only command ever spawned.
+- **`ios-app/scripts/render_probe_check.sh` measures whether an off-screen
+  renderer answers at all.** Every other widget gate proves a widget's DATA and
+  stops at the compile; none has ever drawn a pixel, so the widgets+themes
+  render pipeline had no measurement to design against. The probe compiles the
+  REAL `SmallClusterWidget` + the REAL `Theme.swift` with `swiftc` against the
+  macOS SDK, feeds it the committed scrubbed `/v1/cluster/monitor` fixture
+  through the real `FleetProjection` → `ClusterEntry` chain, themes it with a
+  `WidgetStyle` decoded from `scripts/render_probe_check/fixtures/theme-sample.json`,
+  and writes PNGs with `ImageRenderer` — no simulator, no install, no network.
+  It asserts the decoded PNG's own pixel size, that the frame is not blank,
+  that every sampled background pixel is the fixture's colour, that the same
+  point differs under the two themes, and that a second size at a second scale
+  is its own pixel size. A host with no window-server session fails the flat
+  control rectangle FIRST and prints `DEFERRED` with 0 PNGs and no `PASSED`
+  banner, so a machine that never drew anything cannot report a render pass.
+* `hscc cluster monitor`: a `Cached` column — `vllm:prefix_cache_hits_total`
+  per engine, and as a % of In in the total row — because
+  `vllm:prompt_tokens_total` INCLUDES prefix-cache hits and `In` alone said
+  so nowhere
+* `hscc cluster monitor --live`: the serving header now prints each engine's
+  start time (`process_start_time_seconds`, per engine, deduped across
+  data-parallel replicas) and a source legend — `In/Out = vLLM engine
+  counters since engine start (244 12-05 18:17, 247 12-06 15:10)` — so the
+  window is reconcilable against the kanban monitor's Hermes-session
+  counters
+- **ios-app: "Orchpad" widget — the configured pad's items on the Home
+  Screen.** A new WidgetKit surface renders `GET /v1/orchpad` through the
+  existing `WidgetDataClient.orchpadPad()`: at most 6 rows (a prefix of the
+  pad's own order, so pinned items lead), each a title + one clipped note
+  line. `OrchpadReading.swift` is the single Foundation-only projection and
+  last-known snapshot; an `ok: false` route answer renders as "pad
+  unavailable", never as a clear pad. Scrubbed-generic fixtures
+  ('Sample item', board-1/board-2) drive the decode gate and the
+  batch render harness; both trees' targets and harnesses compile the new
+  files.
+- **Five themes exist as design tokens, and one key will store the choice.**
+  `AppTheme` (ember / graphite / midnight / phosphor / paper) is the stored
+  answer to "which theme": Foundation-only, so a widget, a Live Activity or
+  the macOS target can name one without importing any UI, persisted as the
+  rawValue string under the new `AppGroup.themeKey` (`hscc.theme`). Its
+  default is `ember` — today's shipped look — so a device that never opens a
+  picker does not change appearance. `Theme.tokens(for:)` is what each theme
+  MEANS: desk / bg / bg2 / line / tx / tx2 / tx3 / acc / ok / warn / bad /
+  info, plus a radius and a font design. The switch is exhaustive over
+  `AppTheme`, so a theme added without tokens is a build error rather than a
+  surface quietly drawing the wrong palette; `desk` is a `Backdrop` (stops +
+  kind) rather than one `Color` because two of the five backgrounds are
+  gradients, and averaging them to a flat fill drops the depth that is most
+  of those two themes. `isLight` is the single owner of "Paper is light, the
+  other four are dark", so a themed scene cannot forget it. Token fields keep
+  the design reference's own names (`--bg2` to `bg2`) rather than inventing a
+  second vocabulary, so a themed surface and the reference diff line for
+  line and both platforms share one name per token. Nothing reads any of it
+  yet — the picker and each themed surface is its own card, so no screen
+  changes in this release.
+* `hscc orchpad monitor [--live]` — a thin CLI door over the standalone
+  orchpad tool for the configured pad root: one-shot renders a single
+  frame via `orchpad show --all-under <dir>`, `--live` runs orchpad's own
+  `watch` loop until Ctrl-C. Binary and pad-root resolution are IMPORTED
+  from the surface behind `GET /v1/orchpad/overview` (PATH, then beside
+  `sys.executable`; HERMES_HOME ladder) — no hard-coded path, no second
+  formatter, no state. A missing orchpad exits non-zero with the install
+  pointer instead of a trace.
+- **`orchpad_overview` agent tool (main orchestrator only) and
+  `GET /v1/orchpad/overview`.** A read-only cross-pad view over every
+  orchestrator pad. Per the operator re-scope, hscc adds no overview logic of
+  its own — both surfaces delegate to the standalone orchpad CLI's own
+  `show --all-under <profiles> --json` (orchpad O4, orchpad 0.2.0) through one
+  shared backend, `hscc_daemon/orchpad_overview.py`, so the tool, the route
+  and the operator's terminal cannot disagree. A host without orchpad answers
+  `ok: false` with the reason, never an error.
+
+### Changed
+- **`ios-app` — a build that cannot name its App Group now says so at the
+  settings surface, for every shared-suite writer at once.** F3 (#867)
+  guarded only the macOS theme pane against an unresolvable
+  `HSCCAppGroup` key; every other app-side writer (`SettingsStore`
+  clusters/connection, `WidgetSettingsStore` pause/cadence/scope,
+  `AppThemeSelection.save`, the snapshot stores) still wrote silently
+  under `AppGroup.suiteName`'s bundle-id-derived fallback — a group no
+  extension's plist names. `SettingsStore` now publishes
+  `appGroupUnconfigured` from the one existing condition
+  (`AppGroup.configuredSuiteName == nil`), rendered once app-level in
+  `ConnectionBanner` and again in the Settings diagnostics section, so a
+  broken artifact is honest instead of writing to a group nobody reads.
+  Chosen over per-pane rows because the condition is a launch-time plist
+  fact every writer shares — a row per pane would repeat identical copy
+  without new information. `shared_store_check.sh` 3b/3c hold the
+  detect-once / published / rendered / no-second-derivation legs.
+- **macOS menu bar popover trimmed to a glance (B2).** The dropdown behind
+  the H now draws: a header with a status pill (cluster state + the shared
+  `FleetVerdict` tally), the top three "Needs you" alerts at one line each
+  with "+N more", four 2 x 2 node tiles (GPU %, 1 h GPU spark, temperature,
+  this node's run/wait, watts), one fleet line on the Nodes header (slots
+  busy/total, waiting, tok/s — each part independently absent-safe), a
+  Boards line listing only boards with a non-zero run/ready/blocked count,
+  and a footer naming the merge queue state, the autodown switch and the
+  Details window. Removed from the popover: the recipe-carrying workload
+  table, the per-node used/free slot list, the since-start token totals,
+  the duplicate CLI host and serving tables, and the eight chart pairs —
+  those section views stay compiled (`DashboardDetailSections.swift` and
+  friends) for the Details window, which is B3. Every colour, corner and
+  typeface comes from `AppThemeSelection.current().tokens`, so the five App
+  Themes now drive this pane from the one Appearance picker; the 1 h
+  history read narrowed to the one sparkline metric (`gpu_util_pct`) its
+  only remaining consumer asks for.
+- **Theme rows now say what the themes are called.** The B1 picker labelled
+  each row by capitalising the raw value, which renders "Graphite" — the
+  design name of that theme is "Graphite glass". `AppTheme` gains a
+  `displayName` in `SharedStore.swift` holding the one label table
+  (ember -> Ember, graphite -> Graphite glass, midnight -> Midnight,
+  phosphor -> Phosphor, paper -> Paper), and both picker sites — the
+  shared `AppThemeRows` row labels and the macOS sidebar's selected-theme
+  caption — render it instead of deriving a name. The switch is exhaustive
+  with no `default:` arm, so a sixth case fails to compile until its
+  display name is written: the future-proofing B1's derivation had, kept,
+  with the names themselves now editable per case.
+- **`ios-app` — the macOS Appearance pane refuses to offer the theme picker
+  when the build cannot name its App Group.** `AppGroup.suiteName` falls back
+  to a group derived from the calling target's own bundle id when the
+  `HSCCAppGroup` Info.plist key is missing or unexpanded; app and widget
+  extension have different bundle ids, so such a build's settings writes land
+  in a group the readers never name, silently. The plist-key decision now
+  lives once as `AppGroup.configuredSuiteName` (same rule, same `suiteName`
+  behaviour), and the macOS theme pane renders an error row instead of
+  `AppThemeRows` when it is nil. The five-row picker itself already ships:
+  the macOS Settings window embeds the shared `WidgetAppearanceView` whose
+  App Theme detail draws it (B1, #859).
+- **`app-build-checks` and `address-guard` now take `push` from `main` only**,
+  the form `.github/workflows/pytest-legs.yml` already uses, so a pull request
+  no longer pays for a second, identical copy of the whole gate on every branch
+  commit. `app-build-checks` was the expensive one: the ubuntu selector
+  `decide_app_build.sh` ends with `emit true "full-build-event:${EVENT}"`, so a
+  push event always answers `apps=true` and the heavy macOS compile runs (9-27
+  min per the workflow's own comment). Concurrency is `cancel-in-progress: true`
+  on `${{ github.ref }}`, so the next push to the same branch cancelled the
+  in-flight `apple` job, and `compile` — `needs: [changes, apple]` with
+  `if: always()` — executed anyway and turned the cancel into a FAILURE stamped
+  on that head SHA forever. Measured on PR #836: run 45688152056 (event `push`,
+  head `678da1fe`) = `apple compile` CANCELLED + `compile` red, while run
+  45688163856 (event `pull_request`, the same SHA) = `apple compile` SKIPPED +
+  `compile` green. `hscc_daemon/merge_queue.py::_truthy_check` maps CANCELLED to
+  not-green, so the merge queue read that SHA as red, handed the card back, and
+  each retry's `update-branch` push cancelled the previous run again — a
+  self-inflicted loop that cannot heal; PRs #827/#784/#715 carried the same
+  non-green `apple compile`/`compile` at the time of writing. Restricting the
+  trigger removes the duplicate, so nothing is left to cancel on a PR head, and
+  returns macOS capacity to the pool that t_31679ad1 gated the compile for in
+  the first place. `pull_request` is untouched in both files: a workflow that
+  stops reporting on the PR head blocks every PR forever.
+- **`ios-app/Sources/HSCC/HSCCApp.swift` — the app-wide colour scheme now follows the theme selection.** The 2026-11-18 dark pin is replaced by `AppThemeSelection.current()` re-read at launch and on every foreground entry: Paper renders light, the other four themes stay dark. The `UIUserInterfaceStyle=Dark` Info.plist keys stay as the launch default behind the window-level override.
+- **`macos-app/scripts/render_harness/popover.swift` — the last off-pin projection in either arm is pinned.** `ClusterMonitorViewModel.project(monitor)` was the one call in the two render arms still taking the wall-clock default (t_b77aabd9 pinned the rest). `now` reaches only `CLIMonitorServingRow(row:parked:now:)` and no host in the fixture is parked, so the inertness claim was PROVEN, not asserted: all 105 macOS frames (100 widgets + 5 popovers) are md5-identical before and after the line. What it removes is the way a future parked-host fixture would age a popover against the wall clock while every sibling number pins to the sample.
+- **`hscc kanban monitor`'s `in` is now the FULL prompt.** A card's
+  `in` and the 24 h / 7 d token table previously summed
+  `input_tokens` alone — the ~12 % uncached remainder of a warm fleet.
+  Measured over the window from the engine start 12-05 18:17: engine
+  `prompt_tokens_total` 2110 M of which 1846 M prefix-cache hits, while
+  hermes sessions summed to input 230 M + cache_read 1685 M = 1915 M —
+  the two monitors were reporting different QUANTITIES of the same
+  traffic. `in` now means `input + cache reads + cache writes`,
+  explicitly the same quantity the engine side calls
+  `prompt_tokens_total`, so the two monitors are comparable at a
+  glance; a new `cached` column shows each window's `cache_read / in`
+  share, the running table carries a per-card cached %, the notes gain
+  a source line ("In/Out = Hermes session tokens (input + cache reads +
+  cache writes)"), and `tokens.meta.columns` pins the new definition.
+- **Orchestrator token ledger: LEDGER KEY CHANGE.** Samples are now
+  4-element `[now, full-prompt in, out, cache_read]` (was
+  `[now, in-without-cache, out]`) and land in a NEW file,
+  `~/.hscc/state/kmon_orch_tokens_v2.json`; `_update_ledger` refuses
+  3-element samples, so old-key and new-key samples can never mix in
+  one file and a window can never difference across the shapes. The old
+  `kmon_orch_tokens.json` is left untouched as history and grows no
+  more; orchestrator growth restarts from the first new-key sample.
+
+### Fixed
+macOS Settings compiles and themes with the selected app theme: the shared
+Appearance editor's sidebar row referenced a `ForEach`-local name the macOS
+target compiles but never defines, and the mac app root injected no theme
+environment at all. HSCCMacApp now owns the one app-root `appTheme` state
+(seeded from the shared App Group selection, exactly like HSCCApp) and injects
+value + setter + window scheme into the Settings scene, so the Appearance tab
+renders the SELECTED theme instead of the shipped default; the Settings
+window's hardcoded dark `preferredColorScheme` is gone with it.
+- **`macos-app/scripts/render_harness.sh` now runs from a clean checkout.**
+  The harness requires nine fixtures from the iOS generic set but main
+  committed only eight: `projects.json` — consumed by
+  `macos-app/scripts/render_harness/popover.swift` for the popover's
+  Projects metric and rows — existed only in the author's worktree, so
+  every clean run died at `error: fixture missing: .../projects.json`.
+  Root cause of the silent miss: the bare `projects.json` rule in
+  `.gitignore` is a slashless pattern and therefore matches at ANY depth,
+  so `git add` skipped the fixture path without a word. The fix is the
+  committed scrubbed generic fixture (six `sample-*` rows so
+  `rows(limit: 6)` fills the section) plus one anchored re-include line —
+  every other `projects.json` stays ignored exactly as before.
+  Proven by a throwaway detached worktree of the branch:
+  `RENDER HARNESS PASSED`, 105 PNGs (100 widgets + 5 popovers).
+- **`hscc_daemon/merge_queue.py` — nothing that names the build machine
+  leaves for GitHub anymore.** Gate text carried into queue comments —
+  HOME-seal lines, pytest tmp paths, leg-heartbeat child command lines —
+  leaked the home path, the local account name and the build host
+  hostname into public PR comments (70 of them, all since scrubbed by
+  hand). `redact_github_text` now substitutes `$HOME` → `~`, the account
+  name → `[user]` and the hostname → `[host]`, longest-first so a home
+  path is replaced whole before one of its own components can claim it,
+  with the three values computed at call time and never logged. It runs
+  at the `_gh` boundary itself, rewriting every `--body` argv value —
+  so every current `_comment_pr` call site is covered and a future one
+  cannot forget to redact. `hscc_daemon/tests/
+  test_merge_queue_redaction.py` drives the seam with a recording
+  runner and fake identity values and asserts the posted argv contains
+  none of the three and carries `~`.
+- **Every popover surface now resolves the SELECTED theme — Paper no longer
+  renders a dark dropdown on a light backdrop.** The dropdown's surfaces
+  were already token-driven, but the theme those tokens resolved against
+  came from one live read (`AppThemeSelection.current()`), which no render
+  harness — and no future non-app caller — can supply: the selection lives
+  in a shared App-Group key a swiftc-CLI process neither owns nor may
+  write. The effect was the reviewer's 00:4x render: the gear's actions
+  panel (and every body surface around it) drew the DEFAULT theme's
+  backdrop in all five theme frames, dark ink on Paper's light desk. The
+  view now carries a 4th harness seam, `themeOverride` — nil in the app,
+  the loop's theme in the render — and `render_harness` refuses the old
+  defect by pixels: the panel's padding band must sample the frame theme's
+  own `bg2` (3/255, opaque themes), and all five frames' band samples must
+  be five different byte triples, a pass that could not exist before the
+  seam because every sample was the default theme's byte for byte.
+- **Wake/relaunch launches of a multi-name unit burned 66 min in sparkrun's
+  readiness probe and exited 1 on a unit that was serving fine.** sparkrun's
+  startup probe sends `overrides["served_model_name"]` verbatim as the probe
+  request's `model`, and vLLM resolves a served name exactly — so a unit
+  advertised as `<concrete> worker-model orchestrator-model` (every
+  uniform-pool unit) never passed it: the port+health+inference budgets
+  burned to ~3945 s before `sparkrun run` gave up
+  (`relaunch-10.0.0.x-8003.log`). Every derived launch command from
+  `serving._unit_run_cmd` now ends with `--no-ready-wait`: readiness after a
+  wake launch stays hscc's own job — `health.check_workers` re-probes each
+  keep-alive unit every tick with the load grace, and the per-unit wedge
+  probe discovers its model from the unit's OWN `/v1/models`, so a
+  multi-name value can never poison a probe hscc sends. The intent inputs
+  (served names, `--tp`) are untouched, so `--ensure` still re-issues the
+  declared workload (t_e1ff0e8e).
+- **`hscc kanban resume <board>` reported a missing orchestrator pane as board damage.** On a board whose `<board>-orch` pane does not exist (e.g. `hscc kanban resume soconn`), the resume released every paused card and still answered with an `ok: False` orchestrator error ("no tmux pane running a Hermes REPL for profile 'soconn-orch'"), indistinguishable from a resume that genuinely broke. A missing pane means nothing is there to RECEIVE the wake — not that the board is damaged. A clean release now reports `ok: True` carrying a `warning` that names the board and the missing pane. No pane is ever spawned as a fallback: inventing a receiver would mask exactly that signal. Genuine failures keep their hard answer — an ambiguous pane, a tmux transport error, a missing `hscc-api` plugin, a failed `unblock` and `not paused` all still surface as errors; the per-board resume report now also carries an explicit `ok` (`False` when any unblock failed).
+Theme picker/settings surfaces follow the selected theme: the Settings root,
+Appearance editor (theme rows, global + per-surface style editors, presets,
+controls), the per-surface editor, the QR sheet and the update banner now read
+`Theme.tokens(for: appTheme)` instead of the dark-only `Theme.Semantic`
+palette, so picking Paper no longer renders white-on-light. HSCCApp injects
+the selection as a single environment value (plus its setter), so a picker
+tap re-themes every themed view and flips the window's colour scheme in one
+update. Other screens stay dark-only until their own wave.
+- **`hscc_daemon/merge_queue.py` — the hostname redactor now covers the
+  forms the leaked gate text actually carried.** `gethostname()` returns
+  the name WITH the `.local` suffix, and a replace of that value alone
+  left the BARE host name — the spelling historical gate tails used —
+  posting untouched. `redact_github_text` now redacts every spelling
+  `_host_forms` knows: the value as returned, its `.local`-stripped
+  short form, and `scutil --get LocalHostName` on darwin (a subprocess
+  whose absence, refusal, or timeout is a silent skip — a redactor that
+  raises would block the comment it exists to sanitize). It also
+  redacts the names in the runtime guard-names file — the SAME
+  one-name-per-line file the commit-msg hook passes to the address
+  guard (#892's mechanism), word-bounded and case-insensitive like the
+  guard's own patterns, substituted with `[name]`; an absent or
+  unreadable file degrades to today's behaviour instead of blocking a
+  post. `test_merge_queue_redaction.py` drives every seam with fakes
+  (fake `.local` host, fake names file, fake scutil) and asserts the
+  posted argv carries neither form nor name.
+- **`ios-app/scripts/check_theme.sh` was red on main and is green again.** The
+  gate had been reporting 7 raw-colour lines in
+  `ios-app/Sources/HSCCWidgets/NativeStyleKit.swift` since the Native-style
+  widget lineage landed them, and nothing in `run_tests.sh` or CI runs the
+  script, so nothing kept it honest. The two widget-card surface fills (the
+  UIKit arm and the AppKit arm) now reference
+  `Theme.Semantic.surfaceElevated` / `Theme.Semantic.onSurface` instead of
+  re-spelling their components — those two colours ARE Theme tokens. The four
+  Native-style status/accent tokens carry inline `// theme-allow:` markers
+  instead, because the 2026-11-20 "Native" widget style is deliberately SYSTEM
+  colours: moving them onto Theme Semantic would repaint every Native widget
+  without an approved design change. No gate regex was weakened and no
+  file-level allowlist was extended.
+- **`hscc_daemon/health.py` — the gentle worker relaunch no longer hands
+  `--ensure` to a running job, and its detached client is finally counted.**
+  The keep-alive supervision in `check_workers` relaunched a down unit with
+  `sparkrun run --ensure` detached and fire-and-forget — even when the
+  `sparkrun status` sweep still reported the unit's job as running (the case
+  whenever the preceding `sparkrun stop` failed or raced; its failure is only
+  logged `WARN ... relaunching anyway`). That call is not a no-op: it prints
+  `Job already running` and then blocks in a readiness observation that needs
+  a fresh first inference token from a launch that already happened —
+  unsatisfiable by construction, 3944 s observed, three such blocks appended
+  to ONE `~/.hscc/relaunch-<node>-<port>.log` because every later tick piled
+  up another identical, untracked client. This is the daemon half of the
+  #852 incident class; the apply half was cut off there, this path now
+  adopts the same doctrine: the sweep verdict
+  (`_sweep_reports_unit_running`, the sanctioned structured status read) is
+  the skip authority BEFORE anything is stopped or launched — a live job at
+  the unit's exact host:port issues NOTHING, keeps the unit truthfully
+  counted `down`, surfaces as `deferred_running` in the workers stream, and
+  accrues toward the debounce auto-heal, the only verb that can repair a
+  running-but-hollow container (it stops first and runs WITHOUT `--ensure`).
+  An unverifiable sweep (`NO_STATUS`, or this host's own error entry) reads
+  as None and proceeds — this path's fail-open house style. Second guard:
+  the detached client's handle is now tracked per `(node, port)`; while
+  `poll()` says it is alive, a second relaunch for the same unit issues
+  nothing — not even the stop — and `poll()` doubles as the zombie reaper,
+  so a dead client never wedges supervision. Rejected alternative: a
+  bounded non-detached `run_cmd(timeout=SPARKRUN_LAUNCH_WAIT_TIMEOUT)` —
+  the detach exists because weight staging runs 5–10+ min, so any bound
+  short of that kills legitimate loads and a bound long enough never to
+  fire is no bound; the hang is prevented at its source instead of timed.
+  Tests: `TestGentleRelaunchGuards` + `TestSweepReportsUnitRunning`
+  (fakes only, no fleet command); the new module dict is rebound per-test
+  in the daemon conftest after it caught an order-dependency in
+  `TestWorkersStartupGrace`.
+- **`ios-app/scripts/render_harness/fixtures/history.json` — the large cluster tile's 2 h chart now has points.** `ClusterThroughput.series` is an ENGINE series — it sums `gen_tps` off `engines[]`, keyed `node:port` — but the fixture shipped `"engines": []` and no `gen_tps` metric, so every `cluster-l`/`cluster-xl` frame in both render-harness arms drew the `No 2 h chart` placeholder: a hero region with zero pixel proof, being scored as if it were the chart. The fixture now carries 24 engine rows (four, mirroring `monitor.json serving` identity and model, six 60 s points each), and the window's last point sums to 116.5 tok/s — the same total the tile headlines from the serving snapshot. `ClusterThroughput.series`'s 2 h filter was confirmed against the real function on the committed bytes, not assumed.
+- **`ios-app/Sources/HSCCWidgets/ClusterWidgetViews.swift` — cluster-l's 2 h trend line is drawn from the first plotted point.** The open stroke path started with `addLine` and no current point, so the first segment was dropped and the line appeared missing over the first ~20 % of the chart while the area already rose from x = 0; both paths now move to their first point explicitly.
+- **The render harness pins `now` to the fixture's own sample instant, so no
+  frame in a batch renders stale-dimmed.** Every arm used to compute staleness
+  against the wall clock while drawing a committed fixture, so the morning after
+  a fixture set landed, all 75 iOS frames carried `stale · <fixture ts>` at half
+  opacity — and a dimmed frame is not a colour sample, so every colour score of
+  that batch read wrong at once. The clock is now a value the ENTRY carries
+  (`StaleState.now`, defaulting to the real clock, which is what every shipped
+  provider passes) and the harness injects the fixture's
+  `monitor.json json.timestamp` — read from the fixture, never restated as a
+  literal, so a fixture bump moves the pin with it. One pin per process feeds
+  both legs of the macOS run. Before any PNG is written the harness prints the
+  pin and asks each of the five shipped entries its own staleness verdict, and
+  a single `stale ·`/`offline ·` label fails the run by name: 75 silently
+  dimmed frames still print `PASSED`, which is how this went unnoticed.
+  Production behaviour is unchanged — the views still age live data against the
+  real clock, so a device that stopped refreshing still goes stale.
+Picking a theme now applies it immediately, in the app that picked it. The
+Appearance picker's write goes through `AppThemeState.select` — the one route
+that persists the choice to the App Group AND publishes it to the app root —
+so a tap re-themes every themed surface and flips the window's colour scheme
+without a relaunch or a foreground entry. The injected `setAppTheme`
+environment setter is gone: persisting and applying were two calls a caller
+had to pair, and the pair was the HOLD. `scripts/theme_write_publishes_check.sh`
+gates it by compiling the real `Theme.swift` and running the write, asserting
+the published value and the stored key move from that single call, that no
+foreign write publishes on its own (no polling, no notifications), and that the
+foreground re-read stays the only other path into the mechanism.
+- **The menu-bar dropdown's "Needs you" age chips now age against the
+  snapshot's own data clock, not the machine's.** A chip drawn from the wall
+  clock stated the alert older than the data beside it — it added the time
+  since the last refresh, an interval no route measured — and a fixture-fed
+  render could never reach the default argument through a shipped view, so
+  every popover frame printed wall-clock-aged copy next to a header printing
+  the snapshot time. Both call sites (the trimmed row and the stored full row
+  B3 carries) now read `DashboardView.dataClock(in:)` — `lastRefresh` first,
+  the iOS rule `NeedsMeWidget` already follows. A live dropdown still ages
+  against the last refresh, the honest reading of "how old is the data I am
+  looking at". The merge-queue `row.ageLabel` is a different shape — it
+  projects the route's own `age_s` — and ships unchanged.
+- **The menu-bar dropdown now draws like mockup w01 — five trims to the
+  popover's header, tiles and footer.** The NODES header's fleet line caps
+  its words like the section title it hangs off (`6/10 SLOTS · 3 WAITING ·
+  116 TOK/S`, was lowercase prose); each node tile spends its bottom row on
+  one joined line — temp · run/wait · watts — instead of two, so the 2 x 2
+  grid is a full row shorter; `Details ›` paints in the theme accent, not
+  muted grey. The header subtitle is now one line, the active cluster plus
+  the data clock (`Frigider · 18:25`), with the state pill alone on the
+  right — the clock renders off the same pinned snapshot seam the age chips
+  use, never the machine's wall clock. And the native row of text buttons
+  (`Settings…  Refresh  Quit  Check for Updates…`) that no mockup ever had
+  is gone from the footer's face: all four actions live behind a trailing
+  gear menu, every one still reachable, the manual update check keeping the
+  exact wording Settings uses for the same command — which is also what
+  `update_check.sh` refuses the file without.
+- **`hscc cluster apply` wedged forever on a unit that was already
+  running.** `sparkrun run --ensure` on an already-running job prints
+  `Job already running` and then blocks in its readiness observation —
+  which needs a fresh first inference token from a launch that already
+  happened, so it cannot succeed by construction (the live case hung on
+  every worker in serial, up to a full `PROVISION_TIMEOUT_S` each). The
+  apply loop now skips the launch for any unit the `sparkrun status`
+  sweep already attributes the wanted recipe to (the serving probe
+  stays as a faster path, no longer a gate), reports those units as
+  `skipped_running`, and every sparkrun launch in the apply path is
+  cut off at `PROVISION_TIMEOUT_S` by a hard subprocess timeout.
+- **`ios-app/scripts/render_harness/fixtures/` — the fixture set now names ONE
+  sample instant, so no surface ages backwards.** `monitor.json`'s numeric
+  `json.timestamp` said 2026-12-05 19:46:40Z while the four sample stamps
+  inside that same payload, `mobile_summary.generated_at` and
+  `merge_queue.generated_at` said 2026-12-06 09:12:04Z — 13 h 25 m later. The
+  render harness derives its pinned clock from that numeric field
+  (t_b77aabd9), so it was pinning "now" 13 hours behind its own data: two
+  surfaces were aged BACKWARDS — `dataAt` after `now`, clamped to `0 min` by
+  `StaleState.ageMinutes`' `max(0, …)` — and three more drew every card
+  duration as `0s`, including a "Longest running 0s" headline over a task
+  started 11 h earlier. None of it was stale-flagged, so the 0-of-5 guard
+  printed `PASSED` over the whole batch. The ISO stamps are the honest ones,
+  so the numeric one moves to meet them (sub-second fraction kept, so the
+  route's assembly stamp stays a hair after the samples it assembled), and
+  `history.json`'s window moves by one delta with them — a sample taken at
+  09:12:04Z cannot answer a 1 h window that closed 14 h earlier.
+  `merge_queue.json`'s third row had the same disease at row level: `age_s: 96`
+  against an `enqueued_at` 456 s before its own `generated_at`, which the
+  route defines as one fact ("seconds since enqueue for live rows"), so the
+  two now agree.
+
+### Security
+Commit-identity gate: only the operator's pom11 identity or a known fleet
+role name (the identifiers under `hscc-roles/roles/`) may author or commit a
+commit on this public repo. New `hscc_daemon/commit_identity.py` is the
+single policy authority: `.githooks/pre-commit` runs
+`scripts/commit_identity_guard.py` (reads the RESOLVED
+`git var GIT_{AUTHOR,COMMITTER}_IDENT`, so inline `-c user.name=...`
+overrides and `GIT_AUTHOR_*` env are judged, not just config), and the merge
+queue refuses to squash-merge a PR whose commit authors contain a
+non-fleet identity — a squash publishes a `Co-authored-by` trailer per
+distinct author, and the #880 incident showed a machine-local identity
+landing on public main that way. The queue check stays lenient when the
+`gh api` commits read fails, so a gh hiccup never parks the FIFO.
+
+### Verified
+- `ios-app/scripts/build_check.sh` and `macos-app/scripts/build_check.sh`:
+  every iOS and macOS target compiles clean, 0 errors and 0 warnings
+  (quote the runs for their per-target counts — this entry does not
+  transcribe them). The two files this touches are both already compiled
+  by every one of those targets, so no `project.yml` line changed and no
+  new file needed wiring.
+- `ios-app/scripts/check_theme.sh` prints output identical to a clean
+  `origin/main` worktree's, findings and all: the raw-colour findings it
+  still reports are the pre-existing `NativeStyleKit.swift` set, and none
+  of them are in this diff. The new rows take colour only through
+  `Theme.Semantic` tokens.
+- `ios-app/scripts/widget_settings_check.sh` (whose subject is this
+  screen) and `ios-app/scripts/sf_symbol_check.sh` both pass; the one new
+  SF Symbol, `paintpalette.fill`, resolves against the host symbol set.
+- `scripts/run_tests.sh` full suite green; `python3
+  scripts/address_guard.py --tracked` clean.
+* hscc_daemon leg, new `test_orchpad_pad.py`: 15 passed at 9ea73b82
+  (projection 15-key pin, 500->200 truncation, exact-200 pass-through,
+  derived subtasks, argv shows only `show --json --color never`, every
+  return path the same 6-key set, multi-board item served as one row).
+  Review round 1 pinned the dedup RED-first: 2 failed / 13 passed before
+  the fix at 6cddbfaf, 15 passed after, both arms measured.
+* hscc-api leg at 9ea73b82, per-file: `test_routes_orchpad_pad.py` 5
+  passed over real `RunningServer` HTTP incl. the >200-char truncation
+  over the wire and sibling-route handler identity;
+  `test_contract_swift_routes.py` 20 passed;
+  `test_api_reference_route_coverage.py` 9 passed with the new row
+  SHAPE_CHECKED (measured key set equals the row's).
+* Real test-pad sample (temp dir, scrubbed generic items via the orchpad
+  writer): 1000-char note arrives at exactly 200 chars; ids are integers
+  end to end (measured 1, 2, 3 — the projection passes identity
+  uncoerced); a 2-board item (`-m 2 board-1 board-2`) served `[1, 2]`
+  with `stats.total` equal to the row count only after the dedup (before:
+  `[1, 2, 2]`, speak "3 items").
+* Full hscc-api leg at 6cddbfaf: 1503 passed / 1 skipped / 1 xfailed.
+  `ios-app/scripts/build_check.sh` at 6cddbfaf: full compile clean,
+  0 warnings (9ea73b82 touches no Swift — CI apple-compile is the check).
+- **Per-platform verdict, for the pipeline that depends on it.** iOS: works —
+  the small cluster tile rendered themed at 156x136@2 (312x272 px, 16215 B)
+  and at 295x145@3 (885x435 px, 30962 B) from a `swiftc` binary, no simulator,
+  no install, no network. macOS: the desktop WidgetKit extension has no views
+  of its own (`project.yml` gives `HSCCMacWidgets` the path
+  `../ios-app/Sources/HSCCWidgets`), and assembling that source set from the
+  `macos-app` root renders the byte-identical PNG. The desktop APP's own views
+  do not: `MenuBarLabel` draws `Image("MenuBarIcon")`, `NSImage(named:)` is nil
+  for a CLI with no bundle, and `DashboardFleetSection` is an extension of the
+  live-polling `DashboardView` — those need a real app bundle, which is
+  measured and printed by the macOS probe rather than assumed.
+- Measured, not assumed: the PNG `ImageRenderer` writes decodes back as
+  `NSCalibratedRGBColorSpace`, and `Color(red:g:b:)` — the only shape `Theme`
+  and `WidgetColor` build — lands in it verbatim (0.2/0.6/0.9 came back as
+  0.2/0.6/229-255; `#1E3A8AFF` as 30/58-138 over 255). Converting each sample
+  to `.sRGB` first — the obvious thing to do — applies a gamma transform on top
+  and moves every channel by 0.04-0.09, i.e. it turns a byte-exact render into
+  a false colour failure. The harness reads untransformed components and allows
+  2/255 of slack for quantisation.
+- `ios-app/scripts/build_check.sh`: every iOS target compiles clean, 0
+  errors and 0 warnings (quote the run for its per-target counts — this
+  entry does not transcribe them). Both touched files are already compiled
+  by every target, so no `project.yml` line changed and no new file needed
+  wiring.
+- `ios-app/scripts/check_theme.sh` prints output identical to a clean
+  `origin/main` worktree's — green on both, and none of this diff is
+  colour. The rows change only the text inside two `Text(...)` calls.
+- `scripts/run_tests.sh` full suite green; `python3
+  scripts/address_guard.py --tracked` clean. No gate slices either file
+  by path or names `AppTheme` labels, so no harness needed re-pointing.
+- `hscc_daemon/tests/test_serving_extra.py`: new
+  `TestWakeLaunchSkipsSparkrunReadyWait` — fake sparkrun launch argv carries
+  `--no-ready-wait` with the full multi-name served value intact and the
+  resume record stays verbatim; a fake-HTTP drive of hscc's own unit probe
+  shows it sends the FIRST served name only, never a value containing
+  whitespace. `hscc_daemon/tests/test_health.py`: the gentle-relaunch
+  fake-subprocess runner now asserts the flag on the captured argv.
+  Gate: `HSCC_TEST_LEGS=hscc-cluster bash scripts/run_tests.sh`.
+- `ios-app/scripts/render_harness.sh`: the orchpad kind x 3 iOS sizes x 5
+  themes render from the committed scrubbed fixture (harness PASSED line in
+  the PR body).
+- `ios-app/scripts/model_decode_check.sh`: 7 surfaces, the orchpad decode
+  block pinning wire order, has_notes/has_url booleans, the 6/3/2 row caps,
+  the ok:false envelope, and the stored-shape round-trip (no url, no speak).
+- `ios-app/scripts/build_check.sh`: every iOS target compiles clean, 0 errors
+  and 0 warnings (quote the run for its per-target file counts — this entry
+  deliberately does not transcribe them). The two files this touches are the
+  ones both macOS targets already compile by path, so that one run covers
+  both platforms' source sets without a device or a simulator.
+- `ios-app/scripts/check_theme.sh` prints byte-identical output with and
+  without this diff: every new colour literal is confined to
+  `Sources/HSCC/Views/Theme.swift`, the one file that gate exempts, and the
+  only new door to a raw value is a `private rgba()` declared next to the
+  existing `hex()`, in the same file. The findings it still reports are
+  pre-existing on `main` in `NativeStyleKit.swift` — none of them are in
+  this diff, and routing that file's colours through these tokens is its own
+  card.
+- Gate for the leg that owns these tests, real numbers and not a paraphrase:
+  `HSCC_TEST_LEGS=.github/scripts bash scripts/run_tests.sh` → `legs: SELECTED
+  1/12 -> .github/scripts`, **262 passed in 18.82 s**, `✓ .github/scripts (19s)`,
+  `ALL GREEN` (rc 0); `~/.hermes/hermes-agent/venv/bin/python -m pytest
+  .github/scripts/tests -q` → **262 passed in 17.79 s** (rc 0).
+- Red-before measured in the same tree: both triggers widened back to unfiltered →
+  **2 failed** (rc 1), one per pinned file, each naming the file it caught; then
+  restored byte-for-byte and re-green. Without the widening run the new assertion is
+  only a claim — the pre-existing `"\n  push:\n" in text` passed both ways.
+- Full local roster serially, because `leg_select.py` sends any `.github/` diff to
+  every leg: **12/12 green, `ALL GREEN`** — bootstrap 1558, commands 93, roles 549,
+  cluster 1376 (+3 skipped), project 1521, daemon 5463 (+1 skipped),
+  sparkrun-hermes 19, api 1480 (+1 skipped, 1 xfailed), memori_byodb 33, scripts
+  (194 s), `.github/scripts` 262, comfyui-sparkrun 134.
+- `scripts/changelog_fragments.py check` → `OK — [Unreleased] is pointer, 62 fragment
+  entries consistent`. Delivered as PR #838 (`720d27e1`, `22c395d2`), base `main`,
+  opened not merged; `git status --short` empty at each commit.
+- **`ios-app/scripts/render_harness/harness.swift` — the pinned-clock guard
+  now refuses a stamp past the pin, the one fixture defect that used to pass.**
+  A surface stamped after the pin prints `age=0min` with no label at all: the
+  clamp swallows the sign, so the batch looked fresh, printed
+  `stale-flagged surfaces: 0 of 5` and wrote 75 frames of `0s` durations.
+  `assertPinnedClock` now compares each entry's own `dataAt` against its own
+  `now` and fails the run naming the surfaces and how far ahead of the pin
+  each is. Equality is honest — cluster, cards-running and needs-me take the
+  pin AS their `dataAt` by construction — so only a stamp strictly after it is
+  a defect. Proven non-vacuous by pointing the harness at the
+  pre-fix fixtures: `FAIL: 2 of 5 surfaces are stamped AFTER the pinned clock
+  and age backwards into the clamp` — kanban-monitor 803 min ahead of the pin,
+  merge-queue 798 min ahead — against
+  `age=0/0/2/0/7min … RENDER HARNESS PASSED` on the fixed set (both arms,
+  75 iOS + 100 macOS frames + 5 popovers, 0 of 5 stale-flagged).
 ## [2.17.9] - 2026-11-28
 
 ### Added
