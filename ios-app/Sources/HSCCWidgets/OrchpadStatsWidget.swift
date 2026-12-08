@@ -168,7 +168,10 @@ struct SmallOrchpadStats: View {
 
     private var content: some View {
         let stats = self.stats
-        return VStack(alignment: .leading, spacing: 6) {
+        // The small tile fits only on tightened bands: every pt here is
+        // budgeted against the 158 pt Home Screen tile — the stamp row is
+        // what clips first when they loosen.
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 5) {
                 HSCCMarkChip(size: 12)
                 // No board tag on the right: the pad spans N boards and the
@@ -179,7 +182,7 @@ struct SmallOrchpadStats: View {
                 PadDoneRing(fraction: stats.doneFraction,
                             tint: style.accentColor,
                             lineWidth: 4)
-                    .frame(width: 38, height: 38)
+                    .frame(width: 36, height: 36)
                 VStack(alignment: .trailing, spacing: 1) {
                     Text("\(stats.open)")
                         .font(NativeStyle.hero(28))
@@ -194,10 +197,13 @@ struct SmallOrchpadStats: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 bucketRow("P3", stats.p3, max: stats.maxBucket, tint: NativeStyle.bad)
                 bucketRow("P2", stats.p2, max: stats.maxBucket, tint: NativeStyle.warn)
-                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: .secondary)
+                // .secondary draws a MISMATCHED-INVISIBLE bar on the
+                // .quaternary track (measured ember render); a dimmed ink is
+                // the visible neutral that stays neutral in light and dark.
+                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: Color.primary.opacity(0.55))
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
