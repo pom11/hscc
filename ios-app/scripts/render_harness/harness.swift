@@ -194,6 +194,7 @@ struct Fixtures {
     let mergeQueue: MergeQueueLite
     let summary: MobileSummaryResponse
     let orchpad: OrchpadLite
+    let orchpadStats: OrchpadLite
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -219,7 +220,8 @@ struct Fixtures {
             alerts: decode(AlertsLite.self, "alerts.json"),
             mergeQueue: decode(MergeQueueLite.self, "merge_queue.json"),
             summary: decode(MobileSummaryResponse.self, "mobile_summary.json"),
-            orchpad: decode(OrchpadLite.self, "orchpad.json"))
+            orchpad: decode(OrchpadLite.self, "orchpad.json"),
+            orchpadStats: decode(OrchpadLite.self, "orchpad_stats.json"))
     }
 }
 
@@ -294,6 +296,7 @@ struct HarnessEntries {
     let needsMe: NeedsMeEntry
     let mergeQueue: MergeQueueEntry
     let orchpad: OrchpadEntry
+    let orchpadStats: OrchpadEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -340,6 +343,14 @@ struct HarnessEntries {
                                failure: nil, partialReason: nil,
                                ageMinutes: nil, refreshMinutes: 30,
                                paused: false, now: now)
+        // The stats surface renders from a 20-item fixture of the SAME wire
+        // shape, through the SAME shipped projection + tallies code — the
+        // mockup's numbers are projections' outputs, never harness literals.
+        orchpadStats = OrchpadEntry(date: now, configured: true,
+                                    feed: OrchpadFeed.from(f.orchpadStats),
+                                    failure: nil, partialReason: nil,
+                                    ageMinutes: nil, refreshMinutes: 30,
+                                    paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -350,7 +361,8 @@ struct HarnessEntries {
          ("kanban-monitor", kanban.staleState),
          ("needs-me", needsMe.staleState),
          ("merge-queue", mergeQueue.staleState),
-         ("orchpad", orchpad.staleState)]
+         ("orchpad", orchpad.staleState),
+         ("orchpad-stats", orchpadStats.staleState)]
     }
 }
 
@@ -463,6 +475,15 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(MediumOrchpad(entry: o)),
             "l": AnyView(LargeOrchpad(entry: o)),
             "xl": AnyView(LargeOrchpad(entry: o)),
+        ]),
+        // systemSmall is the ONLY shipped stats family (#886 rule): the other
+        // slugs render the same small body the widget's own defensive arm
+        // answers with, so the size axis proves the ONE layout it ships.
+        ("orchpad-stats", [
+            "s": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
+            "m": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
+            "l": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
+            "xl": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
         ]),
     ]
 }

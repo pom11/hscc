@@ -304,6 +304,9 @@ targets:
       # The orchpad widget's stored rows, projection and snapshot (t_8a89a2c4).
       # Named by `WidgetDataClient.orchpadPad()` above, same rule.
       - path: Sources/Shared/OrchpadReading.swift
+      # The stats tile's tallies projection (t_f74f3193), drawn by
+      # OrchpadStatsWidget from the SAME rows — one projection, two surfaces.
+      - path: Sources/Shared/OrchpadStats.swift
       # "Test connection" probes EVERY saved address (one row each) through
       # this shared implementation, so iOS and macOS report identically.
       - path: Sources/Shared/ConnectionAddressProbe.swift
@@ -485,6 +488,9 @@ targets:
       # The orchpad widget's stored rows + projection + snapshot (t_8a89a2c4),
       # Foundation-only for the same reason.
       - path: Sources/Shared/OrchpadReading.swift
+      # The stats tile's tallies projection (t_f74f3193), named by
+      # OrchpadStatsWidget in this target's directory.
+      - path: Sources/Shared/OrchpadStats.swift
       # `ClusterFleet`'s host tally IS this projection (t_f2867fb3) — the
       # cluster-health Live Activity runs the same call, so the widget and the
       # bubble cannot disagree about a fleet that is half down.

@@ -7,4 +7,5 @@ func checkWidgetDecodeFixtures(_ c: DecodeCheck) {
     checkNeedsMeWidget(c)
     checkMergeQueueWidget(c)
     checkOrchpadWidget(c)
+    checkOrchpadStatsWidget(c)
 }

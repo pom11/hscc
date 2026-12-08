@@ -20,6 +20,7 @@ enum WidgetSurfaceKind: String, CaseIterable, Codable {
     case widgetNeedsMe = "widget.needsMe"
     case widgetMergeQueue = "widget.mergeQueue"
     case widgetOrchpad = "widget.orchpad"
+    case widgetOrchpadStats = "widget.orchpadStats"
     case liveActivityClusterHealth = "liveActivity.clusterHealth"
 }
 // Widgets & Live Activities shared settings (t_dea36c48)
@@ -209,7 +210,8 @@ extension WidgetSurfaceKind {
     var isLiveActivity: Bool {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
-             .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad:
+             .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
+             .widgetOrchpadStats:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -232,7 +234,8 @@ extension WidgetSurfaceKind {
         switch self {
         case .widgetKanbanMonitor: return [.board]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
-             .widgetMergeQueue, .widgetOrchpad, .liveActivityClusterHealth:
+             .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
+             .liveActivityClusterHealth:
             return []
         }
     }
@@ -295,6 +298,11 @@ extension WidgetSurfaceKind {
         // optional part: title and note ARE the row. A section toggle would
         // either empty the surface or do nothing.
         case .widgetOrchpad: return []
+        // The same ruling for the stats tile: the ring, the buckets and the
+        // footer are tallies over the SAME items, and dropping one would make
+        // the rest read as a complete picture — a toggle that empties a
+        // partial claim into a false one is worse than a dead control.
+        case .widgetOrchpadStats: return []
         // Only the tally is optional here. The serving state is this
         // activity's HEADLINE — every region of the Island and the Lock
         // Screen row draws from it — and there is no honest rendering of a
