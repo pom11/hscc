@@ -625,6 +625,39 @@ def _json_shape_name(value):
     return type(value).__name__
 
 
+#: State-dir files that are NOT periodic daemon streams, by file stem
+#: (t_a3636f8f). They ride the SAME exclusion code path as the cron-watcher
+#: stamps (see :func:`_watcher_stream_names`), because the freshness sweep
+#: judges a stream — it asks "did this refresh inside ~2 of its own ticks?" —
+#: and a record a writer refreshes on some other schedule is not stale for
+#: sitting still, it is a record doing its job. Two writers live in the state
+#: dir today:
+#:
+#: * ``proxy_launch`` — the proxy's recorded start argv
+#:   (``health.PROXY_LAUNCH_STREAM``, written by ``record_proxy_launch_argv``).
+#:   Written ONCE PER PROXY START as a durable replay seed, so a proxy that
+#:   started cleanly six days ago carries a six-day-old record forever: under
+#:   the 600 s window the row read ``ok=False`` on a fleet whose proxy was
+#:   healthy. Judging a replay seed for freshness would also be self-defeating
+#:   — nothing about a start is refreshed, and nothing should be.
+#: * ``kmon_orch_tokens`` / ``kmon_orch_tokens_v2`` — the cards-monitor token
+#:   LEDGER (``kanban_live.LEDGER_PATH``). A ledger is a top-level JSON LIST of
+#:   samples, so it never had a schema this check could read; GAP-F-1 reported
+#:   it as ``unrecognized schema``, which held the whole row UNVERIFIED
+#:   (``ok=None``) on every healthy fleet. It is a known ledger, not an unknown
+#:   shape, so it is skipped BY NAME and says nothing.
+#:
+#: Names are literal, not derived from the writers, and
+#: ``tests/test_verify_state_schema.py`` pins that the CURRENT ledger path and
+#: the current proxy-launch stream name are both in this set — a rename that
+#: forgets to add the new name fails there instead of re-opening the false red.
+_NON_STREAM_STATE_NAMES = frozenset({
+    "proxy_launch",
+    "kmon_orch_tokens",
+    "kmon_orch_tokens_v2",
+})
+
+
 def _watcher_stream_names():
     """Stamp names owned by the cron watchers (GAP-B-4), as a set.
 
@@ -643,6 +676,16 @@ def _watcher_stream_names():
         return set()
 
 
+def _non_stream_state_names():
+    """Every state-dir stem this sweep has NO business judging, as a set.
+
+    One list, one predicate, one code path (t_a3636f8f): the cron-watcher
+    stamps (:func:`_watcher_stream_names`) plus the launch records and ledgers
+    of :data:`_NON_STREAM_STATE_NAMES`.
+    """
+    return _watcher_stream_names() | _NON_STREAM_STATE_NAMES
+
+
 def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     """Check all daemon state files are healthy and recent.
 
@@ -650,10 +693,12 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     EXCEPT streams that are deliberately down by an intentional autodown.
 
     SCHEMA TOLERANCE (GAP-F-1). The state dir is shared with non-stream
-    writers — cards-monitor's ``kmon_orch_tokens.json`` token ledger is a
-    top-level JSON list — so no file shape may ever crash this check or abort
-    the loop: a non-dict JSON file is reported ``unrecognized schema`` and
-    skipped. A file that is a dict but carries neither ``ok`` nor
+    writers, so no file shape may ever crash this check or abort the loop: a
+    non-dict JSON file is reported ``unrecognized schema`` and skipped. Known
+    non-stream writers are excluded BEFORE the sweep and are not reported at
+    all — the cron-watcher stamps (verdict belongs to the doctor row) and the
+    launch records / token ledgers of :data:`_NON_STREAM_STATE_NAMES` (t_a3636f8f).
+    A file that is a dict but carries neither ``ok`` nor
     ``last_check``/``timestamp`` asserts nothing, so it is reported
     ``not-checked`` and the row goes UNVERIFIED (``ok=None``), never green
     (GAP-F-2 — an aggregate that asserts nothing must not claim health).
@@ -702,10 +747,11 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         max_age_s = 600
     if stream_intervals is None:
         stream_intervals = _live_stream_intervals()
-    # Cron-watcher stamps (GAP-B-4) are judged by the doctor row, not here —
-    # see _watcher_stream_names(). Excluded before the count so the healthy
-    # total stays "streams the daemon owns".
-    watcher_streams = _watcher_stream_names()
+    # Non-stream files are excluded here, before the count, so the healthy
+    # total stays "streams the daemon owns": cron-watcher stamps are judged by
+    # the doctor row, and launch records / token ledgers refresh on a schedule
+    # of their own and are not streams at all. See _non_stream_state_names().
+    excluded_streams = _non_stream_state_names()
 
     # How long each stream may stay silent before it is "stale": at least the
     # caller's flat window, but never less than ~2 full check cycles — so a
@@ -728,20 +774,20 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         return {"name": "daemon_streams", "ok": True, "detail": f"skipped: {exc}"}
 
     json_files = [e for e in entries if e.endswith(".json")]
-    # Cron-watcher stamps are NOT daemon streams: their liveness verdict belongs
-    # to the GAP-B-4 doctor row (cron_watchers.doctor_check), which knows a
-    # daily cadence. Judged here they would be RED 23 hours of every day under
-    # the flat 600 s window, and a dead watcher must warn rather than fail the
-    # cluster smoke test. Excluded before the count so the healthy total stays
-    # "streams the daemon owns".
-    watcher_files = [f for f in json_files if f[:-5] in watcher_streams]
-    json_files = [f for f in json_files if f[:-5] not in watcher_streams]
+    # One predicate for every exclusion (t_a3636f8f): a file this sweep must not
+    # judge at all is dropped here, so it is never counted, never checked, and
+    # never reported. Judging a watcher stamp or a once-per-start record under
+    # the flat 600 s window is the "cries wolf on a healthy cluster" class: the
+    # file is exactly as old as it should be and the row says otherwise.
+    excluded_files = [f for f in json_files if f[:-5] in excluded_streams]
+    json_files = [f for f in json_files if f[:-5] not in excluded_streams]
     if not json_files:
-        if watcher_files:
+        if excluded_files:
             return {"name": "daemon_streams", "ok": True,
                     "detail": "no daemon stream files yet "
-                              f"({len(watcher_files)} cron-watcher stamp(s) "
-                              "excluded — see the 'cron watchers' check)"}
+                              f"({len(excluded_files)} non-stream file(s) excluded "
+                              "— watcher stamps are judged by the 'cron watchers' "
+                              "check)"}
         return {"name": "daemon_streams", "ok": True, "detail": "no state files found"}
 
     now = datetime.now(timezone.utc)
@@ -770,16 +816,16 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
             issues.append(f"{fn}: unreadable")
             continue
 
-        # GAP-F-1 (schema tolerance). The state dir is shared with writers
-        # that are NOT daemon streams: cards-monitor's token ledger
-        # (kanban_live.py LEDGER_PATH, kmon_orch_tokens.json) is a top-level
-        # JSON LIST of [ts, in, out] samples. This check used to call
-        # ``data.get("ok")`` unconditionally and die with AttributeError —
-        # which did not just fail the row, it killed the ENTIRE verify table
-        # (every later check, incl. the served-profile endpoint guard, never
-        # ran and `verify --json` printed nothing). A file whose shape this
-        # check does not understand is named and skipped: never crashed on,
-        # never silently counted as healthy, and never aborts the loop.
+        # GAP-F-1 (schema tolerance). A KNOWN non-stream file is already gone —
+        # the token ledgers are skipped by name upstream (see
+        # _NON_STREAM_STATE_NAMES). This arm is what remains: a shape this check
+        # has never seen, from a writer it does not know. Such a file used to be
+        # fatal: ``data.get("ok")`` on a top-level JSON LIST died with
+        # AttributeError — which did not just fail the row, it killed the ENTIRE
+        # verify table (every later check, incl. the served-profile endpoint
+        # guard, never ran and `verify --json` printed nothing). An unknown
+        # shape is named and skipped: never crashed on, never silently counted
+        # as healthy, and never aborts the loop.
         if not isinstance(data, dict):
             unrecognized.append(
                 f"{fn}: unrecognized schema ({_json_shape_name(data)})")
