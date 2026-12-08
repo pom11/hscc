@@ -159,14 +159,16 @@ fail_when_absent "the small big number is the slots pair, unit in the caption (w
   'Text(c1.slotsBusyText)'
 
 # The ring is SILENT since t_90125915: the old inner `4/4` printed in a dark
-# default ink and was unreadable on ember. Nothing may sit between the small
-# ring's currentValueLabel braces. Scoped to the slots ring by awk — the
-# Large family's own ring keeps its value label by design (w17).
+# default ink and was unreadable on ember. The w02 residual pass made it a FULL
+# track (t_69e2084d): a complete `.quaternary` circle under a trimmed progress
+# arc — the old currentValueLabel block is gone, so the guard now proves the
+# ring is custom, full-track and ink-free inside (the Large family's own
+# system gauge keeps its value label by design, w17).
 slotsRing=$(awk '/struct ClusterSlotsRing/,/^}/' "$VIEWS")
+report "the small ring keeps a complete track — no system-gauge gap" \
+  "$(printf '%s\n' "$slotsRing" | grep -n 'gaugeStyle')"
 report "the small ring draws no ink inside itself (no dark 4/4 on ember)" \
-  "$(printf '%s\n' "$slotsRing" | grep -A2 'currentValueLabel: {' \
-      | grep -v 'currentValueLabel' | grep -vF 'EmptyView()' | grep -v '^--' \
-      | grep -vE '^[[:space:]]*}[[:space:]]*$' | grep '[^[:space:]]')"
+  "$(printf '%s\n' "$slotsRing" | grep -nE '\bText\(')"
 
 fail_when_absent "the number half of tok/s stays owned by the text model" "$METRICS" \
   'var tokValueText: String'

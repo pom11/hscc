@@ -200,6 +200,14 @@ private struct ClusterFleetTallyRing: View {
 /// pair, and a `4/4` printed DARK inside the ring was unreadable on ember
 /// (t_90125915). No answered slots is no ring — a ring around nothing is an
 /// invented circle.
+///
+/// The w02 ring is a FULL circle (mockup review, w02 pass): a thin ring on a
+/// complete dark track. The system `accessoryCircular` gauge cannot draw it —
+/// it always leaves its gap at the bottom and a thicker ring — so this is the
+/// kit's one sanctioned custom ring: two plain `Circle().stroke` layers, no
+/// literal colour (track = system `.quaternary`, the same token `MeterBar`'s
+/// empty track uses; progress = the caller's load colour). Clockwise from
+/// 12 o'clock, like a gauge.
 private struct ClusterSlotsRing: View {
     let busy: Int?
     let total: Int?
@@ -207,15 +215,17 @@ private struct ClusterSlotsRing: View {
 
     var body: some View {
         if let busy, let total, total > 0 {
-            Gauge(value: Double(busy), in: 0...Double(total)) {
-                // EmptyView: a non-nil label is drawn OUTSIDE the ring and
-                // collides with the big number beside it (render-probe rule).
-                EmptyView()
-            } currentValueLabel: {
-                EmptyView()
+            let fraction = Double(busy) / Double(total)
+            ZStack {
+                Circle()
+                    .stroke(style: StrokeStyle(lineWidth: 3))
+                    .foregroundStyle(.quaternary)
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotation(.degrees(-90))
+                    .foregroundStyle(NativeStyle.load(loadPercent))
             }
-            .gaugeStyle(.accessoryCircular)
-            .tint(NativeStyle.load(loadPercent))
             .accessibilityLabel("\(busy) of \(total) slots busy")
         }
     }
@@ -247,12 +257,22 @@ private struct ClusterNodeTile: View {
                     .foregroundStyle(ClusterC1Ink.temperature(node.tempC))
                     .lineLimit(1)
             }
-            Text(node.gpuPct.map { "\(Int($0.rounded()))%" } ?? "—")
-                .font(NativeStyle.hero(24))
-                .monospacedDigit()
-                .foregroundStyle(NativeStyle.load(node.gpuPct))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+            // w07: the '%' is a SMALL unit after the number, not part of the
+            // hero string — two Texts, the unit at caption size and secondary,
+            // the number keeping its full hero size and load colour.
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
+                Text(node.gpuPct.map { String(Int($0.rounded())) } ?? "—")
+                    .font(NativeStyle.hero(24))
+                    .monospacedDigit()
+                    .foregroundStyle(NativeStyle.load(node.gpuPct))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Text("%")
+                    .font(NativeStyle.sub())
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel(node.gpuPct.map { "\(Int($0.rounded())) percent" } ?? "no GPU reading")
             if let trend {
                 ClusterNodeSparkline(segments: trend.segments,
                                      color: NativeStyle.load(node.gpuPct))
@@ -395,7 +415,7 @@ struct SmallClusterWidget: View {
                 // ring, never a ring around nothing.
                 ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,
                                  loadPercent: c1.slotsLoadPercent)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 44, height: 44)
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(c1.slotsBusyText)
