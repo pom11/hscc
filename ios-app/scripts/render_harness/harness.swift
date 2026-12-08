@@ -190,6 +190,7 @@ struct Fixtures {
     let monitor: MonitorResponse
     let history: ClusterHistoryResponse
     let running: KanbanRunningLite
+    let blocked: KanbanBlockedLite
     let alerts: AlertsLite
     let mergeQueue: MergeQueueLite
     let summary: MobileSummaryResponse
@@ -217,6 +218,7 @@ struct Fixtures {
             monitor: decode(MonitorResponse.self, "monitor.json"),
             history: decode(ClusterHistoryResponse.self, "history.json"),
             running: decode(KanbanRunningLite.self, "running_cards.json"),
+            blocked: decode(KanbanBlockedLite.self, "kanban_blocked.json"),
             alerts: decode(AlertsLite.self, "alerts.json"),
             mergeQueue: decode(MergeQueueLite.self, "merge_queue.json"),
             summary: decode(MobileSummaryResponse.self, "mobile_summary.json"),
@@ -315,7 +317,7 @@ struct HarnessEntries {
                                now: now)
         cardsRunning = CardsRunningEntry(
             date: now, updatedAt: now,
-            projection: CardsRunningProjection(running: f.running, blocked: nil,
+            projection: CardsRunningProjection(running: f.running, blocked: f.blocked,
                                                now: now),
             ageMinutes: nil, failure: nil,
             configured: true, paused: false, refreshMinutes: 10, now: now)
