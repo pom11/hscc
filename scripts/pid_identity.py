@@ -43,9 +43,20 @@ def _norm_lstart(value):
 
 
 def _ps(fields, pid):
-    """stdout of `ps -o <fields> -p <pid>`, or None for 'no such pid'."""
+    """stdout of `ps -ww -o <fields> -p <pid>`, or None for 'no such pid'.
+
+    The -ww is not cosmetic: procps-ng truncates the COMMAND column at the
+    detected screen width (80 on the CI runners), and the 5-token lstart
+    column plus a 47-char burner tag crosses exactly that line. A truncated
+    tail cuts the tag in half, the needle check below fails against our OWN
+    process, and every guarded kill is skipped — the shape of PR #894's red
+    'leg scripts' leg (green on macOS, whose BSD ps does not truncate).
+    -ww means 'unlimited width' on procps and is a documented no-op-ish
+    (512-then-unlimited) on BSD ps, so the needle sees the whole argv on
+    both platforms.
+    """
     try:
-        out = subprocess.run(["ps", "-o", fields, "-p", str(pid)],
+        out = subprocess.run(["ps", "-ww", "-o", fields, "-p", str(pid)],
                              capture_output=True, text=True)
     except OSError:
         return None

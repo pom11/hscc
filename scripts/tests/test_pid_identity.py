@@ -71,6 +71,36 @@ def test_identity_of_answers_for_a_live_process_and_none_for_a_gone_one():
         "already-dead case every caller skips on")
 
 
+def test_a_width_capped_ps_still_carries_the_spawn_token():
+    """The #894 red 'leg scripts' pin: procps truncates COMMAND at 80 columns.
+
+    On the ubuntu runners the ps width is 80, the stat+lstart prefix costs
+    30 of them, and the full 47-char tag crosses the line exactly: procps
+    cut it mid-token, the needle failed against our OWN process, and every
+    guarded kill was skipped — five failures across three files, one cause,
+    green on macOS because BSD ps does not truncate a pipe. _ps asks for
+    unlimited width (`-ww`) for this reason; this case recreates the runner
+    condition (COLUMNS=80) so dropping the flag reddens on Linux, and is a
+    no-op pin on macOS, where no width cap applies.
+    """
+    previous = os.environ.get("COLUMNS")
+    os.environ["COLUMNS"] = "80"
+    try:
+        proc, tag = _tagged_sleeper()
+        try:
+            _wait_identity(proc.pid)
+            assert pid_identity.identity_confirms(proc.pid, argv_needles=(tag,)), (
+                "a width-capped ps lost the spawn token: the guard would "
+                "skip its own survivors")
+        finally:
+            _kill_child(proc)
+    finally:
+        if previous is None:
+            del os.environ["COLUMNS"]
+        else:
+            os.environ["COLUMNS"] = previous
+
+
 def test_a_recorded_pid_with_the_wrong_lstart_is_never_signalled():
     """THE regression (t_ffae6728): mismatch = treat as already-dead, skip.
 
