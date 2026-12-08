@@ -225,6 +225,14 @@ jobs:
     # ones whose tests need Darwin. The first ubuntu run measured hscc_daemon's
     # kqueue import failure; see leg_select.MACOS_LEGS.
     runs-on: ${{ matrix.os }}
+    # Same rule as alone-sweep below: a hung pytest must not burn a runner
+    # for the 6 h an unset timeout bills. Measured 2026-12-08 across every
+    # completed leg run: the slowest leg passing today was hscc_daemon at
+    # 11m22s (n=13 passes, 9m15s min), the next-slowest leg peaked at 7m42s
+    # — 30 is ~2.6x the slowest pass, generous enough that cache-miss venv
+    # builds still fit, tight enough that a real hang dies inside a review
+    # cycle rather than a work day.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
