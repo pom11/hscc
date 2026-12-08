@@ -167,26 +167,41 @@ private struct ClusterStatusDot: View {
     }
 }
 
-/// The mockup's ring, drawn with the SYSTEM circular gauge (the kit's rule:
-/// no custom rings): the answered/judged pair the whole app tallies. No
+/// The mockup's Large ring (w17): the answered/judged pair the whole app
+/// tallies, printed INSIDE the ring (w17 keeps the value centered). No
 /// judged nodes is no ring — a ring around nothing is an invented circle.
+///
+/// The system `accessoryCircular` gauge is retired here (w17 render pass,
+/// t_77c710c6): on a themed card it drew its value label in the default
+/// primary — near-black on all four dark themes — and its own track never
+/// picked the surface's colours up. This is the kit's second sanctioned
+/// custom ring, the same two-stroke shape as `ClusterSlotsRing`: a full
+/// `NativeStyle.track` circle under a trimmed load arc, clockwise from
+/// 12 o'clock, with the tally in `NativeStyle.text` — every ink a role
+/// from the resolved surface style, nothing system-default.
 private struct ClusterFleetTallyRing: View {
     let c1: ClusterC1
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         if let answered = c1.answered, let judged = c1.judged, judged > 0 {
-            Gauge(value: Double(answered), in: 0...Double(judged)) {
-                // EmptyView: .accessoryCircular still draws a non-nil label
-                // outside the ring — the caller prints the caption itself.
-                EmptyView()
-            } currentValueLabel: {
+            let fraction = Double(answered) / Double(judged)
+            ZStack {
+                Circle()
+                    .stroke(style: StrokeStyle(lineWidth: 4))
+                    .foregroundStyle(NativeStyle.track(style))
+                Circle()
+                    .trim(from: 0, to: fraction)
+                    .stroke(style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                    .rotation(.degrees(-90))
+                    .foregroundStyle(ClusterC1Ink.headline(c1))
                 Text(c1.tally)
                     .font(NativeStyle.number(12, weight: .bold))
+                    .foregroundStyle(NativeStyle.text(style))
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
             }
-            .gaugeStyle(.accessoryCircular)
-            .tint(ClusterC1Ink.headline(c1))
+            .accessibilityElement(children: .ignore)
             // The ring is the only place this pair is printed (w02), so the
             // ring has to speak it rather than defer to a neighbour.
             .accessibilityLabel("\(answered) of \(judged) nodes up")

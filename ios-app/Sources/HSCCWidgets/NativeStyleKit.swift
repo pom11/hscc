@@ -93,6 +93,25 @@ enum NativeStyle {
         return percent > 85 ? Theme.Semantic.accent : ok
     }
 
+    /// The kit's TEXT role for a resolved surface style. Plain body text
+    /// inherits this ink from `widgetSurfaceChrome`, but anything a SYSTEM
+    /// control draws for itself (a Gauge's value label) ignores that
+    /// inheritance and paints the default primary — which a themed render
+    /// draws near-black on every dark theme (w17 render pass, t_77c710c6).
+    /// Any text that must survive a system control's own styling takes this
+    /// role explicitly.
+    static func text(_ style: WidgetStyle) -> Color { style.primaryText.color }
+
+    /// The kit's TRACK role for a resolved surface style: the unfilled
+    /// remainder of a custom ring. `.quaternary` reads a themed card's
+    /// surface correctly for plain shapes, but a full track has to stay
+    /// legible on all five themes, so the kit resolves it from the
+    /// surface's own secondary ink — light on the dark themes, dark on
+    /// paper (t_77c710c6, w17).
+    static func track(_ style: WidgetStyle) -> Color {
+        style.secondaryText.color.opacity(0.6)
+    }
+
     static func hhmm(_ date: Date?) -> String {
         guard let date else { return "—" }
         let formatter = DateFormatter()
