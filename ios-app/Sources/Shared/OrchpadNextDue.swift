@@ -118,6 +118,13 @@ enum OrchpadNextDue {
         let f = DateFormatter()
         f.calendar = calendar
         f.locale = locale
+        // #915 review: a DateFormatter's own timeZone defaults to the process
+        // TimeZone.current, and at print time it overrides f.calendar's — so
+        // a formatter given only the calendar renders `date` (a day-start in
+        // calendar.timeZone) as the PREVIOUS/NEXT day whenever the host zone
+        // disagrees with the calendar's (the #903 class, formatter side). The
+        // day belongs to the calendar; the formatter must print it in it.
+        f.timeZone = calendar.timeZone
         f.dateFormat = format
         return f.string(from: date)
     }
