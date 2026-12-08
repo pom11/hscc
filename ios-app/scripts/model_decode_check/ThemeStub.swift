@@ -58,3 +58,13 @@ enum Theme {
         static func tintOverlay(_ base: Color) -> Color { base.opacity(0.16) }
     }
 }
+
+// The Theme.swift `WidgetColor -> Color` bridge (Theme.swift:868), mirrored
+// verbatim: a kit that reads a stored style's colour (NativeStyle.text /
+// .track, t_77c710c6) compiles against this file, so the bridge must exist
+// here too — the same stub rule as the Theme tokens above.
+extension WidgetColor {
+    var color: Color {
+        Color(red: red, green: green, blue: blue, opacity: alpha)
+    }
+}

@@ -162,13 +162,39 @@ fail_when_absent "the small big number is the slots pair, unit in the caption (w
 # default ink and was unreadable on ember. The w02 residual pass made it a FULL
 # track (t_69e2084d): a complete `.quaternary` circle under a trimmed progress
 # arc — the old currentValueLabel block is gone, so the guard now proves the
-# ring is custom, full-track and ink-free inside (the Large family's own
-# system gauge keeps its value label by design, w17).
+# ring is custom, full-track and ink-free inside. The Large family's tally
+# ring LEFT the system gauge too (w17 render pass, t_77c710c6): the gauge drew
+# its own label near-black on the dark themes and ignored the surface track
+# colours — its ring keeps a value label by design, but the ink is a kit
+# role now, never a system default.
 slotsRing=$(awk '/struct ClusterSlotsRing/,/^}/' "$VIEWS")
 report "the small ring keeps a complete track — no system-gauge gap" \
   "$(printf '%s\n' "$slotsRing" | grep -n 'gaugeStyle')"
 report "the small ring draws no ink inside itself (no dark 4/4 on ember)" \
   "$(printf '%s\n' "$slotsRing" | grep -nE '\bText\(')"
+
+tallyRing=$(awk '/struct ClusterFleetTallyRing/,/^}/' "$VIEWS")
+report "the large tally ring is custom too — no system gauge left to draw black ink" \
+  "$(printf '%s\n' "$tallyRing" | grep -n 'gaugeStyle')"
+fail_when_absent "the large tally ring prints its value in the kit text role" "$VIEWS" \
+  'NativeStyle.text(style)'
+fail_when_absent "the large tally ring tracks on the kit track role" "$VIEWS" \
+  'NativeStyle.track(style)'
+fail_when_absent "the kit owns the text role from the surface style" "$KIT" \
+  'static func text(_ style: WidgetStyle)'
+fail_when_absent "the kit owns the track role from the surface style" "$KIT" \
+  'static func track(_ style: WidgetStyle)'
+
+# The w17 L budget (t_77c710c6): the 330pt content of the 338x354 frame
+# overflowed and the clipped header escaped only past the render, so the
+# budget's numbers are anchored here and the render harness asserts the
+# chip sits inside the frame every theme.
+fail_when_absent "the large chart draws at the L budget height" "$VIEWS" \
+  'height: 36,'
+fail_when_absent "the large chart drops the axis the 354pt frame cannot pay for" "$VIEWS" \
+  'showsAxis: false'
+fail_when_absent "the chart height and axis are parameters, XL keeps 58 + axis" "$VIEWS" \
+  'var height: CGFloat = 58'
 
 fail_when_absent "the number half of tok/s stays owned by the text model" "$METRICS" \
   'var tokValueText: String'

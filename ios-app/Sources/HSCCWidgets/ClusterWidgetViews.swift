@@ -556,7 +556,16 @@ struct LargeClusterWidget: View {
     private var largeBody: some View {
         let c1 = entry.c1
         let rows = clusterNodePairs(c1.nodes)
-        return VStack(alignment: .leading, spacing: 8) {
+        // The 338x354 L frame has 330pt of content after the 12pt chrome
+        // padding, and the w17 stack (header, ring row, TWO node rows, chart
+        // label, 2 h chart) overflowed it: the VStack centred the overflow,
+        // so the header was pushed half above the top edge on every theme
+        // (t_77c710c6 render proof: the 14pt brand chip sat at y=0px, and a
+        // height sweep showed the old stack needs ~46pt more than the
+        // frame). The budget that fits: spacing 5, grid pitch 6, chart 36
+        // with no axis row (XL keeps 58 + axis; the window name is already
+        // the caption above the chart).
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .firstTextBaseline) {
                 ClusterHeader()
                 Spacer(minLength: 0)
@@ -565,7 +574,7 @@ struct LargeClusterWidget: View {
 
             HStack(spacing: 10) {
                 ClusterFleetTallyRing(c1: c1)
-                    .frame(width: 56, height: 56)
+                    .frame(width: 50, height: 50)
                 VStack(alignment: .leading, spacing: 2) {
                     let hot = c1.hottestC.map { "hottest \(Int($0.rounded()))°" } ?? "hottest —"
                     HStack(spacing: 5) {
@@ -594,7 +603,8 @@ struct LargeClusterWidget: View {
                 }
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+            // L's grid runs 6pt vertical pitch — the t_77c710c6 budget.
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                 ForEach(rows, id: \.first?.label) { row in
                     GridRow {
                         ForEach(row) { node in
@@ -612,7 +622,8 @@ struct LargeClusterWidget: View {
             }
 
             ClusterC1Label(text: "Throughput · 2 h")
-            ClusterThroughputChart(points: entry.throughput)
+            ClusterThroughputChart(points: entry.throughput, height: 36,
+                                   showsAxis: false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)
@@ -722,6 +733,13 @@ struct ExtraLargeClusterWidget: View {
 /// at the recorder's own timestamps; a missing point stays a gap.
 private struct ClusterThroughputChart: View {
     let points: [ClusterThroughputPoint]
+    /// The plot height. XL has the room and 58; the L budget
+    /// (t_77c710c6) passes 36.
+    var height: CGFloat = 58
+    /// The `2 h ago … now` axis. XL prints it; the L budget (t_77c710c6)
+    /// drops it — the caption above the chart already names the window,
+    /// so at 338x354 the axis row is the row the frame cannot pay for.
+    var showsAxis: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -740,17 +758,19 @@ private struct ClusterThroughputChart: View {
                             .stroke(NativeStyle.accent, lineWidth: 1.6)
                     }
                 }
-                .frame(height: 58)
-                HStack {
-                    Text("2 h ago").font(NativeStyle.small()).foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
-                    Text("now").font(NativeStyle.small()).foregroundStyle(.secondary)
+                .frame(height: height)
+                if showsAxis {
+                    HStack {
+                        Text("2 h ago").font(NativeStyle.small()).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Text("now").font(NativeStyle.small()).foregroundStyle(.secondary)
+                    }
                 }
             } else {
                 Text("No 2 h chart")
                     .font(NativeStyle.small())
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 58, alignment: .center)
+                    .frame(maxWidth: .infinity, minHeight: height, alignment: .center)
             }
         }
     }
