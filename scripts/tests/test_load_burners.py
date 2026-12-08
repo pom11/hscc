@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pytest
 
+import pid_identity
+
 REPO = Path(__file__).resolve().parents[2]
 HARNESS = REPO / "scripts" / "load_burners.sh"
 
@@ -53,6 +55,23 @@ def _wait_for(predicate, timeout=10.0):
     return predicate()
 
 
+def _take_survivors(tag, kill_runner=None):
+    """Reap tagged burners — but only pids that STILL carry `tag`.
+
+    `pgrep` answers are snapshots: by the time a recorded pid is reached it
+    may have died and handed the number to a stranger, and a killpg on that
+    number delivers to the stranger's group. That re-resolved-kill is not
+    hypothetical here — it is how the #876 queue gate was reaped
+    (t_6d8f3c14) — so every pid goes through the identity guard's
+    last-moment argv re-check. A `kill_runner` can be injected so a test
+    can pin what WOULD be killed without killing anything.
+    """
+    for pid in _survivors(tag):
+        pid_identity.kill_current_group_of(pid, signal.SIGKILL,
+                                           argv_needles=(tag,),
+                                           kill_runner=kill_runner)
+
+
 @contextlib.contextmanager
 def _running(burners, timeout, command):
     """Start the harness, and make a failed assertion leave no burners either."""
@@ -72,16 +91,40 @@ def _running(burners, timeout, command):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
-        # Belt and braces for a red assertion: kill the groups this test saw.
-        for pid in _survivors(tag):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # Belt and braces for a red assertion: kill the groups this test saw,
+        # identity-checked at the last moment (see _take_survivors).
+        _take_survivors(tag)
 
 
 def _burners_of(tag, count):
     return _wait_for(lambda: len(_survivors(tag)) == count)
+
+
+def test_the_reaper_routes_survivors_through_the_identity_guard():
+    """Site wiring, un-fired: the reaper must kill VIA the guard (t_ffae6728).
+
+    Two live, tagged processes (own group, the burner argv shape) give the
+    reaper a real, killable set; the injected kill_runner records what it
+    WOULD kill so the assertion is about routing, not corpses.
+    """
+    tag = "hscc-load-test-%s" % uuid.uuid4().hex
+    procs = [subprocess.Popen(["/bin/sh", "-c", "sleep 30; :", tag],
+                              start_new_session=True) for _ in range(2)]
+    try:
+        assert _wait_for(lambda: len(_survivors(tag)) == 2), (
+            "the tagged processes were never findable — this test proves nothing")
+        calls = []
+        _take_survivors(tag,
+                        kill_runner=lambda pgid, sig: calls.append((pgid, sig)))
+        assert sorted(pgid for pgid, _ in calls) == sorted(p.pid for p in procs), (
+            "the reaper reached the wrong set")
+        assert all(sig == signal.SIGKILL for _, sig in calls)
+        for p in procs:
+            assert p.poll() is None, "the guard delivered through an injected runner"
+    finally:
+        _take_survivors(tag)              # the real reaper, unguarded by injection
+        for p in procs:
+            p.wait(timeout=5)
 
 
 # The harness traps INT, TERM and HUP — and a POSIX shell is NOT ALLOWED to trap

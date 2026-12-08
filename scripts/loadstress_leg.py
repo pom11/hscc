@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import pid_identity
 import re
 import signal
 import subprocess
@@ -257,20 +258,24 @@ def wait_until_gone(tag: str, timeout: float = 15.0) -> list[int]:
     return survivors(tag)
 
 
-def sweep(tag: str) -> int:
+def sweep(tag: str, kill_runner=None) -> int:
     """Kill tagged burners left by an earlier run that never reached its trap.
 
     A SIGKILL of the harness itself is the hole the harness cannot close (macOS
     has no ``PR_SET_PDEATHSIG``), so the leg sweeps its own tag on the way in:
     a crashed run must not stack burners onto the next one.
+
+    Every candidate goes through the identity guard: a pgrep answer is a
+    snapshot, and a pid re-resolved from it may already belong to a stranger
+    — a killpg then lands on the stranger's group (t_ffae6728; this shape
+    reaped PR #876's live queue gate, t_6d8f3c14). ``kill_runner`` is
+    injectable so a test can pin the routing without firing.
     """
     killed = 0
     for pid in survivors(tag):
-        try:
-            os.killpg(os.getpgid(pid), 9)
+        if pid_identity.kill_current_group_of(pid, 9, argv_needles=(tag,),
+                                              kill_runner=kill_runner):
             killed += 1
-        except (ProcessLookupError, PermissionError):
-            pass
     return killed
 
 
