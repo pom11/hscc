@@ -240,7 +240,7 @@ func monitorColumnsMatchCLI(_ c: DecodeCheck, fixture: String) {
             headerProblem = "column \(column.rawValue) index \(column.indexInWideRow) != \(index)"
         }
     }
-    c.expect(fixture, "\(label) — eleven serving headers in the CLI's order",
+    c.expect(fixture, "\(label) — twelve serving headers in the CLI's order",
              headerProblem.isEmpty, headerProblem)
 
     var cellProblem = ""
@@ -252,14 +252,21 @@ func monitorColumnsMatchCLI(_ c: DecodeCheck, fixture: String) {
             }
         }
         // The selected eight are the CLI's NARROW row minus its last cell
-        // (`Gen t/s`), which is the drop this card documents in its PR body.
+        // (`Gen t/s`), which is the drop this card documents in its PR body,
+        // and minus #879's `Cached`: the two widget tables keep drawing
+        // exactly the eight they drew before — a mirror card may move the
+        // shared cells, it may not silently widen a shipped widget's grid.
         let drawn = plan.servingColumns.map { $0.cell(in: row) }
-        let narrowWithoutGen = Array(row.cells(wide: false).dropLast())
-        if drawn != narrowWithoutGen {
-            cellProblem = "\(row.id): drawn \(drawn) != narrow-minus-Gen \(narrowWithoutGen)"
+        let cachedNarrowIndex = CLIMonitorServingRow.narrowColumns.firstIndex(of: "Cached") ?? -1
+        var expected: [String] = []
+        for (i, cell) in row.cells(wide: false).dropLast().enumerated() where i != cachedNarrowIndex {
+            expected.append(cell)
+        }
+        if drawn != expected {
+            cellProblem = "\(row.id): drawn \(drawn) != narrow-minus-Gen-cached \(expected)"
         }
     }
-    c.expect(fixture, "\(label) — drawn serving columns equal narrow row minus Gen t/s",
+    c.expect(fixture, "\(label) — drawn serving columns equal narrow row minus Gen t/s and Cached",
              cellProblem.isEmpty, cellProblem)
 }
 

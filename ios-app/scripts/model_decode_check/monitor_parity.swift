@@ -93,7 +93,7 @@ func monitorParity(_ c: DecodeCheck, fixture: String, golden goldenName: String,
         // differ (the narrow row drops `Routes` and `Prompt t/s`).
         c.expect(fixture, "\(label): WIDE_MIN is the CLI's 110 and the two shapes differ",
                  CLIMonitorFormat.wideMin == 110
-                 && wide.first?.count == 11 && narrow.first?.count == 9,
+                 && wide.first?.count == 12 && narrow.first?.count == 10,
                  "wideMin \(CLIMonitorFormat.wideMin), wide row \(wide.first?.count ?? -1) cells, narrow row \(narrow.first?.count ?? -1)")
 
         // 3. The same cells against the CLI's rendered text. Every cell of a

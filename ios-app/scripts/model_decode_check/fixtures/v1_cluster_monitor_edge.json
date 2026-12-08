@@ -216,6 +216,10 @@
    "gen_tps": 12.34,
    "prompt_tps": 199.6,
    "prompt_total": 999.0,
+   "cache_total": 800.0,
+   "start_times": [
+    1796562600.0
+   ],
    "gen_total": 1000.0,
    "error": null
   },
@@ -251,6 +255,10 @@
    "gen_tps": null,
    "prompt_tps": null,
    "prompt_total": 1000000.0,
+   "cache_total": 420000.0,
+   "start_times": [
+    1796562720.0
+   ],
    "gen_total": 999.0,
    "error": null
   },

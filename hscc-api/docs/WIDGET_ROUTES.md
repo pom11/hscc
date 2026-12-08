@@ -191,7 +191,9 @@ CLI's one-shot view.
 | `serving[].running` / `.waiting` | integer | vLLM requests running / queued |
 | `serving[].kv` | number/null | KV-cache fraction (0–1) |
 | `serving[].gen_tps` / `.prompt_tps` | number/null | token rates (null on the first sample) |
-| `serving[].prompt_total` / `.gen_total` | number/null | cumulative engine counters |
+| `serving[].prompt_total` / `.gen_total` | number/null | cumulative engine counters (since engine start; INCLUDES prefix-cache hits) |
+| `serving[].cache_total` | number/null | how much of `prompt_total` was a prefix-cache hit; null when the backend lacks the gauge — never a fabricated 0 |
+| `serving[].start_times` | array | per-engine `process_start_time_seconds` epochs — the window the three totals above cover; absent when no start gauge was seen |
 | `serving_proxy_error` | string/null | why the proxy route map could not be refreshed |
 | `serving_error` | string | present only if the serving poll itself failed |
 | `speak` | string | `"Fleet snapshot: N hosts sampled."` |
