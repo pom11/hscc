@@ -368,7 +368,12 @@ def test_the_leg_matrix_carries_a_measured_timeout_budget():
     because a too-tight budget converts a cache-miss venv build into a
     cancelled required check."""
     text = _text()
-    leg_job = text[text.index("  leg:\n") : text.index("\n  legs:\n    name: legs")]
+    # The slice must END at the next job (`alone-sweep`), not at the `legs`
+    # aggregator two jobs later (measured on the review of PR #922): the wide
+    # slice spans alone-sweep, and deleting THIS job's timeout left the regex
+    # falling back to alone-sweep's 40 — a green pin over an unbudgeted leg
+    # matrix. The `    name: legs` tail proved nothing and hid that span.
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
     m = re.search(r"^    timeout-minutes: (\d+)\s*$", leg_job, re.MULTILINE)
     assert m, "a hung leg pytest must not burn a runner for the 6 h default"
     assert int(m.group(1)) >= 20, (
