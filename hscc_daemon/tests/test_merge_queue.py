@@ -5489,9 +5489,10 @@ def test_a_lagging_head_read_after_our_push_is_repolled_not_released(
     assert not any("head moved" in line for line in logged), logged
     ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
     assert ps["queue"] == [] and ps["waiting"] == [] and ps["in_flight"] is None
-    # pre-push read + lagging read + the re-read that caught up + post-merge.
+    # pre-push read + lagging read + the re-read that caught up + the
+    # merge-step draft guard's own read + post-merge (t_c1ec3cfb).
     views = [argv for argv in gh.calls if argv[:3] == ["gh", "pr", "view"]]
-    assert len(views) == 4, views
+    assert len(views) == 5, views
 
 
 def test_a_head_read_that_never_catches_up_holds_the_claim(tmp_path,
