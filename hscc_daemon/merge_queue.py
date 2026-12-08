@@ -7,6 +7,14 @@ per tick, in a dedicated git worktree under
     fetch origin -> rebase PR head onto origin/<base> -> project gates ->
     push --force-with-lease -> gh pr merge --squash --delete-branch
 
+SAFETY INVARIANT — a DRAFT PR is never readied and never merged by the queue.
+Draft state is checked at every gate (`_pr_ready`) AND one last time at the
+merge step itself (``_merge_draft_guard``, whose own read must answer before
+the merge runs; an unreadable answer HOLDS the claim). ``gh pr ready`` — the
+command that UN-drafts a PR — is not and must never be a verb this module
+runs: converting a PR out of draft belongs to the reviewer, never to the
+merge engine.
+
 ``<base>`` is the repo's default branch (detected from ``origin/HEAD``, so a
 ``master`` repo works too) unless the registry declares
 ``merge_queue.base_branch``. A PR whose ``baseRefName`` is not that branch is
@@ -1741,6 +1749,30 @@ def _pr_ready(info, *, required_checks=False):
         and _checks_green(info.get("statusCheckRollup"),
                           required_checks=required_checks)
     )
+
+
+def _merge_draft_guard(repo, pr, runner=None):
+    """The merge step's own answer to "may this PR land right now?".
+
+    Returns ``(ok, final_info)`` — never ``True`` unless a read made AT THIS
+    STEP says the PR is not a draft. Draft state is already one of
+    :func:`_pr_ready`'s conditions, so every queue gate honours it; what this
+    closes is the LAST window: the readiness read that authorised the merge
+    can be minutes old (the whole CI wait ran between it and this call), and
+    a PR can be converted back to draft inside that window. A merge
+    authorised on a stale non-draft read is exactly the incident shape this
+    guard exists for.
+
+    A read that cannot be answered (None/non-dict) is NOT a green light:
+    it returns ``False``, and the caller HOLDS the claim. Fail-closed is the
+    only safe default for a merge authority.
+    """
+    final_info = pr_view_settled(repo, pr, runner=runner)
+    if not isinstance(final_info, dict):
+        return False, None
+    if final_info.get("isDraft"):
+        return False, final_info
+    return True, final_info
 
 
 # ── waiting reason: a refusal that names itself ───────────────────────────
@@ -4607,6 +4639,33 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
             "re-author those commits with the configured pom11 identity",
             "WARN")
         return {"pr": pr, "result": "waiting"}
+
+    # Merge-step draft guard: the LAST read of `isDraft` before the ONLY
+    # merge call, after every cancel and identity gate. The readiness read
+    # that authorised this merge can be minutes old — the whole CI wait ran
+    # between it and here — and a PR converted back to draft inside that
+    # window must NOT land (the "merged a DRAFT" incident shape). An
+    # unreadable answer holds the claim instead of merging on faith.
+    guard_ok, final_info = _merge_draft_guard(cfg["repo"], pr,
+                                              runner=gh_runner)
+    if not guard_ok:
+        if final_info is None:
+            _hold_ci_pending(state_path, project, entry, head_sha=head_sha,
+                             base=base, since=ci_since or _now_iso(),
+                             log=log,
+                             pre_push_sha=str(entry.get("pre_push_sha")
+                                              or ""))
+            log(f"merge-queue {project}: PR #{pr} draft state unreadable at "
+                "the merge step; merge withheld — holding the claim", "WARN")
+            return {"pr": pr, "result": CI_PENDING_STAGE,
+                    "draft_guard": "read-failed"}
+        _requeue_waiting(state_path, project, entry)
+        _record_waiting_reason(state_path, project, pr, final_info,
+                               required_checks=required)
+        log(f"merge-queue {project}: PR #{pr} is a DRAFT at the merge step; "
+            "merge refused — released to the wait list (the reviewer readies "
+            "a PR, the queue never does)", "WARN")
+        return {"pr": pr, "result": "waiting", "draft_guard": "refused"}
 
     merge = _gh(["pr", "merge", str(pr), "--squash",
                  "--delete-branch", "--match-head-commit", head_sha],
