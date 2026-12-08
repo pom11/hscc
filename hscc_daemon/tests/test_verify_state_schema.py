@@ -97,12 +97,18 @@ def _backdate(path, seconds):
 
 def build_live_state_dir(path, *, with_ledger=True, with_ok_less=True,
                          streams=True, ledger_name="kmon_orch_tokens.json",
-                         with_launch_record=True):
+                         with_launch_record=True, with_policy_files=True):
     """Populate ``path`` with the exact shapes the operator's ~/.hscc/state
     holds. Returns the dir path.
 
     ``ledger_name`` names the token-ledger file: the KNOWN name is excluded by
     name, an unknown one exercises the GAP-F-1 crash class.
+
+    ``with_policy_files`` writes the two NON-stream policy/config writers
+    (kanban_paused.json {}, reasoning_policy.json snapshot). They sit in the
+    live dir today but are excluded by name (t_a889dbee), which is why they
+    moved out of ``with_ok_less``: that flag is now the GAP-F-2 group the
+    check still NAMES.
     """
     os.makedirs(path, exist_ok=True)
     if streams:
@@ -139,6 +145,9 @@ def build_live_state_dir(path, *, with_ledger=True, with_ok_less=True,
     if with_ok_less:
         with open(os.path.join(path, "orch_waker.json"), "w") as fh:
             json.dump(LIVE_ORCH_WAKER, fh)
+    if with_policy_files:
+        # t_a889dbee: both live in the dir but are excluded BY NAME upstream,
+        # so a healthy fleet's row never sees them.
         with open(os.path.join(path, "kanban_paused.json"), "w") as fh:
             json.dump(LIVE_KANBAN_PAUSED, fh)
         with open(os.path.join(path, "reasoning_policy.json"), "w") as fh:
@@ -211,34 +220,64 @@ class TestCheckDaemonStreamsSchemaTolerance:
         assert "zz_real.json: ok=False" in result["detail"]
 
     def test_f2_ok_less_files_are_not_reported_healthy(self, tmp_path):
-        """GAP-F-2: orch_waker.json (stopgap schema), kanban_paused.json ({}),
-        reasoning_policy.json carry no ok and no timestamp — the check asserts
-        nothing about them, so it may not claim they are healthy."""
+        """GAP-F-2: an ok-less dict whose name was NEVER DECLARED a non-stream
+        carries no ok and no timestamp — the check asserts nothing about it,
+        so it may not claim it is healthy.
+
+        t_a889dbee narrowed this test's fixture, not its bite: the original
+        live shapes (kanban_paused.json {}, reasoning_policy.json snapshot)
+        are now KNOWN non-stream writers, excluded by name upstream, so the
+        DECLARED names moved to the exclusion tests. What GAP-F-2 guards —
+        an UNDECLARED ok-less dict holding the row UNVERIFIED — stays, via
+        the still-undeclared orch_waker.json stopgap shape plus an explicit
+        unknown-name case below.
+        """
         from hscc_daemon.verify import check_daemon_streams
         state_dir = build_live_state_dir(
-            tmp_path / "state", with_ledger=False)
+            tmp_path / "state", with_ledger=False, with_policy_files=False)
 
         result = check_daemon_streams(state_dir=str(state_dir))
 
         assert result["ok"] is None, result["detail"]
         detail = result["detail"]
-        for fn in ("orch_waker.json", "kanban_paused.json",
-                   "reasoning_policy.json"):
-            assert fn in detail
+        assert "orch_waker.json" in detail
         assert "not-checked" in detail
         # The 13 real streams ARE checked and healthy — say so.
         assert "checked=13" in detail
 
-    def test_live_state_dir_verdict_is_never_green(self, tmp_path):
-        """The exact live directory (ledger + launch record + ok-less files +
-        healthy streams): survive it (no crash) and report non-green, naming
-        every file the check could not assert anything about.
+    def test_f2_an_unknown_ok_less_dict_holds_the_row_unverified(
+            self, tmp_path):
+        """GAP-F-2's negative control, one name off any exclusion (card
+        t_a889dbee DoD): declaring THREE files non-stream must not read as
+        "skip any dict without ok". ``policy_notes.json`` is an ok-less dict
+        nobody has decided anything about — it holds the row UNVERIFIED and
+        is named.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        _write_stream(str(state_dir), "gateway")
+        (state_dir / "policy_notes.json").write_text(json.dumps(
+            {"owner": "someone", "notes": "asserts nothing"}))
 
-        t_a3636f8f splits that list in two, which is the whole point of the
-        card: a file this check has never seen stays NAMED (un-verifiable is a
-        verdict the operator has to see), while a KNOWN non-stream writer — the
-        token ledger, the proxy's launch record — is excluded by name and says
-        nothing at all. The ok-less files below are still in that first group.
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is None, result["detail"]
+        assert "policy_notes.json: not-checked (no ok/timestamp)" in \
+            result["detail"]
+
+    def test_live_state_dir_verdict_is_never_green(self, tmp_path):
+        """The exact live directory (ledger + launch record + the ok-less
+        stopgap + the two policy writers + healthy streams): survive it (no
+        crash) and report non-green, naming every file the check could not
+        assert anything about AND was not declared a non-stream.
+
+        t_a3636f8f split that list into KNOWN (excluded by name: the token
+        ledger, the proxy's launch record) vs UNSEEN (stays NAMED).
+        t_a889dbee moves two more files across the line — kanban_paused.json
+        and reasoning_policy.json were the last UNSEEN ok-less files on the
+        live box, and this card's decision declares them non-streams, so the
+        only file left naming itself is the orch_waker.json stopgap shape.
         """
         from hscc_daemon.verify import check_daemon_streams
         state_dir = build_live_state_dir(tmp_path / "state")
@@ -247,14 +286,13 @@ class TestCheckDaemonStreamsSchemaTolerance:
 
         assert result["ok"] is not True          # never "all healthy"
         assert result["ok"] is not False         # unrecognised != a fault
-        for fn in ("orch_waker.json", "kanban_paused.json",
-                   "reasoning_policy.json"):
-            assert fn in result["detail"]
-        # The two known non-stream files are gone from the verdict entirely:
-        # neither a false red (the launch record's age) nor a permanent
-        # UNVERIFIED (the ledger's list shape).
-        assert "kmon_orch_tokens.json" not in result["detail"]
-        assert "proxy_launch.json" not in result["detail"]
+        assert "orch_waker.json" in result["detail"]
+        # Every KNOWN non-stream is gone from the verdict entirely: neither a
+        # false red (the launch record's age) nor a permanent UNVERIFIED
+        # (the ledger's list shape, the pause document, the config snapshot).
+        for fn in ("kmon_orch_tokens.json", "proxy_launch.json",
+                   "kanban_paused.json", "reasoning_policy.json"):
+            assert fn not in result["detail"]
 
     def test_run_all_survives_live_shaped_state_and_other_rows_report(
             self, tmp_path):
@@ -474,20 +512,114 @@ class TestCheckDaemonStreamsNonStreamExclusions:
         assert result["ok"] is True, result["detail"]
         assert result["detail"] == "all 1 streams healthy"
 
+    # ── the policy writers (t_a889dbee): declared, excluded, green ──────────
+
+    def test_paused_policy_document_is_excluded_by_name(self, tmp_path):
+        """kanban_paused.json (literal ``{}`` when nothing is paused) is a
+        POLICY document, not a stream — and the pause feature is NOT
+        unchecked: its liveness stream, kanban_enforce, sits in the SAME dir
+        stamped fresh and is judged like any other. The card's DoD green case
+        for this file.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "kanban_paused.json").write_text(json.dumps(
+            LIVE_KANBAN_PAUSED))
+        _write_stream(str(state_dir), "kanban_enforce")
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is True, result["detail"]
+        assert result["detail"] == "all 2 streams healthy"
+
+    def test_reasoning_policy_snapshot_is_excluded_by_name(self, tmp_path):
+        """reasoning_policy.json is a CONFIG SNAPSHOT written per template
+        apply — one write, idempotent, months-old by design on an unchanged
+        fleet. Stamped-stale would be the proxy_launch lie (t_a3636f8f);
+        not-checked was the permanent UNVERIFIED this card closes.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        snap = state_dir / "reasoning_policy.json"
+        snap.write_text(json.dumps(LIVE_REASONING_POLICY))
+        _backdate(str(snap), 30 * 86400)  # last template apply: a month ago
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is True, result["detail"]
+        assert result["detail"] == "all 1 streams healthy"
+        assert "reasoning_policy" not in result["detail"]
+
+    def test_one_character_off_the_policy_names_is_still_judged(self, tmp_path):
+        """NAME, never shape — both directions at once.
+
+        ``kanban_paused2.json`` (the {} policy shape) and
+        ``reasoning_policyX.json`` (the config-snapshot shape) are NOT
+        declared. If "skip the two policy files" ever decayed into "skip
+        policy-shaped dicts", these would vanish — and so would every future
+        policy claim nobody has vetted. They stay ``not-checked`` and hold
+        the row UNVERIFIED.
+        """
+        from hscc_daemon.verify import check_daemon_streams
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        (state_dir / "kanban_paused2.json").write_text("{}")
+        (state_dir / "reasoning_policyX.json").write_text(
+            json.dumps(LIVE_REASONING_POLICY))
+        _write_stream(str(state_dir), "gateway")
+
+        result = check_daemon_streams(state_dir=str(state_dir))
+
+        assert result["ok"] is None, result["detail"]
+        assert "kanban_paused2.json: not-checked (no ok/timestamp)" in \
+            result["detail"]
+        assert "reasoning_policyX.json: not-checked (no ok/timestamp)" in \
+            result["detail"]
+
     # ── the drift guard: the names follow the WRITERS ───────────────────────
 
     def test_the_exclusion_names_are_the_current_writer_names(self):
-        """Pin the literal set against the two writers' own constants.
+        """Pin the literal set against the FOUR writers' own constants.
 
         The exclusion is by name, so a rename on either side silently re-opens
         the false red: ``check_daemon_streams`` cannot know a file is a launch
-        record unless its stem is listed. This case is what fails instead.
+        record, a policy document or a config snapshot unless its stem is
+        listed. This case is what fails instead.
+
+        Two of the four constants live in hyphenated sibling plugin dirs
+        (rolelib.py, cluster_template.py — not importable from this leg), so
+        those two are pinned by SOURCE TEXT: the literal default path each
+        writer resolves when ``HSCC_REASONING_POLICY`` is unset. A writer that
+        renames its file trips this regex; a test that sets the env var
+        cannot, and the source string is what actually ships.
         """
-        from hscc_daemon import health, kanban_live, verify
+        import re
+        from pathlib import Path
+
+        from hscc_daemon import health, kanban_live, kanban_pause, verify
 
         assert health.PROXY_LAUNCH_STREAM in verify._NON_STREAM_STATE_NAMES
         ledger_stem = os.path.basename(kanban_live.LEDGER_PATH)[:-len(".json")]
         assert ledger_stem in verify._NON_STREAM_STATE_NAMES
+        # The pause document: the writer's/doctor's own NAME constant (not
+        # STATE_PATH — that is a whole-path test fence in this package).
+        pause_stem = os.path.splitext(kanban_pause.PAUSED_FILENAME)[0]
+        assert pause_stem in verify._NON_STREAM_STATE_NAMES
+        # The config snapshot: same literal default in BOTH writers.
+        root = Path(__file__).resolve().parents[2]
+        pat = re.compile(
+            r'HSCC_REASONING_POLICY",\s*"[~]/\.hscc/state/([a-z_]+)\.json"')
+        for rel in ("hscc-roles/rolelib.py",
+                    "hscc-cluster/cluster_template.py"):
+            m = pat.search((root / rel).read_text(encoding="utf-8"))
+            assert m, f"{rel}: HSCC_REASONING_POLICY default path not found"
+            assert m.group(1) in verify._NON_STREAM_STATE_NAMES, (
+                f"{rel} resolves the policy at {m.group(1)!r}, which is not "
+                "excluded — the row would go permanently UNVERIFIED again")
 
     def test_the_cron_watcher_stamps_ride_the_same_predicate(self):
         """One list, one code path: the GAP-B-4 exclusions are a SUBSET of the
