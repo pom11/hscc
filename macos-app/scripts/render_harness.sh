@@ -61,6 +61,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      "$IOS/Sources/HSCCWidgets/KanbanMonitorWidget.swift" \
      "$IOS/Sources/HSCCWidgets/NeedsMeWidget.swift" \
      "$IOS/Sources/HSCCWidgets/MergeQueueWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/OrchpadWidget.swift" \
      "$IOS/Sources/Shared/ClusterMonitorViewModel.swift" \
      "$IOS/Sources/Shared/ClusterMonitorTables.swift" \
      "$IOS/Sources/Shared/ClusterNodeTally.swift" \
@@ -68,6 +69,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      "$IOS/Sources/Shared/ClusterLockScreen.swift" \
      "$IOS/Sources/Shared/NeedsMeReading.swift" \
      "$IOS/Sources/Shared/MergeQueueReading.swift" \
+     "$IOS/Sources/Shared/OrchpadReading.swift" \
      "$IOS/Sources/Shared/CardsRunningProjection.swift" \
      "$IOS/Sources/Shared/ClusterGraphReading.swift" \
      "$IOS/Sources/HSCCWidgets/GraphWidgetViews.swift" \

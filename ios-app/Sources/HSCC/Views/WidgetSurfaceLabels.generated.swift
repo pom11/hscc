@@ -13,6 +13,7 @@ extension WidgetSurfaceKind {
         case .widgetKanbanMonitor: return "Boards"
         case .widgetNeedsMe: return "Needs Me"
         case .widgetMergeQueue: return "Merge Queue"
+        case .widgetOrchpad: return "Orchpad"
         case .liveActivityClusterHealth: return "Cluster watch"
         }
     }
@@ -25,6 +26,7 @@ extension WidgetSurfaceKind {
         case .widgetKanbanMonitor: return "list.bullet.rectangle"
         case .widgetNeedsMe: return "bell.badge"
         case .widgetMergeQueue: return "arrow.triangle.merge"
+        case .widgetOrchpad: return "list.bullet.clipboard"
         case .liveActivityClusterHealth: return "heart.text.square"
         }
     }

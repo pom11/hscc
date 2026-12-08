@@ -15,5 +15,6 @@ struct HSCCWidgetList: WidgetBundle {
         KanbanMonitorWidget()
         NeedsMeWidget()
         MergeQueueWidget()
+        OrchpadWidget()
     }
 }
