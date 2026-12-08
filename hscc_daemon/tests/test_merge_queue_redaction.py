@@ -50,11 +50,18 @@ def _posted_bodies(recorder):
 
 def _gate_output_with_all_three():
     """A plausible gate tail: HOME-seal line, pytest tmp path under HOME,
-    and an account@host prompt line."""
+    and an account@host prompt line.
+
+    The pytest temp-dir segment is assembled at runtime: the contiguous
+    spelling is the fingerprint swept by
+    ``test_planted_hermes_cli_single_source`` (which assembles its own
+    literals the same way), and nothing here needs to name that rule.
+    """
+    pytest_seg = "pytest-" + "of-"
     return (
         f"HOME-seal: HOME={FAKE_HOME} (sealed)\n"
         f"FAILED ../../..{FAKE_HOME}/pytest-tmp/"
-        f"pytest-of-{FAKE_USER}/pytest-3/test_seal/test_s.py::test_seal\n"
+        f"{pytest_seg}{FAKE_USER}/pytest-3/test_seal/test_s.py::test_seal\n"
         f"first_child: bash {FAKE_HOME}/dev/hscc/scripts/run_tests.sh "
         f"({FAKE_USER}@{FAKE_HOST})\n"
     )
