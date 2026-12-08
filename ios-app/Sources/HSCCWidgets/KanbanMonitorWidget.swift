@@ -13,10 +13,16 @@ import WidgetKit
 //   small  — "Open cards" and the top four boards by open count: name + total,
 //            a stacked bar split running (accent) / todo (secondary) / blocked
 //            (orange), length proportional to the largest open count.
-//   medium — "Open cards by board" + as-of, four rows with the board name,
-//            stacked bar and "N done" today, plus the legend row.
-//   large  — every active board (up to ten) as medium rows, the worker-slot
-//            strip "R of C slots" and the footer "D done 24h · B blocked".
+//   medium — the w10-M mockup table: NativeHeader "BOARDS" with the
+//            "caps R/C" worker-slot readout, a grey column-label row
+//            (board / run / ready / blocked), a hairline, then one
+//            single-line row per top board: name primary, run green,
+//            ready blue, blocked warning-coloured only when non-zero.
+//            The mockup's `today` sparkline needs per-board history this
+//            route never answers, so it is not drawn.
+//   large  — every active board (up to ten) as stacked-bar rows, the
+//            worker-slot strip "R of C slots" and the footer
+//            "D done 24h · B blocked".
 //   scoped — the same bar for ONE board (the existing scope intent), its
 //            column counts and the titles of that board's running cards.
 //
@@ -400,6 +406,15 @@ struct KanbanMonitorEntry: TimelineEntry {
     /// The rectangular header: "BOARDS · N RUNNING".
     var rectangularHeadline: String {
         "BOARDS · \(KanbanMonitorReading.text(runningTotal)) RUNNING"
+    }
+
+    /// The w10-M header's right slot: "caps R/C", the server's own
+    /// `max_in_progress` cap (widened by `slotCap` when a row claims more
+    /// workers than the cap). No cap on the wire → no right slot, never an
+    /// invented denominator.
+    var capacityLine: String? {
+        guard let slotCap else { return nil }
+        return "caps \(runningTotal)/\(slotCap)"
     }
 
     /// The freshness line the Home Screen families can afford.
@@ -984,6 +999,94 @@ struct SmallKanbanMonitor: View {
     }
 }
 
+// The w10-M table: a grey column-label row, a hairline, then one single-line
+// 13 pt row per board — name primary, `run` always green, `ready` always the
+// system-blue token, `blocked` warning-coloured ONLY when its own count says
+// so, neutral when zero. A count the payload never carried stays an em dash,
+// never a 0. The mockup's `today` sparkline is a per-board time series: this
+// surface reads only `mobile/summary`, which carries no per-board history, so
+// that column is not drawn and nothing is invented for it.
+private struct BoardTable: View {
+    let rows: [KanbanBoardRow]
+
+    var body: some View {
+        Grid(alignment: .topLeading, horizontalSpacing: 12, verticalSpacing: 0) {
+            GridRow {
+                label("board")
+                label("run")
+                label("ready")
+                label("blocked")
+            }
+            Divider()
+                .gridCellColumns(4)
+            ForEach(rows) { row in
+                GridRow {
+                    Text(row.board)
+                        .font(NativeStyle.sub())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    value(row.running, ink: .value(NativeStyle.ok))
+                    value(row.ready, ink: .value(NativeStyle.accent))
+                    value(row.blocked, ink: blockedInk(row.blocked))
+                }
+                .padding(.vertical, 3)
+                if row.id != rows.last?.id {
+                    Divider()
+                        .gridCellColumns(4)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilitySummary)
+    }
+
+    private var accessibilitySummary: String {
+        rows.map { row in
+            "\(row.board): \(KanbanMonitorReading.text(row.running)) running, "
+                + "\(KanbanMonitorReading.text(row.ready)) ready, "
+                + "\(KanbanMonitorReading.text(row.blocked)) blocked"
+        }
+        .joined(separator: ". ")
+    }
+
+    /// Which ink a present count draws with. NEVER pass the `Color.primary`
+    /// constant: it resolves to surface-black in this tree (pixel-proven: a
+    /// 0 drawn from it scanned 0.01 on the 0.05 surface), while the
+    /// `.primary` SHAPE STYLE — every other cell's path — resolves white.
+    private enum Ink {
+        case value(Color)
+        case neutral
+    }
+
+    /// Blocked is a status, not a tally: the mockup colours it only when a
+    /// board actually has blocked cards; zero keeps full neutral ink.
+    private func blockedInk(_ count: Int?) -> Ink {
+        guard let count, count > 0 else { return .neutral }
+        return .value(NativeStyle.warn)
+    }
+
+    private func label(_ text: String) -> some View {
+        Text(text)
+            .font(NativeStyle.small())
+            .foregroundStyle(.secondary)
+    }
+
+    /// nil is the route's silence, not the board's zero: an em dash, muted.
+    @ViewBuilder
+    private func value(_ count: Int?, ink: Ink) -> some View {
+        let cell = Text(KanbanMonitorReading.text(count))
+            .font(NativeStyle.number(13))
+        if count == nil {
+            cell.foregroundStyle(.secondary)
+        } else if case .value(let color) = ink {
+            cell.foregroundStyle(color)
+        } else {
+            cell.foregroundStyle(.primary)
+        }
+    }
+}
+
 struct MediumKanbanMonitor: View {
     let entry: KanbanMonitorEntry
 
@@ -1000,27 +1103,21 @@ struct MediumKanbanMonitor: View {
     }
 
     private var mediumBody: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            BoardsHeader(entry: entry, title: "Open cards by board")
+        VStack(alignment: .leading, spacing: 5) {
+            NativeHeader(title: "Boards", right: entry.capacityLine)
             if entry.rows.isEmpty {
                 Spacer(minLength: 0)
                 NoOpenCards()
                 Spacer(minLength: 0)
             } else {
-                ForEach(entry.topBoards) { row in
-                    BoardBarRow(row: row, maxOpen: entry.maxOpenCards)
-                }
+                BoardTable(rows: entry.topBoards)
             }
             Spacer(minLength: 0)
-            HStack(spacing: 6) {
-                BoardsLegend()
-                Spacer(minLength: 0)
-                if let partial = entry.partialLine {
-                    Text(partial)
-                        .font(NativeStyle.small())
-                        .foregroundStyle(NativeStyle.warn)
-                        .lineLimit(1)
-                }
+            if let partial = entry.partialLine {
+                Text(partial)
+                    .font(NativeStyle.small())
+                    .foregroundStyle(NativeStyle.warn)
+                    .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
