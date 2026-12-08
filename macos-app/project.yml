@@ -332,6 +332,12 @@ targets:
       - path: ../ios-app/Sources/Shared/CardsRunningProjection.swift
       # The one design system + WidgetStyle SwiftUI bridge.
       - path: ../ios-app/Sources/HSCC/Views/Theme.swift
+      # The cluster header's H mark. REQUIRED, not optional: this target takes
+      # `../ios-app/Sources/HSCCWidgets` by DIRECTORY, so it compiles
+      # `ClusterWidgetViews.swift`, and a target that draws the header without
+      # the mark fails "cannot find 'HSCCMark' in scope" instead of shipping a
+      # tile with no brand.
+      - path: ../ios-app/Sources/HSCC/Views/HSCCMark.swift
     entitlements:
       path: Sources/HSCCMacWidgets.entitlements
       properties:

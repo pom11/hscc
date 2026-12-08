@@ -306,6 +306,12 @@ struct FleetNodeLine: Equatable, Identifiable {
     let gpuTempC: Double?
     let running: Int?
     let waiting: Int?
+    /// The slots this node's sparkrun row reports busy / free (`used_slots` /
+    /// `free_slots`), nil when the route did not say. The cluster small
+    /// tile's slots ring sums these across the frame; a row that never
+    /// answered about its slots keeps the pair nil rather than a 0.
+    let usedSlots: Int?
+    let freeSlots: Int?
     let error: String?
     /// The node's own GPU wattage, straight from its monitor sample.
     let gpuPowerW: Double?
@@ -353,6 +359,8 @@ struct FleetNodeLine: Equatable, Identifiable {
         self.running = row?.running
         self.waiting = row?.waiting
         self.genTps = row?.gen_tps
+        self.usedSlots = host.used_slots
+        self.freeSlots = host.free_slots
     }
 }
 

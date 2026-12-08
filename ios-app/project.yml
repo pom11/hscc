@@ -516,6 +516,10 @@ targets:
       - path: Sources/Shared/CardsRunningProjection.swift
       # Theme tokens shared with the app (design-system palette, no raw hex).
       - path: Sources/HSCC/Views/Theme.swift
+      # The cluster header's H mark is the SHIPPED brand mark, compiled into
+      # this target exactly as Theme.swift is: one owner of the icon's three
+      # rectangles rather than a widget-local re-drawing of them.
+      - path: Sources/HSCC/Views/HSCCMark.swift
     entitlements:
       path: Sources/HSCCWidgets.entitlements
       properties:

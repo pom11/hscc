@@ -13,11 +13,12 @@ import WidgetKit
 // cluster_widget_check.sh refuses a cluster body reaching kanban data, and
 // an invented curve is forbidden.
 //
-// small  — header + clock, a system ring on the answered/judged pair with
-//          the big tally, one util bar per node with its label, and a
-//          dot + state-word + tok/s footer.
-// medium — a header naming the fleet pair, then four node tiles: name and
-//          temperature, the big GPU %, a util bar, power and tok/s.
+// small  — header + clock, a slots ring (busy/total, silent inside) beside
+//          the big busy number, one util bar per node with its dotted-octet
+//          label, and a dot + `4/4 up · 0 waiting` footer.
+// medium — a header naming the fleet pair and carrying the status line, then
+//          four node tiles: dotted name and temperature, the big GPU %, an
+//          area spark, and one `run/slots · W` line. No clock footer (w07).
 // large  — header, a ring + verdict block (state word, tally · tok/s ·
 //          hottest, models and daemon), the node tiles as a 2x2 grid, and
 //          the 2 h total-throughput chart this size pays for.
@@ -106,6 +107,25 @@ private struct ClusterC1Label: View {
     }
 }
 
+/// The mockup's header row (w02/w07/w17/w19): the brand chip and the
+/// surface's name in CAPS. The chip is the shipped mark as a FILLED accent
+/// rounded square with a WHITE H (w07, and the popover header before it) —
+/// the `HSCCMark` geometry is still the app icon's three rectangles, drawn by
+/// the shared `HSCCMarkChip` rather than re-drawn here.
+private struct ClusterHeader: View {
+    var body: some View {
+        HStack(spacing: 4) {
+            HSCCMarkChip(size: 14)
+            Text("CLUSTER")
+                .font(NativeStyle.label())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Cluster")
+    }
+}
+
 /// The one gate pane every Home Screen family shows when the surface cannot
 /// draw data: the setup invite, "Paused", or why this refresh is not live.
 private struct ClusterC1Gate: View {
@@ -113,7 +133,7 @@ private struct ClusterC1Gate: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ClusterC1Label(text: "Cluster")
+            ClusterHeader()
             Spacer(minLength: 0)
             Text(entry.shortGateLabel)
                 .font(NativeStyle.hero(24))
@@ -167,23 +187,56 @@ private struct ClusterFleetTallyRing: View {
             }
             .gaugeStyle(.accessoryCircular)
             .tint(ClusterC1Ink.headline(c1))
-            .accessibilityHidden(true) // the big tally beside it speaks
+            // The ring is the only place this pair is printed (w02), so the
+            // ring has to speak it rather than defer to a neighbour.
+            .accessibilityLabel("\(answered) of \(judged) nodes up")
         }
     }
 }
 
-/// One mockup node tile (w07/w17): name and temperature across the top, the
-/// big GPU %, a util bar, and power · tok/s along the bottom. The tile's
-/// sparkline is NOT drawn — no cluster family reads a per-node history, and
-/// an invented curve is forbidden; the util bar is the kit's own glyph for
-/// "how busy right now".
+/// The mockup's small-tile ring (w02): the frame's SLOTS busy/total, not the
+/// node tally — the tally moved to the footer, where the mockup prints it.
+/// The ring draws nothing inside itself: the big number beside it speaks the
+/// pair, and a `4/4` printed DARK inside the ring was unreadable on ember
+/// (t_90125915). No answered slots is no ring — a ring around nothing is an
+/// invented circle.
+private struct ClusterSlotsRing: View {
+    let busy: Int?
+    let total: Int?
+    let loadPercent: Double?
+
+    var body: some View {
+        if let busy, let total, total > 0 {
+            Gauge(value: Double(busy), in: 0...Double(total)) {
+                // EmptyView: a non-nil label is drawn OUTSIDE the ring and
+                // collides with the big number beside it (render-probe rule).
+                EmptyView()
+            } currentValueLabel: {
+                EmptyView()
+            }
+            .gaugeStyle(.accessoryCircular)
+            .tint(NativeStyle.load(loadPercent))
+            .accessibilityLabel("\(busy) of \(total) slots busy")
+        }
+    }
+}
+
+/// One mockup node tile (w07/w17): the dotted-octet name and temperature
+/// across the top, the big GPU % in its load colour, the recorder's per-node
+/// area spark, and the ONE `run/slots · watts` line along the bottom (w07).
+///
+/// The spark is the SAME reduced series the small grid's GPU cell draws
+/// (`ClusterNodeTrends`); a node the recorder cannot answer for keeps the
+/// single-sample bar — the fallback rule `ClusterSmallGridView` already states,
+/// so a tile never draws a flat line off one reading.
 private struct ClusterNodeTile: View {
     let node: ClusterC1Node
+    var trend: ClusterSmallGrid.Trend?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 3) {
-                Text(node.isOrchestrator ? "\(node.label)◆" : node.label)
+                Text(node.dottedLabel)
                     .font(NativeStyle.sub())
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -197,22 +250,90 @@ private struct ClusterNodeTile: View {
             Text(node.gpuPct.map { "\(Int($0.rounded()))%" } ?? "—")
                 .font(NativeStyle.hero(24))
                 .monospacedDigit()
-                .foregroundStyle(NativeStyle.utilisation(node.gpuPct))
+                .foregroundStyle(NativeStyle.load(node.gpuPct))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
-            MeterBar(value: node.gpuPct.map { $0 / 100 },
-                     tint: NativeStyle.utilisation(node.gpuPct),
-                     height: 4)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(node.powerW.map { "\(Int($0.rounded())) W" } ?? "— W")
-                Text(node.genTps.map { "\(Int($0.rounded())) tok/s" } ?? "— tok/s")
+            if let trend {
+                ClusterNodeSparkline(segments: trend.segments,
+                                     color: NativeStyle.load(node.gpuPct))
+                    .frame(height: 10)
+                    .accessibilityHidden(true) // the % above speaks this series
+            } else {
+                MeterBar(value: node.gpuPct.map { $0 / 100 },
+                         tint: NativeStyle.load(node.gpuPct),
+                         height: 4)
             }
-            .font(NativeStyle.small())
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+            Text(node.tileFootLine)
+                .font(NativeStyle.small())
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The mockup's filled-area spark (w07): a line plus a translucent fill in the
+/// node's load colour, one path per segment so a period the recorder did not
+/// answer stays a visible gap. The vertices arrive already normalised 0...1 by
+/// `ClusterSmallGrid.Trend`; this shape only maps them into the rect.
+private struct ClusterNodeSparkline: View {
+    let segments: [[ClusterSmallGrid.TrendPoint]]
+    let color: Color
+
+    var body: some View {
+        GeometryReader { geometry in
+            ForEach(Array(segments.enumerated()), id: \.offset) { _, run in
+                ClusterSparkAreaPath(points: run)
+                    .fill(color.opacity(0.16))
+                ClusterSparkLinePath(points: run)
+                    .stroke(color, style: StrokeStyle(lineWidth: 1.2,
+                                                      lineCap: .round,
+                                                      lineJoin: .round))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// The area under a spark segment, closed to the baseline.
+private struct ClusterSparkAreaPath: Shape {
+    let points: [ClusterSmallGrid.TrendPoint]
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard let first = points.first, let last = points.last else { return path }
+        path.move(to: CGPoint(x: rect.minX + CGFloat(first.x) * rect.width, y: rect.maxY))
+        for point in points {
+            path.addLine(to: ClusterSparkGeometry.vertex(point, in: rect))
+        }
+        path.addLine(to: CGPoint(x: rect.minX + CGFloat(last.x) * rect.width, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// The spark segment itself.
+private struct ClusterSparkLinePath: Shape {
+    let points: [ClusterSmallGrid.TrendPoint]
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard let first = points.first else { return path }
+        path.move(to: ClusterSparkGeometry.vertex(first, in: rect))
+        for point in points.dropFirst() {
+            path.addLine(to: ClusterSparkGeometry.vertex(point, in: rect))
+        }
+        return path
+    }
+}
+
+private enum ClusterSparkGeometry {
+    /// y grows upward with the value, which a top-origin rect has to invert.
+    static func vertex(_ point: ClusterSmallGrid.TrendPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(x: rect.minX + CGFloat(point.x) * rect.width,
+                y: rect.maxY - CGFloat(point.y) * rect.height)
     }
 }
 
@@ -262,22 +383,32 @@ struct SmallClusterWidget: View {
         let c1 = entry.c1
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                ClusterC1Label(text: "Cluster")
+                ClusterHeader()
                 Spacer(minLength: 0)
                 AsOfStamp(date: c1.dataAt)
             }
 
             HStack(spacing: 8) {
-                ClusterFleetTallyRing(c1: c1)
-                    .frame(width: 44, height: 44)
+                // w02: the ring encodes the frame's SLOTS busy/total and says
+                // nothing inside itself; the BIG number sits to its right and
+                // the footer carries the node tally. No slots answer is no
+                // ring, never a ring around nothing.
+                ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,
+                                 loadPercent: c1.slotsLoadPercent)
+                    .frame(width: 52, height: 52)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(c1.tally)
-                        .font(NativeStyle.hero(30))
-                        .monospacedDigit()
-                        .foregroundStyle(ClusterC1Ink.headline(c1))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                    ClusterC1Label(text: "nodes up")
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(c1.slotsBusyText)
+                            .font(NativeStyle.hero(30))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.6)
+                        Text(c1.slotsTotalText)
+                            .font(NativeStyle.small())
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    ClusterC1Label(text: "slots busy")
                 }
                 Spacer(minLength: 0)
             }
@@ -286,9 +417,9 @@ struct SmallClusterWidget: View {
                 ForEach(c1.nodes.prefix(4)) { node in
                     VStack(spacing: 3) {
                         MeterBar(value: node.gpuPct.map { $0 / 100 },
-                                 tint: NativeStyle.utilisation(node.gpuPct),
+                                 tint: NativeStyle.load(node.gpuPct),
                                  height: 4)
-                        Text(node.label)
+                        Text(node.dottedLabel)
                             .font(NativeStyle.small())
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -300,15 +431,17 @@ struct SmallClusterWidget: View {
 
             Spacer(minLength: 0)
 
-            // Mockup w02 footer: status dot + word only. tok/s stays out of
-            // this line — it would reach into the corner the
-            // StaleModifier label owns bottom-trailing (visible in every
-            // stale render), and the mockup keeps this footer short.
+            // Mockup w02 footer: status dot + the `4/4 up · 0 waiting` line,
+            // in secondary grey — the dot alone carries the state colour, so
+            // the sentence stays legible on every theme. tok/s stays out of
+            // this line: it would reach into the corner the StaleModifier
+            // label owns bottom-trailing (visible in every stale render).
             HStack(spacing: 4) {
                 ClusterStatusDot(color: ClusterC1Ink.headline(c1))
-                Text(c1.headline)
+                Text(c1.statusLine)
                     .font(NativeStyle.small())
-                    .foregroundStyle(ClusterC1Ink.headline(c1))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
@@ -336,19 +469,23 @@ struct MediumClusterWidget: View {
         let c1 = entry.c1
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
-                ClusterC1Label(text: "Cluster")
+                ClusterHeader()
                 Spacer(minLength: 0)
-                Text("\(c1.tally) up · \(c1.tokText)")
+                // w07: the header right is the `4/4 up · 0 waiting` status
+                // line — the one sentence this surface prints. tok/s left it
+                // with the de-dup pass; the time went next (w07 shows none).
+                Text(c1.statusLine)
                     .font(NativeStyle.small())
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
 
             HStack(spacing: 6) {
                 ForEach(c1.nodes.prefix(4)) { node in
                     Tile {
-                        ClusterNodeTile(node: node)
+                        ClusterNodeTile(node: node, trend: entry.nodeTrends[node.label])
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -359,7 +496,9 @@ struct MediumClusterWidget: View {
             }
 
             Spacer(minLength: 0)
-            AsOfStamp(date: c1.dataAt)
+            // w07 has NO clock footer row under the tiles: the mockup's only
+            // line here is the header's status sentence, and StaleModifier
+            // still owns the bottom-trailing corner when the data is old.
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .stale(c1.stale)
@@ -384,7 +523,7 @@ struct LargeClusterWidget: View {
         let rows = clusterNodePairs(c1.nodes)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                ClusterC1Label(text: "Cluster")
+                ClusterHeader()
                 Spacer(minLength: 0)
                 AsOfStamp(date: c1.dataAt)
             }
@@ -425,7 +564,7 @@ struct LargeClusterWidget: View {
                     GridRow {
                         ForEach(row) { node in
                             Tile {
-                                ClusterNodeTile(node: node)
+                                ClusterNodeTile(node: node, trend: entry.nodeTrends[node.label])
                             }
                             .frame(maxWidth: .infinity)
                         }
@@ -460,7 +599,7 @@ struct ExtraLargeClusterWidget: View {
         let c1 = entry.c1
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                ClusterC1Label(text: "Cluster")
+                ClusterHeader()
                 Spacer(minLength: 0)
                 Text("every \(c1.refreshMinutes) min")
                     .font(NativeStyle.small())
@@ -505,7 +644,7 @@ struct ExtraLargeClusterWidget: View {
                             GridRow {
                                 ForEach(row) { node in
                                     Tile {
-                                        ClusterNodeTile(node: node)
+                                        ClusterNodeTile(node: node, trend: entry.nodeTrends[node.label])
                                     }
                                     .frame(maxWidth: .infinity)
                                 }

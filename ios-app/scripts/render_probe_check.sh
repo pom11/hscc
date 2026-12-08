@@ -122,6 +122,7 @@ echo "compiling the real widget body + the real theme for a headless render..."
 
 if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_probe_check" \
      "$THEME" \
+     Sources/HSCC/Views/HSCCMark.swift \
      "$VIEWS" \
      "$METRICS" \
      Sources/HSCCWidgets/NativeStyleKit.swift \

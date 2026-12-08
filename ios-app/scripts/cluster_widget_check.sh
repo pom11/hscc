@@ -114,7 +114,91 @@ fail_when_absent "the shared kit owns MeterBar" "$KIT" 'struct MeterBar'
 fail_when_absent "the shared kit owns Tile" "$KIT" 'struct Tile'
 fail_when_absent "the shared kit owns the stale/offline rule" "$KIT" 'struct StaleModifier'
 fail_when_absent "temperature bands are 70/75" "$KIT" 'celsius >= 75'
-fail_when_absent "utilisation warns above 85" "$KIT" 'percent > 85'
+fail_when_absent "the load band turns at 85" "$KIT" 'percent > 85'
+fail_when_absent "a busy machine paints the brand accent, not the Native blue" "$KIT" \
+  'percent > 85 ? Theme.Semantic.accent : ok'
+
+# ---------------------------------------------------------------------------
+# w02/w07 — the four cluster corrections (t_e143a67c), each pinned to the
+# string a body must contain. These are the shapes a render proves in pixels
+# and a compile cannot: a header that lost its mark, a tile that fell back to
+# a bar, a headline that reprinted the ring's own pair.
+# ---------------------------------------------------------------------------
+
+echo ""
+echo "w02/w07 cluster corrections"
+
+fail_when_absent "every Home Screen header is the H chip + the CLUSTER caption" "$VIEWS" \
+  'ClusterHeader()'
+fail_when_absent "the header is the FILLED accent chip with the white mark (w02/w07)" "$VIEWS" \
+  'HSCCMarkChip(size: 14)'
+fail_when_absent "the chip keeps the shipped mark geometry" "$KIT" \
+  'HSCCMark(size: size, color: .white)'
+report "no body prints a lowercase 'Cluster' label — every header is the caption" \
+  "$(grep -n 'ClusterC1Label(text: "Cluster")' "$VIEWS")"
+
+# The tally has exactly ONE drawing site left: the ring's own label. The old
+# small tile drew it a second time as the big number (w02, item 4).
+tallySites=$(grep -c 'Text(c1.tally)' "$VIEWS")
+report "the tally is drawn exactly once (in the ring), got $tallySites" \
+  "$([ "$tallySites" -eq 1 ] || echo x)"
+
+fail_when_absent "a node tile draws the recorder's area spark" "$VIEWS" \
+  'ClusterNodeSparkline(segments: trend.segments'
+fail_when_absent "the spark fills, it is not a bare stroke" "$VIEWS" \
+  'ClusterSparkAreaPath(points: run)'
+fail_when_absent "the tile takes its trend off the entry, keyed by node label" "$VIEWS" \
+  'trend: entry.nodeTrends[node.label]'
+fail_when_absent "a node with no trend keeps the single-sample bar" "$VIEWS" \
+  'MeterBar(value: node.gpuPct.map { $0 / 100 },'
+
+fail_when_absent "the big GPU % paints the load colour" "$VIEWS" \
+  '.foregroundStyle(NativeStyle.load(node.gpuPct))'
+
+fail_when_absent "the small big number is the slots pair, unit in the caption (w02)" "$VIEWS" \
+  'Text(c1.slotsBusyText)'
+
+# The ring is SILENT since t_90125915: the old inner `4/4` printed in a dark
+# default ink and was unreadable on ember. Nothing may sit between the small
+# ring's currentValueLabel braces. Scoped to the slots ring by awk — the
+# Large family's own ring keeps its value label by design (w17).
+slotsRing=$(awk '/struct ClusterSlotsRing/,/^}/' "$VIEWS")
+report "the small ring draws no ink inside itself (no dark 4/4 on ember)" \
+  "$(printf '%s\n' "$slotsRing" | grep -A2 'currentValueLabel: {' \
+      | grep -v 'currentValueLabel' | grep -vF 'EmptyView()' | grep -v '^--' \
+      | grep -vE '^[[:space:]]*}[[:space:]]*$' | grep '[^[:space:]]')"
+
+fail_when_absent "the number half of tok/s stays owned by the text model" "$METRICS" \
+  'var tokValueText: String'
+
+# t_90125915 — the w02/w07 render pass, verbatim from the render review pass.
+fail_when_absent "the small ring encodes slots busy/total, not the node pair" "$VIEWS" \
+  'ClusterSlotsRing(busy: c1.slotsBusy, total: c1.slotsTotal,'
+fail_when_absent "both status lines are the ONE tally + waiting string" "$VIEWS" \
+  'Text(c1.statusLine)'
+fail_when_absent "the status sentence is owned by the text model" "$METRICS" \
+  'var statusLine: String'
+fail_when_absent "a node label is the dotted octet (.244), owner in the text model" "$METRICS" \
+  'var dottedLabel: String'
+fail_when_absent "every node label a cluster body prints is the dotted one" "$VIEWS" \
+  'Text(node.dottedLabel)'
+fail_when_absent "a tile bottom is the ONE run/slots · W line (w07)" "$VIEWS" \
+  'Text(node.tileFootLine)'
+fail_when_absent "the run/slots/watts join is owned by the text model" "$METRICS" \
+  'var tileFootLine: String'
+report "no ◆ role glyph survives a cluster tile (the mockup prints none)" \
+  "$(grep -n '◆' "$VIEWS")"
+fail_when_absent "the slots pair sums only over rows that all answered" "$METRICS" \
+  'reported.count == nodes.count'
+
+# The spark's data is a real read, not an invented curve: the per-host series
+# has to be asked for, and the sizes that draw a tile are the sizes that pay.
+fail_when_absent "the history read asks for the per-host GPU series" "$SUBJECT" \
+  'ClusterHistoryMetric.gpuUtilPct.rawValue'
+fail_when_absent "the medium size pays for the read its tiles draw" "$SUBJECT" \
+  '[.systemMedium, .systemLarge, .systemExtraLarge].contains(family)'
+fail_when_absent "the trend reuses the small grid's reduction" "$METRICS" \
+  'ClusterSmallGrid.trends(from: history)'
 
 report "the C1 bodies draw no removed table view" \
   "$(grep -n 'MonitorTablesBlock\|CLIMonitorHostTableView' "$VIEWS")"
@@ -152,6 +236,7 @@ xcrun swiftc -sdk "$SDK" -o "$TMP/cluster_widget_check" \
   Sources/Shared/WidgetSurfaceKind.generated.swift \
   Sources/Shared/WidgetDataClient.swift \
   scripts/model_decode_check/ThemeStub.swift \
+  Sources/HSCC/Views/HSCCMark.swift \
   scripts/cluster_widget_check/main.swift \
   2> "$TMP/compile.err"
 if [ -s "$TMP/compile.err" ]; then

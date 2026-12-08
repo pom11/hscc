@@ -49,7 +49,12 @@ struct ClusterTimelineProvider: TimelineProvider {
             return .unconfigured
         }
 
-        let wantsHistory = family == .systemLarge || family == .systemExtraLarge
+        // The node tiles' sparkline (w07/w17/w19) reads the same history answer
+        // as the large tile's 2 h chart, so the sizes that draw a node tile or
+        // the chart all pay for the read — and only they do. `gpu_util_pct` is
+        // the per-host series behind a node tile; `gen_tps` is the engine
+        // series behind the 2 h total-throughput chart.
+        let wantsHistory = [.systemMedium, .systemLarge, .systemExtraLarge].contains(family)
         async let monitorTask = WidgetData.read(using: client) { await $0.clusterMonitor() }
         async let historyTask = Self.optionalHistory(client: client, enabled: wantsHistory)
         async let daemonTask = Self.optionalDaemonHost(client: client, enabled: wantsHistory)
@@ -103,8 +108,13 @@ struct ClusterTimelineProvider: TimelineProvider {
     private static func optionalHistory(client: WidgetDataClient,
                                         enabled: Bool) async -> WidgetDataOutcome<ClusterHistoryResponse>? {
         guard enabled else { return nil }
+        // Two metrics, one request: the engine `gen_tps` rows the 2 h chart
+        // sums, and the per-host `gpu_util_pct` rows the node tiles' sparkline
+        // draws. Both come back in the same tier, so no surface mixes tiers.
         return await WidgetData.read(using: client) {
-            await $0.clusterHistory(window: "6h", metrics: [ClusterHistoryMetric.genTps.rawValue])
+            await $0.clusterHistory(window: "6h",
+                                    metrics: [ClusterHistoryMetric.genTps.rawValue,
+                                              ClusterHistoryMetric.gpuUtilPct.rawValue])
         }
     }
 

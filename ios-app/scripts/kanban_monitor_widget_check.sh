@@ -70,6 +70,7 @@ real_sources=(
   "$SUBJECT"
   Sources/HSCCWidgets/WidgetRendering.swift
   Sources/HSCCWidgets/NativeStyleKit.swift
+  Sources/HSCC/Views/HSCCMark.swift
   "${SWIFT_GROUP_WIDGET_CLIENT[@]}"
 )
 harness_sources=(
