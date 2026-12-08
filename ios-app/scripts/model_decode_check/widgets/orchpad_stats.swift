@@ -60,12 +60,14 @@ func checkOrchpadStatsWidget(_ c: DecodeCheck) {
     }
 
     // The #903 review round: `dueDate` used to parse to UTC MIDNIGHT while the
-    // widget's cutoff is `Calendar.current.startOfDay` — a LOCAL midnight.
-    // West of UTC the cutoff lands at 05:00Z of the same date string, so any
-    // item due TODAY compared as already past and rendered overdue. The
-    // projection now takes the calendar the cutoff came from and the due
-    // parses as that calendar's day-start — pinned here at a fixed NON-UTC
-    // zone, both sides of the boundary, never the machine's own.
+    // view's cutoff is `Calendar.current.startOfDay(for: now)` — a LOCAL
+    // midnight. West of UTC the cutoff lands at 05:00Z of the same date
+    // string, so any item due TODAY compared as already past and rendered
+    // overdue. The projection now takes the calendar the cutoff came from
+    // and the due parses as that calendar's day-start. The cutoffs below are
+    // built the way the VIEW builds them (startOfDay of a fixed local noon),
+    // NOT via dueDate — a cutoff derived from the same parse would test
+    // self-consistency, not the bug.
     c.assertions("v1_orchpad.json", "the due comparison is calendar-day based, never a UTC-midnight instant") {
         let payload = try JSONDecoder().decode(OrchpadLite.self,
                                                from: try c.load("v1_orchpad.json"))
@@ -76,42 +78,51 @@ func checkOrchpadStatsWidget(_ c: DecodeCheck) {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(identifier: "UTC")!
 
-        // The parse itself: a day-start, not a UTC midnight — 2026-02-05 in a
-        // UTC-5 zone is 05:00Z (the old code produced 00:00Z: the bug).
+        // The parse itself is a day-start, not a UTC midnight: 2026-02-05 in
+        // a UTC-5 zone is 05:00Z (the old code produced 00:00Z: the bug).
         let est05 = utc.date(from: DateComponents(year: 2026, month: 2, day: 5, hour: 5))!
         c.expect("v1_orchpad.json",
                  "dueDate('2026-02-05', UTC-5) == 2026-02-05T05:00Z — the day's start, not a UTC midnight",
                  OrchpadStats.dueDate("2026-02-05", calendar: west) == est05,
                  "dueDate drifted from day-start semantics")
 
-        // Due 'today' is NOT overdue at the cutoff of its own due day
-        // (old code: 02-05T00:00Z < 02-05T05:00Z → false overdue).
-        let today = OrchpadStats.dueDate("2026-02-05", calendar: west)!
-        let stillToday = OrchpadStats.project(items, cutoff: today, calendar: west)
+        // The review defect, end to end: a UTC-5 user, cutoff = startOfDay of
+        // their own noon (02-05T05:00Z), item due TODAY 02-05. Old code:
+        // 02-05T00:00Z < 02-05T05:00Z → id8 read overdue (count 2). The
+        // day-start parse makes the due EQUAL the cutoff — strictly-before
+        // fails, count 1 (only id11 from 02-01).
+        let nyNoon = utc.date(from: DateComponents(year: 2026, month: 2, day: 5, hour: 17))! // 12:00 EST
+        let todayCutoff = west.startOfDay(for: nyNoon)
         c.expect("v1_orchpad.json",
-                 "west of UTC, cutoff = start of the due day: id11 (02-01) overdue, id8 due TODAY not",
-                 stillToday.overdue == 1, "overdue=\(stillToday.overdue)")
+                 "west of UTC, view cutoff (startOfDay of local today): id11 (02-01) overdue, id8 due TODAY not",
+                 OrchpadStats.project(items, cutoff: todayCutoff, calendar: west).overdue == 1,
+                 "due-today read overdue west of UTC")
 
-        // The boundary flips exactly at the next day's start.
-        let nextDay = OrchpadStats.dueDate("2026-02-06", calendar: west)!
-        let rolledOver = OrchpadStats.project(items, cutoff: nextDay, calendar: west)
+        // It becomes overdue strictly after the due day ends: cutoff =
+        // startOfDay of the next local day (02-06).
+        let nyNoonNext = utc.date(from: DateComponents(year: 2026, month: 2, day: 6, hour: 17))! // 12:00 EST
         c.expect("v1_orchpad.json",
-                 "west of UTC, cutoff = start of the day after the due: id8 flips to overdue",
-                 rolledOver.overdue == 2, "overdue=\(rolledOver.overdue)")
+                 "west of UTC, cutoff = startOfDay of the next local day: id8 flips to overdue",
+                 OrchpadStats.project(items, cutoff: west.startOfDay(for: nyNoonNext),
+                                      calendar: west).overdue == 2,
+                 "flip at the next day's start drifted")
 
-        // Pin the SAME boundaries east of UTC so the rule can never flip
-        // sign there unnoticed either.
+        // Pin the SAME view-shaped boundaries east of UTC (EET = UTC+2 in
+        // February; cutoff of local today is 02-04T22:00Z) so the rule can
+        // never flip sign there unnoticed either.
         var east = Calendar(identifier: .gregorian)
-        east.timeZone = TimeZone(identifier: "Europe/Bucharest")! // EET = UTC+2 in February
+        east.timeZone = TimeZone(identifier: "Europe/Bucharest")!
+        let bucNoon = utc.date(from: DateComponents(year: 2026, month: 2, day: 5, hour: 10))! // 12:00 EET
         c.expect("v1_orchpad.json",
-                 "east of UTC, cutoff = start of the due day: same rule, 1 overdue",
-                 OrchpadStats.project(items, cutoff: OrchpadStats.dueDate("2026-02-05", calendar: east)!,
+                 "east of UTC, view cutoff (startOfDay of local today): same rule, 1 overdue",
+                 OrchpadStats.project(items, cutoff: east.startOfDay(for: bucNoon),
                                       calendar: east).overdue == 1,
-                 "east: overdue at the due-day cutoff drifted")
+                 "east: due-today drifted")
+        let bucNoonNext = utc.date(from: DateComponents(year: 2026, month: 2, day: 6, hour: 10))! // 12:00 EET
         c.expect("v1_orchpad.json",
-                 "east of UTC, cutoff = start of the next day: 2 overdue",
-                 OrchpadStats.project(items, cutoff: OrchpadStats.dueDate("2026-02-06", calendar: east)!,
+                 "east of UTC, cutoff = startOfDay of the next local day: 2 overdue",
+                 OrchpadStats.project(items, cutoff: east.startOfDay(for: bucNoonNext),
                                       calendar: east).overdue == 2,
-                 "east: overdue at the next-day cutoff drifted")
+                 "east: flip drifted")
     }
 }
