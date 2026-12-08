@@ -658,6 +658,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats, .widgetOrchpadNextDue:
+             .widgetOrchpadStats, .widgetThroughput:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -687,6 +688,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
              .widgetOrchpadNextDue, .liveActivityClusterHealth:
+             .widgetThroughput, .liveActivityClusterHealth:
             return []
         }
     }
@@ -763,6 +765,11 @@ extension WidgetSurfaceKind {
         // every line on it (due, title, tags) is part of naming that item —
         // toggling any off leaves a tile that no longer says which item it is.
         case .widgetOrchpadNextDue: return []
+        // The throughput tile is one read drawn together — the hero rate, its
+        // 1 h line, and (medium) the queue rows from the SAME answer — and
+        // neither size view reads `showSections` at all, so a toggle here
+        // would be a control nothing consumes.
+        case .widgetThroughput: return []
         // Only the tally is optional here. The serving state is this
         // activity's HEADLINE — every region of the Island and the Lock
         // Screen row draws from it — and there is no honest rendering of a

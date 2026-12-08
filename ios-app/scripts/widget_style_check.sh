@@ -112,6 +112,7 @@ else
       widgetOrchpad) native_file=Sources/HSCCWidgets/OrchpadWidget.swift ;;
       widgetOrchpadStats) native_file=Sources/HSCCWidgets/OrchpadStatsWidget.swift ;;
       widgetOrchpadNextDue) native_file=Sources/HSCCWidgets/OrchpadNextDueWidget.swift ;;
+      widgetThroughput) native_file=Sources/HSCCWidgets/ThroughputWidget.swift ;;
       *) native_file="" ;;
     esac
     if [ -n "$native_file" ]; then
