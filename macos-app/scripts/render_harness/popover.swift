@@ -19,12 +19,39 @@ import SwiftUI
 //     live answer, just with the client removed, never a second formatting
 //     rule and never a request.
 //
-// The dropdown body still reads `Theme.Semantic` (the un-themed shipped
-// look): B-wave cards make surfaces token-driven. Here the theme reaches the
-// render as its backdrop + font design, exactly as it does for widgets —
-// the theme axis of this harness is the token layer, and a theme that a
-// surface does not consume yet is a fact to report, not to fake.
+// The dropdown body is token-driven (the B-wave rule, popover.swift's own
+// header states it): its theme resolves through the shipped `themeOverride`
+// seam, so every surface in a frame reads the theme the loop names — a
+// light theme can never render a dark floating surface. The pre-seam renders
+// did exactly that (every body resolved to the DEFAULT theme, because a
+// swiftc CLI has no App Group to read), which is the defect t_7ab2ca7c
+// pixel-proves fixed. The `popover-actions` leg additionally samples the
+// panel's padding band and refuses a frame whose ink is not its own theme.
 // ===========================================================================
+
+/// Read ONE pixel of a written raster, UNTRANSFORMED. Measured colour trap:
+/// the PNG decodes back as calibrated RGB and `Color(red:g:b:)` — how every
+/// token is built — lands in it verbatim, so `colorAt(...)`'s raw components
+/// are the number to compare; calling `usingColorSpace(.sRGB)` here would
+/// apply a second gamma on top of an already-correct value and every exact
+/// claim would read false. Returns 0...1 components.
+func samplePixel(_ raster: Raster, x: Int, y: Int) -> (Double, Double, Double)? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: raster.path)),
+          let rep = NSBitmapImageRep(data: data),
+          let c = rep.colorAt(x: x, y: y) else {
+        return nil
+    }
+    return (Double(c.redComponent), Double(c.greenComponent), Double(c.blueComponent))
+}
+
+/// A pixel snapped to its 8-bit byte triple as `#RRGGBB`, for a Set and for
+/// the failure line. The distinctness pass tolerates rounding, nothing
+/// coarser — two themes one byte apart on one channel are still two themes.
+func quantize255(_ rgb: (Double, Double, Double)) -> String {
+    String(format: "#%02X%02X%02X",
+           Int((rgb.0 * 255).rounded()), Int((rgb.1 * 255).rounded()),
+           Int((rgb.2 * 255).rounded()))
+}
 
 @MainActor
 func fixtureSnapshot(fixturesDir: String, now: Date) -> DashboardSnapshot {
@@ -137,6 +164,30 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
     var written = 0
     var actionsWritten = 0
     var failures = 0
+    // The band-sample per theme, in file order for the distinctness pass.
+    var bandSamples: [(theme: String, rgb: (Double, Double, Double))] = []
+    // BEFORE pixels, the non-vacuity half of the claim: each theme's
+    // opaque bg2 must differ from every other, or "the panel samples its
+    // own theme" could never distinguish those two frames. Graphite's bg2
+    // is translucent by design (the frosted-glass reference), so it is
+    // exempt from exactness here — and from the exact match below — and
+    // covered instead by the pairwise-distinct SAMPLES pass, whose
+    // pre-seam witness is this: without `themeOverride` every frame
+    // resolves to the default theme and the samples collide by identity.
+    var bg2Refs: [(theme: String, rgb: (Double, Double, Double), opaque: Bool)] = []
+    for t in AppTheme.allCases {
+        let (r, g, b, a) = components(t.tokens.bg2)
+        let opaque = a > 0.99
+        for prev in bg2Refs where prev.opaque && opaque {
+            if abs(r - prev.rgb.0) < 2.0 / 255, abs(g - prev.rgb.1) < 2.0 / 255,
+               abs(b - prev.rgb.2) < 2.0 / 255 {
+                print("FAIL: themes \(prev.theme)/\(t.rawValue) share an opaque bg2 — "
+                      + "the panel sample cannot tell those frames apart")
+                return 1
+            }
+        }
+        bg2Refs.append((t.rawValue, (r, g, b), opaque))
+    }
     for theme in AppTheme.allCases {
         let tokens = theme.tokens
         let themeDir = "\(outRoot)/macos/\(theme.rawValue)"
@@ -152,7 +203,8 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
         // ObservableObject — no controller, no timer, no network.
         let view = DashboardView(dashboard: monitor,
                                  headerIcon: Image(systemName: "h.square.fill"),
-                                 clusterName: "Sample cluster")
+                                 clusterName: "Sample cluster",
+                                 themeOverride: theme)
             .environmentObject(SparkleUpdater())
             .padding(.vertical, 2)
             .background(themeBackdrop(tokens))
@@ -177,7 +229,8 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
         let openView = DashboardView(dashboard: monitor,
                                      headerIcon: Image(systemName: "h.square.fill"),
                                      clusterName: "Sample cluster",
-                                     actionsPinnedOpen: true)
+                                     actionsPinnedOpen: true,
+                                     themeOverride: theme)
             .environmentObject(SparkleUpdater())
             .padding(.vertical, 2)
             .background(themeBackdrop(tokens))
@@ -186,10 +239,51 @@ func renderPopover(fixturesDir: String, outRoot: String, now: Date) -> Int32 {
                                 scale: RENDER_SCALE, outDir: themeDir)
         if let r = openOut, r.bytes > 0, r.wide >= 720, r.high > 200 {
             actionsWritten += 1
+            // The pixel claim (t_7ab2ca7c): a point inside the panel's
+            // BOTTOM PADDING BAND must read this theme's own ink. The band
+            // is empty by construction (`sm` of padding under the last
+            // row), so the sample can never land on a glyph — and it sits
+            // 80 px inside the panel's right edge, clear of the largest
+            // corner radius (22 pt = 44 px) and clear of the 1 px stroke.
+            // Geometry: the render tree is the view (width 360, frame's
+            // own) + 2 pt of outer vertical padding, at RENDER_SCALE 2;
+            // the panel's bottom edge sits xl(24)+2 pt above the render's,
+            // its right edge sm(8) inside it.
+            if let band = samplePixel(r, x: r.wide - 96, y: r.high - 61) {
+                bandSamples.append((theme.rawValue, band))
+                if let ref = bg2Refs.first(where: { $0.theme == theme.rawValue }),
+                   ref.opaque {
+                    let d = max(abs(band.0 - ref.rgb.0), abs(band.1 - ref.rgb.1),
+                                abs(band.2 - ref.rgb.2))
+                    if d > 3.0 / 255 {
+                        failures += 1
+                        print("FAIL: popover-actions/\(theme.rawValue): panel band reads "
+                              + "(\(band.0), \(band.1), \(band.2)) — not this theme's bg2 "
+                              + "(\(ref.rgb.0), \(ref.rgb.1), \(ref.rgb.2)); a mismatch here "
+                              + "is the dark-panel-on-a-light-theme defect, unmasked.")
+                    }
+                }
+            } else {
+                failures += 1
+                print("FAIL: popover-actions/\(theme.rawValue): band sample point unreadable")
+            }
         } else {
             failures += 1
             print("FAIL: popover-actions/\(theme.rawValue) did not render")
         }
+    }
+    // The graphite clause, stated as a fact about the SAMPLES rather than a
+    // recomposited colour: five frames from five themes that all resolve
+    // their surfaces per-theme must yield five different band reads. Pre-
+    // seam this pass could not exist — every band was the default theme's,
+    // byte for byte.
+    let distinct = Set(bandSamples.map {
+        quantize255($0.rgb)
+    })
+    if distinct.count != bandSamples.count {
+        failures += 1
+        print("FAIL: popover-actions band samples are not theme-distinct: "
+              + bandSamples.map { "\($0.theme)=\(quantize255($0.rgb))" }.joined(separator: " "))
     }
     print("popover: \(written) written, \(failures) failed — 1 surface x "
           + "\(AppTheme.allCases.count) themes (+ \(actionsWritten) pinned-open action frames)")

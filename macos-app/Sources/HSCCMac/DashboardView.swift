@@ -47,6 +47,16 @@ struct DashboardView: View {
     /// `actionsShown` when the gear is tapped.
     var actionsPinnedOpen: Bool = false
 
+    /// Seam for the render harness only: THIS render's theme (t_7ab2ca7c).
+    /// The selection lives in the shared App-Group key, which a swiftc-CLI
+    /// render can neither inject nor be pointed at — and a harness that
+    /// WROTE that key would flip the operator's live selection for the app
+    /// and every widget. So the per-theme loop hands each render its theme
+    /// here instead, exactly like `headerIcon` supplies a glyph the CLI
+    /// cannot resolve from a catalog. The app passes nothing and keeps the
+    /// live read below.
+    var themeOverride: AppTheme?
+
     /// Whether the footer's gear panel is currently open (the live path).
     @State private var actionsShown = false
 
@@ -54,7 +64,12 @@ struct DashboardView: View {
     /// same fact `onAppear` relies on for a Settings write), so a theme
     /// change in the iOS app or this app's Appearance pane is visible on the
     /// next open — no observers, no refresh plumbing, one read per render.
-    var theme: AppTheme { AppThemeSelection.current() }
+    /// The render harness resolves each frame's theme through
+    /// `themeOverride` instead, because a swiftc CLI has no App Group
+    /// (t_7ab2ca7c) — without that seam every themed surface in this pane
+    /// silently renders at the DEFAULT theme no matter which theme the
+    /// harness loop names, which is exactly the dark-on-paper defect.
+    var theme: AppTheme { themeOverride ?? AppThemeSelection.current() }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.md.rawValue) {
