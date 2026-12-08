@@ -1417,6 +1417,41 @@ def _tail(text, lines=MAX_GATE_TAIL_LINES):
     return "\n".join(rows[-lines:])
 
 
+def _pr_commit_author_identities(repo, pr, runner):
+    """Distinct-author identities a squash of PR ``pr`` would Co-author.
+
+    Reads ``gh api repos/<repo>/pulls/<pr>/commits`` (the same authorship
+    GitHub composes the squash trailer from). ``None`` when the answer
+    cannot be read — callers STAY LENIENT: a gh hiccup must not park the
+    FIFO, only a CONFIRMED outsider identity may withhold a merge.
+    """
+    proc = _gh(["api", f"repos/{repo}/pulls/{pr}/commits"], None, runner)
+    if proc is None or proc.returncode != 0:
+        return None
+    try:
+        commits = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(commits, list):
+        return None
+    identities = []
+    for item in commits:
+        author = ((item or {}).get("commit") or {}).get("author") or {}
+        name = author.get("name")
+        if name:
+            identities.append((str(name), str(author.get("email") or "")))
+    return identities
+
+
+def _disallowed_pr_author_identities(repo, pr, runner):
+    """Commit authors on the PR outside the fleet identity set (may be [])."""
+    identities = _pr_commit_author_identities(repo, pr, runner)
+    if not identities:
+        return []
+    from . import commit_identity
+    return commit_identity.disallowed_identities(identities)
+
+
 #: A gate's own words for "this went red", matched at the START of a line so a
 #: progress line, a dot line or prose that merely mentions a failure cannot join
 #: the digest.  Two buckets, because they answer two different questions:
@@ -4426,6 +4461,23 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
     cancel = _cancel_reason(state_path, project, entry, cfg)
     if cancel:
         return _stop_cancelled(state_path, project, entry, cancel)
+
+    # Identity gate: a squash-merge publishes a Co-authored-by trailer for
+    # EVERY distinct commit author, and GitHub composes it server-side — so
+    # a PR carrying an author outside the fleet set (pom11 / a known role
+    # name, per hscc_daemon/commit_identity.py) must never squash onto
+    # PUBLIC main (the #880 shape). Withhold the merge and park the entry;
+    # the fix is re-authoring the branch commits with the configured
+    # identity, which the pre-commit identity guard now prevents anyway.
+    outsiders = _disallowed_pr_author_identities(cfg["repo"], pr, gh_runner)
+    if outsiders:
+        _requeue_waiting(state_path, project, entry)
+        names = ", ".join(sorted({name for name, _email in outsiders}))
+        log(f"merge-queue {project}: PR #{pr} commits carry author "
+            f"identities outside the fleet set ({names}); merge withheld — "
+            "re-author those commits with the configured pom11 identity",
+            "WARN")
+        return {"pr": pr, "result": "waiting"}
 
     merge = _gh(["pr", "merge", str(pr), "--squash",
                  "--delete-branch", "--match-head-commit", head_sha],
