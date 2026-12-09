@@ -169,7 +169,7 @@ struct MediumOrchpadNextUp: View {
         VStack(alignment: .leading, spacing: 3) {
             // The header word and its tally are the mockup's own line:
             // title "Orchpad · next up", right "N open · P3 n · P2 n · n due".
-            NativeHeader("Orchpad · next up",
+            NativeHeader(title: "Orchpad · next up",
                          right: OrchpadNextUp.headerTally(entry.items))
             ForEach(rows, id: \.id) { row in
                 NextUpRow(row: row, clock: clock)
@@ -184,7 +184,7 @@ struct MediumOrchpadNextUp: View {
 
     private var emptyContent: some View {
         VStack(alignment: .leading, spacing: 4) {
-            NativeHeader("Orchpad · next up")
+            NativeHeader(title: "Orchpad · next up")
             Spacer(minLength: 0)
             Text("Nothing queued")
                 .font(NativeStyle.small())
@@ -259,18 +259,23 @@ private struct PriorityBox: View {
     let priority: Int?
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 3, style: .continuous)
-            .strokeBorder(borderInk, lineWidth: 1.5)
-            .frame(width: 11, height: 11)
-            .accessibilityHidden(true) // the P-label next to it says it in words
-    }
-
-    private var borderInk: Color {
-        switch priority {
-        case 3: return NativeStyle.bad
-        case 2: return NativeStyle.warn
-        default: return .quaternary
+        // One switch, three concrete stroke calls: `.quaternary` is a
+        // ShapeStyle, not a Color, so the ink cannot live in one value.
+        Group {
+            switch priority {
+            case 3:
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .strokeBorder(NativeStyle.bad, lineWidth: 1.5)
+            case 2:
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .strokeBorder(NativeStyle.warn, lineWidth: 1.5)
+            default:
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .strokeBorder(.quaternary, lineWidth: 1.5)
+            }
         }
+        .frame(width: 11, height: 11)
+        .accessibilityHidden(true) // the P-label next to it says it in words
     }
 }
 
