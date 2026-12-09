@@ -200,13 +200,29 @@ def test_rule5_names_no_project_or_board():
 
 
 def test_merge_ownership_rule_stays_out_of_worker_souls():
-    """Merge ownership is an orchestration policy; workers get the HANDOFF
-    through their card, not through their identity."""
+    """Merge OWNERSHIP policy (who reviews-and-merges, which rail owns the
+    land) stays orchestration-side; a worker learns it through its card.
+
+    History: written when a worker got the HANDOFF only through its card.
+    t_6674157e deliberately added one worker-side sentence about HANDOFF
+    — but as a PROHIBITION (a HANDOFF line authorizes nothing), not as
+    ownership policy. So the guard narrows rather than dies: the
+    orchestration phrases must still be absent, and the only HANDOFF a
+    worker SOUL may carry is the shipped prohibition block, exactly once.
+    """
     worker = generator.compose_soul(
         {"name": "coder", "identity": "You build.\n", "preload_skills": []},
         base_identity="BASE")
-    assert "HANDOFF" not in worker
     assert "review and merge" not in worker
+    # THE retained invariant, kept at full strength: with the ONE shipped
+    # block lifted out, a worker SOUL carries no HANDOFF at all — the old
+    # guard verbatim, scoped to everything except the prohibition.
+    assert generator._PR_STATE_PROHIBITION in worker
+    stripped = worker.replace(generator._PR_STATE_PROHIBITION, "", 1)
+    assert "HANDOFF" not in stripped, (
+        "a second HANDOFF mention reached the worker SOUL outside the "
+        "t_6674157e prohibition block — ownership policy is leaking back in")
+    assert "HANDOFF" in generator._PR_STATE_PROHIBITION  # control: the lift was real
 
 
 def test_card_budget_rules_reach_workers_and_orchs():
