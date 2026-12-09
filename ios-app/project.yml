@@ -310,6 +310,9 @@ targets:
       # The next-due tile's selection + copy (t_70b6a0be), same rule: the
       # view draws only what OrchpadNextDue computes.
       - path: Sources/Shared/OrchpadNextDue.swift
+      # The next-up list's order + copy (t_e3ce9829), same rule: the
+      # view draws only what OrchpadNextUp computes.
+      - path: Sources/Shared/OrchpadNextUp.swift
       # "Test connection" probes EVERY saved address (one row each) through
       # this shared implementation, so iOS and macOS report identically.
       - path: Sources/Shared/ConnectionAddressProbe.swift
@@ -497,6 +500,9 @@ targets:
       # The next-due tile's selection + copy (t_70b6a0be), named by
       # OrchpadNextDueWidget in this target's directory.
       - path: Sources/Shared/OrchpadNextDue.swift
+      # The next-up list's order + copy (t_e3ce9829), same rule: the
+      # view draws only what OrchpadNextUp computes.
+      - path: Sources/Shared/OrchpadNextUp.swift
       # `ClusterFleet`'s host tally IS this projection (t_f2867fb3) — the
       # cluster-health Live Activity runs the same call, so the widget and the
       # bubble cannot disagree about a fleet that is half down.
