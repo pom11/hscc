@@ -657,8 +657,6 @@ extension WidgetSurfaceKind {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
-             .widgetOrchpadStats:
-             .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats, .widgetOrchpadNextDue:
             return false
         case .liveActivityClusterHealth: return true
