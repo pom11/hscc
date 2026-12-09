@@ -30,7 +30,8 @@ extension WidgetSurfaceKind {
             return nil
         case .liveActivityClusterHealth:
             return nil
-        case .widgetOrchpad, .widgetOrchpadStats, .widgetOrchpadNextDue:
+        case .widgetOrchpad, .widgetOrchpadStats, .widgetOrchpadNextDue,
+             .widgetOrchpadNextUp:
             // systemSmall/Medium/Large at most, no accessory families for
             // any orchpad surface, so the Lock Screen line is omitted
             // exactly like Live Activities.

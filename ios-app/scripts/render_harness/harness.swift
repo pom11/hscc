@@ -198,6 +198,7 @@ struct Fixtures {
     let orchpadStats: OrchpadLite
     let orchpadNextDue: OrchpadLite
     let throughput: ClusterHistoryResponse
+    let orchpadNextUp: OrchpadLite
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -228,7 +229,8 @@ struct Fixtures {
             orchpadStats: decode(OrchpadLite.self, "orchpad_stats.json"),
             orchpadNextDue: decode(OrchpadLite.self, "orchpad_next_due.json"),
             throughput: decode(ClusterHistoryResponse.self,
-                               "throughput_history.json"))
+                               "throughput_history.json"),
+            orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"))
     }
 }
 
@@ -307,6 +309,7 @@ struct HarnessEntries {
     let node: NodeEntry
     let orchpadNextDue: OrchpadEntry
     let throughput: ThroughputEntry
+    let orchpadNextUp: OrchpadEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -388,6 +391,16 @@ struct HarnessEntries {
                                         history: f.throughput),
                                      failure: nil, refreshMinutes: 30,
                                      paused: false, now: now)
+        // The next-up surface renders from a 6-item fixture of the SAME wire:
+        // 5 open items spanning P3/P2/P1/nil-priority with due days around
+        // the pinned clock, so the shipped projection itself decides which
+        // 4 rows and which due words print. No surface numbers are harness
+        // literals.
+        orchpadNextUp = OrchpadEntry(date: now, configured: true,
+                                     feed: OrchpadFeed.from(f.orchpadNextUp),
+                                     failure: nil, partialReason: nil,
+                                     ageMinutes: nil, refreshMinutes: 30,
+                                     paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -402,7 +415,8 @@ struct HarnessEntries {
          ("orchpad-stats", orchpadStats.staleState),
          ("throughput", throughput.staleState),
          ("node", node.staleState),
-         ("orchpad-next-due", orchpadNextDue.staleState)]
+         ("orchpad-next-due", orchpadNextDue.staleState),
+         ("orchpad-next-up", orchpadNextUp.staleState)]
     }
 }
 
@@ -552,6 +566,16 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
             "l": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
             "xl": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
+        ]),
+        // systemMedium is the ONLY shipped next-up family (#886 rule again):
+        // the other slugs render the same medium body the widget's own
+        // defensive arm answers with, so the size axis proves the ONE
+        // layout it ships.
+        ("orchpad-next-up", [
+            "s": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
+            "m": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
+            "l": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
+            "xl": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
         ]),
     ]
 }
