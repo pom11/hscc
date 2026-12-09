@@ -5708,14 +5708,39 @@ def test_a_red_handback_with_no_card_creates_a_fix_card(tmp_path, monkeypatch):
     body = runner.bodies["t_fix_1"]
     # The queue's failure evidence leads; the rule is on the card.
     assert "FAILED hscc_daemon/tests/test_x.py::test_y" in body
-    assert "hscc merge-queue add alpha 12" in body
-    assert "no hand-merge" in body
+    assert "hand it back to the reviewer" in body
+    assert "merge-queue add" not in body
     assert "wt/t_card" in body
     # The comment/reassign went to the NEW card, not to a cardless no-op.
     assert handed[0][0] == "t_fix_1" and handed[0][1] == "worker"
     assert entry["card"] == "t_fix_1"
     state = mq.load_state(str(tmp_path / "merge-queue-state.json"))
     assert state["projects"]["alpha"]["fix_cards"]["12"]["card"] == "t_fix_1"
+
+
+def test_a_fix_card_never_tells_its_worker_to_requeue(tmp_path, monkeypatch):
+    """A red-gate handback composes a fix card that ENDS at the reviewer.
+
+    The queue once templated its own `add` verb into the fix card's checklist,
+    and PR #916 was self-requeued (then readied on a fabricated sign-off) by
+    the card's own run following it. The reviewer's step is not a worker step:
+    the composed body must carry the hand-back sentence and NOT the verb.
+    """
+    monkeypatch.setattr(mq, "_hermes_cli", lambda: "/bin/hermes")
+    runner = _FakeKanbanRunner()
+    entry = {"pr": 916, "card": None, "assignee": "worker",
+             "branch": "wt/t_fix"}
+    handed = []
+
+    _red_handback(tmp_path, entry, runner, handed)
+
+    body = runner.bodies["t_fix_1"]
+    assert "hand it back to the reviewer" in body
+    assert "merge-queue add" not in body
+    # The instruction is the LAST thing on the card: nothing may follow it
+    # with a tempting next command.
+    assert body.rstrip().endswith(
+        "those are the reviewer's steps, not a worker's.")
 
 
 def test_a_red_handback_on_a_done_card_creates_a_fix_card(tmp_path, monkeypatch):

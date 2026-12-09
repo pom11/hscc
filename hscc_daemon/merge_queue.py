@@ -2651,13 +2651,22 @@ def _fix_card_reason(body):
     return (first.rstrip(".").strip() or "needs a fix")[:80]
 
 
-def _fix_card_body(body, project, pr, branch=None):
-    """The queue's failure body plus the one rule a fix card's worker must know."""
+def _fix_card_body(body, branch=None):
+    """The queue's failure body plus the one rule a fix card's worker must know.
+
+    The worker's checklist ENDS at the hand-back: readies, merges and queue
+    adds are the reviewer's steps (t_4596666d). The old tail told the worker to
+    run the queue's own ``add`` verb, and PR #916 was self-requeued by its own
+    fix card's run following it -- the reviewer's step can never be templated
+    into a worker's checklist, so it is absent from this text by test.
+    """
     where = f" (`{branch}`)" if branch else ""
     return (f"{(body or '').rstrip()}\n\n"
             "---\n"
-            f"Fix on the PR branch{where}, push, then "
-            f"`hscc merge-queue add {project} {pr}`; no hand-merge.\n")
+            f"Fix on the PR branch{where}, push, report the new head sha and "
+            "the green-gate evidence on this card, then hand it back to the "
+            "reviewer. Never ready, merge, or re-add the PR yourself -- "
+            "those are the reviewer's steps, not a worker's.\n")
 
 
 def _remembered_fix_card(state_path, project, pr):
@@ -2765,8 +2774,7 @@ def _ensure_fix_card(entry, cfg, body, reason=None, *, state_path=None,
     title = f"PR #{pr} red in merge queue: {reason}"
     if park:
         title = f"[opencode] {title}"
-    text = _fix_card_body(body, project or board, pr,
-                          branch=entry.get("branch"))
+    text = _fix_card_body(body, branch=entry.get("branch"))
     fd, path = tempfile.mkstemp(prefix="merge-queue-fix-", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
