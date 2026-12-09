@@ -129,13 +129,17 @@ generator's existing YAML merge keeps every operator key.
 
 ## Roster (`roles/`)
 
-A full org (27 specs): orchestrator (retired legacy profile), architect, coder,
+A full org (31 specs): orchestrator (retired legacy profile), architect, coder,
 **reviewer**, qa;
 backend/frontend/devops/security/data engineers; ml-engineer, ml-researcher,
 data-scientist; **ios-engineer**, **ecofire-bc-engineer**,
 **ecofire-pontaje-engineer**; product-manager, technical-writer, ux-designer;
 financial-analyst, business-analyst, market-researcher, **marketing**;
-content-writer, social-media-manager, project-manager; worker. `ls roles/` is
+content-writer, social-media-manager, project-manager; worker. The four
+**alias lanes** — **api-contract-engineer**, **business-logic**, **devops**,
+**qa-engineer** — are separate specs with their own identity text, named after
+the live profile dirs they serve; they are NOT shorthand for the source role
+they were first copied from. `ls roles/` is
 the census. New roles are minted with `create` — the roster is data, not code.
 
 `coder` blocks finished work for review; `reviewer` adversarially checks
