@@ -2213,3 +2213,81 @@ def test_sniff_sequence_indent_ignores_block_scalars_and_inline_values():
     assert generator._sniff_sequence_indent(None) is True
 
 
+# -- the four alias-lane specs (t_d5da9abd) ---------------------------------
+#
+# `api-contract-engineer`, `business-logic`, `devops` and `qa-engineer` are
+# live profile dirs that were hand-copied from another role, so each installed
+# SOUL carried the SOURCE role's identity — `role_soul_check` calls that
+# "copy-pasted profile: this worker has run under the wrong role identity".
+# The census (above) only proves a spec named after the DIR exists; it says
+# nothing about what that spec says. These two pins hold the other half of the
+# fix: the spec must speak as the LANE, and the review lane must carry the
+# 9c9b717b prohibition its live copy predates. Pinned on the composed SOUL
+# like the reviewer rules above, never against installed profiles.
+
+_ALIAS_LANES = {
+    # lane -> the source identity sentence its live copy was carrying, taken
+    # from roles/<source>.yaml (measured against ~/.hermes/profiles at
+    # 61ac6a4b: each live SOUL opens with exactly this).
+    "api-contract-engineer": "You are the backend-engineer specialist",
+    "business-logic": "You are a code reviewer",
+    "devops": "You are the devops-engineer specialist",
+    "qa-engineer": "You are a QA engineer",
+}
+
+
+def _lane_role_section(lane):
+    """The `## Role: <lane>` span of the SOUL `generate` would write for that
+    spec, whitespace-normalized (compose_soul reflows, raw substring does not).
+
+    Asserted rather than `index()`d so a spec whose `name:` drifted away from
+    the lane fails as a named assertion, not as a bare ValueError.
+    """
+    base = open(rolelib.BASE_IDENTITY_PATH, encoding="utf-8").read()
+    spec = rolelib.load_spec(os.path.join(rolelib.ROLES_DIR, f"{lane}.yaml"))
+    assert spec["name"] == lane, (
+        f"roles/{lane}.yaml declares name {spec['name']!r} — the census "
+        "requires the spec name to equal the profile DIR name, and "
+        "`generate` stamps THAT name into the SOUL")
+    soul = generator.compose_soul(spec, base)
+    start = soul.index(f"## Role: {lane}")
+    end = soul.index("## Operational", start)
+    return " ".join(soul[start:end].split()), soul
+
+
+def test_alias_lane_specs_compose_their_own_lane_identity():
+    """Each lane spec names the LANE in the two lines that carry an identity,
+    and never the source role it was copied from."""
+    for lane, source_opener in _ALIAS_LANES.items():
+        section, soul = _lane_role_section(lane)
+        assert f"## Role: {lane}" in soul, f"{lane}: header is not the lane"
+        assert f"You run as the **{lane}** role" in soul, (
+            f"{lane}: the worker ops line must name the lane, or the profile "
+            "reads as the role it was copied from")
+        assert source_opener not in section, (
+            f"roles/{lane}.yaml still carries the source role's identity "
+            f"({source_opener!r}) — that is the copy-paste this card exists "
+            "to end")
+
+
+def test_business_logic_lane_soul_carries_the_pr_state_prohibition():
+    """The safety half of t_d5da9abd: `business-logic` is a READ-ONLY review
+    lane whose live copy predates 9c9b717b, so the spec must restore the
+    reviewer PR-state prohibition. Same contiguous-phrase style as the
+    reviewer pins (deleting the rule, not a word of it, must redden this)."""
+    section, _ = _lane_role_section("business-logic")
+    for phrase in (
+        "You never change a PR's state",
+        "no `gh pr ready`",
+        "no `gh pr merge`",
+        "no `hscc merge-queue add`",
+        "no `hscc merge-queue remove`",
+        "no close, no label, no comment that moves a PR",
+        "Human reviewer actions belong to the human",
+    ):
+        assert phrase in section, (
+            "the PR-state prohibition was lost or softened from "
+            "roles/business-logic.yaml — missing: " + phrase)
+
+
+
