@@ -197,6 +197,7 @@ struct Fixtures {
     let orchpad: OrchpadLite
     let orchpadStats: OrchpadLite
     let orchpadNextDue: OrchpadLite
+    let throughput: ClusterHistoryResponse
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -226,6 +227,8 @@ struct Fixtures {
             orchpad: decode(OrchpadLite.self, "orchpad.json"),
             orchpadStats: decode(OrchpadLite.self, "orchpad_stats.json"),
             orchpadNextDue: decode(OrchpadLite.self, "orchpad_next_due.json"))
+            throughput: decode(ClusterHistoryResponse.self,
+                               "throughput_history.json"))
     }
 }
 
@@ -303,6 +306,7 @@ struct HarnessEntries {
     let orchpadStats: OrchpadEntry
     let node: NodeEntry
     let orchpadNextDue: OrchpadEntry
+    let throughput: ThroughputEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -375,6 +379,15 @@ struct HarnessEntries {
                                       failure: nil, partialReason: nil,
                                       ageMinutes: nil, refreshMinutes: 30,
                                       paused: false, now: now)
+        // The Throughput surface projects through the SAME
+        // ThroughputReading.project the shipped provider runs — its own
+        // 1 h history fixture, a distinct answered read, so a frame here
+        // never silently shares the cluster arm's different-window answer.
+        throughput = ThroughputEntry(date: now, configured: true,
+                                     reading: ThroughputReading.project(
+                                        history: f.throughput),
+                                     failure: nil, refreshMinutes: 30,
+                                     paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -387,6 +400,7 @@ struct HarnessEntries {
          ("merge-queue", mergeQueue.staleState),
          ("orchpad", orchpad.staleState),
          ("orchpad-stats", orchpadStats.staleState),
+         ("throughput", throughput.staleState),
          ("node", node.staleState)]
          ("orchpad-next-due", orchpadNextDue.staleState)]
     }
@@ -510,6 +524,16 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
             "l": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
             "xl": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
+        ]),
+        // systemSmall + systemMedium are the shipped Throughput families.
+        // The l/xl slugs render the small body the widget's own `default:`
+        // arm answers with (#886 rule) — honest, because that arm is what
+        // would answer any other ask.
+        ("throughput", [
+            "s": AnyView(SmallThroughput(entry: e.throughput)),
+            "m": AnyView(MediumThroughput(entry: e.throughput)),
+            "l": AnyView(SmallThroughput(entry: e.throughput)),
+            "xl": AnyView(SmallThroughput(entry: e.throughput)),
         ]),
         // systemSmall is the ONLY shipped Node family. The other slugs render
         // the same small body the widget's own `default:` arm renders —

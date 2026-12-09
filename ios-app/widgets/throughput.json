@@ -1,0 +1,31 @@
+{
+  "order": 14,
+  "bundle_order": 13,
+  "kind": "widget",
+  "surface_case": "widgetThroughput",
+  "surface_raw": "widget.throughput",
+  "display_name": "Throughput",
+  "icon": "chart.line.uptrend.xyaxis",
+  "widget_type": "ThroughputWidget",
+  "sources": [
+    "Sources/HSCCWidgets/ThroughputWidget.swift",
+    "Sources/HSCCWidgets/ThroughputReading.swift"
+  ],
+  "coverage_ios": [
+    "declared-and-renders (`SmallThroughput`)",
+    "declared-and-renders (`MediumThroughput`)",
+    "not offered (systemSmall + systemMedium only)",
+    "not offered",
+    "not offered",
+    "not offered"
+  ],
+  "coverage_macos": [
+    "declared-and-renders (`SmallThroughput`)",
+    "declared-and-renders (`MediumThroughput`)",
+    "not offered",
+    "not offered"
+  ],
+  "coverage_source": "`ios-app/Sources/HSCCWidgets/ThroughputWidget.swift`",
+  "decode_hook": "checkThroughputWidget",
+  "id": "throughput"
+}

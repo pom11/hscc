@@ -41,7 +41,8 @@ case "$FIX" in /*) ;; *) FIX="$PWD/$FIX" ;; esac
 [ -d "$FIX" ] || { echo "error: fixtures dir not found: $FIX" >&2; exit 1; }
 for f in monitor.json history.json running_cards.json kanban_blocked.json alerts.json \
          merge_queue.json mobile_summary.json orchpad.json orchpad_stats.json \
-         orchpad_next_due.json; do
+         orchpad_next_due.json \
+         throughput_history.json; do
   [ -f "$FIX/$f" ] || { echo "error: fixture missing: $FIX/$f" >&2; exit 1; }
 done
 
@@ -66,6 +67,8 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/HSCCWidgets/NodeWidget.swift \
      Sources/HSCCWidgets/NodeReading.swift \
      Sources/HSCCWidgets/OrchpadNextDueWidget.swift \
+     Sources/HSCCWidgets/ThroughputWidget.swift \
+     Sources/HSCCWidgets/ThroughputReading.swift \
      Sources/Shared/ClusterMonitorViewModel.swift \
      Sources/Shared/ClusterMonitorTables.swift \
      Sources/Shared/ClusterNodeTally.swift \

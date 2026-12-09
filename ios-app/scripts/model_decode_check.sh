@@ -78,6 +78,10 @@ real_models=(
   # restated as prose by a grep gate.
   Sources/HSCCWidgets/NodeReading.swift
   Sources/Shared/OrchpadNextDue.swift
+  # The fleet-throughput projection (w05/w09 "Throughput"): Foundation-only by
+  # design, so the per-ts fleet sum, the gap rule and the two formatters are
+  # RUN by scripts/model_decode_check/widgets/throughput.swift.
+  Sources/HSCCWidgets/ThroughputReading.swift
   # The history series model (t_2681d3de): the tile's GPU% trend is built from
   # ClusterHistorySeriesSet + the pixel-column downsampler, both Foundation-only,
   # so the join, the reduction and the extremes-preserving property are executed

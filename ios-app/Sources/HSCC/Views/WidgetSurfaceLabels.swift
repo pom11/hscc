@@ -35,6 +35,11 @@ extension WidgetSurfaceKind {
             // any orchpad surface, so the Lock Screen line is omitted
             // exactly like Live Activities.
             return nil
+        case .widgetThroughput:
+            // systemSmall + systemMedium only (w05-S / w09-M), no accessory
+            // families, so the Lock Screen line is omitted exactly like the
+            // other home-screen-only surfaces.
+            return nil
         }
     }
 

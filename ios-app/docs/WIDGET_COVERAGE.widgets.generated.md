@@ -21,6 +21,7 @@ different widgets never share a row here.
 | Orchpad | declared-and-renders (`SmallOrchpad`) | declared-and-renders (`MediumOrchpad`) | declared-and-renders (`LargeOrchpad`) | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadWidget.swift` |
 | Orchpad stats | declared-and-renders (`SmallOrchpadStats`) | absent | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadStatsWidget.swift` |
 | Orchpad next due | declared-and-renders (`SmallOrchpadNextDue`) | absent | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadNextDueWidget.swift` |
+| Throughput | declared-and-renders (`SmallThroughput`) | declared-and-renders (`MediumThroughput`) | not offered (systemSmall + systemMedium only) | not offered | not offered | not offered | `ios-app/Sources/HSCCWidgets/ThroughputWidget.swift` |
 <!-- END iOS WIDGET ROWS -->
 
 ## 3. macOS desktop widgets × family
@@ -36,4 +37,5 @@ different widgets never share a row here.
 | Orchpad | declared-and-renders (`SmallOrchpad`) | declared-and-renders (`MediumOrchpad`) | declared-and-renders (`LargeOrchpad`) | absent | `ios-app/Sources/HSCCWidgets/OrchpadWidget.swift` |
 | Orchpad stats | declared-and-renders (`SmallOrchpadStats`) | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadStatsWidget.swift` |
 | Orchpad next due | declared-and-renders (`SmallOrchpadNextDue`) | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadNextDueWidget.swift` |
+| Throughput | declared-and-renders (`SmallThroughput`) | declared-and-renders (`MediumThroughput`) | not offered | not offered | `ios-app/Sources/HSCCWidgets/ThroughputWidget.swift` |
 <!-- END macOS WIDGET ROWS -->
