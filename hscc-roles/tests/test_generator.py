@@ -201,11 +201,18 @@ def test_rule5_names_no_project_or_board():
 
 def test_merge_ownership_rule_stays_out_of_worker_souls():
     """Merge ownership is an orchestration policy; workers get the HANDOFF
-    through their card, not through their identity."""
+    through their card, not through their identity.
+
+    Updated 2026-12-09 (t_dd1aa267, #920 incident): the worker SOUL now
+    names HANDOFF exactly once — solely to DENY it as authorization for
+    PR-state actions (``_PR_STATE_PROHIBITION``). Ownership is unchanged:
+    the block forbids, it never authorizes.
+    """
     worker = generator.compose_soul(
         {"name": "coder", "identity": "You build.\n", "preload_skills": []},
         base_identity="BASE")
-    assert "HANDOFF" not in worker
+    assert worker.count("HANDOFF") == 1
+    assert "is NOT authorization you may act on" in worker
     assert "review and merge" not in worker
 
 
