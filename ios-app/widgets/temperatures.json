@@ -1,0 +1,31 @@
+{
+  "order": 15,
+  "bundle_order": 14,
+  "kind": "widget",
+  "surface_case": "widgetTemperatures",
+  "surface_raw": "widget.temperatures",
+  "display_name": "Temperatures",
+  "icon": "thermometer.medium",
+  "widget_type": "TemperaturesWidget",
+  "sources": [
+    "Sources/HSCCWidgets/TemperaturesWidget.swift",
+    "Sources/HSCCWidgets/TemperaturesReading.swift"
+  ],
+  "coverage_ios": [
+    "not offered",
+    "not offered",
+    "declared-and-renders (`LargeTemperatures`)",
+    "not offered",
+    "not offered",
+    "not offered"
+  ],
+  "coverage_macos": [
+    "not offered",
+    "not offered",
+    "declared-and-renders (`LargeTemperatures`)",
+    "not offered"
+  ],
+  "coverage_source": "`ios-app/Sources/HSCCWidgets/TemperaturesWidget.swift`",
+  "decode_hook": "checkTemperaturesWidget",
+  "id": "temperatures"
+}

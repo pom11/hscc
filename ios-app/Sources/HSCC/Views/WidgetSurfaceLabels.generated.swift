@@ -20,6 +20,7 @@ extension WidgetSurfaceKind {
         case .widgetOrchpadNextDue: return "Orchpad next due"
         case .widgetThroughput: return "Throughput"
         case .widgetOrchpadNextUp: return "Orchpad next up"
+        case .widgetTemperatures: return "Temperatures"
         }
     }
 
@@ -38,6 +39,7 @@ extension WidgetSurfaceKind {
         case .widgetOrchpadNextDue: return "calendar.badge.clock"
         case .widgetThroughput: return "chart.line.uptrend.xyaxis"
         case .widgetOrchpadNextUp: return "list.bullet.rectangle"
+        case .widgetTemperatures: return "thermometer.medium"
         }
     }
 }

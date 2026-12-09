@@ -41,6 +41,11 @@ extension WidgetSurfaceKind {
             // families, so the Lock Screen line is omitted exactly like the
             // other home-screen-only surfaces.
             return nil
+        case .widgetTemperatures:
+            // systemLarge only (BRIEF 3 · L row 2), no accessory families,
+            // so the Lock Screen line is omitted like the other
+            // home-screen-only surfaces.
+            return nil
         }
     }
 
