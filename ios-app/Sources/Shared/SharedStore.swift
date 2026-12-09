@@ -657,7 +657,8 @@ extension WidgetSurfaceKind {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
-             .widgetOrchpadStats, .widgetOrchpadNextDue, .widgetThroughput:
+             .widgetOrchpadStats, .widgetOrchpadNextDue, .widgetOrchpadNextUp,
+             .widgetThroughput:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -686,7 +687,8 @@ extension WidgetSurfaceKind {
         case .widgetNode: return [.node]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
-             .widgetOrchpadNextDue, .widgetThroughput, .liveActivityClusterHealth:
+             .widgetOrchpadNextDue, .widgetOrchpadNextUp,
+             .widgetThroughput, .liveActivityClusterHealth:
             return []
         }
     }
@@ -763,6 +765,12 @@ extension WidgetSurfaceKind {
         // every line on it (due, title, tags) is part of naming that item —
         // toggling any off leaves a tile that no longer says which item it is.
         case .widgetOrchpadNextDue: return []
+        // The same ruling for the next-up list: every printed piece of a
+        // row (id, priority, status, tags, due) is the queue's own answer
+        // for that item, and the header tally counts the SAME rows the
+        // list draws — toggling any off would empty a counted claim into
+        // an uncounted one.
+        case .widgetOrchpadNextUp: return []
         // The throughput tile is one read drawn together — the hero rate, its
         // 1 h line, and (medium) the queue rows from the SAME answer — and
         // neither size view reads `showSections` at all, so a toggle here
