@@ -214,8 +214,7 @@ extension WidgetSurfaceKind {
         switch self {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
-             .widgetOrchpadStats, .widgetOrchpadNextDue:
-             .widgetOrchpadStats, .widgetThroughput:
+             .widgetOrchpadStats, .widgetOrchpadNextDue, .widgetThroughput:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -244,8 +243,7 @@ extension WidgetSurfaceKind {
         case .widgetNode: return [.node]
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
-             .widgetOrchpadNextDue, .liveActivityClusterHealth:
-             .widgetThroughput, .liveActivityClusterHealth:
+             .widgetOrchpadNextDue, .widgetThroughput, .liveActivityClusterHealth:
             return []
         }
     }
