@@ -226,7 +226,7 @@ struct Fixtures {
             summary: decode(MobileSummaryResponse.self, "mobile_summary.json"),
             orchpad: decode(OrchpadLite.self, "orchpad.json"),
             orchpadStats: decode(OrchpadLite.self, "orchpad_stats.json"),
-            orchpadNextDue: decode(OrchpadLite.self, "orchpad_next_due.json"))
+            orchpadNextDue: decode(OrchpadLite.self, "orchpad_next_due.json"),
             throughput: decode(ClusterHistoryResponse.self,
                                "throughput_history.json"))
     }
@@ -401,7 +401,7 @@ struct HarnessEntries {
          ("orchpad", orchpad.staleState),
          ("orchpad-stats", orchpadStats.staleState),
          ("throughput", throughput.staleState),
-         ("node", node.staleState)]
+         ("node", node.staleState),
          ("orchpad-next-due", orchpadNextDue.staleState)]
     }
 }
@@ -543,6 +543,7 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(NodeSmallView(entry: e.node)),
             "l": AnyView(NodeSmallView(entry: e.node)),
             "xl": AnyView(NodeSmallView(entry: e.node)),
+        ]),
         // systemSmall is the ONLY shipped next-due family (#886 rule): the
         // other slugs render the same small body the widget's own defensive
         // arm answers with, so the size axis proves the ONE layout it ships.
