@@ -17,6 +17,7 @@ extension WidgetSurfaceKind {
         case .widgetOrchpad: return "Orchpad"
         case .widgetOrchpadStats: return "Orchpad stats"
         case .liveActivityClusterHealth: return "Cluster watch"
+        case .widgetOrchpadNextDue: return "Orchpad next due"
         }
     }
 
@@ -32,6 +33,7 @@ extension WidgetSurfaceKind {
         case .widgetOrchpad: return "list.bullet.clipboard"
         case .widgetOrchpadStats: return "chart.bar.fill"
         case .liveActivityClusterHealth: return "heart.text.square"
+        case .widgetOrchpadNextDue: return "calendar.badge.clock"
         }
     }
 }

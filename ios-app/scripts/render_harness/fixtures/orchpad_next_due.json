@@ -1,0 +1,74 @@
+{
+  "ok": true,
+  "boards": [
+    "board-1"
+  ],
+  "items": [
+    {
+      "id": 13,
+      "kind": "task",
+      "description": "Sample power recovery task: full shutdown and recovery checklist for the cluster room",
+      "boards": [
+        "board-1"
+      ],
+      "status": "doing",
+      "priority": 3,
+      "due": "2026-12-07",
+      "tags": [
+        "power",
+        "cluster"
+      ],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-12-01T09:00:00+00:00",
+      "updated": "2026-12-05T09:00:00+00:00"
+    },
+    {
+      "id": 14,
+      "kind": "task",
+      "description": "Sample later task",
+      "boards": [
+        "board-1"
+      ],
+      "status": "todo",
+      "priority": 2,
+      "due": "2026-12-15",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-12-02T09:00:00+00:00",
+      "updated": "2026-12-02T09:00:00+00:00"
+    },
+    {
+      "id": 15,
+      "kind": "task",
+      "description": "Sample done decoy earlier",
+      "boards": [
+        "board-1"
+      ],
+      "status": "done",
+      "priority": 1,
+      "due": "2026-12-05",
+      "tags": [],
+      "parent": null,
+      "subtasks": [],
+      "has_notes": false,
+      "has_url": false,
+      "notes": null,
+      "created": "2026-12-01T09:00:00+00:00",
+      "updated": "2026-12-05T09:00:00+00:00"
+    }
+  ],
+  "stats": {
+    "pads": 1,
+    "total": 3
+  },
+  "error": null,
+  "speak": "Sample: 3 items"
+}

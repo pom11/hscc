@@ -196,6 +196,7 @@ struct Fixtures {
     let summary: MobileSummaryResponse
     let orchpad: OrchpadLite
     let orchpadStats: OrchpadLite
+    let orchpadNextDue: OrchpadLite
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -223,7 +224,8 @@ struct Fixtures {
             mergeQueue: decode(MergeQueueLite.self, "merge_queue.json"),
             summary: decode(MobileSummaryResponse.self, "mobile_summary.json"),
             orchpad: decode(OrchpadLite.self, "orchpad.json"),
-            orchpadStats: decode(OrchpadLite.self, "orchpad_stats.json"))
+            orchpadStats: decode(OrchpadLite.self, "orchpad_stats.json"),
+            orchpadNextDue: decode(OrchpadLite.self, "orchpad_next_due.json"))
     }
 }
 
@@ -300,6 +302,7 @@ struct HarnessEntries {
     let orchpad: OrchpadEntry
     let orchpadStats: OrchpadEntry
     let node: NodeEntry
+    let orchpadNextDue: OrchpadEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -363,6 +366,15 @@ struct HarnessEntries {
                                                       scopeNode: nil),
                          failure: nil, refreshMinutes: 15, paused: false,
                          now: now)
+        // The next-due surface renders from a 3-item fixture of the SAME
+        // wire: id13 open due 2026-12-07 — the day after the pinned clock
+        // — so the shipped projection itself decides 'tomorrow'. The mockup's
+        // numbers are projections' outputs, never harness literals.
+        orchpadNextDue = OrchpadEntry(date: now, configured: true,
+                                      feed: OrchpadFeed.from(f.orchpadNextDue),
+                                      failure: nil, partialReason: nil,
+                                      ageMinutes: nil, refreshMinutes: 30,
+                                      paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -376,6 +388,7 @@ struct HarnessEntries {
          ("orchpad", orchpad.staleState),
          ("orchpad-stats", orchpadStats.staleState),
          ("node", node.staleState)]
+         ("orchpad-next-due", orchpadNextDue.staleState)]
     }
 }
 
@@ -506,6 +519,14 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(NodeSmallView(entry: e.node)),
             "l": AnyView(NodeSmallView(entry: e.node)),
             "xl": AnyView(NodeSmallView(entry: e.node)),
+        // systemSmall is the ONLY shipped next-due family (#886 rule): the
+        // other slugs render the same small body the widget's own defensive
+        // arm answers with, so the size axis proves the ONE layout it ships.
+        ("orchpad-next-due", [
+            "s": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
+            "m": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
+            "l": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
+            "xl": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
         ]),
     ]
 }

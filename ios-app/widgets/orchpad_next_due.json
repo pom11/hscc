@@ -1,0 +1,30 @@
+{
+  "order": 13,
+  "bundle_order": 12,
+  "kind": "widget",
+  "surface_case": "widgetOrchpadNextDue",
+  "surface_raw": "widget.orchpadNextDue",
+  "display_name": "Orchpad next due",
+  "icon": "calendar.badge.clock",
+  "widget_type": "OrchpadNextDueWidget",
+  "sources": [
+    "Sources/HSCCWidgets/OrchpadNextDueWidget.swift"
+  ],
+  "coverage_ios": [
+    "declared-and-renders (`SmallOrchpadNextDue`)",
+    "absent",
+    "absent",
+    "absent",
+    "absent",
+    "absent"
+  ],
+  "coverage_macos": [
+    "declared-and-renders (`SmallOrchpadNextDue`)",
+    "absent",
+    "absent",
+    "absent"
+  ],
+  "coverage_source": "`ios-app/Sources/HSCCWidgets/OrchpadNextDueWidget.swift`",
+  "decode_hook": "checkOrchpadNextDueWidget",
+  "id": "orchpad_next_due"
+}
