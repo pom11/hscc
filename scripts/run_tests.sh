@@ -703,11 +703,14 @@ unset _pin
 #       LOCAL gates only; CI never sees a pack (pinned:
 #       test_a_single_leg_selection_stays_serial_and_silent_at_the_default).
 #
-# WHY THE DEFAULT IS 2 AND NOT 3. The pack measured 1.96x at 2 on this 14-core
-# host; the headroom for a third slot is unmeasured, and the roster's two long
-# legs (hscc-api 449 s, hscc_daemon 331 s) are exactly what a third slot would
-# only partially absorb — with 12 legs the makespan floor is the longest leg, not
-# the queue. This host also runs the fleet control plane (the daemon, the gateway,
+# WHY THE DEFAULT IS 2 AND NOT 3. The pack measured 1.93x at 2, twice, on this
+# 14-core host (2026-12-10, post-#791 posture — the 11-25 1.96x pair predates
+# #791 and is labelled historical in docs/audits/parallel-default-two_t_97013930.md);
+# the headroom for a third slot is unmeasured, and the roster's two long
+# legs (hscc-api ~455 s, hscc_daemon ~416 s at that tree) are exactly what a
+# third slot would only partially absorb — with 12 legs the makespan floor is
+# the longest leg, not the queue. This host also runs the fleet control plane
+# (the daemon, the gateway,
 # the kanban dispatcher), so a wider default pays control-plane latency for a
 # speedup nobody has measured. Raise it by measuring, per leg count and per host.
 #
