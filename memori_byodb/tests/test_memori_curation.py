@@ -13,6 +13,7 @@ would NOT verify aborts the mutation with the DB untouched.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import struct
 
@@ -392,3 +393,49 @@ def test_compact_dry_run_is_read_only_even_with_zero_groups(tmp_path):
     assert "deleted" not in out and "backup" not in out
     assert db.read_bytes() == pre
     assert _backups(db) == []
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━ CLIENT GLUE + TOOL DISPATCH ━━━━━━━━━━━━━━━━━━━━━━━━
+
+def _bare_client(db):
+    # The curation glue reads only self.db_path; __new__ skips __init__, which
+    # would build a live SDK session (and an augmentation worker) the test has
+    # no reason to start — nothing here touches a Memori() object.
+    from memori_byodb._client import MemoriBYODBClient
+
+    client = MemoriBYODBClient.__new__(MemoriBYODBClient)
+    client.db_path = str(db)
+    return client
+
+
+def test_client_glue_routes_to_curation(tmp_path):
+    db, _ = _seed(tmp_path)
+    client = _bare_client(db)
+    out = client.curation_list({"entity": "alice", "limit": 1})
+    assert out["total"] == 2 and out["count"] == 1
+    assert client.curation_forget({"ids": [1]})["matched"] == 1
+    assert client.curation_compact({"threshold": 0.99})["groups"] == 0
+    # Missing id degrades to curation's typed error, not a raw TypeError.
+    assert "error" in client.curation_edit({"id": None, "content": ""})
+
+
+def test_handle_tool_call_dispatches_curation_tools(tmp_path):
+    from memori_byodb import TOOL_SCHEMAS, MemoriBYODBMProvider
+
+    names = {s["name"] for s in TOOL_SCHEMAS}
+    assert {"memori_byodb_list", "memori_byodb_forget",
+            "memori_byodb_edit", "memori_byodb_compact"} <= names
+
+    db, _ = _seed(tmp_path)
+    provider = MemoriBYODBMProvider()
+    provider._client = _bare_client(db)
+
+    listed = json.loads(provider.handle_tool_call("memori_byodb_list", {"fact_id": 3}))
+    assert [i["id"] for i in listed["items"]] == [3]
+
+    forgot = json.loads(provider.handle_tool_call(
+        "memori_byodb_forget", {"ids": [1], "apply": True}))
+    assert forgot["deleted"] == 1 and forgot["backup"]
+    assert _rows(db, "SELECT id FROM memori_entity_fact WHERE id = 1") == []
+
+    assert "error" in json.loads(provider.handle_tool_call("memori_byodb_nope", {}))
