@@ -7,15 +7,22 @@ every path here is a tmp_path file.
 
 The safety contract is the point, so the tests check it three ways: the
 dry-run paths write nothing, every mutating apply leaves a timestamped
-sibling backup whose bytes equal the pre-apply file, and a backup that
-would NOT verify aborts the mutation with the DB untouched.
+sibling backup made through sqlite3's online backup() API (a full readable
+snapshot of the pre-apply rows, integrity-checked), and a backup that
+would NOT verify aborts the mutation with the DB untouched. The compact
+pairwise scan is pure Python with a 2000-fact cap — guarded against
+ever gaining a faiss dependency.
 """
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
+import shutil
 import sqlite3
 import struct
+from pathlib import Path
 
 import pytest
 
@@ -129,6 +136,10 @@ def _backups(db):
     return sorted(p.name for p in db.parent.glob(f"{db.name}.bak-*"))
 
 
+def _fact_ids(db_path):
+    return [r[0] for r in _rows(db_path, "SELECT id FROM memori_entity_fact ORDER BY id")]
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ LIST ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 def test_list_default_is_newest_first_with_compact_rows(tmp_path):
@@ -197,7 +208,6 @@ def test_forget_dry_run_lists_and_deletes_nothing(tmp_path):
 def test_forget_apply_deletes_exactly_the_named_ids_after_backup(tmp_path):
     db, _ = _seed(tmp_path)
     _add_mention(db, 2)
-    pre = db.read_bytes()
 
     out = cur.forget_facts(db, ids=[2], apply=True)
     assert out["deleted"] == 1
@@ -207,7 +217,9 @@ def test_forget_apply_deletes_exactly_the_named_ids_after_backup(tmp_path):
 
     backups = _backups(db)
     assert len(backups) == 1
-    assert (db.parent / backups[0]).read_bytes() == pre
+    # The backup is a complete, readable snapshot of the PRE-delete state
+    # (all four facts), not just a file that happens to exist.
+    assert _fact_ids(db.parent / backups[0]) == [1, 2, 3, 4]
     assert out["backup"] == str(db.parent / backups[0])
 
 
@@ -239,7 +251,6 @@ def test_edit_rewrites_text_and_re_embeds_behind_backup(tmp_path):
         calls.append((texts, model))
         return [[9.0, 0.0, 0.0, 0.0] for _ in texts]
 
-    pre = db.read_bytes()
     out = cur.edit_fact(db, fact_id=2, content="user prefers cloth over paper",
                         embed=fake_embed, model="embed-model")
 
@@ -256,7 +267,10 @@ def test_edit_rewrites_text_and_re_embeds_behind_backup(tmp_path):
 
     backups = _backups(db)
     assert len(backups) == 1
-    assert (db.parent / backups[0]).read_bytes() == pre
+    # The backup holds the PRE-edit row: readable, with the old text.
+    b_row = _rows(db.parent / backups[0],
+                  "SELECT content FROM memori_entity_fact WHERE id = 2")[0]
+    assert b_row[0] == "user switched to cloth napkins"
 
 
 def test_edit_date_override_replaces_date_created(tmp_path):
@@ -284,30 +298,124 @@ def test_edit_unknown_id_or_empty_content_write_nothing(tmp_path):
     assert _backups(db) == []
 
 
-def test_failed_backup_aborts_the_edit_with_db_untouched(tmp_path, monkeypatch):
-    """The safety contract is a precondition, not a best-effort: a copy that
-    does not verify byte-for-byte must abort BEFORE content is written and
-    leave no untrusted backup behind."""
+def test_corrupt_backup_aborts_the_mutation_with_db_untouched(tmp_path, monkeypatch):
+    """The safety contract is a precondition, not a best-effort: a backup
+    whose PRAGMA integrity_check does not report 'ok' must abort BEFORE any
+    content is written and leave no untrusted backup behind (fail-closed)."""
     db, _ = _seed(tmp_path)
     pre = db.read_bytes()
 
-    real_copyfile = cur.shutil.copyfile
+    def corrupt_write(src_conn, dst_conn):
+        # Stands in for backup(): produces a destination FILE that is not a
+        # database at all — exactly the damage the integrity gate must catch.
+        path = Path(dst_conn.execute("PRAGMA database_list").fetchone()[2])
+        dst_conn.close()
+        path.write_bytes(b"definitely not a sqlite database" * 64)
 
-    def corrupt_copy(src, dst, **kw):
-        real_copyfile(src, dst, **kw)
-        with open(dst, "ab") as fh:
-            fh.write(b"corruption")
+    monkeypatch.setattr(cur, "_write_backup", corrupt_write)
 
-    monkeypatch.setattr(cur.shutil, "copyfile", corrupt_copy)
+    def never_embed(texts, model):  # pragma: no cover
+        raise AssertionError("write-side embed must not run after a failed backup")
 
-    def fake_embed(texts, model):
-        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
-
-    with pytest.raises(RuntimeError, match="backup verification failed"):
-        cur.edit_fact(db, fact_id=1, content="should never land", embed=fake_embed)
+    with pytest.raises(RuntimeError,
+                       match="backup verification failed.*integrity_check"):
+        cur.edit_fact(db, fact_id=1, content="should never land",
+                      embed=never_embed)
 
     assert db.read_bytes() == pre
-    assert _backups(db) == []  # the mismatched copy was removed, not trusted
+    assert _backups(db) == []  # the untrusted backup was removed, not trusted
+
+
+# ━━━━━━━━━━━━━━━━━ BACKUP MECHANICS + SCAN CAP (review of #934) ━━━━━━━━━━━━
+
+def _top_level_imports(path):
+    """Root package names imported by the module at `path` (AST, no exec)."""
+    tree = ast.parse(path.read_text())
+    roots = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            roots.add(node.module.split(".")[0])
+    return roots
+
+
+def _curation_file():
+    # getsourcefile can return None for exotic loaders; a test module is a
+    # plain file, so the `or` arm never runs — it just keeps Path() honest.
+    return Path(inspect.getsourcefile(cur) or cur.__file__)
+
+
+def test_backup_goes_through_the_sqlite_backup_api_not_a_file_copy(tmp_path, monkeypatch):
+    """Review item 2: snapshots are made by Connection.backup(), never by a
+    raw copy. Asserted three ways: the seam calls .backup() on the SOURCE
+    connection (fake connections make that call the only observable); a real
+    mutating apply runs with every shutil copy entry-point rigged to fail;
+    and curation.py imports no shutil at all."""
+
+    class _SpyConn:
+        def __init__(self):
+            self.backuped_to = None
+
+        def backup(self, target, **kw):
+            self.backuped_to = target
+
+        def close(self):
+            pass
+
+    src, dst = _SpyConn(), _SpyConn()
+    cur._write_backup(src, dst)
+    assert src.backuped_to is dst  # the API call IS the mechanism
+
+    def no_copy(*a, **k):
+        raise AssertionError("raw file copy attempted; backups go via backup()")
+
+    for name in ("copyfile", "copy", "copy2", "copytree", "move"):
+        monkeypatch.setattr(shutil, name, no_copy)
+
+    db, _ = _seed(tmp_path)
+    out = cur.forget_facts(db, ids=[1], apply=True)  # trips the rig if it copies
+    assert out["deleted"] == 1 and out["backup"]
+    assert _fact_ids(Path(out["backup"])) == [1, 2, 3, 4]  # readable snapshot
+
+    assert "shutil" not in _top_level_imports(_curation_file())
+
+
+def test_compact_refuses_over_cap_and_never_imports_faiss(tmp_path):
+    """Review item 1: the near-dupe grouping stays pure Python — NO faiss
+    import or dependency line anywhere in the package — and compact refuses
+    past the documented cap instead of scanning unbounded."""
+    pkg = _curation_file().parent
+    for py in sorted(pkg.glob("*.py")):
+        assert "faiss" not in _top_level_imports(py), f"faiss import in {py.name}"
+    assert "faiss" not in (pkg / "plugin.yaml").read_text()  # no dep line either
+    assert "faiss" not in __import__("sys").modules
+
+    assert cur.MAX_PAIRWISE_FACTS == 2000
+
+    db = _seed_dupes(tmp_path)  # 5 facts
+    pre = db.read_bytes()
+
+    over = cur.compact_facts(db, threshold=0.92, max_facts=4)
+    assert over["over_cap"] is True
+    assert over["facts"] == 5 and over["max_facts"] == 4
+    assert "error" in over and "over cap" in over["error"]
+    assert "plan" not in over and "groups" not in over  # refused, not scanned
+    assert db.read_bytes() == pre and _backups(db) == []
+
+    # apply=True past the cap still refuses: no backup, nothing dropped.
+    over_apply = cur.compact_facts(db, threshold=0.92, max_facts=4, apply=True)
+    assert over_apply["over_cap"] is True and "backup" not in over_apply
+    assert _fact_ids(db) == [1, 2, 3, 4, 5]
+    assert _backups(db) == []
+
+    # Exactly at the cap the scan runs normally.
+    ok = cur.compact_facts(db, threshold=0.92, max_facts=5)
+    assert ok["groups"] == 1 and "over_cap" not in ok
+
+    # The knob reaches the tool surface (client glue forwards max_facts).
+    client = _bare_client(db)
+    assert client.curation_compact({"max_facts": 4})["over_cap"] is True
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ COMPACT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -354,7 +462,6 @@ def test_compact_threshold_knob_splits_the_group(tmp_path):
 
 def test_compact_apply_keeps_newest_drops_rest_behind_backup(tmp_path):
     db = _seed_dupes(tmp_path)
-    pre = db.read_bytes()
 
     out = cur.compact_facts(db, threshold=0.92, apply=True)
     assert out["dropped"] == 2 and out["backup"]
@@ -363,7 +470,7 @@ def test_compact_apply_keeps_newest_drops_rest_behind_backup(tmp_path):
 
     backups = _backups(db)
     assert len(backups) == 1
-    assert (db.parent / backups[0]).read_bytes() == pre
+    assert _fact_ids(db.parent / backups[0]) == [1, 2, 3, 4, 5]  # full pre-apply snapshot
 
 
 def test_compact_keep_oldest_variant(tmp_path):

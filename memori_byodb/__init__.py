@@ -617,7 +617,10 @@ TOOL_SCHEMAS = [
             "lists the merge plan (groups, which kept). With apply=true it "
             "keeps the NEWEST of each group (keep=oldest to flip) and drops "
             "the rest, behind a verified timestamped backup. Facts are only "
-            "ever merged within one entity."
+            "ever merged within one entity. The pure-Python pairwise scan is "
+            "capped at max_facts selected facts per run (default 2000, no "
+            "vector-index dependency); over the cap the run refuses — "
+            "narrow with entity= or raise max_facts."
         ),
         "parameters": {
             "type": "object",
@@ -638,6 +641,14 @@ TOOL_SCHEMAS = [
                     "type": "string",
                     "enum": ["newest", "oldest"],
                     "description": "Which member of a group survives (default newest).",
+                },
+                "max_facts": {
+                    "type": "integer",
+                    "description": (
+                        "Cap on facts the pairwise scan may process per run "
+                        "(default 2000); over-cap refuses rather than "
+                        "scanning unbounded."
+                    ),
                 },
             },
             "required": [],

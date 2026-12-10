@@ -8,11 +8,15 @@ embedding function injected as an argument so nothing here needs the memori
 SDK (or a live DB) at import or test time.
 
 SAFETY CONTRACT. Every mutating path (``forget_facts`` apply, ``edit_fact``,
-``compact_facts`` apply) copies the DB file to a timestamped sibling
-(``<db>.bak-YYYYmmddTHHMMSS``) and VERIFIES the copy byte-for-byte BEFORE a
-single write goes out. If the backup is missing or differs, the mutation is
-aborted and nothing is touched. ``list_facts`` and every dry-run are pure
-reads — no backup, no write.
+``compact_facts`` apply) snapshots the DB to a timestamped sibling
+(``<db>.bak-YYYYmmddTHHMMSS``) through sqlite3's ONLINE BACKUP API
+(``Connection.backup`` — not a raw file copy, so no -wal pre-checkpoint is
+needed and a concurrent reader/writer cannot tear the snapshot), then runs
+``PRAGMA integrity_check`` ON THE BACKUP and proceeds only if it reports
+``'ok'``. A missing, un-readable or integrity-damaged backup is removed and
+aborts the mutation with the live DB untouched — fail-closed: nothing is
+ever written against an unverified backup. ``list_facts`` and every dry-run
+are pure reads — no backup, no write.
 
 The mutating functions default to ``apply=False`` (dry-run): they report what
 WOULD change and write nothing. Deletion/rewrite only happens on an explicit
@@ -23,7 +27,6 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-import shutil
 import sqlite3
 import struct
 from contextlib import contextmanager
@@ -38,6 +41,12 @@ DEFAULT_MODEL = "all-MiniLM-L6-v2"
 DEFAULT_SIMILARITY_THRESHOLD = 0.92
 SNIPPET_CHARS = 120
 MAX_PAGE = 200
+# Upper bound on how many facts ONE compact_facts run may pairwise-scan.
+# The grouping is pure-Python O(n^2) cosine (deliberately — NO faiss or any
+# other vector-index dependency rides in for it), so an unbounded sweep over
+# a growing store is a quadratic cliff. Beyond the cap compact REFUSES with
+# an explicit over-cap result; narrow with `entity=` or raise `max_facts`.
+MAX_PAIRWISE_FACTS = 2000
 
 
 def _embed_default(texts: list[str], model: str) -> list[list[float]]:
@@ -82,25 +91,45 @@ def _now_stamp() -> str:
     return dt.datetime.now().strftime("%Y%m%dT%H%M%S")
 
 
-def _make_backup(db_path: str | Path) -> Path:
-    """Copy the DB to a timestamped sibling and verify the copy.
+def _write_backup(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
+    """Snapshot ``src`` into the ``dst`` connection via sqlite3's online
+    BACKUP API. One call on purpose: a raw file copy needs a -wal
+    pre-checkpoint and tears under a concurrent writer; the backup API is a
+    consistent snapshot transaction and needs neither. Kept as its own
+    seam so tests can spy/fake the ``backup()`` call itself."""
+    src.backup(dst)
 
-    Checkpoints any -wal first so the copied .db is complete on disk, then a
-    plain file copy (byte-identical by construction, which is what the caller
-    contract asserts). Raises before any mutation if the copy can't be made or
-    doesn't match — the caller must never write past a failed backup.
+
+def _backup_is_intact(backup: Path) -> str:
+    """Run PRAGMA integrity_check over the backup FILE; return its verdict.
+
+    Returns ``'ok'`` only for a healthy database; anything else (a
+    complaint, or an unreadable file raising sqlite3.Error) is a failed
+    verdict the caller must treat as unusable."""
+    try:
+        conn = sqlite3.connect(str(backup), timeout=30)
+        try:
+            row = conn.execute("PRAGMA integrity_check").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return f"unreadable: {exc}"
+    return str(row[0]) if row else "<integrity_check returned no row>"
+
+
+def _make_backup(db_path: str | Path) -> Path:
+    """Snapshot the DB to a timestamped sibling and VERIFY the snapshot.
+
+    Uses the online ``backup()`` API into a fresh sibling file, then gates
+    on ``PRAGMA integrity_check`` of that BACKUP — a raw byte compare would
+    both miss real damage and reject valid snapshots (the backup API may
+    legitimately rewrite pages). Raises before any mutation if the backup
+    can't be made or doesn't verify, and removes the untrusted file — the
+    caller must never write past a failed backup.
     """
     db = Path(db_path)
     if not db.is_file():
         raise FileNotFoundError(f"no memori DB at {db}")
-
-    # Fold the write-ahead log into the main file so the file copy is a full
-    # snapshot, not a snapshot missing whatever still sits in -wal.
-    checkpoint = sqlite3.connect(str(db), timeout=30)
-    try:
-        checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        checkpoint.close()
 
     backup = db.with_name(f"{db.name}.bak-{_now_stamp()}")
     if backup.exists():
@@ -111,12 +140,28 @@ def _make_backup(db_path: str | Path) -> Path:
         backup = db.with_name(
             f"{db.name}.bak-{dt.datetime.now().strftime('%Y%m%dT%H%M%S.%f')}"
         )
-    shutil.copyfile(db, backup)
 
-    if backup.read_bytes() != db.read_bytes():
+    src = sqlite3.connect(str(db), timeout=30)
+    try:
+        dst = sqlite3.connect(str(backup), timeout=30)
+        try:
+            _write_backup(src, dst)
+        finally:
+            dst.close()
+    except BaseException:
+        # A failed backup() can still leave a torn destination file.
+        backup.unlink(missing_ok=True)
+        raise
+    finally:
+        src.close()
+
+    verdict = _backup_is_intact(backup)
+    if verdict != "ok":
         # Do not leave a half-trusted artifact lying next to the live DB.
         backup.unlink(missing_ok=True)
-        raise RuntimeError("backup verification failed: copy differs from source")
+        raise RuntimeError(
+            f"backup verification failed: integrity_check reported {verdict!r}"
+        )
     return backup
 
 
@@ -375,6 +420,7 @@ def compact_facts(
     entity: str | None = None,
     apply: bool = False,
     keep: str = "newest",
+    max_facts: int = MAX_PAIRWISE_FACTS,
 ) -> dict[str, Any]:
     """Find near-duplicate facts by embedding similarity; optionally merge them.
 
@@ -382,10 +428,17 @@ def compact_facts(
     member is kept. ``apply=True`` keeps one survivor per group (NEWEST by
     ``date_created`` unless ``keep='oldest'``) and drops the rest, behind a
     verified timestamped backup. Facts are only ever merged within one entity.
+
+    ``max_facts`` (default ``MAX_PAIRWISE_FACTS`` = 2000) caps how many
+    selected facts the O(n^2) pure-Python grouping may scan — deliberately
+    no faiss dependency. Past the cap the run REFUSES with an explicit
+    ``over_cap`` result before materialising or scanning anything; narrow
+    with ``entity=`` or raise ``max_facts`` to proceed.
     """
     if keep not in ("newest", "oldest"):
         return {"error": "keep must be 'newest' or 'oldest'"}
     threshold = float(threshold)
+    max_facts = max(1, int(max_facts))
 
     with _connect(db_path) as conn:
         where_sql = ""
@@ -393,6 +446,25 @@ def compact_facts(
         if entity:
             where_sql = " WHERE e.external_id = ?"
             params.append(entity)
+        # Cheap count FIRST: over-cap runs refuse before pulling rows, let
+        # alone scanning them pairwise.
+        selected = conn.execute(
+            "SELECT count(*) FROM memori_entity_fact f "
+            "LEFT JOIN memori_entity e ON e.id = f.entity_id" + where_sql,
+            params,
+        ).fetchone()[0]
+        if selected > max_facts:
+            return {
+                "error": (
+                    f"over cap: {selected} facts selected exceeds max_facts="
+                    f"{max_facts}; refusing the O(n^2) pairwise scan — narrow "
+                    "with entity= or raise max_facts"
+                ),
+                "over_cap": True,
+                "facts": selected,
+                "max_facts": max_facts,
+                "apply": bool(apply),
+            }
         rows = conn.execute(
             "SELECT f.id, f.entity_id, f.content, f.content_embedding, f.date_created "
             "FROM memori_entity_fact f "
