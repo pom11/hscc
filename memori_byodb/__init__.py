@@ -187,6 +187,22 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
                 return json.dumps(self._client.agent_feedback(content))
             if tool_name == "memori_byodb_compaction":
                 return json.dumps(self._client.agent_compaction({}))
+            if tool_name == "memori_byodb_list":
+                return json.dumps(
+                    self._client.curation_list(args), ensure_ascii=False
+                )
+            if tool_name == "memori_byodb_forget":
+                return json.dumps(
+                    self._client.curation_forget(args), ensure_ascii=False
+                )
+            if tool_name == "memori_byodb_edit":
+                return json.dumps(
+                    self._client.curation_edit(args), ensure_ascii=False
+                )
+            if tool_name == "memori_byodb_compact":
+                return json.dumps(
+                    self._client.curation_compact(args), ensure_ascii=False
+                )
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
@@ -484,9 +500,148 @@ TOOL_SCHEMAS = [
         "name": "memori_byodb_compaction",
         "description": (
             "Merge similar memories to reduce redundancy. "
-            "Note: BYODB mode does not support compaction (cloud-only feature)."
+            "Note: BYODB mode does not support compaction (cloud-only feature). "
+            "Use memori_byodb_compact for LOCAL near-duplicate merging."
         ),
         "parameters": {"type": "object", "properties": {}},
+    },
+    # ━━━ curation tools (t_774ede6e) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # Browse/delete/rewrite/merge facts in the LOCAL store. The mutating ones
+    # carry the same safety contract as their implementations: dry-run where
+    # meaningful by default, and a timestamped backup next to the DB file
+    # (reported as `backup` in the result) taken and verified before any write.
+    {
+        "name": "memori_byodb_list",
+        "description": (
+            "Browse stored facts as compact rows (id, date, entity, text "
+            "snippet), newest first. Filter by id, date range, entity, or a "
+            "case-insensitive text substring. Paged via limit/offset; the "
+            "result reports the total match count. Read-only."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "description": "Exact fact id.",
+                },
+                "date_start": {
+                    "type": "string",
+                    "description": "Inclusive day range start (ISO date).",
+                },
+                "date_end": {
+                    "type": "string",
+                    "description": "Inclusive day range end (ISO date).",
+                },
+                "entity": {
+                    "type": "string",
+                    "description": "Filter by entity external id.",
+                },
+                "contains": {
+                    "type": "string",
+                    "description": "Case-insensitive substring of the fact text.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Page size (default 20, max 200).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Rows to skip (default 0).",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "memori_byodb_forget",
+        "description": (
+            "Delete facts by explicit ids OR an older_than day cutoff. "
+            "DRY-RUN BY DEFAULT: without apply=true it only lists the matching "
+            "ids and a count. With apply=true it first copies the DB to a "
+            "timestamped backup (reported as `backup`) and verifies it, then "
+            "deletes exactly those facts. At least one selector is required."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Explicit fact ids to delete.",
+                },
+                "older_than": {
+                    "type": "string",
+                    "description": "Delete facts strictly older than this ISO date.",
+                },
+                "apply": {
+                    "type": "boolean",
+                    "description": "Actually delete (default false = dry-run).",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "memori_byodb_edit",
+        "description": (
+            "Rewrite ONE fact's text by id and re-embed it, so recall still "
+            "finds it. The fact's date and counters are kept unless `date` is "
+            "given. Always backs the DB up to a timestamped sibling (reported "
+            "as `backup`) and verifies the copy before writing."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "description": "Fact id to rewrite.",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Replacement fact text.",
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Optional new date_created for the fact.",
+                },
+            },
+            "required": ["id", "content"],
+        },
+    },
+    {
+        "name": "memori_byodb_compact",
+        "description": (
+            "Local compaction: group near-duplicate facts by embedding cosine "
+            "similarity at a configurable threshold (default 0.92). Dry-run "
+            "lists the merge plan (groups, which kept). With apply=true it "
+            "keeps the NEWEST of each group (keep=oldest to flip) and drops "
+            "the rest, behind a verified timestamped backup. Facts are only "
+            "ever merged within one entity."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "threshold": {
+                    "type": "number",
+                    "description": "Cosine similarity at/above which two facts merge (default 0.92).",
+                },
+                "entity": {
+                    "type": "string",
+                    "description": "Optional entity external id to restrict the sweep to.",
+                },
+                "apply": {
+                    "type": "boolean",
+                    "description": "Execute the merge plan (default false = dry-run).",
+                },
+                "keep": {
+                    "type": "string",
+                    "enum": ["newest", "oldest"],
+                    "description": "Which member of a group survives (default newest).",
+                },
+            },
+            "required": [],
+        },
     },
 ]
 

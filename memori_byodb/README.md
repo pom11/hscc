@@ -22,7 +22,11 @@ plugin API — `register(ctx)` calls
 - Captures completed turns on the `on_session_end` hook (`plugin.yaml`).
 - Exposes the `memori_byodb_*` agent tools (`__init__.py::TOOL_SCHEMAS`):
   `memori_byodb_recall`, `memori_byodb_recall_summary`,
-  `memori_byodb_feedback`, `memori_byodb_compaction`.
+  `memori_byodb_feedback`, `memori_byodb_compaction`, and the curation
+  family — `memori_byodb_list`, `memori_byodb_forget`, `memori_byodb_edit`,
+  `memori_byodb_compact` (`curation.py`). The mutating curation tools are
+  dry-run by default where meaningful and take a verified timestamped
+  `<db>.bak-<stamp>` sibling BEFORE any write.
 
 ## Configuration
 
