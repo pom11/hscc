@@ -580,14 +580,16 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
     ]
 }
 
-/// The w17 clip proof (t_77c710c6): every cluster header starts with the
-/// brand chip 12pt inside the frame, so the topmost accent pixel of the
-/// chip can never appear before y = 12pt minus a 4pt tolerance. When the L
-/// stack overflowed, the VStack centred the overflow and the chip's top
-/// half left the frame — a scan of the first rows caught it exactly (the
-/// chip, unlike a text row, is one flat brand colour: Theme.Semantic.accent).
-/// A frame with NO accent at all is the other failure: a lost header.
-func clusterHeaderNotClipped(rasterPath: String, scale: CGFloat) -> String? {
+/// The w17 clip proof (t_77c710c6, re-anchored by t_544970fb): the L header
+/// is the kit's NativeHeader — a THEME-accent (style.accentColor) mark 12pt
+/// inside the frame; the S/M headers stay the brand-accent chip. So the
+/// scan's reference is EITHER ink, per frame; the geometry proof is
+/// unchanged: the topmost accent row can never appear before y = 12pt minus
+/// a 4pt tolerance. When the L stack overflowed, the VStack centred the
+/// overflow and the mark's top half left the frame — a scan of the first
+/// rows caught it exactly. A frame with NO accent at all is the other
+/// failure: a lost header.
+func clusterHeaderNotClipped(rasterPath: String, scale: CGFloat, style: WidgetStyle) -> String? {
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: rasterPath)),
           let img = NSBitmapImageRep(data: data) else {
         return "clip proof could not re-read \(rasterPath)"
@@ -595,11 +597,13 @@ func clusterHeaderNotClipped(rasterPath: String, scale: CGFloat) -> String? {
     // Read UNTRANSFORMED components: a PNG decoded by NSBitmapImageRep
     // answers colorAt in calibrated space, and Color(red:)-built tokens land
     // there verbatim — a .sRGB re-read gamma-shifts every channel ~0.09
-    // (measured, render-probe rule). The chip is a large flat fill, so a
+    // (measured, render-probe rule). The mark is a large flat fill, so a
     // 0.12 window is generous, not fragile.
-    let accent = NSColor(Theme.Semantic.accent)
-    let a = (accent.redComponent, accent.greenComponent, accent.blueComponent)
-    // The chip lives at the left padding (x = 12pt, 14pt wide); scan only
+    let brand = NSColor(Theme.Semantic.accent)
+    let theme = NSColor(style.accentColor)
+    let refs = [(brand.redComponent, brand.greenComponent, brand.blueComponent),
+                (theme.redComponent, theme.greenComponent, theme.blueComponent)]
+    // The mark lives at the left padding (x = 12pt, 14-16pt wide); scan only
     // the top-left block and only every 2px — a full-frame scan is not needed.
     let xLimit = min(img.pixelsWide, Int(48 * scale))
     let yLimit = min(img.pixelsHigh, Int(48 * scale))
@@ -611,9 +615,11 @@ func clusterHeaderNotClipped(rasterPath: String, scale: CGFloat) -> String? {
         var x = 0
         while x < xLimit && !hit {
             if let p = img.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
-               abs(p.redComponent - a.0) < 0.12,
-               abs(p.greenComponent - a.1) < 0.12,
-               abs(p.blueComponent - a.2) < 0.12 {
+               refs.contains(where: {
+                   abs(p.redComponent - $0.0) < 0.12 &&
+                   abs(p.greenComponent - $0.1) < 0.12 &&
+                   abs(p.blueComponent - $0.2) < 0.12
+               }) {
                 hit = true
             }
             x += 2
@@ -625,14 +631,14 @@ func clusterHeaderNotClipped(rasterPath: String, scale: CGFloat) -> String? {
         y += 1
     }
     if firstY < 0 {
-        return "no brand chip in the top block — the header row is not drawn"
+        return "no header mark (brand or theme accent) in the top block — the header row is not drawn"
     }
     if CGFloat(firstY) < (12 - 4) * scale {
-        return "brand chip starts at y=\(firstY)px (< \((12 - 4) * scale)px) — header clipped at the top"
+        return "header mark starts at y=\(firstY)px (< \((12 - 4) * scale)px) — header clipped at the top"
     }
     // The clip signature was a TRUNCATED row profile starting at y=0; a
-    // whole chip reads as a full-height block starting inside the padding.
-    print("header: chip top y=\(firstY)px, \(rows) accent rows — inside frame")
+    // whole mark reads as a full-height block starting inside the padding.
+    print("header: mark top y=\(firstY)px, \(rows) accent rows — inside frame")
     return nil
 }
 
@@ -673,7 +679,7 @@ func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
                    r.high == Int(spec.size.height * RENDER_SCALE) {
                     written += 1
                     if name == "cluster", let clip = clusterHeaderNotClipped(
-                        rasterPath: r.path, scale: RENDER_SCALE) {
+                        rasterPath: r.path, scale: RENDER_SCALE, style: style) {
                         failures += 1
                         print("FAIL: \(name)-\(spec.slug)/\(theme.rawValue): \(clip)")
                     }

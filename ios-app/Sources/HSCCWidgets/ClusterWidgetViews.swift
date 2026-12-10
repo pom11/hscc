@@ -187,10 +187,16 @@ private struct ClusterFleetTallyRing: View {
         if let answered = c1.answered, let judged = c1.judged, judged > 0 {
             let fraction = Double(answered) / Double(judged)
             ZStack {
+                // Strokes are centered on the path: a 4pt ring stroked on a
+                // Circle that FILLS the 50pt frame bleeds 2pt outside its
+                // bounds on every side. Insetting by half the line width
+                // keeps the whole ring inside the frame it is given.
                 Circle()
+                    .inset(by: 2)
                     .stroke(style: StrokeStyle(lineWidth: 4))
                     .foregroundStyle(NativeStyle.track(style))
                 Circle()
+                    .inset(by: 2)
                     .trim(from: 0, to: fraction)
                     .stroke(style: StrokeStyle(lineWidth: 4, lineCap: .round))
                     .rotation(.degrees(-90))
@@ -566,9 +572,13 @@ struct LargeClusterWidget: View {
         // with no axis row (XL keeps 58 + axis; the window name is already
         // the caption above the chart).
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline) {
-                ClusterHeader()
-                Spacer(minLength: 0)
+            // w17 header line (this card): the kit's shared NativeHeader —
+            // the 16pt theme-accent H mark + uppercase title — with the
+            // refresh stamp on the right, exactly where w17 prints its
+            // clock. The 14pt chip header (ClusterHeader) stays the S/M
+            // and gate pane's w02/w07 variant; L is the re-styled kind.
+            HStack(spacing: 6) {
+                NativeHeader(title: "Cluster")
                 AsOfStamp(date: c1.dataAt)
             }
 
@@ -740,6 +750,12 @@ private struct ClusterThroughputChart: View {
     /// drops it — the caption above the chart already names the window,
     /// so at 338x354 the axis row is the row the frame cannot pay for.
     var showsAxis: Bool = true
+    /// w17 prints the 2 h chart in the THEME accent (orange on ember), not a
+    /// fixed blue — a fixed ink renders identical on all five themes, the
+    /// same defect the review caught on the header mark. The restyled
+    /// Throughput surface (#919) already takes `style.accentColor`; this
+    /// chart is the last fixed ink in the cluster Large/XL frames.
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -749,13 +765,14 @@ private struct ClusterThroughputChart: View {
                     let first = points.first?.t ?? 0
                     let last = points.last?.t ?? 1
                     let span = max(last - first, 1)
+                    let ink = style.accentColor
                     ZStack {
                         chartPath(in: geometry.size, maxValue: maxValue,
                                   first: first, span: span, closed: true)
-                            .fill(NativeStyle.accent.opacity(0.16))
+                            .fill(ink.opacity(0.16))
                         chartPath(in: geometry.size, maxValue: maxValue,
                                   first: first, span: span, closed: false)
-                            .stroke(NativeStyle.accent, lineWidth: 1.6)
+                            .stroke(ink, lineWidth: 1.6)
                     }
                 }
                 .frame(height: height)
