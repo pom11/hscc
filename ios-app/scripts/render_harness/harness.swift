@@ -199,6 +199,7 @@ struct Fixtures {
     let orchpadNextDue: OrchpadLite
     let throughput: ClusterHistoryResponse
     let orchpadNextUp: OrchpadLite
+    let temperatures: ClusterHistoryResponse
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -230,7 +231,9 @@ struct Fixtures {
             orchpadNextDue: decode(OrchpadLite.self, "orchpad_next_due.json"),
             throughput: decode(ClusterHistoryResponse.self,
                                "throughput_history.json"),
-            orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"))
+            orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"),
+            temperatures: decode(ClusterHistoryResponse.self,
+                                 "temperatures_history.json"))
     }
 }
 
@@ -310,6 +313,7 @@ struct HarnessEntries {
     let orchpadNextDue: OrchpadEntry
     let throughput: ThroughputEntry
     let orchpadNextUp: OrchpadEntry
+    let temperatures: TemperaturesEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -401,6 +405,15 @@ struct HarnessEntries {
                                      failure: nil, partialReason: nil,
                                      ageMinutes: nil, refreshMinutes: 30,
                                      paused: false, now: now)
+        // The Temperatures surface projects through the SAME
+        // TemperaturesReading.project the shipped provider runs — its own
+        // 1 h host fixture (4 nodes, peaks served), so the L frames show
+        // the four-node budget the projection actually draws.
+        temperatures = TemperaturesEntry(date: now, configured: true,
+                                         reading: TemperaturesReading.project(
+                                            history: f.temperatures),
+                                         failure: nil, refreshMinutes: 30,
+                                         paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -414,6 +427,7 @@ struct HarnessEntries {
          ("orchpad", orchpad.staleState),
          ("orchpad-stats", orchpadStats.staleState),
          ("throughput", throughput.staleState),
+         ("temperatures", temperatures.staleState),
          ("node", node.staleState),
          ("orchpad-next-due", orchpadNextDue.staleState),
          ("orchpad-next-up", orchpadNextUp.staleState)]
@@ -549,6 +563,15 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "l": AnyView(SmallThroughput(entry: e.throughput)),
             "xl": AnyView(SmallThroughput(entry: e.throughput)),
         ]),
+        // systemLarge is the ONLY shipped Temperatures family; every slug
+        // renders the one body the widget's own dispatch answers with
+        // (#886 rule), so the size axis proves the ONE layout it ships.
+        ("temperatures", [
+            "s": AnyView(LargeTemperatures(entry: e.temperatures)),
+            "m": AnyView(LargeTemperatures(entry: e.temperatures)),
+            "l": AnyView(LargeTemperatures(entry: e.temperatures)),
+            "xl": AnyView(LargeTemperatures(entry: e.temperatures)),
+        ]),
         // systemSmall is the ONLY shipped Node family. The other slugs render
         // the same small body the widget's own `default:` arm renders —
         // honest, because that arm is what would answer any other ask.
@@ -678,7 +701,14 @@ func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
                    r.wide == Int(spec.size.width * RENDER_SCALE),
                    r.high == Int(spec.size.height * RENDER_SCALE) {
                     written += 1
-                    if name == "cluster", let clip = clusterHeaderNotClipped(
+                    // The w17 clip proof (t_77c710c6), asked only where a
+                    // header is drawn: cluster renders one at every size,
+                    // Temperatures only in its data body — the s/m slugs of
+                    // this systemLarge-only surface answer with the gate
+                    // pane, and a gate pane has no brand chip by design.
+                    if name == "cluster"
+                        || (name == "temperatures" && spec.slug == "l"),
+                       let clip = clusterHeaderNotClipped(
                         rasterPath: r.path, scale: RENDER_SCALE, style: style) {
                         failures += 1
                         print("FAIL: \(name)-\(spec.slug)/\(theme.rawValue): \(clip)")

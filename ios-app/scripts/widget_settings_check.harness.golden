@@ -26,6 +26,7 @@ enum WidgetSurfaceKind: String, CaseIterable, Codable {
     case widgetOrchpadNextDue = "widget.orchpadNextDue"
     case widgetThroughput = "widget.throughput"
     case widgetOrchpadNextUp = "widget.orchpadNextUp"
+    case widgetTemperatures = "widget.temperatures"
 }
 // Widgets & Live Activities shared settings (t_dea36c48)
 // ---------------------------------------------------------------------------
@@ -216,7 +217,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats, .widgetOrchpadNextDue, .widgetOrchpadNextUp,
-             .widgetThroughput:
+             .widgetThroughput, .widgetTemperatures:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -246,7 +247,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
              .widgetOrchpadNextDue, .widgetOrchpadNextUp,
-             .widgetThroughput, .liveActivityClusterHealth:
+             .widgetThroughput, .widgetTemperatures, .liveActivityClusterHealth:
             return []
         }
     }
@@ -334,6 +335,12 @@ extension WidgetSurfaceKind {
         // neither size view reads `showSections` at all, so a toggle here
         // would be a control nothing consumes.
         case .widgetThroughput: return []
+        // The temperatures surface is one read drawn together — every node
+        // row is its line plus the hour's two peak labels — and the view
+        // never reads `showSections`, so a toggle here would be a control
+        // nothing consumes; dropping a node would make the frame claim the
+        // fleet is cooler than the answer said.
+        case .widgetTemperatures: return []
         // Only the tally is optional here. The serving state is this
         // activity's HEADLINE — every region of the Island and the Lock
         // Screen row draws from it — and there is no honest rendering of a
