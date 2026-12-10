@@ -1,6 +1,6 @@
 """Idempotently wire HSCC into ~/.hermes/config.yaml.
 
-Eight things must be true for the HSCC fleet to actually work:
+Nine things must be true for the HSCC fleet to actually work:
   1. each plugin name is in ``plugins.enabled`` (Hermes only loads enabled plugins);
   2. each plugin's toolset is in the top-level ``toolsets`` (a tool is gated by its
      toolset — without it the tool registers but no agent can call it);
@@ -14,7 +14,11 @@ Eight things must be true for the HSCC fleet to actually work:
      workers, cron jobs) benefit from cached prompt prefixes across restarts;
   7. cluster-guard hook is installed and wired so provision/restart operations
      are capacity-gated and all cluster ops are audited;
-  8. dashboard public_url is configured for network access.
+  8. dashboard public_url is configured for network access;
+  9. every root AND every profile config names ``memory.provider:
+     memori_byodb`` (the fleet's local-SQLite long-term memory — a config
+     without it silently runs Hermes' built-in provider; a foreign provider
+     an operator set is warned about, never clobbered).
 
 Bootstrap calls this so a fresh install is fully wired, not half-wired and
 silently dumping all work onto the orchestrator. Safe to re-run: only fills
@@ -1029,6 +1033,159 @@ def ensure_goal_judge_everywhere(home=None):
     return results
 
 
+# ── memori provider wiring (card t_a13e4f18) ────────────────────────────────
+# The fleet's long-term memory is memori_byodb: a local-SQLite (BYODB)
+# provider — no API keys, no cloud, per-root capture. A config with no
+# ``memory`` section runs Hermes' built-in provider instead, so every root
+# AND every profile (profiles are separate roots — same rule as the
+# goal_judge sweep above) must name it explicitly.
+#
+# Fill-empty, never clobber: an explicit ``provider:`` that names something
+# else is an operator statement — warn (profile + current value) and leave
+# it alone, exactly like _ensure_goal_judge's "deliberately configured —
+# hands off". A present-but-None/empty provider is NOT a statement; it is a
+# hole (matches _ensure_delegation's fill-empty philosophy) and gets filled.
+#
+# Round-trip discipline: the file is rewritten ONLY when a status says a key
+# actually changes, and the write re-emits through the library that read it —
+# ruamel (round-trip: comments, key order, per-node styles survive) when
+# importable, else this file's house PyYAML shape. A config that does not
+# exist stays Hermes' to create; an unreadable one stays Hermes' problem.
+MEMORY_PROVIDER = "memori_byodb"
+
+
+def _ensure_memory_provider(cfg):
+    """Ensure ``memory.memory_enabled`` + ``memory.provider`` on ONE config.
+
+    Returns ``(status, notes)`` where status is one of the four reported
+    states — ``created-section`` (no ``memory:`` block existed), ``wired``
+    (keys filled into an existing block), ``already-wired`` (nothing to do),
+    ``foreign-provider-warned`` (explicit other provider — hands off) — and
+    notes carries the changed key paths (or, for foreign, the current value
+    so the caller can name it in the warning).
+    """
+    mem = cfg.get("memory")
+    if mem is None:
+        cfg["memory"] = {"memory_enabled": True, "provider": MEMORY_PROVIDER}
+        return "created-section", ["memory.memory_enabled", "memory.provider"]
+    if not isinstance(mem, dict):
+        # A scalar/list under ``memory:`` is an operator statement we cannot
+        # honour and cannot edit safely — warn, hands off.
+        return "foreign-provider-warned", [f"memory section is {type(mem).__name__}, not a mapping"]
+    prov = mem.get("provider")
+    have = str(prov).strip() if prov is not None and str(prov).strip() else ""
+    if have and have != MEMORY_PROVIDER:
+        return "foreign-provider-warned", [have]
+    changed = []
+    if mem.get("memory_enabled") is not True:
+        mem["memory_enabled"] = True
+        changed.append("memory.memory_enabled")
+    if not have:  # absent, None, or blank — a hole, not a statement
+        mem["provider"] = MEMORY_PROVIDER
+        changed.append("memory.provider")
+    return ("wired" if changed else "already-wired"), changed
+
+
+def _load_config_preserving(path):
+    """Load one config for the memory ensure. Returns ``(data, write)``, or
+    ``(None, None)`` when the file is not parseable at all.
+
+    ``write(path, data)`` re-emits the data with the library that read it: a
+    ruamel round-trip keeps comments, key order, and per-node styles intact
+    (the card's round-trip discipline); a PyYAML-loaded file goes back out in
+    this file's house shape (``safe_dump(sort_keys=False)`` — the same call
+    ``enable()`` itself uses). ruamel load failures fall through to PyYAML so
+    a file ruamel dislikes is still judged by the parser the rest of the step
+    uses, not skipped.
+    """
+    try:
+        from ruamel.yaml import YAML
+    except ImportError:
+        YAML = None
+    if YAML is not None:
+        try:
+            with open(path) as fh:
+                data = YAML().load(fh)
+        except Exception:  # noqa: BLE001 - retry below under the house parser
+            data = None
+        if data is not None:
+            def _write_rt(p, d):
+                with open(p, "w") as fh2:
+                    YAML().dump(d, fh2)
+            return data, _write_rt
+
+    import yaml
+    try:
+        with open(path) as fh:
+            data = yaml.safe_load(fh)
+    except Exception:
+        return None, None
+    if data is None:
+        data = {}
+
+    def _write_house(p, d):
+        with open(p, "w") as fh2:
+            yaml.safe_dump(d, fh2, sort_keys=False, default_flow_style=False)
+    return data, _write_house
+
+
+def ensure_memory_provider_everywhere(home=None, dry_run=False):
+    """Wire ``memory.provider=memori_byodb`` across the ROOT config AND every profile.
+
+    Same tree walk, same discipline as :func:`ensure_goal_judge_everywhere`:
+    the root is derived from the argument — NEVER from ambient
+    ``HERMES_HOME``, because a dispatched worker carries a profile-scoped
+    home and an env-derived sweep would rewrite the live tree from a test
+    (the t_267f9d88 class); a config that does not exist is Hermes' to
+    create, not ours; a file is backed up and rewritten only when a status
+    says something changes, so a re-run is a no-op that reports
+    ``already-wired`` everywhere.
+
+    Reports ONE entry per config examined — ``{config_path: status}`` — that
+    is the card's one-line-per-profile report; ``main()`` folds it into a
+    count line for the captured (bootstrap) path. A foreign provider warns
+    to stderr naming the profile and its current value, and is never
+    rewritten. ``dry_run`` writes nothing and prints one ``[dry-run]`` plan
+    line per config.
+    """
+    root = backup_util._hermes_root(home or os.environ.get("HERMES_HOME")
+                                    or os.path.expanduser("~/.hermes"))
+    targets = [os.path.join(root, "config.yaml")]
+    profiles_dir = os.path.join(root, "profiles")
+    if os.path.isdir(profiles_dir):
+        for name in sorted(os.listdir(profiles_dir)):
+            targets.append(os.path.join(profiles_dir, name, "config.yaml"))
+    report = {}
+    for path in targets:
+        if not os.path.isfile(path):
+            continue                      # Hermes owns config creation
+        home_dir = os.path.dirname(os.path.abspath(path))
+        label = "root" if home_dir == root else os.path.basename(home_dir)
+        cfg, write = _load_config_preserving(path)
+        if cfg is None or write is None:
+            continue                      # unreadable/corrupt: Hermes' problem, not ours
+        if not isinstance(cfg, dict):
+            continue
+        status, notes = _ensure_memory_provider(cfg)
+        report[path] = status
+        if status == "foreign-provider-warned":
+            print(f"[WARN] {label}: memory provider is {notes[0]!r}, not "
+                  f"'{MEMORY_PROVIDER}' — left as the operator set it",
+                  file=sys.stderr)
+            continue
+        if dry_run:
+            if status in ("created-section", "wired"):
+                print(f"[dry-run] {label}: would set {', '.join(notes)} "
+                      f"-> {MEMORY_PROVIDER} ({path})")
+            else:
+                print(f"[dry-run] {label}: {status}")
+            continue
+        if status in ("created-section", "wired"):
+            backup_util.backup_file(path)
+            write(path, cfg)
+    return report
+
+
 def _ensure_fallback(cfg):
     """Seed a fallback provider = the worker LB (M5), so a wedged orchestrator
     degrades to the worker tier instead of hanging. Only fills an EMPTY
@@ -1547,6 +1704,10 @@ def enable(config_path, plugins=HSCC_PLUGINS, toolsets=HSCC_TOOLSETS,
     # the home this call targets shows its answer in `plugins`/`plugins_pruned`,
     # so the result dict stays "every value is a changed-list" (the contract
     # test_fully_wired_is_noop pins) apart from the two named dict keys.
+    # The memory-provider sweep is NOT a fourth: a third dict key would break
+    # that pinned contract, so main() — the installer entry — runs it and
+    # reports it, and enable()'s shape is frozen exactly as the legacy suites
+    # read it (t_a13e4f18 constraint: no test-file edits in this PR).
     added_plugins, pruned_plugins, _tier = _write_plugins_tier(
         cfg, os.path.dirname(os.path.abspath(config_path)), plugins)
     added_toolsets = _ensure_toolsets(cfg, toolsets)
@@ -1679,7 +1840,23 @@ def main(argv=None):
                              "and must not touch anything else. Requires "
                              "--home; never runs the toolset/kanban/delegation/"
                              "hooks wiring.")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="plan only: print the memory-provider wiring "
+                             "(one line per config in the tree, per action) "
+                             "and exit WITHOUT running the full enable() "
+                             "wiring and WITHOUT writing anything. The "
+                             "enable() family has no plan mode, so --dry-run "
+                             "deliberately plans just the memory sweep — the "
+                             "one write a re-run is most likely to make.")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        # Nothing in the enable() family is plan-capable today, so a dry run
+        # must not call it at all — "dry" that writes is worse than no flag.
+        home = args.home if args.home is not None else _root_home()
+        report = ensure_memory_provider_everywhere(home=home, dry_run=True)
+        print(f"[dry-run] {len(report)} config(s) examined under {backup_util._hermes_root(home)}; "
+              "nothing written")
+        return 0
     if args.plugins_tier_only:
         # Deliberately a different code path, not a flag on enable(): the full
         # wire would silently provision a per-project orchestrator with the
@@ -1704,6 +1881,15 @@ def main(argv=None):
     home = args.home if args.home is not None else _root_home()
     path = os.path.join(os.path.expanduser(home), "config.yaml")
     res = enable(path)
+    # Memory provider — the ninth thing (module docstring). Run from main(),
+    # the installer entry, not from enable(): enable()'s result-shape is
+    # pinned by a legacy contract test this card may not touch. Same
+    # root-from-argument rule as every sweep (t_267f9d88 class): the root is
+    # resolved from the config we were pointed at, never from ambient
+    # HERMES_HOME. A foreign provider warns to stderr naming the profile and
+    # its current value and is never rewritten.
+    mem_report = ensure_memory_provider_everywhere(
+        home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
     missing = res.get("config_missing")
     parts = [f"{k}: {', '.join(v)}" for k, v in res.items()
              if v and isinstance(v, (list, tuple))]
@@ -1716,6 +1902,17 @@ def main(argv=None):
         named = ", ".join(sorted(homes)[:8])
         more = f" (+{len(homes) - 8} more)" if len(homes) > 8 else ""
         parts.append(f"plugins.enabled seeded in {len(homes)} home(s): {named}{more}")
+    # The memory-provider report is a {path: status} mapping, so the changed-
+    # list join above cannot report it. Fold to per-status counts (every
+    # config counted exactly once) — the full one-line-per-profile report is
+    # this sweep's return value and the --dry-run output; a foreign-provider
+    # warning is already on stderr naming the profile.
+    if mem_report:
+        tally = {}
+        for status in mem_report.values():
+            tally[status] = tally.get(status, 0) + 1
+        parts.append("memory " + ", ".join(
+            f"{n} {status}" for status, n in sorted(tally.items())))
     # The hook-script install status is a dict, not a "changed" section; report
     # it separately as a status line if it failed so it is never silent.
     hf = res.get("hooks_file") or {}
