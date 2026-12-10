@@ -649,6 +649,29 @@ def install_payload_profiles(
     return primary
 
 
+#: The payload pair the memori curation registration gate needs in ONE home
+#: (t_75175f60): ``memori_byodb`` carries the gate, and the gate resolves
+#: <main> through the SIBLING ``hscc-roles/main_orch.py`` — the same
+#: reach-don't-copy loader shape the cluster plugin uses. A main home whose
+#: tree lacks either dir can never answer the gate as main, so the curation
+#: tools silently never register there. This is the wiring a bootstrap pass
+#: installs AND verifies; it never widens a payload or touches another home.
+CURATION_REQUIRED_DIRS = ("memori_byodb", "hscc-roles")
+
+
+def memori_curation_wiring(main_plugins_dir):
+    """Does ``<main>``'s plugin tree carry the curation pair as siblings?
+
+    A READ check on the tree a pass just wrote (or any tree, given a path).
+    Returns ``{"required", "present", "ok"}`` — never mutates, never
+    resolves ``~`` on its own: the caller passes the path.
+    """
+    pdir = Path(main_plugins_dir)
+    present = {name: (pdir / name).is_dir() for name in CURATION_REQUIRED_DIRS}
+    return {"required": list(CURATION_REQUIRED_DIRS), "present": present,
+            "ok": all(present.values())}
+
+
 def install_main_payload(
     repo_root, plugins_dir, payload, *, backup=True, ts=None, force=False,
     hscc_dir=None,
@@ -684,6 +707,9 @@ def install_main_payload(
                               backup=backup, ts=ts, force=force)
     summary["profile"] = main
     summary["created"] = created
+    # The pass that installs the main's toolset also PROVES the curation
+    # pair it just delivered (see :data:`CURATION_REQUIRED_DIRS`).
+    summary["curation"] = memori_curation_wiring(pdir)
     return summary
 
 
@@ -749,11 +775,25 @@ if __name__ == "__main__":
                     help="install into the main orchestrator's profile home "
                          "only (the post-provisioning pass; no-op when the "
                          "profile does not exist yet)")
+    ap.add_argument("--check-curation", action="store_true",
+                    help="read-only: report whether the main orchestrator's "
+                         "plugin tree carries the memori curation pair "
+                         "(memori_byodb + hscc-roles as siblings); exit 4 "
+                         "when either is missing")
     ns = ap.parse_args()
 
     boot_dir = Path(__file__).resolve().parent
     repo_root = os.environ.get("REPO_ROOT") or str(boot_dir.parent)
     plugins_dir = os.environ.get("PLUGINS") or os.path.expanduser("~/.hermes/plugins")
+    if ns.check_curation:
+        main = main_profile_name()
+        pdir = (Path(plugins_dir).expanduser().parent
+                / "profiles" / main / "plugins")
+        result = memori_curation_wiring(pdir)
+        result["profile"] = main
+        result["plugins_dir"] = str(pdir)
+        print(json.dumps(result, indent=2))
+        sys.exit(0 if result["ok"] else 4)
     if ns.main_only:
         result = install_main_payload(repo_root, plugins_dir, DEFAULT_PAYLOAD,
                                       backup=not ns.no_backup, force=ns.force)

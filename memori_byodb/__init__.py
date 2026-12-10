@@ -35,8 +35,13 @@ HERMES_PLATFORM = "hermes"
 class MemoriBYODBMProvider:
     """Hermes MemoryProvider implementation backed by local Memori BYODB."""
 
-    def __init__(self, client: MemoriBYODBClient | None = None) -> None:
+    def __init__(self, client: MemoriBYODBClient | None = None,
+                 curation_allowed: bool = True) -> None:
         self._client = client
+        # Resolved ONCE at register() time from the one resolver (see
+        # :func:`main_orchestrator_may_curate`), exactly as the cluster plugin
+        # resolves its tool catalog gate — never re-read mid-conversation.
+        self._curation_allowed = bool(curation_allowed)
         self._config: MemoriConfig | None = None
         self._session_id = ""
         self._project_id = ""
@@ -161,7 +166,7 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         self.shutdown()
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return TOOL_SCHEMAS
+        return curation_schemas(TOOL_SCHEMAS, self._curation_allowed)
 
     def handle_tool_call(
         self,
@@ -657,6 +662,94 @@ TOOL_SCHEMAS = [
 ]
 
 
+# ── Curation gate (main orchestrator only) ───────────────────────────────────
+#
+# Operator ruling 2026-11-23 (mirrors the cluster-control restriction): the
+# MUTATING memori surface — list / forget / edit / compact — registers ONLY
+# for the bootstrap-named main orchestrator profile. Every other home (worker
+# profiles, project orchestrators, the root/gateway home) keeps the recall
+# tools it always had and gains nothing new. One shared DB backs every
+# profile (see _load_config), so a delete or a compaction run anywhere is
+# felt fleet-wide — the write surface belongs to the one cluster-wide
+# identity alone.
+#
+# THE MECHANISM IS THE CLUSTER'S, NOT A NEW ONE. hscc-cluster/__init__.py:
+# register() gates its tool catalog on main_orch.plugin_tools_allowed(ctx);
+# this module asks that SAME function and applies the answer as a schema
+# filter. main_orch stays the one resolver of "which home is <main>"
+# (hscc-roles/main_orch.py); nothing here compares or spells a profile name.
+# Reach-don't-copy loader per the established pattern (orch_message.py,
+# main_wakeups.py, enable_plugins.py each carry their own loader to the same
+# single file).
+CURATION_TOOL_NAMES = frozenset({
+    "memori_byodb_list",
+    "memori_byodb_forget",
+    "memori_byodb_edit",
+    "memori_byodb_compact",
+})
+
+ROLES_DIRNAME = "hscc-roles"
+
+
+def curation_schemas(schemas: list[dict[str, Any]],
+                     allowed: bool) -> list[dict[str, Any]]:
+    """The curation entries of ``schemas`` iff ``allowed``; a pure filter.
+
+    Not a second gate — one boolean from the resolver, applied here. The
+    curation names are not in :data:`TOOL_SCHEMAS` until the curation-tools
+    change lands, so this filter is a no-op on today's roster and starts
+    cutting the moment it does.
+    """
+    if allowed:
+        return list(schemas)
+    return [s for s in schemas if s.get("name") not in CURATION_TOOL_NAMES]
+
+
+def _load_main_orch():
+    """Import the sibling ``hscc-roles/main_orch.py``, or None when unavailable.
+
+    The repo and every deployed payload keep ``hscc-roles`` next to this
+    package, so the resolver is *reached*, never reimplemented. Any failure
+    (no file, no PyYAML, import trouble) is a ``None`` answer — see
+    :func:`main_orchestrator_may_curate` for what that means.
+    """
+    import importlib.util
+
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ROLES_DIRNAME, "main_orch.py")
+    try:
+        spec = importlib.util.spec_from_file_location("_memori_curation_gate", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001 — an unreachable resolver is a fallback, not an error
+        return None
+
+
+def main_orchestrator_may_curate(ctx: Any) -> bool:
+    """May THIS home register the memori curation tools?
+
+    The cluster gate's answer and its fail-open rule verbatim
+    (hscc-cluster/orch_message.py::cluster_tools_allowed): a ctx with no
+    usable ``profile_name``, or a resolver that cannot be loaded or throws,
+    fails OPEN — losing the provider's tool surface wholesale on a missing
+    helper file is the dangerous direction. A RESOLVABLE non-main profile is
+    answered deterministically: no.
+    """
+    main_orch = _load_main_orch()
+    if main_orch is None:
+        return True
+    try:
+        return bool(main_orch.plugin_tools_allowed(ctx))
+    except Exception:  # noqa: BLE001 — an unusable resolver must not strip tools
+        return True
+
+
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
-    ctx.register_memory_provider(MemoriBYODBMProvider())
+    ctx.register_memory_provider(
+        MemoriBYODBMProvider(
+            curation_allowed=main_orchestrator_may_curate(ctx)))
