@@ -11,6 +11,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.19.0] - 2026-12-10
+
+### Added
+- ios(render_harness): the w17 clip gate accepts the per-theme header ink
+  (brand chip OR style accent) so the re-styled L header stays proven; the
+  three malformed hunks from the #919 union merge that had broken the
+  harness compile on main tip are repaired.
+- **`ios-app/widgets/temperatures.json` — new "Temperatures" widget surface (systemLarge).** One 1 h GPU-temperature line per node with the hour's GPU / CPU peak labels from a single `GET /v1/cluster/history?window=1h` read; peaks read the served `*_max` columns (rule 3), fall back to the averages' max only when the answer never names them, and a host that never reported a GPU temperature draws a dash, never a 0°. The row budget is four nodes with a counted "+N more"; the shipped sparkline primitive is reused, not forked. Registered through the manifest registry (order 16 / bundle_order 15, next free), with decode-gate checks on a committed generic 1 h fixture and a render-harness arm whose 4-node L frames carry the w17 header clip proof.
+New `Orchpad next up` Home Screen widget (systemMedium): the configured
+pad's next queued items as a four-line list, ranked by priority bucket
+(P3 first, wire order breaking ties, done items never queued, a nil or
+out-of-vocabulary priority ranked last and never labelled). Each row draws
+a priority box, the title, `#id · Pn · status · tag pills` and the
+relative due word (today/tomorrow/overdue/+Nd, the w12 vocabulary); the
+header tallies `N open · P3 n · P2 n · n due` over the same open filter
+the ranking uses. Same single `GET /v1/orchpad` read, the same projected
+rows and the same gate/offline/clear panes as the other three orchpad
+surfaces; order, tally and every string are derived by `OrchpadNextUp`
+and executed by `model_decode_check`. The mockup's age column and subtask
+counters are not drawn: the stored rows deliberately drop
+`created`/`updated`/`subtasks`, so no such number exists at render time.
+
+### Changed
+- ios(widgets): the cluster Large (w17 "Fleet overview") header is the kit's
+  shared NativeHeader — the 16pt theme-accent H mark + CLUSTER caption — with
+  the refresh stamp kept right; the 14pt chip header stays the S/M and gate
+  variant. The Large ring keeps its 4pt stroke fully inside its 50pt frame
+  (strokes are centered on the path: an un-inset ring bled 2pt past its
+  bounds), and the 2 h throughput chart now draws in the theme accent like
+  every other restyled ink — the fixed system blue was the last never-themed
+  ink in the cluster Large frame (shared with XL, ink only).
 ## [2.18.0] - 2026-12-09
 
 ### Added
