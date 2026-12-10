@@ -470,6 +470,16 @@ else
     echo "$MAIN_COPY" >&2
     die "main orchestrator plugin payload FAILED — <main> would have no hscc plugins"
   fi
+  # Memori curation wiring (t_75175f60): the curation tools register on
+  # <main> only, and the gate resolves <main> through the SIBLING
+  # hscc-roles/main_orch.py — so this home's tree must carry the
+  # memori_byodb + hscc-roles pair. Read-only check of what we just
+  # installed; a miss warns (the recall tools still work; only the
+  # curation surface stays unregistered, which is the safe direction).
+  PLUGINS="$PLUGINS" HSCC_DIR="$HSCC_DIR" "$PYBIN" "$BOOT_DIR/install_payload.py" \
+      --check-curation >/dev/null 2>&1 \
+    && ok "main memori curation wiring: memori_byodb + hscc-roles siblings in place" \
+    || warn "main memori curation wiring INCOMPLETE — re-run: $PYBIN $BOOT_DIR/install_payload.py --main-only --no-backup"
 fi
 
 # orchpad is the orchestrator's own pad (follow-ups/ideas/waiting-on), not a
