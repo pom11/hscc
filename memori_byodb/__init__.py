@@ -36,11 +36,13 @@ class MemoriBYODBMProvider:
     """Hermes MemoryProvider implementation backed by local Memori BYODB."""
 
     def __init__(self, client: MemoriBYODBClient | None = None,
-                 curation_allowed: bool = True) -> None:
+                 curation_allowed: bool = False) -> None:
         self._client = client
         # Resolved ONCE at register() time from the one resolver (see
         # :func:`main_orchestrator_may_curate`), exactly as the cluster plugin
         # resolves its tool catalog gate — never re-read mid-conversation.
+        # DEFAULT-DENY: a caller that passes nothing gets the recall-side
+        # tools only. Mutating a SHARED db is never the zero-value default.
         self._curation_allowed = bool(curation_allowed)
         self._config: MemoriConfig | None = None
         self._session_id = ""
@@ -662,7 +664,7 @@ TOOL_SCHEMAS = [
 ]
 
 
-# ── Curation gate (main orchestrator only) ───────────────────────────────────
+# ── Curation gate (main orchestrator only, fail-CLOSED) ─────────────────────
 #
 # Operator ruling 2026-11-23 (mirrors the cluster-control restriction): the
 # MUTATING memori surface — list / forget / edit / compact — registers ONLY
@@ -673,11 +675,19 @@ TOOL_SCHEMAS = [
 # felt fleet-wide — the write surface belongs to the one cluster-wide
 # identity alone.
 #
-# THE MECHANISM IS THE CLUSTER'S, NOT A NEW ONE. hscc-cluster/__init__.py:
-# register() gates its tool catalog on main_orch.plugin_tools_allowed(ctx);
-# this module asks that SAME function and applies the answer as a schema
-# filter. main_orch stays the one resolver of "which home is <main>"
-# (hscc-roles/main_orch.py); nothing here compares or spells a profile name.
+# THE MECHANISM IS THE CLUSTER'S, WITH ONE DELIBERATE DIVERGENCE. hscc-roles/
+# main_orch.py::plugin_tools_allowed(ctx) stays the single resolver of "which
+# home is <main>" — the same function the cluster catalog gates on — but the
+# cluster gate fails OPEN on an unknown ctx or an unloadable/throwing
+# resolver, because stripping that catalog's whole surface on a missing
+# helper is the dangerous direction THERE. These four tools mutate a DB
+# every profile shares, so the dangerous direction HERE is the opposite: an
+# unresolved identity must NEVER grant them. Every failure path — missing
+# ctx, unresolvable ctx, unloadable resolver, throwing resolver, non-truthy
+# resolver answer — funnels to False. In particular the wrapper's own
+# "unknown ctx -> True" branch is pre-empted: a ctx without a usable
+# profile_name is denied BEFORE the resolver is consulted. No profile name
+# is ever compared or spelled here.
 # Reach-don't-copy loader per the established pattern (orch_message.py,
 # main_wakeups.py, enable_plugins.py each carry their own loader to the same
 # single file).
@@ -730,26 +740,39 @@ def _load_main_orch():
 
 
 def main_orchestrator_may_curate(ctx: Any) -> bool:
-    """May THIS home register the memori curation tools?
+    """May THIS home register the memori curation tools? Default answer: NO.
 
-    The cluster gate's answer and its fail-open rule verbatim
-    (hscc-cluster/orch_message.py::cluster_tools_allowed): a ctx with no
-    usable ``profile_name``, or a resolver that cannot be loaded or throws,
-    fails OPEN — losing the provider's tool surface wholesale on a missing
-    helper file is the dangerous direction. A RESOLVABLE non-main profile is
-    answered deterministically: no.
+    Fail-CLOSED on purpose (the cluster gate's fail-open rule is DELIBERATELY
+    NOT inherited here — see the section header). Every unresolvable path is
+    a deny: no resolver on disk, a ctx with no usable ``profile_name``
+    (checked via the resolver's own ``_ctx_profile_name``, before the
+    resolver is consulted, because its ``plugin_tools_allowed`` wrapper
+    fails open on exactly that input), a resolver that throws, or a
+    non-truthy resolver answer. Only a positive, explicit
+    ``plugin_tools_allowed(ctx)`` returns True.
     """
     main_orch = _load_main_orch()
     if main_orch is None:
-        return True
+        return False
     try:
+        if main_orch._ctx_profile_name(ctx) is None:
+            return False
         return bool(main_orch.plugin_tools_allowed(ctx))
-    except Exception:  # noqa: BLE001 — an unusable resolver must not strip tools
-        return True
+    except Exception:  # noqa: BLE001 — an unusable resolver is a deny, not a grant
+        return False
 
 
 def register(ctx: Any) -> None:
-    """Hermes plugin entry point."""
+    """Hermes plugin entry point.
+
+    The gate is resolved ONCE, here (never re-read mid-conversation), and
+    no gate failure may escape registration: a raising resolver denies
+    curation and still registers the provider with its recall-side surface.
+    Losing the whole provider over a gate is the wrong failure mode.
+    """
+    try:
+        allowed = main_orchestrator_may_curate(ctx)
+    except Exception:  # noqa: BLE001 — a raising gate denies curation, never crashes register
+        allowed = False
     ctx.register_memory_provider(
-        MemoriBYODBMProvider(
-            curation_allowed=main_orchestrator_may_curate(ctx)))
+        MemoriBYODBMProvider(curation_allowed=allowed))
