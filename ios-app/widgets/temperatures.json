@@ -1,6 +1,6 @@
 {
-  "order": 15,
-  "bundle_order": 14,
+  "order": 16,
+  "bundle_order": 15,
   "kind": "widget",
   "surface_case": "widgetTemperatures",
   "surface_raw": "widget.temperatures",
