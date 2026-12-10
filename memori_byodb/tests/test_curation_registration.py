@@ -15,6 +15,7 @@ green before and after that change lands.
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -49,8 +50,10 @@ def _resolver():
     mod = mb._load_main_orch()
     if mod is None:
         pytest.skip("hscc-roles/main_orch.py not importable in this leg "
-                    "(no PyYAML); the gate itself fail-opens, which "
-                    "test_gate_fails_open_without_resolver pins directly")
+                    "(no PyYAML); a resolver-less tree is itself a DENY, "
+                    "pinned without a fixture by "
+                    "test_gate_fails_closed_without_resolver — only the "
+                    "main-POSITIVE paths need the resolver to load")
     return mod
 
 
@@ -103,6 +106,16 @@ def test_workers_keep_exactly_the_tools_they_have_today():
     assert names == {s["name"] for s in mb.TOOL_SCHEMAS}
 
 
+def test_provider_default_denies_curation_when_the_flag_is_not_passed(monkeypatch):
+    """DEFAULT-DENY: constructing the provider WITHOUT curation_allowed is a
+    deny. Mutating a shared db is never the zero-value default — the flag
+    must be handed over explicitly, from the resolved gate, by register()."""
+    monkeypatch.setattr(mb, "TOOL_SCHEMAS", _fixture_schemas())
+    names = {s["name"] for s in mb.MemoriBYODBMProvider().get_tool_schemas()}
+    assert names == set(RECALL_SIDE)
+    assert names.isdisjoint(CURATED)
+
+
 # ── the gate (one resolver, fixture state, two worker profiles minimum) ─────
 
 def test_gate_allows_the_bootstrap_named_main(tmp_path, monkeypatch):
@@ -127,19 +140,25 @@ def test_gate_denies_project_orchestrator_and_root_home(tmp_path, monkeypatch):
     assert mb.main_orchestrator_may_curate(_Ctx("default")) is False
 
 
-def test_gate_fails_open_without_resolver(monkeypatch):
-    # No resolver on the path → the provider keeps its full surface.
+def test_gate_fails_closed_without_resolver(monkeypatch):
+    # No resolver on the path → NOTHING is grantable, not even a name that
+    # would resolve to <main>: an unresolvable identity is a deny, never a
+    # grant (the fail-CLOSED reversal from the cluster gate's fail-open).
     monkeypatch.setattr(mb, "_load_main_orch", lambda: None)
-    assert mb.main_orchestrator_may_curate(_Ctx("devops")) is True
+    assert mb.main_orchestrator_may_curate(_Ctx("devops")) is False
+    assert mb.main_orchestrator_may_curate(_Ctx("general")) is False
 
 
-def test_gate_fails_open_on_a_throwing_resolver(monkeypatch):
+def test_gate_fails_closed_on_a_throwing_resolver(monkeypatch):
     class _Boom:
+        def _ctx_profile_name(self, ctx):
+            return getattr(ctx, "profile_name", None)
+
         def plugin_tools_allowed(self, ctx):
             raise RuntimeError("resolver down")
 
     monkeypatch.setattr(mb, "_load_main_orch", lambda: _Boom())
-    assert mb.main_orchestrator_may_curate(_Ctx("devops")) is True
+    assert mb.main_orchestrator_may_curate(_Ctx("devops")) is False
 
 
 # ── register() wiring ───────────────────────────────────────────────────────
@@ -147,7 +166,7 @@ def test_gate_fails_open_on_a_throwing_resolver(monkeypatch):
 class _RegCtx:
     def __init__(self, profile_name):
         self.profile_name = profile_name
-        self.provider = None
+        self.provider: Any = None
 
     def register_memory_provider(self, provider):
         self.provider = provider
@@ -164,3 +183,55 @@ def test_register_threads_the_gate_into_the_provider(tmp_path, monkeypatch):
     worker_ctx = _RegCtx("devops")
     mb.register(worker_ctx)
     assert worker_ctx.provider._curation_allowed is False
+
+
+def test_register_survives_a_raising_gate_and_denies_curation(monkeypatch):
+    """resolver-raises: a gate that THROWS during register() denies curation
+    and lets no exception escape — the provider still registers, and the
+    recall-side tools still work, not merely expose."""
+    monkeypatch.setattr(mb, "TOOL_SCHEMAS", _fixture_schemas())
+
+    def _boom(ctx):
+        raise RuntimeError("gate down")
+
+    monkeypatch.setattr(mb, "main_orchestrator_may_curate", _boom)
+    ctx = _RegCtx("devops")
+    mb.register(ctx)  # must not raise
+
+    names = {s["name"] for s in ctx.provider.get_tool_schemas()}
+    assert names == set(RECALL_SIDE)
+
+    class _Client:
+        def agent_recall(self, params):
+            return {"results": [params.get("query")]}
+
+    ctx.provider._client = _Client()
+    payload = json.loads(ctx.provider.handle_tool_call(
+        "memori_byodb_recall", {"query": "q"}))
+    assert payload["results"] == ["q"]
+
+
+def test_non_main_and_missing_ctx_denied_while_main_still_exposes(
+        tmp_path, monkeypatch):
+    """Both directions of the fail-closed fix, end to end through register():
+    a worker context and a ctx with NO usable profile_name register WITHOUT
+    the curation tools, while the bootstrap-named main still gets the full
+    roster — the fix must never be a blanket-off."""
+    _resolver()
+    name = _fixture_main(tmp_path, monkeypatch, name="general")
+    monkeypatch.setattr(mb, "TOOL_SCHEMAS", _fixture_schemas())
+
+    # Missing/unresolvable context: denied at the gate, BEFORE the resolver
+    # wrapper's own unknown-ctx fail-open branch can answer.
+    assert mb.main_orchestrator_may_curate(_Ctx(None)) is False
+    assert mb.main_orchestrator_may_curate(_Ctx("")) is False
+
+    worker_ctx = _RegCtx("devops")
+    mb.register(worker_ctx)
+    worker_names = {s["name"] for s in worker_ctx.provider.get_tool_schemas()}
+    assert worker_names == set(RECALL_SIDE)
+
+    main_ctx = _RegCtx(name)
+    mb.register(main_ctx)
+    main_names = {s["name"] for s in main_ctx.provider.get_tool_schemas()}
+    assert main_names == set(RECALL_SIDE) | set(CURATED)
