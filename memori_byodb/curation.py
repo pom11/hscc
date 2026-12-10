@@ -26,8 +26,9 @@ import math
 import shutil
 import sqlite3
 import struct
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 # Recall reads embeddings written as little-endian float32 (the SDK's
 # memori.embeddings.format_embedding_for_db → struct.pack("<Nf", *vec));
@@ -46,13 +47,25 @@ def _embed_default(texts: list[str], model: str) -> list[list[float]]:
     return embed_texts(texts, model=model)
 
 
-def _connect(db_path: str | Path) -> sqlite3.Connection:
+@contextmanager
+def _connect(db_path: str | Path) -> Iterator[sqlite3.Connection]:
+    # `with sqlite3.connect(...)` commits/rolls back but never CLOSES the
+    # connection (sqlite3's CMDB does not close). This one closes in every
+    # exit path, commits on the happy path (every mutation here is followed
+    # by an explicit commit anyway — the outer commit is then a no-op).
     conn = sqlite3.connect(str(db_path), timeout=30)
     conn.row_factory = sqlite3.Row
     # ON DELETE CASCADE on memori_entity_fact_mention only fires when this is on;
     # without it a forget leaves orphan mentions behind.
     conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def pack(vector: list[float]) -> bytes:
@@ -83,10 +96,21 @@ def _make_backup(db_path: str | Path) -> Path:
 
     # Fold the write-ahead log into the main file so the file copy is a full
     # snapshot, not a snapshot missing whatever still sits in -wal.
-    with sqlite3.connect(str(db), timeout=30) as conn:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    checkpoint = sqlite3.connect(str(db), timeout=30)
+    try:
+        checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        checkpoint.close()
 
     backup = db.with_name(f"{db.name}.bak-{_now_stamp()}")
+    if backup.exists():
+        # Two mutations inside one wall-clock second: a second-granularity
+        # name would silently OVERWRITE the first backup. Microseconds only
+        # appear when the plain name is already taken, so the common shape
+        # stays exactly <db>.bak-YYYYmmddTHHMMSS.
+        backup = db.with_name(
+            f"{db.name}.bak-{dt.datetime.now().strftime('%Y%m%dT%H%M%S.%f')}"
+        )
     shutil.copyfile(db, backup)
 
     if backup.read_bytes() != db.read_bytes():
