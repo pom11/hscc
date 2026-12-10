@@ -25,8 +25,11 @@ plugin API — `register(ctx)` calls
   `memori_byodb_feedback`, `memori_byodb_compaction`, and the curation
   family — `memori_byodb_list`, `memori_byodb_forget`, `memori_byodb_edit`,
   `memori_byodb_compact` (`curation.py`). The mutating curation tools are
-  dry-run by default where meaningful and take a verified timestamped
-  `<db>.bak-<stamp>` sibling BEFORE any write.
+  dry-run by default where meaningful and snapshot the DB to a verified
+  timestamped `<db>.bak-<stamp>` sibling (sqlite3 online `backup()` API,
+  gated on `PRAGMA integrity_check` of the backup) BEFORE any write.
+  `memori_byodb_compact`'s pairwise scan is pure Python, capped at
+  `max_facts` per run (default 2000) — no vector-index dependency.
 
 ## Configuration
 

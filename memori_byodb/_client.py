@@ -284,6 +284,7 @@ class MemoriBYODBClient:
             entity=params.get("entity"),
             apply=bool(params.get("apply")),
             keep=params.get("keep", "newest"),
+            max_facts=int(params.get("max_facts", curation.MAX_PAIRWISE_FACTS)),
         )
 
     def shutdown(self) -> None:
