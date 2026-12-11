@@ -77,24 +77,6 @@ from session_event import (  # noqa: E402
 log = logging.getLogger("hscc-api.gateway")
 
 
-def _is_tui_turn_lease(holder: str) -> bool:
-    """True when a ``session_turn_leases`` holder is a TUI-platform lease.
-
-    The serve's durable turn-lease holder is
-    ``pid=<pid>:turn=<turn id>:platform=<platform>``
-    (hermes ``agent/turn_facade_lease.py``). We only ever release a lease the
-    serve holds on OUR pinned session — the TUI surface this driver owns — so
-    we must not release a lease from any other surface. Extract the last
-    ``:platform=`` value and match the ``tui`` prefix (defensive against a
-    future ``platform=tui:<sub>``; never matches telegram / desktop / cli, etc.).
-    """
-    marker = ":platform="
-    idx = holder.rfind(marker)
-    if idx < 0:
-        return False
-    return holder[idx + len(marker):].startswith("tui")
-
-
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
@@ -952,6 +934,72 @@ def _translate_history_to_store(store, messages: list) -> int:
     return count
 
 
+# --------------------------------------------------------------------------- #
+# Storage seam — Hermes 1.0.2 storage interface (persistence_assembly).
+#
+# This module used to read through routes_orchestrator._open_profile_session_db,
+# i.e. a ``hermes_state.SessionDB``. Hermes 1.0.2 retired that surface: the
+# compat shim carries only the plugin-guide methods, and anything else raises
+# AttributeError("hermes_state.SessionDB has no attribute ...: use the storage
+# interface instead") (runtime hermes_state.py, ``__getattr__``). Every read
+# below therefore goes through ``persistence_assembly`` — the entry point the
+# error names — and only public repository verbs are called. Profile
+# resolution mirrors the old opener's (via hermes_cli.profiles) so reads
+# still target the RIGHT profile's state.db, never the API process's own
+# default profile; the fail-safe posture is unchanged (unresolvable profile
+# or missing state.db reads as None / one logged no-op, never an exception).
+# Tests redirect ``_open_store_reader`` at a temp-dir store; nothing here
+# opens the operator's live db from a test.
+# --------------------------------------------------------------------------- #
+
+def _resolve_state_db(profile: str):
+    """The profile's ``state.db`` path, or None (unresolvable / no store)."""
+    try:
+        from hermes_cli import profiles as profiles_mod
+        canon = profiles_mod.normalize_profile_name(profile)
+        profiles_mod.validate_profile_name(canon)
+        if not profiles_mod.profile_exists(canon):
+            return None
+        db_path = Path(profiles_mod.get_profile_dir(canon)) / "state.db"
+        if not db_path.exists():
+            return None
+        return db_path
+    except Exception:  # noqa: BLE001 — fail-safe: no store resolves as None
+        return None
+
+
+def _open_store_reader(profile: str):
+    """A READ-ONLY store handle over the profile's state.db, or None.
+
+    ``open_persistence_reader`` is the 1.0.2 replacement for a read-only
+    ``SessionDB``: it never creates, migrates or repairs the store. Returned
+    as a context manager (``with _open_store_reader(p) as store:``) that
+    owns and closes its handle; a missing/garbage store raises on first use
+    and is absorbed by each caller's fail-safe handler.
+    """
+    db_path = _resolve_state_db(profile)
+    if db_path is None:
+        return None
+    from persistence_assembly import open_persistence_reader
+    return open_persistence_reader(db_path)
+
+
+def _read_wire_rows(store, session_id: str, after_id=None) -> list:
+    """The session's stored rows as wire dicts — the translator's input shape.
+
+    1.0.2's own compat ``get_messages`` forwards exactly this call
+    (default ``TranscriptRead`` = the ACTIVE view) and maps rows through
+    ``as_wire_row()``, so the port is row-for-row identical to what the
+    runtime served before the internals were removed. ``after_id`` is the
+    keyset cursor (strictly-greater ids only); pass None for the full read.
+    """
+    from persistence.conversation.messages import TranscriptRead
+    request = TranscriptRead() if after_id is None \
+        else TranscriptRead(after_id=after_id)
+    return [row.as_wire_row()
+            for row in store.messages.read_transcript(session_id, request)]
+
+
 def backfill_named_session(project: str, registry_path: Optional[str] = None) -> dict:
     """Backfill a project's SessionEventStore from its named session's history.
 
@@ -975,10 +1023,7 @@ def backfill_named_session(project: str, registry_path: Optional[str] = None) ->
 
     Returns ``{"project", "backfilled", "session"|None, "skipped"|None}``.
     """
-    from routes_orchestrator import (
-        _open_profile_session_db,
-        resolve_named_session_id,
-    )
+    from routes_orchestrator import resolve_named_session_id
 
     store = get_store(project)
     try:
@@ -1003,8 +1048,8 @@ def backfill_named_session(project: str, registry_path: Optional[str] = None) ->
         return {"project": project, "backfilled": 0, "session": session_id,
                 "skipped": "already_backfilled"}
 
-    db = _open_profile_session_db(profile, read_only=True)
-    if db is None:
+    reader = _open_store_reader(profile)
+    if reader is None:
         # Unreachable opener: the resolver already reported no-session, so we
         # simply skip — nothing to backfill (the honest no-session result).
         log.warning("gateway: backfill %s: state.db for %s unreachable",
@@ -1012,7 +1057,8 @@ def backfill_named_session(project: str, registry_path: Optional[str] = None) ->
         return {"project": project, "backfilled": 0, "session": session_id,
                 "skipped": "no_session"}
     try:
-        messages = db.get_messages(session_id)
+        with reader as pstore:
+            messages = _read_wire_rows(pstore, session_id)
         count = _translate_history_to_store(store, messages)
         with _BACKFILL_LOCK:
             _BACKFILL_HW[project] = {
@@ -1030,11 +1076,6 @@ def backfill_named_session(project: str, registry_path: Optional[str] = None) ->
                     project, exc)
         return {"project": project, "backfilled": 0, "session": session_id,
                 "skipped": "backfill_failed"}
-    finally:
-        try:
-            db.close()
-        except Exception:
-            pass
 
 
 def _max_message_id(messages: list) -> int:
@@ -1082,10 +1123,7 @@ def tail_named_session(project: str, registry_path: Optional[str] = None,
     Returns {"project", "tail_appended", "session"|None, "skipped"|None,
     "high_water"}.
     """
-    from routes_orchestrator import (
-        _open_profile_session_db,
-        resolve_named_session_id,
-    )
+    from routes_orchestrator import resolve_named_session_id
 
     store = get_store(project)
     try:
@@ -1101,16 +1139,19 @@ def tail_named_session(project: str, registry_path: Optional[str] = None,
         return {"project": project, "tail_appended": 0, "session": None,
                 "skipped": "no_session", "high_water": _tail_watermark(project)}
 
-    db = _open_profile_session_db(profile, read_only=True)
-    if db is None:
+    reader = _open_store_reader(profile)
+    if reader is None:
         return {"project": project, "tail_appended": 0, "session": session_id,
                 "skipped": "no_session", "high_water": _tail_watermark(project)}
     try:
         cursor = after_id if after_id is not None else _tail_watermark(project)
-        new_messages = db.get_messages(session_id, after_id=cursor)
-        # Defensive: only translate rows strictly above the cursor (get_messages
-        # already applies ``id > after_id`` in SQL, but belt-and-suspenders
-        # against a cursor that raced backwards).
+        with reader as pstore:
+            new_messages = _read_wire_rows(pstore, session_id,
+                                           after_id=cursor)
+        # Defensive: only translate rows strictly above the cursor
+        # (read_transcript's ``after_id`` keyset already applies
+        # ``id > after_id`` in SQL, but belt-and-suspenders against a
+        # cursor that raced backwards).
         new_messages = [m for m in new_messages
                         if isinstance(m, dict) and m.get("id", 0) > cursor]
         count = _translate_history_to_store(store, new_messages)
@@ -1124,11 +1165,6 @@ def tail_named_session(project: str, registry_path: Optional[str] = None,
                     project, exc)
         return {"project": project, "tail_appended": 0, "session": session_id,
                 "skipped": "tail_failed", "high_water": _tail_watermark(project)}
-    finally:
-        try:
-            db.close()
-        except Exception:
-            pass
 
 # --------------------------------------------------------------------------- #
 # The driver: an in-process background coordinator owning the two upstream
@@ -1405,26 +1441,26 @@ class GatewayDriver:
         them — it only picks up rows the native feed never saw (genuinely
         CLI-driven frames). Best-effort + fail-safe: a transient DB read that
         fails is a clean no-op (the next poll re-syncs).
+
+        1.0.2 port (t_2fbb1a42): the read goes through this module's
+        storage-interface seam (:func:`_open_store_reader`), no SessionDB.
         """
         sid, prof = self._session_id, self._session_profile
         project = self.config.project
         if not sid or not prof:
             return
+        reader = _open_store_reader(prof)
+        if reader is None:
+            return
         try:
-            from routes_orchestrator import _open_profile_session_db
-            db = _open_profile_session_db(prof, read_only=True)
-            if db is None:
-                return
-            try:
-                latest = db.get_messages(sid, latest=True, limit=1)
-                if latest:
-                    _mark_tail_seen(
-                        project, _max_message_id(latest))
-            finally:
-                try:
-                    db.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            with reader as pstore:
+                # 1.0.2's public watermark verb: the newest ACTIVE row id
+                # (``Watermark(None)`` when the session has no active row) —
+                # exactly what the old ``get_messages(latest=True, limit=1)``
+                # + max() computed, in one public read.
+                wm = pstore.messages.active_watermark(sid)
+            if wm is not None and wm.last_active is not None:
+                _mark_tail_seen(project, int(wm.last_active))
         except Exception as exc:  # noqa: BLE001 — never break the events loop
             log.debug("gateway: store-tail sync %s failed: %r", project, exc)
 
@@ -1526,84 +1562,65 @@ class GatewayDriver:
 
     # -- teardown ----------------------------------------------------------- #
 
-    def _release_turn_lease(self) -> None:
-        """Release the serve's durable session-turn lease on our pinned session.
+    def _interrupt_serve_turn(self) -> None:
+        """Ask the serve to stop an in-flight turn so it releases its own lease.
 
-        While this driver holds a PTY open on the project's named session, the
-        upstream ``hermes serve`` keeps a ROLLING durable turn-lease row in the
+        While this driver held a PTY open on the project's named session, the
+        upstream ``hermes serve`` kept a rolling durable turn-lease row in the
         profile's ``session_turn_leases`` table (holder
-        ``pid=<serve pid>:turn=<turn id>:platform=tui``). If we did nothing, an
-        immediate ``hermes chat --continue <project>`` on the operator's CLI
-        would be refused SESSION_NOT_OWNED ("this chat is open in another
-        Hermes window") until the serve restarted or released. On stop() we
-        clear that row so the handoff is immediate.
+        ``pid=<serve pid>:turn=<turn id>:platform=tui``). While that lease was
+        live, an immediate ``hermes chat --continue <project>`` on the
+        operator's CLI was refused SESSION_NOT_OWNED.
 
-        Reuses the SAME state.db seam as the backfill (``_open_profile_session_db``,
-        §3.2) — no second transport to the fleet — and releases through hermes'
-        own first-class primitive (``SessionDB.release_session_turn_lease``),
-        which re-derives the conversation key on the write connection and is
-        identity-checked + idempotent.
+        The pre-1.0.2 implementation reached into ``SessionDB`` private
+        surface to clear that row from here (conversation-key derivation + a
+        raw holder read + a foreign-holder release). Hermes 1.0.2 removed
+        exactly that access as a class: every non-guide ``SessionDB``
+        attribute now raises AttributeError("...use the storage interface
+        instead"), and the public ``coordination`` repository exposes only
+        ``release_turn_lease(session_id, holder)`` — which deletes a row that
+        names an EXACT holder — with no public verb to read a foreign
+        holder. A third process therefore can no longer name the serve's
+        lease, by design: the fence is identity-checked at release.
 
-        SAFETY / SCOPING: only a ``platform=tui`` lease on OUR conversation
-        (the lineage key of ``self._session_id``) is released. A lease from any
-        other surface on this conversation is left untouched, as are all other
-        conversations. ``release_session_turn_lease`` re-checks the holder at
-        delete time, so even a takeover that lands between our read and the
-        delete is a safe no-op (we never delete another process's lease).
+        The 1.0.2-correct equivalent keeps the same user-visible goal
+        (prompt CLI handoff) through the one transport this driver owns:
+        the PTY. Typing the same Ctrl-C + CR that the app's cancel button
+        already sends (:meth:`interrupt`) makes the serve stop the turn as
+        its own owner; when the turn ends, the serve's own release path
+        (hermes ``agent/turn_facade_lease.py`` / gateway session teardown)
+        clears the lease, and the CLI handoff proceeds. After the PTY
+        closes, the serve's own client-gone teardown governs the session.
 
-        Best-effort and idempotent by construction: no pinned session, no row,
-        an already-released / non-TUI lease, an unreachable profile DB, or any
-        exception here is a clean no-op that never raises from stop().
+        Best-effort: a degraded driver has no PTY, a write can fail, and
+        a stray Ctrl-C on an idle TUI is harmless — every path here is a
+        clean no-op that never raises from stop().
         """
-        session_id = self._session_id
-        profile = self._session_profile
-        if not session_id or not profile:
+        pty = self._pty
+        if pty is None:
             return
         try:
-            from routes_orchestrator import _open_profile_session_db
-            db = _open_profile_session_db(profile, read_only=False)
-        except Exception:  # noqa: BLE001 — best-effort, never break stop()
-            return
-        if db is None:
-            return
-        try:
-            # hermes' own key derivation (compression-parent walk to the
-            # conversation/lineage root) — the row the serve's acquire used.
-            key = db._session_turn_lease_key(session_id)
-            row = db._read_one(
-                "SELECT holder FROM session_turn_leases WHERE conversation_id = ?",
-                (key,))
-            holder = row[0] if row is not None else None
-            if holder and _is_tui_turn_lease(holder):
-                # First-class, identity-checked, idempotent release; a no-op if
-                # the holder already changed or the row is gone.
-                db.release_session_turn_lease(session_id, holder)
-                log.info("gateway: released TUI turn lease on session %s "
-                         "(project %s, profile %s)",
-                         session_id, self.config.project, profile)
-            elif holder:
-                log.debug("gateway: not releasing %s turn lease on %s (not a "
-                          "TUI holder: %r)", self.config.project, session_id, holder)
-        except Exception as exc:  # noqa: BLE001 — never break stop()
-            log.warning("gateway: failed to release turn lease on %s: %r",
-                        session_id, exc)
-        finally:
-            try:
-                db.close()
-            except Exception:  # noqa: BLE001
-                pass
+            with self._send_lock:
+                pty.send_text("\x03")
+                time.sleep(0.1)
+                pty.send_text("\r")
+        except Exception:  # noqa: BLE001 — never break stop()
+            log.debug("gateway: stop nudge to serve turn %s failed",
+                      self.config.project)
 
     def stop(self) -> None:
-        """Close both upstream sockets, stop the reader threads, and release the
-        pinned session's turn lease for an immediate CLI handoff."""
+        """Close both upstream sockets, stop the reader threads, and prompt the
+        serve to release the pinned session's turn lease for a prompt CLI
+        handoff."""
         if not self._alive:
             return
         self._alive = False
         self._stop_evt.set()
-        # Release the serve's durable turn lease on our pinned session so the
-        # operator's CLI `--continue` succeeds immediately (t_4bcfd5cf).
-        # Idempotent + best-effort; must never raise.
-        self._release_turn_lease()
+        # Ask the serve to stop its in-flight turn so its OWN release path
+        # clears the TUI turn lease promptly (1.0.2 made a third-party
+        # release impossible; see _interrupt_serve_turn). Best-effort and
+        # must never raise; the bytes are flushed before the sockets close.
+        self._interrupt_serve_turn()
         # Restore the default (no-op) WS relay hook for our project.
         if self._relay_hook is not None:
             import routes_ws as _routes_ws
