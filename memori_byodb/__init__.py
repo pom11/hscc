@@ -84,8 +84,15 @@ PREFETCH_MARKER = (
 class MemoriBYODBMProvider:
     """Hermes MemoryProvider implementation backed by local Memori BYODB."""
 
-    def __init__(self, client: MemoriBYODBClient | None = None) -> None:
+    def __init__(self, client: MemoriBYODBClient | None = None,
+                 curation_allowed: bool = False) -> None:
         self._client = client
+        # Resolved ONCE at register() time from the one resolver (see
+        # :func:`main_orchestrator_may_curate`), exactly as the cluster plugin
+        # resolves its tool catalog gate — never re-read mid-conversation.
+        # DEFAULT-DENY: a caller that passes nothing gets the recall-side
+        # tools only. Mutating a SHARED db is never the zero-value default.
+        self._curation_allowed = bool(curation_allowed)
         self._config: MemoriConfig | None = None
         self._session_id = ""
         self._project_id = ""
@@ -263,7 +270,7 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         self.shutdown()
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return TOOL_SCHEMAS
+        return curation_schemas(TOOL_SCHEMAS, self._curation_allowed)
 
     def handle_tool_call(
         self,
@@ -833,6 +840,115 @@ TOOL_SCHEMAS = [
 ]
 
 
+# ── Curation gate (main orchestrator only, fail-CLOSED) ─────────────────────
+#
+# Operator ruling 2026-11-23 (mirrors the cluster-control restriction): the
+# MUTATING memori surface — list / forget / edit / compact — registers ONLY
+# for the bootstrap-named main orchestrator profile. Every other home (worker
+# profiles, project orchestrators, the root/gateway home) keeps the recall
+# tools it always had and gains nothing new. One shared DB backs every
+# profile (see _load_config), so a delete or a compaction run anywhere is
+# felt fleet-wide — the write surface belongs to the one cluster-wide
+# identity alone.
+#
+# THE MECHANISM IS THE CLUSTER'S, WITH ONE DELIBERATE DIVERGENCE. hscc-roles/
+# main_orch.py::plugin_tools_allowed(ctx) stays the single resolver of "which
+# home is <main>" — the same function the cluster catalog gates on — but the
+# cluster gate fails OPEN on an unknown ctx or an unloadable/throwing
+# resolver, because stripping that catalog's whole surface on a missing
+# helper is the dangerous direction THERE. These four tools mutate a DB
+# every profile shares, so the dangerous direction HERE is the opposite: an
+# unresolved identity must NEVER grant them. Every failure path — missing
+# ctx, unresolvable ctx, unloadable resolver, throwing resolver, non-truthy
+# resolver answer — funnels to False. In particular the wrapper's own
+# "unknown ctx -> True" branch is pre-empted: a ctx without a usable
+# profile_name is denied BEFORE the resolver is consulted. No profile name
+# is ever compared or spelled here.
+# Reach-don't-copy loader per the established pattern (orch_message.py,
+# main_wakeups.py, enable_plugins.py each carry their own loader to the same
+# single file).
+CURATION_TOOL_NAMES = frozenset({
+    "memori_byodb_list",
+    "memori_byodb_forget",
+    "memori_byodb_edit",
+    "memori_byodb_compact",
+})
+
+ROLES_DIRNAME = "hscc-roles"
+
+
+def curation_schemas(schemas: list[dict[str, Any]],
+                     allowed: bool) -> list[dict[str, Any]]:
+    """The curation entries of ``schemas`` iff ``allowed``; a pure filter.
+
+    Not a second gate — one boolean from the resolver, applied here. The
+    curation names are not in :data:`TOOL_SCHEMAS` until the curation-tools
+    change lands, so this filter is a no-op on today's roster and starts
+    cutting the moment it does.
+    """
+    if allowed:
+        return list(schemas)
+    return [s for s in schemas if s.get("name") not in CURATION_TOOL_NAMES]
+
+
+def _load_main_orch():
+    """Import the sibling ``hscc-roles/main_orch.py``, or None when unavailable.
+
+    The repo and every deployed payload keep ``hscc-roles`` next to this
+    package, so the resolver is *reached*, never reimplemented. Any failure
+    (no file, no PyYAML, import trouble) is a ``None`` answer — see
+    :func:`main_orchestrator_may_curate` for what that means.
+    """
+    import importlib.util
+
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ROLES_DIRNAME, "main_orch.py")
+    try:
+        spec = importlib.util.spec_from_file_location("_memori_curation_gate", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:  # noqa: BLE001 — an unreachable resolver is a fallback, not an error
+        return None
+
+
+def main_orchestrator_may_curate(ctx: Any) -> bool:
+    """May THIS home register the memori curation tools? Default answer: NO.
+
+    Fail-CLOSED on purpose (the cluster gate's fail-open rule is DELIBERATELY
+    NOT inherited here — see the section header). Every unresolvable path is
+    a deny: no resolver on disk, a ctx with no usable ``profile_name``
+    (checked via the resolver's own ``_ctx_profile_name``, before the
+    resolver is consulted, because its ``plugin_tools_allowed`` wrapper
+    fails open on exactly that input), a resolver that throws, or a
+    non-truthy resolver answer. Only a positive, explicit
+    ``plugin_tools_allowed(ctx)`` returns True.
+    """
+    main_orch = _load_main_orch()
+    if main_orch is None:
+        return False
+    try:
+        if main_orch._ctx_profile_name(ctx) is None:
+            return False
+        return bool(main_orch.plugin_tools_allowed(ctx))
+    except Exception:  # noqa: BLE001 — an unusable resolver is a deny, not a grant
+        return False
+
+
 def register(ctx: Any) -> None:
-    """Hermes plugin entry point."""
-    ctx.register_memory_provider(MemoriBYODBMProvider())
+    """Hermes plugin entry point.
+
+    The gate is resolved ONCE, here (never re-read mid-conversation), and
+    no gate failure may escape registration: a raising resolver denies
+    curation and still registers the provider with its recall-side surface.
+    Losing the whole provider over a gate is the wrong failure mode.
+    """
+    try:
+        allowed = main_orchestrator_may_curate(ctx)
+    except Exception:  # noqa: BLE001 — a raising gate denies curation, never crashes register
+        allowed = False
+    ctx.register_memory_provider(
+        MemoriBYODBMProvider(curation_allowed=allowed))

@@ -490,6 +490,38 @@ def main_cluster_control_block() -> str:
     return _MAIN_CLUSTER_CONTROL
 
 
+# The memori curation grant (t_75175f60, operator ruling 2026-11-23). The
+# registration side already restricts the four curation tools to this home
+# alone (the memori_byodb plugin gates them through the same main_orch
+# resolver the cluster catalog uses); this section is the matching
+# instruction — what you may do, and the discipline you do it with. Same
+# rules as the other main sections: genericity (no paths, names, hosts),
+# and the text is read verbatim by tests via the accessor below.
+_MAIN_MEMORI_CURATION = (
+    "## Curating memori\n"
+    "\n"
+    "The fleet's one shared memory store is yours to curate — no other "
+    "profile may. You may **discard** what is stale, **edit** what is "
+    "wrong, and **compact** duplicates, with `memori_byodb_list`, "
+    "`memori_byodb_forget`, `memori_byodb_edit` and "
+    "`memori_byodb_compact`. Recall stays everyone's; curation is "
+    "yours alone.\n"
+    "\n"
+    "The discipline is fixed: run the dry-run first and read what it "
+    "names before any apply — every mutating call shows its plan while "
+    "you leave the apply out. Every apply takes a timestamped backup "
+    "automatically and reports where it landed, so a wrong cut is "
+    "recoverable; never skip that because it looks small. When another "
+    "profile asks for a memory cleaned, you run it or say why not — "
+    "the same rule as any tool they do not hold.\n"
+)
+
+
+def main_memori_curation_block() -> str:
+    """The 'curating memori' SOUL section, verbatim (same reason as above)."""
+    return _MAIN_MEMORI_CURATION
+
+
 def _main_orch_spec(resolved: dict, path: Optional[str] = None) -> dict:
     """The merged spec for the ONE main orchestrator.
 
@@ -521,6 +553,9 @@ def _main_orch_spec(resolved: dict, path: Optional[str] = None) -> dict:
         + _MAIN_ASSISTANT_WORK
         # Which tool for which job, carried on every render (t_d0a3ab8a).
         + _MAIN_CLUSTER_CONTROL
+        # The memori curation grant, carried on every render (t_75175f60):
+        # the SOUL half of the registration gate in memori_byodb.
+        + _MAIN_MEMORI_CURATION
     )
     routing = (
         "Claim cluster-wide orchestration: watching every project and "
