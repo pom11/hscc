@@ -26,12 +26,16 @@ Contract:
 
 Design notes:
 
-  * Session source-of-truth is ``hermes_state.SessionDB`` via the exact same
-    ``routes_orchestrator._open_profile_session_db`` helper the bloat-guard
-    uses — reads target the RIGHT profile's state.db, never the API process's
-    own default profile. The read path opens it read-only (no write lock,
-    so a busy profile's DB is never contended for a status list); mutations
-    open it read-write.
+  * Session source-of-truth is the profile's session STORE, reached through
+    Hermes' storage interface (``persistence_assembly`` — the single entry
+    point the 1.0.2 runtime names when anything reaches for a private
+    ``hermes_state.SessionDB`` attribute). The profile-directory resolution
+    mirrors ``routes_orchestrator._open_profile_session_db``, so reads target
+    the RIGHT profile's state.db, never the API process's own default
+    profile. The read path opens via ``open_persistence_reader`` (no write
+    lock, so a busy profile's DB is never contended for a status list);
+    mutations open ``open_persistence`` and write through repository verbs
+    only — no SQL leaves this module.
   * A session is never judged "bloated" merely for being LARGE —
     ``input_tokens`` is a CUMULATIVE counter (never reset by compaction), so
     big does not mean unhealthy. Bloat is decided solely on POSITIVE
@@ -58,15 +62,72 @@ import routes_orchestrator as _orch
 
 
 # --------------------------------------------------------------------------- #
-# Backing seam (monkeypatch in tests): open a profile's session DB
+# Backing seams (monkeypatch in tests): open a profile's session STORE
 # --------------------------------------------------------------------------- #
-# Reuses routes_orchestrator._open_profile_session_db directly — the same
-# resolver the bloat-guard uses, so sessions are always read from the right
-# profile. Wrapped here only so tests can target this module's surface without
-# reaching into the orchestrator module.
+# Hermes 1.0.2 retired every private attribute off hermes_state.SessionDB —
+# reaching for one raises AttributeError naming the supported surface instead
+# ("...use the storage interface instead", hermes_state.__getattr__). These
+# seams therefore hand out a persistence handle from persistence_assembly (the
+# single entry point of that storage interface), never a SessionDB, and every
+# read/write below goes through a repository verb the plugin guide lists.
+# The profile-directory resolution itself is unchanged: it mirrors
+# routes_orchestrator._open_profile_session_db (the bloat-guard's resolver,
+# via hermes_cli.profiles), so routes still target the RIGHT profile's
+# state.db, and the resolved dir is handed to the assembly as an explicit
+# `home` target exactly like the guide's
+# `open_persistence(profile_scope(home=path.parent))` example. Fail-safe
+# posture is identical to the old opener's: an unresolvable profile or a
+# missing state.db reads as None, never an exception.
 
-def _backing_open_profile_db(profile: str, read_only: bool = False):
-    return _orch._open_profile_session_db(profile, read_only=read_only)
+def _resolve_state_db(profile: str):
+    """The profile's ``state.db`` path, or None (unresolvable / no store)."""
+    try:
+        from hermes_cli import profiles as profiles_mod
+        from pathlib import Path as _Path
+        canon = profiles_mod.normalize_profile_name(profile)
+        profiles_mod.validate_profile_name(canon)
+        if not profiles_mod.profile_exists(canon):
+            return None
+        db_path = _Path(profiles_mod.get_profile_dir(canon)) / "state.db"
+        if not db_path.exists():
+            return None
+        return db_path
+    except Exception:
+        return None
+
+
+def _backing_open_profile_store(profile: str):
+    """A READ-ONLY storage handle on the profile's state.db, or None.
+
+    ``open_persistence_reader`` is the guide's replacement for
+    ``SessionDB(read_only=True)``: it never creates, migrates or repairs the
+    store, and the reader owns its handle — closed by its context manager.
+    """
+    db_path = _resolve_state_db(profile)
+    if db_path is None:
+        return None
+    try:
+        from persistence_assembly import open_persistence_reader
+        return open_persistence_reader(db_path)
+    except Exception:
+        return None
+
+
+def _backing_open_rw_store(profile: str):
+    """A READ-WRITE storage handle on the profile's store, or None.
+
+    The guide's ``open_persistence(profile_scope(home=...))`` for
+    ``SessionDB(db_path=...)``; the CALLER owns the handle and must
+    ``close()`` it, exactly like the old read-write SessionDB.
+    """
+    db_path = _resolve_state_db(profile)
+    if db_path is None:
+        return None
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        return open_persistence(profile_scope(home=db_path.parent))
+    except Exception:
+        return None
 
 
 def _backing_ensure_threshold(profile: str) -> dict | None:
@@ -172,26 +233,33 @@ def _backing_list_sessions(profile: str, context_window: int) -> list | None:
     """List the profile's listable, non-archived sessions (newest first).
 
     Returns ``None`` when the profile is unresolvable / has no state.db (a
-    200-with-honest-speak caller, never a crash). Opens the DB READ-ONLY — the
-    safe choice for a status list over a busy profile's state.db.
+    200-with-honest-speak caller, never a crash). Opens the store READ-ONLY
+    via the storage interface — the safe choice for a status list over a
+    busy profile's state.db (no write lock is ever taken).
     """
-    db = _backing_open_profile_db(profile, read_only=True)
-    if db is None:
+    store = _backing_open_profile_store(profile)
+    if store is None:
         return None
     try:
-        # The profile's own state.db — every row here is that profile's. Surface
-        # the LISTABLE set (root/branch sessions; sub-agent runs hidden),
-        # non-archived, newest first, mirroring the CLI's `/resume` mental model.
-        rows = db._conn.execute(
-            """
-            SELECT * FROM sessions
-            WHERE archived = 0
-              AND (parent_session_id IS NULL)
-            ORDER BY COALESCE(ended_at, started_at) DESC, started_at DESC, id DESC
-            """
-        ).fetchall()
+        # The profile's own store — every row here is that profile's. The
+        # guide's listing verb (``store.sessions.list_sessions``) with the
+        # defaults that match the CLI's `/resume` mental model: children and
+        # sub-agent runs excluded, archived and hidden excluded, ordered by
+        # last activity (the closest contract to the retired
+        # ``COALESCE(ended_at, started_at) DESC`` hand-rolled SQL).
+        from persistence.conversation.sessions import (SessionOrder,
+                                                       SessionQuery,
+                                                       SessionWindow)
+
+        entries = store.sessions.list_sessions(
+            SessionQuery(include_children=False, include_archived=False,
+                         include_hidden=False, include_subagents=False,
+                         order=SessionOrder.LAST_ACTIVE),
+            SessionWindow(limit=-1),  # every row (SQL -1 = no LIMIT)
+        )
+        rows = [entry.as_list_row() for entry in entries]
     finally:
-        db.close()
+        store.close()
     return [_row_to_session(r, context_window) for r in rows]
 
 
@@ -226,16 +294,16 @@ def handle_sessions_list(server, ctx, query, body):
 # Mutations (confirm-gated)
 # --------------------------------------------------------------------------- #
 
-def _resolve_session(db, session_id: str) -> dict:
-    """Fetch one session row by id, or raise 404 — never guess."""
+def _resolve_session(store, session_id: str) -> dict:
+    """Fetch one session row by id via the store, or raise 404 — never guess."""
     try:
-        row = db.get_session(session_id)
+        record = store.sessions.get(session_id)
     except Exception:
-        row = None
-    if not row:
+        record = None
+    if record is None:
         raise ApiError(404, "not_found",
                        f"session '{session_id}' not found on this profile")
-    return row
+    return record.as_session_row()
 
 
 def handle_sessions_retire(server, ctx, query, body):
@@ -252,17 +320,17 @@ def handle_sessions_retire(server, ctx, query, body):
     if not profile:
         raise ApiError(400, "bad_request",
                        "missing required 'profile' in request body")
-    db = _backing_open_profile_db(profile, read_only=False)
-    if db is None:
+    store = _backing_open_rw_store(profile)
+    if store is None:
         raise ApiError(404, "profile_unreachable",
                        f"profile '{profile}' has no session store",
                        "That profile has no sessions.")
     try:
-        row = _resolve_session(db, session_id)
+        row = _resolve_session(store, session_id)
         title = row.get("title") or session_id
         import time as _time
         retired_title = f"{title}-retired-{_time.strftime('%Y%m%d-%H%M%S')}"
-        db.set_session_title(session_id, retired_title)
+        store.sessions.set_title(session_id, retired_title)
         return 200, {
             "session_id": session_id,
             "previous_title": title,
@@ -272,7 +340,7 @@ def handle_sessions_retire(server, ctx, query, body):
                      f"as '{retired_title}'.",
         }
     finally:
-        db.close()
+        store.close()
 
 
 def handle_sessions_compact(server, ctx, query, body):
@@ -292,23 +360,22 @@ def handle_sessions_compact(server, ctx, query, body):
         raise ApiError(400, "bad_request",
                        "missing required 'profile' in request body")
     _backing_ensure_threshold(profile)  # idempotent, fail-safe
-    db = _backing_open_profile_db(profile, read_only=False)
-    if db is None:
+    store = _backing_open_rw_store(profile)
+    if store is None:
         raise ApiError(404, "profile_unreachable",
                        f"profile '{profile}' has no session store",
                        "That profile has no sessions.")
     try:
-        row = _resolve_session(db, session_id)
+        row = _resolve_session(store, session_id)
         title = row.get("title") or session_id
-        db._conn.execute(
-            "UPDATE sessions SET "
-            "compression_failure_error = NULL, "
-            "compression_fallback_streak = 0, "
-            "compression_ineffective_count = 0 "
-            "WHERE id = ?",
-            (session_id,),
-        )
-        db._conn.commit()
+        # The three latch fields, each through its own public repository verb
+        # (1.0.2 has no single "clear the latch" call and no raw-SQL door):
+        #   compression_failure_error + cooldown  -> store.messages
+        #   compression_fallback_streak           -> store.lineage
+        #   compression_ineffective_count         -> store.lineage
+        store.messages.clear_compression_cooldown(session_id)
+        store.lineage.set_compression_fallback_streak(session_id, 0)
+        store.lineage.set_compression_ineffective_count(session_id, 0)
         return 200, {
             "session_id": session_id,
             "title": title,
@@ -318,7 +385,7 @@ def handle_sessions_compact(server, ctx, query, body):
                      f"turn will compact it for real.",
         }
     finally:
-        db.close()
+        store.close()
 
 
 # --------------------------------------------------------------------------- #
