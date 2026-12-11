@@ -288,17 +288,31 @@ class TestRealDriftStillRepairs:
             alerts):
         """The control half of every pin in this file: a dead unit on a node
         nobody parked must still be drift and must still be repaired — and the
-        new WARN must be the only thing that changed about the tick."""
+        new WARN must be the only thing that changed about the tick.
+
+        SHAPE NOTE (t_b5d3583d): "repaired" no longer means the gateway was
+        restarted. A DEAD-only drift is repaired as ONE UNIT (the sanctioned
+        per-unit stop+run), which is what keeps the other backends' traffic
+        alive. What this control still pins is unchanged: the DEAD verdict
+        FIRES, the tick ACTS, and it takes a heal lease while doing so."""
         _reset_latch()
+        heals = []
+        monkeypatch.setattr(
+            health, "_autoheal_worker_fn",
+            lambda key, label, node, port_: heals.append((node, port_))
+            or {"ok": True, "status": "recreating"})
+        monkeypatch.setattr(health, "_note_heal_action",
+                            lambda node, port_, actor, label,
+                            pause_directory=None: (True, ""))
+        health._drift_last_scoped_repair.clear()
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
                    live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)})
         # True here means "the tick fixed it": the DEAD verdict drove the tick
-        # into the repair path and the planted start verified (t_90958eb8's own
-        # control test asserts the same shape). What must NOT happen is the
-        # verdict going quiet, or the parked-host WARN softening it.
+        # into the repair path and the repair reported ok. What must NOT happen
+        # is the verdict going quiet, or the parked-host WARN softening it.
         assert health.check_proxy(pause_directory=overlay) is True
-        assert "proxy stop" in commands(fake_sparkrun), (
-            f"the repair stopped happening: {commands(fake_sparkrun)}")
+        assert heals == [(DEAD, int(hp(DEAD).rsplit(":", 1)[1]))], (
+            f"the repair stopped happening: {heals}")
         assert any("load is being sent to a dead worker" in m
                    for _lvl, m in logs), (
             f"the DEAD verdict stopped being reported: {[m for _l, m in logs]}")
