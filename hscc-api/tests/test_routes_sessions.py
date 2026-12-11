@@ -71,7 +71,21 @@ class _StrictQuery:
             raise AssertionError(
                 f"route passed SessionQuery flags the 1.0.2 dataclass lacks: "
                 f"{sorted(unknown)}")
-        for name, value in kwargs.items():
+        # The real dataclass's defaults — the listing's own posture, so a
+        # reader touching a field the route never passes still reads the
+        # documented default (and a leaked instance behaves like the real
+        # contract instead of raising).
+        defaults = {"sources": None, "exclude_sources": (),
+                    "cwd_prefix": None, "include_children": False,
+                    "min_message_count": 0, "project_compression_tips": True,
+                    "order": "SessionOrder.STARTED_AT",
+                    "include_archived": False, "archived_only": False,
+                    "id_query": None, "search_text": None,
+                    "include_pinned": False, "session_key": None,
+                    "include_hidden": False, "include_subagents": False,
+                    "local_created_sources": None, "workspace_key": None}
+        defaults.update(kwargs)
+        for name, value in defaults.items():
             setattr(self, name, value)
         order = getattr(self, "order", None)
         if order is not None and not str(order).startswith("SessionOrder."):
