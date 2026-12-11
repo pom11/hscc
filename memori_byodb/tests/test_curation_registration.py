@@ -98,12 +98,12 @@ def test_provider_allowed_exposes_the_full_roster(monkeypatch):
 
 
 def test_workers_keep_exactly_the_tools_they_have_today():
-    """On today's roster the deny branch is a no-op: workers neither gain a
-    curation tool nor lose a recall-side one — the gate can only ever cut
-    the four curation entries."""
+    """Against the LIVE roster (post-#934: it carries the curation entries),
+    a denied worker loses exactly the four curation entries and keeps every
+    recall-side schema the roster has — no other cut, no gain."""
     names = {s["name"] for s in
              mb.MemoriBYODBMProvider(curation_allowed=False).get_tool_schemas()}
-    assert names == {s["name"] for s in mb.TOOL_SCHEMAS}
+    assert names == {s["name"] for s in mb.TOOL_SCHEMAS} - set(CURATED)
 
 
 def test_provider_default_denies_curation_when_the_flag_is_not_passed(monkeypatch):
