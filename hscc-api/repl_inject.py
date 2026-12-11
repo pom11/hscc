@@ -31,6 +31,16 @@ Mechanism (identical to the proven tool):
     ``send-keys``.
   * delivery: tmux bracketed paste (load-buffer + ``paste-buffer -p -d``) so
     a multi-line message arrives as ONE message, then Enter.
+  * block-awareness: a pane whose Hermes program state is
+    ``blocked-on-approval`` / ``blocked-on-question`` / ``blocked-on-auth``
+    (OSC 7501, the 12-04 trap: an injected Enter answered an approval
+    dialog) REFUSES delivery — InjectError kind ``blocked``. Program state is
+    a push-only terminal report with no query surface under tmux, so
+    :func:`read_program_state` (the ONE reader seam) returns None everywhere
+    today and None keeps the pre-1.0.2 screen-scrape path byte-identical.
+    The decision table and refusal path are real and unit-tested; they
+    activate the moment any reader can answer. See the PROGRAM STATE
+    section for the 2026-12-12 measurements that chose this shape.
 
 THE ONE PANE MATCHER LIVES HERE. :func:`pane_chat_command` /
 :func:`pane_chat_profile` are public for the WHOLE repo, not just this
@@ -87,11 +97,128 @@ LEGACY_MODES = ("interrupt",)            # accepted, normalised to `plain`
 # The ONE verb table in the repo: resolved mode -> what gets typed first.
 VERB_PREFIX = {"plain": "", "queue": "/queue add ", "steer": "/steer "}
 
+# --------------------------------------------------------------------------- #
+# PROGRAM STATE — the block-awareness gate (Hermes 1.0.2 OSC 7501)
+#
+# Hermes 1.0.2 reports its CLI program state over the Program Status Protocol
+# (OSC 7501, ``display.program_status``, default ON):
+# ``ESC ] 7501 ; state=<s> : app=hermes [: kind=<k> ] [: msg=<b64> ] ESC \\``
+# with wire states idle/working/done/blocked/error and blocked kinds
+# permission/question/auth (hermes_cli/terminal_notify.py,
+# ``program_status_sequence``). A report fires ONLY on a change
+# (cli_chat_turn_mixin ``_sync_program_status`` re-reports under
+# ``if key != self._program_status_last``) — there is no re-query a pane.
+#
+# WHY A READER RETURNS NOTHING TODAY — measured 2026-12-12 (t_c0183b8c),
+# against the operator's 11 live REPL panes (read-only) and a throwaway tmux
+# 3.8 server with a clean throwaway probe (marker digits only inside the
+# emitting script, never in a typed command):
+#   * tmux consumes a raw OSC 7501 — Hermes writes it UNWRAPPED
+#     (``_emit_osc_sequence``/``write_tty``; the DCS ``\\ePtmux;`` passthrough
+#     wrapper exists but 1.0.2 applies it only to clipboard/inline-image
+#     OSCs), and no capture-pane form (-p, -e, scrollback) leaves any trace of
+#     it. tmux exposes no program-status format, hook or command.
+#   * pipe-pane sees the raw bytes, but a tap set at inject time captures
+#     only FUTURE output — and a state-change stream has no next event for a
+#     pane that stopped changing. A tap is also a per-pane mutation.
+#   * the session/gateway surface has no program state either:
+#     ``hermes gateway service-status`` answers with gateway-service facts,
+#     and a profile's state.db has no program/approval table (measured: table
+#     list + ``session_turn_leases`` is turn-liveness only).
+# So ``hscc orch inject`` may NOT pretend to have a state QUERY:
+# :func:`read_program_state` is the ONE reader seam, it returns None on every
+# host today, and None means "no state" -> the pre-1.0.2 path (screen-scrape
+# busy detection) runs exactly as before. A program-state MIRROR producer
+# (the smallest hermes-side addition: write each 7501 report to a per-pane
+# record as it is emitted) is the prerequisite for a non-None reader; when it
+# lands, only this function changes.
+#
+# The gate itself is real code the moment any reader can answer: an
+# injected Enter answering an approval dialog is the 2026-12-04 incident, and
+# every state value below has a pinned allow/refuse decision + a unit test.
+# --------------------------------------------------------------------------- #
+
+#: The canonical pane program-state names this module reasons about. The
+#: blocked names are the 7501 ``(state=blocked, kind=…)`` pairs spelled out,
+#: because the card's refusal vocabulary (blocked-on-approval /
+#: blocked-on-question) must be readable in a receipt without a second
+#: decode step; a bare ``blocked`` is the spec's no-kind report.
+PROGRAM_STATES = ("idle", "working", "done", "error", "blocked",
+                  "blocked-on-approval", "blocked-on-question",
+                  "blocked-on-auth")
+
+#: 7501 blocked kind -> the canonical name. ``permission`` is the approval
+#: dialog — the exact 12-04 shape (injected Enter answered one).
+_BLOCKED_KIND_NAMES = {"permission": "blocked-on-approval",
+                       "question": "blocked-on-question",
+                       "auth": "blocked-on-auth"}
+
+#: The ONE decision rule: any blocked-* (or bare blocked) refuses injection.
+#: An approval, question, slash-confirm, sudo/secret or connector dialog all
+#: block the pane behind a keystroke-answering prompt, and an injected verb
+#: prefix or Enter goes to THAT prompt, not to the chat input.
+def program_state_blocks(state: str | None) -> bool:
+    """True = REFUSE the injection; False = allow. None (no state) allows:
+    with no state available the module keeps the pre-1.0.2 behaviour, which
+    is the shipped, operator-known risk surface — a missing reader must
+    never refuse a message, and a refusal is never invented from noise."""
+    return bool(state) and state.startswith("blocked")
+
+
+def parse_program_status(payload: str) -> str | None:
+    """A 7501 report (full sequence, or just the ``:``-joined pairs) to one
+    of :data:`PROGRAM_STATES`; anything unrecognized or absent is None.
+
+    Fail-open to None BY DESIGN: this parser guards a refusal, so it must
+    never raise, and a malformed or unknown report must not refuse a
+    delivery — no state means exactly today's behaviour, nothing invented.
+    A ``state=clear`` report (the pane's Hermes record was removed, e.g. it
+    quit) reads as None: back at a shell, no program state applies.
+    Idempotent: a canonical name in reads back as itself, so a future mirror
+    storing canonical values round-trips through this same function.
+    """
+    if not payload:
+        return None
+    text = payload.strip()
+    if text in PROGRAM_STATES:
+        return text
+    # Strip a leading OSC introducer (ESC ] 7501 ;) and either terminator.
+    if "\x1b]" in text:
+        text = text.split("7501;", 1)[-1]
+        text = text.split("\x1b\\", 1)[0].split("\x07", 1)[0]
+    state = kind = ""
+    for pair in text.split(":"):
+        key, sep, val = pair.partition("=")
+        if not sep:
+            continue
+        if key == "state":
+            state = val.strip()
+        elif key == "kind":
+            kind = val.strip()
+    if state == "blocked":
+        return _BLOCKED_KIND_NAMES.get(kind, "blocked")
+    return state if state in PROGRAM_STATES else None
+
+
+def read_program_state(pane_id: str, target: str) -> str | None:
+    """THE pane program-state reader seam — returns None on every host today.
+
+    Nothing may be queried as long as OSC 7501 stays a push-only terminal
+    report that tmux consumes (see the section note for the 2026-12-12
+    measurements — capture-pane leaves zero trace, the state/gateway surface
+    has no such field, and a pipe-pane tap sees only future bytes). This
+    seam is where a reader lands WHEN a mirror producer exists (the
+    smallest hermes-side addition: persist each report as it is emitted);
+    until then it must not touch tmux, ps or a database at all, so the
+    inject path costs exactly what it cost before block-awareness.
+    """
+    return None
+
 
 class InjectError(Exception):
     """Refusal or transport failure.
 
-    ``kind``: no_panes | ambiguous | ambiguous_server | tmux | empty.
+    ``kind``: no_panes | ambiguous | ambiguous_server | tmux | empty | blocked.
     ``ambiguous`` is several PANES for one profile; ``ambiguous_server`` is
     several live tmux SERVERS with no ``TMUX_TMPDIR`` naming one (t_4b3e3806)
     — two different operator fixes, so they never share a reason code."""
@@ -592,30 +719,54 @@ def resolve_pane(profile: str, panes: list[dict] | None = None,
 # Planning — the dry-run / preview path (sends nothing)
 # --------------------------------------------------------------------------- #
 
-def plan_pane(pane: dict, mode: str = "auto", busy_fn=None) -> dict:
+def plan_pane(pane: dict, mode: str = "auto", busy_fn=None,
+              state_fn=None) -> dict:
     """Decide how a message WOULD go to an already-resolved pane. Sends nothing.
 
     One shared decision for the dry-run path and the real delivery: the pane's
-    busy state, the resolved mode and the verb prefix are computed here and
-    nowhere else, so a preview can never disagree with what delivery does.
-    Raises InjectError on a bad mode (pane resolution errors come from
-    :func:`resolve_pane` / :func:`plan`).
+    program state, busy state, the resolved mode and the verb prefix are
+    computed here and nowhere else, so a preview can never disagree with what
+    delivery does. Raises InjectError on a bad mode (pane resolution errors
+    come from :func:`resolve_pane` / :func:`plan`).
 
-    Plan: {pane, target, profile, busy, mode, verb, interrupts}.
+    Plan: {pane, target, profile, busy, mode, verb, interrupts,
+    program_state, refuse, refuse_reason}. ``program_state`` is None on every
+    host today (:func:`read_program_state`); the refuse fields are the
+    block-awareness gate any future reader activates.
+
+    ``state_fn(pane_id, target)`` overrides the reader (tests drive every
+    state value with it). A reader that RAISES is a reader that failed: the
+    plan treats it as "no state" (None) rather than invent a refusal or
+    break a delivery path that works today.
     """
+    state_fn = state_fn or read_program_state
+    try:
+        state = state_fn(pane["pane"], pane["target"])
+    except Exception:
+        state = None
+    refuse = program_state_blocks(state)
     busy_fn = busy_fn or is_busy
     busy = bool(busy_fn(pane["pane"]))
     eff = resolve_mode(mode, busy)
-    return {"pane": pane["pane"], "target": pane["target"],
+    plan = {"pane": pane["pane"], "target": pane["target"],
             "profile": pane["profile"], "busy": busy, "mode": eff,
             "verb": VERB_PREFIX[eff],
             # The one combination that cuts off a running turn: an explicit
             # no-verb send while busy. A human-readable target must say so.
-            "interrupts": eff == "plain" and busy}
+            "interrupts": eff == "plain" and busy,
+            "program_state": state, "refuse": refuse, "refuse_reason": ""}
+    if refuse:
+        plan["refuse_reason"] = (
+            f"pane {pane['target']} is {state} — a dialog is waiting for "
+            "keystrokes, and an injected message would ANSWER it (the "
+            "2026-12-04 incident); type into the pane yourself or clear the "
+            "dialog first")
+    return plan
 
 
 def plan(profile: str, mode: str = "auto",
-         pane_override: str | None = None, busy_fn=None) -> dict:
+         pane_override: str | None = None, busy_fn=None,
+         state_fn=None) -> dict:
     """Resolve + plan for ``profile`` without touching the pane.
 
     Raises InjectError exactly as :func:`inject` does for a bad mode, no pane
@@ -625,15 +776,21 @@ def plan(profile: str, mode: str = "auto",
     """
     normalize_mode(mode)      # refuse up front, before touching any pane
     pane = resolve_pane(profile, pane_override=pane_override)
-    return plan_pane(pane, mode=mode, busy_fn=busy_fn)
+    return plan_pane(pane, mode=mode, busy_fn=busy_fn, state_fn=state_fn)
 
 
 def format_plan(p: dict) -> str:
     """The reference tool's one-line target rendering of a plan."""
     line = (f"target: {p['profile']} @ {p['target']} "
             f"({'busy' if p['busy'] else 'idle'}) -> {p['mode']}")
+    state = p.get("program_state")
+    if state:
+        line += f" [state: {state}]"
     if p.get("interrupts"):
         line += " (interrupts the running turn)"
+    if p.get("refuse"):
+        line += " — REFUSED: " + str(p.get("refuse_reason") or
+                                     "a dialog is open on the pane")
     return line
 
 
@@ -651,27 +808,34 @@ def paste(pane: str, text: str) -> None:
 
 def deliver(pane: dict, text: str, mode: str = "auto",
             sleep_fn=time.sleep, dry_run: bool = False,
-            busy_fn=None) -> dict:
+            busy_fn=None, state_fn=None) -> dict:
     """Deliver to an ALREADY-RESOLVED pane dict (no re-discovery).
 
     Splits resolve from delivery so callers that resolved the pane earlier
     (e.g. the WS endpoint, which discovers synchronously to decide the
     routing path) deliver without a second round of pane discovery and
     without re-checking ambiguity. Raises InjectError on empty text, bad
-    mode, or tmux failure.
+    mode, a BLOCKED pane (kind ``blocked`` — see :func:`plan_pane`), or
+    tmux failure.
 
     ``dry_run=True`` decides and returns but sends NOTHING: no ``send-keys``,
     no buffer, no Enter. Input validation still applies, so a dry run of an
     empty message or a bad mode refuses exactly as a real send would.
 
-    Receipt: {pane, target, profile, busy, mode, verb, interrupts, sent_text}.
-    A dry-run receipt adds {dry_run: True, text, chars}.
+    Receipt: {pane, target, profile, busy, mode, verb, interrupts,
+    program_state, refuse, refuse_reason, sent_text}.
+    A dry-run receipt adds {dry_run: True, text, chars}. A refused REAL send
+    raises before any tmux call; a refused DRY RUN returns with
+    ``refuse: True`` (a preview never raises on runtime pane state, exactly
+    as busy/interrupts are previewed rather than raised).
     """
     normalize_mode(mode)      # bad mode refuses BEFORE any pane work
     if not text or not text.strip():
         raise InjectError("empty", "empty message")
     text = text.rstrip("\n")
-    decision = plan_pane(pane, mode=mode, busy_fn=busy_fn)
+    decision = plan_pane(pane, mode=mode, busy_fn=busy_fn, state_fn=state_fn)
+    if decision["refuse"] and not dry_run:
+        raise InjectError("blocked", decision["refuse_reason"])
     if dry_run:
         return {**decision, "dry_run": True, "text": text, "chars": len(text)}
     prefix = decision["verb"]
@@ -685,17 +849,21 @@ def deliver(pane: dict, text: str, mode: str = "auto",
 
 def inject(profile: str, text: str, mode: str = "auto",
            pane_override: str | None = None,
-           sleep_fn=time.sleep, dry_run: bool = False) -> dict:
+           sleep_fn=time.sleep, dry_run: bool = False,
+           state_fn=None) -> dict:
     """Deliver ``text`` to the profile's REPL pane. Returns a receipt dict.
 
     ``mode``: auto (plain if idle, /queue add if busy — NEVER interrupts a
     running turn), or explicit plain/queue/steer (``interrupt`` accepted as the
     legacy name of ``plain``). ``dry_run=True`` resolves the pane, reports the
-    target / busy state / chosen verb and sends nothing. Raises InjectError on
-    no/ambiguous pane, empty text, bad mode, or tmux failure.
+    target / busy state / program state / chosen verb and sends nothing.
+    Raises InjectError on no/ambiguous pane, empty text, bad mode, a BLOCKED
+    pane (kind ``blocked`` — a dialog is open, the 12-04 gate), or tmux
+    failure.
     """
     pane = resolve_pane(profile, pane_override=pane_override)
-    return deliver(pane, text, mode=mode, sleep_fn=sleep_fn, dry_run=dry_run)
+    return deliver(pane, text, mode=mode, sleep_fn=sleep_fn, dry_run=dry_run,
+                   state_fn=state_fn)
 
 
 def wait_for_reply(pane: str, before: str, timeout: float = 900.0,
