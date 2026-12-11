@@ -1,92 +1,134 @@
-From 1f215cd0025d6f9173985b51839efbe2c74f4876 Mon Sep 17 00:00:00 2001
+From e0c5a9562b7ddf0759aefa18bb699f73b4d0cd10 Mon Sep 17 00:00:00 2001
 From: pom11 <parsecoriginalmastercraft@gmail.com>
-Date: Mon, 14 Sep 2026 03:30:09 +0300
+Date: Fri, 11 Dec 2026 16:17:12 +0200
 Subject: [PATCH] test(kanban): prove caps resolve live each tick, not cached
  at boot
 
-Unit tests for _resolve_dispatch_limits in gateway/kanban_watchers_dispatcher
-(re-carry 9640c9c441 onto the v2026.9.11 decomposed watcher): fresh-read each
-call (no cache), safe degradation of stale/lowered caps to None, raw
-pass-through of max_spawn. 4 passed.
+Re-rolled onto the native v1.0.2 seam for the 1.0.2 cutover. The
+pre-1.0.2 carrier build proved live caps resolution through
+_resolve_dispatch_limits, a symbol carrier patch 0009 added; v1.0.2
+absorbs the behaviour natively (_live_caps +
+_KanbanDispatcher.refresh_caps, called every tick by
+_kanban_dispatcher_watcher) with a stricter fail-closed contract
+(_UntrustedCapRead keeps the last-good caps) instead of 0009's
+degrade-to-None / raw max_spawn pass-through.
 
-[re-carry 595286edd6 + 9640c9c441 test portion, adapted to decomposed watcher]
+These tests drive the real loader against a real config.yaml and pin:
+a caps edit applies on the next tick with no restart, each call
+re-reads (no cache), and an untrusted read never moves the caps.
+Green 4/4 on v1.0.2 + 0001-0003 with 0009 dropped; a mutation probe
+(refresh_caps no-op) turns the behavioural test red, so the pin bites.
+
+[re-roll onto the v1.0.2 native seam; replaces the 0009-dependent pin]
 ---
- tests/gateway/test_kanban_caps_live_reload.py | 66 +++++++++++++++++++
- 1 file changed, 66 insertions(+)
+ tests/gateway/test_kanban_caps_live_reload.py | 98 +++++++++++++++++++
+ 1 file changed, 98 insertions(+)
  create mode 100644 tests/gateway/test_kanban_caps_live_reload.py
 
 diff --git a/tests/gateway/test_kanban_caps_live_reload.py b/tests/gateway/test_kanban_caps_live_reload.py
 new file mode 100644
-index 0000000000..ea9b833c41
+index 0000000000..145769c8d8
 --- /dev/null
 +++ b/tests/gateway/test_kanban_caps_live_reload.py
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,98 @@
 +"""Dispatch caps are resolved LIVE from config each tick, not snapshotted at
 +boot.
 +
-+The embedded gateway resolved ``kanban.max_in_progress`` /
-+``max_in_progress_per_profile`` / ``max_spawn`` once at boot into
-+``_DispatcherSettings`` and never re-read them, so a config edit left the
-+live gateway enforcing stale caps while ``hermes kanban dispatch --dry-run``
-+(fresh config) reported different numbers — silent disagreement until a
-+gateway restart. ``_KanbanDispatcher._refresh_limits()`` (re-carry 9640c9c441)
-+re-reads the caps from current config on every ``tick_once``; a config edit
-+applies on the next tick with no restart.
-+
-+These unit tests pin the per-call fresh-read contract directly against
-+``gateway.kanban_watchers_dispatcher._resolve_dispatch_limits``.
++Carrier proof, re-rolled at the v1.0.2 cutover onto the native seam. The
++pre-1.0.2 carrier build resolved the caps through
++``gateway.kanban_watchers_dispatcher._resolve_dispatch_limits`` (carrier
++patch 0009); v1.0.2 absorbs that behaviour natively as ``_live_caps`` +
++``_KanbanDispatcher.refresh_caps``, wired into every tick of
++``GatewayKanbanWatchersMixin._kanban_dispatcher_watcher``
++(gateway/kanban_watchers.py). The native contract is stricter than 0009's:
++an untrusted read RAISES ``_UntrustedCapRead`` and the last-good caps keep
++serving (fail-closed), instead of degrading bad values to ``None`` or
++passing a raw ``max_spawn`` through. These tests drive the real loader
++against a real config.yaml and pin: a caps edit applies on the next tick
++with no restart, each call re-reads (no cache), and an untrusted read never
++moves the caps.
 +"""
++
++from __future__ import annotations
++
++import os
++from unittest.mock import MagicMock
 +
 +import pytest
 +
-+from gateway.kanban_watchers_dispatcher import _resolve_dispatch_limits
++from gateway import kanban_watchers_dispatcher as kwd
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_dispatch as kbd
++from hermes_cli.config import load_config
 +
 +
-+def _cfg(d: dict):
-+    return {"kanban": d}
++def _write(cfg_path, text):
++    cfg_path.write_text(text, encoding="utf-8")
++    st = os.stat(cfg_path)
++    os.utime(cfg_path, (st.st_atime, st.st_mtime + 5))  # loaders may cache by mtime
 +
 +
-+def test_reads_live_values_from_config():
-+    limits = _resolve_dispatch_limits(lambda: _cfg({
-+        "max_in_progress": 3,
-+        "max_in_progress_per_profile": 2,
-+        "max_spawn": 4,
-+    }))
-+    assert limits == {"max_spawn": 4, "max_in_progress": 3, "max_in_progress_per_profile": 2}
++def _home(tmp_path, monkeypatch, text):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    cfg_path = home / "config.yaml"
++    cfg_path.write_text(text, encoding="utf-8")
++    return cfg_path
 +
 +
-+def test_absent_keys_are_none_not_error():
-+    limits = _resolve_dispatch_limits(lambda: {})  # config without kanban key
-+    assert limits == {"max_spawn": None, "max_in_progress": None, "max_in_progress_per_profile": None}
++def test_reads_live_values_from_config(tmp_path, monkeypatch):
++    _home(tmp_path, monkeypatch,
++          "kanban:\n  max_in_progress: 3\n  max_in_progress_per_profile: 2\n  max_spawn: 4\n")
++    caps = kwd._live_caps(load_config)
++    assert caps == {"max_spawn": 4, "max_in_progress": 3, "max_in_progress_per_profile": 2}
 +
 +
-+def test_non_positive_lowered_treated_as_no_gate():
-+    # A lowered stale value must never be widened: non-positive or garbage
-+    # degrades to None (no gate) rather than resurrecting a higher number.
-+    limits = _resolve_dispatch_limits(lambda: _cfg({
-+        "max_in_progress": 0,
-+        "max_in_progress_per_profile": -1,
-+        "max_spawn": "many",
-+    }))
-+    assert limits["max_in_progress"] is None
-+    assert limits["max_in_progress_per_profile"] is None
-+    # max_spawn is passed through raw (resolved later, as _resolve_dispatcher_settings does)
-+    assert limits["max_spawn"] == "many"
++def test_absent_keys_return_to_unset_meaning_not_error(tmp_path, monkeypatch):
++    cfg_path = _home(tmp_path, monkeypatch, "kanban:\n  max_in_progress: 3\n")
++    caps = kwd._live_caps(load_config)
++    assert caps["max_in_progress"] == 3  # the present cap resolves normally
++
++    # Drop every cap key: absent keys return to their boot meaning, no error.
++    _write(cfg_path, "kanban:\n  dispatch_interval_seconds: 60\n")
++    caps = kwd._live_caps(load_config)
++    assert caps["max_spawn"] is None
++    assert caps["max_in_progress_per_profile"] is None
++    # max_in_progress's boot meaning is the memory-derived default (the
++    # shared resolver's answer for "unset") — never an error, never a stale 3.
++    assert caps["max_in_progress"] == kbd.resolve_max_in_progress(None)
 +
 +
-+def test_refreshes_on_each_call_not_cached():
-+    state = {"max_in_progress": 8}
++def test_refreshes_on_each_call_not_cached(tmp_path, monkeypatch):
++    cfg_path = _home(tmp_path, monkeypatch, "kanban:\n  max_in_progress: 8\n  max_spawn: 1\n")
++    settings = kwd._resolve_dispatcher_settings(load_config().get("kanban", {}), kb)
++    dispatcher = kwd._KanbanDispatcher(MagicMock(), settings)
++    assert settings.max_in_progress == 8
 +
-+    def flaky_cfg():
-+        # "flaky" only in the sense that the value changes between calls:
-+        # the real config changed on disk — each call must reflect it.
-+        return _cfg({"max_in_progress": state["max_in_progress"]})
++    # The value changes between calls — the real config changed on disk;
++    # every refresh must reflect it without a gateway restart.
++    _write(cfg_path, "kanban:\n  max_in_progress: 2\n  max_spawn: 1\n")
++    dispatcher.refresh_caps(load_config)
++    assert settings.max_in_progress == 2
 +
-+    first = _resolve_dispatch_limits(flaky_cfg)
-+    assert first["max_in_progress"] == 8
-+    state["max_in_progress"] = 2
-+    second = _resolve_dispatch_limits(flaky_cfg)
-+    assert second["max_in_progress"] == 2
++    _write(cfg_path, "kanban:\n  max_in_progress: 12\n  max_spawn: 3\n")
++    dispatcher.refresh_caps(load_config)
++    assert (settings.max_in_progress, settings.max_spawn) == (12, 3)
++
++
++def test_untrusted_read_is_rejected_and_current_caps_keep_serving(tmp_path, monkeypatch):
++    cfg_path = _home(tmp_path, monkeypatch, "kanban:\n  max_in_progress: 3\n  max_spawn: 1\n")
++    settings = kwd._resolve_dispatcher_settings(load_config().get("kanban", {}), kb)
++    dispatcher = kwd._KanbanDispatcher(MagicMock(), settings)
++
++    # The 0009-era lenient contract passed ``max_spawn: many`` through raw and
++    # degraded bad values to None. The native seam refuses to guess:
++    _write(cfg_path, "kanban:\n  max_in_progress: 3\n  max_spawn: many\n")
++    with pytest.raises(kwd._UntrustedCapRead):
++        kwd._live_caps(load_config)
++
++    dispatcher.refresh_caps(load_config)
++    assert (settings.max_in_progress, settings.max_spawn) == (3, 1)
 -- 
 2.54.0 (Apple Git-157)
 

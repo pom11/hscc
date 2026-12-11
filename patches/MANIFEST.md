@@ -20,7 +20,6 @@ below). What remains carried is the unabsorbed delta:
 | 0001 | fix(kanban): rewrite unknown create-assignee to default_assignee (`tools/kanban_tools.py`) |
 | 0002 | feat(kanban): pure review-pairing transform for decompose (`hermes_cli/kanban_decompose.py` + `tests/test_kanban_review_pairing.py`) |
 | 0003 | feat(kanban): auto_review config policy reader (`hermes_cli/kanban_decompose.py`) |
-| 0009 | fix(kanban): re-read dispatch caps live every tick, not at boot (`gateway/kanban_watchers_dispatcher.py`) |
 | 0010 | test(kanban): prove caps resolve live each tick (`tests/gateway/test_kanban_caps_live_reload.py`) |
 | 0011 | fix(kanban): reset started_at on reclaim and set fresh on each claim (`hermes_cli/kanban_db.py`) |
 | 0012 | feat(kanban): configurable out-of-tree worktree root for compiler-root repos (`hermes_cli/kanban_db_workspace.py` + `tests/hermes_cli/test_kanban_worktree_isolation.py`) |
@@ -46,6 +45,25 @@ Notes on the re-base:
   finalizes the single-query worker session deterministically and flushes the
   session-store before the kanban `os._exit(0)` signal path, and its board
   precedence now matches 0008's intent (dropped above), so no part remains.
+- **0009 dropped (absorbed, v1.0.2)**: upstream v1.0.2 re-reads the dispatch
+  caps natively every tick — `_KanbanDispatcher.refresh_caps` / `_live_caps`,
+  called per tick by `_kanban_dispatcher_watcher`
+  (`gateway/kanban_watchers.py`) — and an untrusted config read fails CLOSED
+  (`_UntrustedCapRead` keeps the last-good caps), stricter than 0009's
+  degrade-to-None. Proof (t_34b1c40d): a throwaway v1.0.2 worktree
+  (750c82d8c6) + {0001, 0002, 0003} + the re-rolled 0010 ran
+  `tests/gateway/test_kanban_caps_live_reload.py` 4/4 green with 0009 absent
+  (upstream's own `test_kanban_dispatcher_live_caps.py` 4/4 green on the same
+  tree; mutation probe with `refresh_caps` no-op'd turns the behavioural test
+  red). The original proof method — old 0010 green without 0009 — was
+  mechanically impossible: 0010 imported `_resolve_dispatch_limits`, a symbol
+  only 0009's body added (collection ImportError on 1.0.2), so the old pin
+  passes in no configuration on v1.0.2.
+- **0010 re-rolled (v1.0.2)**: regenerated against the native seam — same
+  behavioural claim (a caps edit applies on the next tick, no restart),
+  driving the real loader against a real config.yaml, plus a pin of the
+  fail-closed delta (`max_spawn: many` is rejected and the current caps keep
+  serving; 0009 passed it through raw).
 - Spread across 5 modules + tests; the decompose review-pairing helpers
   (0002/0003) are dormant — `_apply_fanout` does NOT call them; review is
   handled by the native built-in review-status path.
