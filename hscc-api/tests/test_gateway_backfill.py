@@ -81,43 +81,60 @@ def _make_state_db(state_path: Path):
     return SessionDB(db_path=state_path)
 
 
+def _append_public(state_path: Path, session_id: str, messages: list) -> None:
+    """Append rows through the 1.0.2 public write verb.
+
+    ``SessionDB.append_messages_batch`` was retired by 1.0.2 (not one of the
+    carried guide methods); the batch append lives on the store handle from
+    ``persistence_assembly.open_persistence``."""
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    with open_persistence(profile_scope(home=state_path.parent)) as store:
+        store.messages.append_batch(
+            session_id, [NewMessage.from_live(m) for m in messages])
+
+
 def _seed_history(state_path: Path, session_id: str, title: str,
                   profile: str, messages: list) -> None:
     """Create a populated named session: session row + a known message history.
 
     ``messages`` are real Hermes message rows (role/content/timestamp + tool
-    fields where relevant), written via SessionDB so ``backfill_named_session``
-    reads a genuine store — the same seam ``hermes -p <profile> chat`` persists
-    to. Closes the DB afterwards (mirrors _seed_session).
+    fields where relevant), written via the public write verb so
+    ``backfill_named_session`` reads a genuine store — the same seam
+    ``hermes -p <profile> chat`` persists to. Closes the DB afterwards
+    (mirrors _seed_session).
     """
     db = _make_state_db(state_path)
     try:
         db.create_session(session_id, source="cli", model="orchestrator-model",
                           profile_name=profile)
         db.set_session_title(session_id, title)
-        if messages:
-            db.append_messages_batch(session_id, messages)
     finally:
         db.close()
+    if messages:
+        _append_public(state_path, session_id, messages)
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):
-    """Redirect both the resolver and the backfill at the temp state.db.
+    """Redirect the resolver AND the backfill's storage reader at the temp
+    state.db.
 
-    The real ``_open_profile_session_db`` resolves the profile's dir through
-    ``hermes_cli.profiles`` — the operator's tree, which tests must not touch.
-    We swap it for a SessionDB bound to ``state_path`` (the same live seam);
-    it honours ``read_only``. ``resolve_named_session_id`` calls this too, so
-    one redirect covers the resolver + the backfill's history read.
+    ``resolve_named_session_id`` still opens through
+    ``routes_orchestrator._open_profile_session_db`` (its own card owns that
+    module's port), so we swap it for a SessionDB bound to ``state_path``.
+    The 1.0.2 storage-interface port (t_2fbb1a42): the driver's own reads
+    redirect at ``gateway_driver._open_store_reader``, redirected to a REAL
+    ``open_persistence_reader`` on the same temp file — the public read path
+    is exercised end to end, never the operator's tree.
     """
     def _open(profile, read_only=False):
         return _make_state_db(state_path)
     import routes_orchestrator
-    # ``backfill_named_session`` and ``_resolve_named_session`` import
-    # ``_open_profile_session_db`` / ``resolve_named_session_id`` from
-    # routes_orchestrator at call time, so patching the RO module's symbol
-    # is the one redirect both the resolver and the backfill's read use.
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db", _open)
+
+    from persistence_assembly import open_persistence_reader
+    monkeypatch.setattr(gd, "_open_store_reader",
+                        lambda profile: open_persistence_reader(state_path))
 
 
 @pytest.fixture(autouse=True)
@@ -279,7 +296,9 @@ def test_backfill_no_session_skips_cleanly(tmp_path, monkeypatch, hs_state):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty.db"
+    # 1.0.2's writable SessionDB admits a ``state.db`` name only (the profile
+    # folder is its unit of identity); the empty-store test needs that name.
+    state = tmp_path / "state.db"
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 
@@ -301,6 +320,8 @@ def test_backfill_state_db_unreachable_is_fail_safe(tmp_path, monkeypatch,
     import routes_orchestrator
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db",
                         lambda profile, read_only=False: None)
+    monkeypatch.setattr(gd, "_open_store_reader",
+                        lambda profile: None)
 
     result = backfill_named_session("hscc", registry_path=reg)
     assert result["backfilled"] == 0
@@ -313,9 +334,10 @@ def test_backfill_state_db_unreachable_is_fail_safe(tmp_path, monkeypatch,
 def test_backfill_read_failure_continues_and_retries_after(tmp_path,
                                                            monkeypatch,
                                                            hs_state):
-    """A backfill that FAILS mid-read (get_messages raises) is caught, reported
-    as skipped, and — critically — does NOT break the live feed: the store is
-    still writable for live frames. The next (re)connect retries + succeeds."""
+    """A backfill that FAILS mid-read (the public read_transcript raises) is
+    caught, reported as skipped, and — critically — does NOT break the live
+    feed: the store is still writable for live frames. The next (re)connect
+    retries + succeeds."""
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
@@ -327,21 +349,36 @@ def test_backfill_read_failure_continues_and_retries_after(tmp_path,
     # First connect: the history read fails (e.g. a transient DB lock).
     import routes_orchestrator
 
-    class _BrokenDB:
+    class _ResolverOk:
         # The RESOLVER calls this to map title -> session id; it must
-        # SUCCEED so resolution reaches the history read. Only the
-        # backfill's ``get_messages`` read fails (the transient DB lock).
+        # SUCCEED so resolution reaches the history read. The reader
+        # below carries the failure.
         def resolve_session_by_title(self, title):
             return sid
-        def get_messages(self, session_id):
-            raise RuntimeError("database is locked")
         def close(self):
             pass
 
     def _broken_open(profile, read_only=False):
-        return _BrokenDB()
+        return _ResolverOk()
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db",
                         _broken_open)
+
+    class _BrokenReaderCM:
+        # A context-manager handle whose public read raises — the
+        # transient-lock stand-in for a persistence reader.
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        class messages:  # noqa: N801 — namespace shim, not a class
+            @staticmethod
+            def read_transcript(session_id, request):
+                raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(gd, "_open_store_reader",
+                        lambda profile: _BrokenReaderCM())
 
     result = backfill_named_session("hscc", registry_path=reg)
     assert result["backfilled"] == 0

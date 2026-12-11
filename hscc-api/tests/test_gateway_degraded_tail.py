@@ -22,6 +22,7 @@ import json
 import socket
 import time
 import types
+from pathlib import Path
 
 import pytest
 import websockets
@@ -81,6 +82,16 @@ def _registry(tmp_path):
     return str(reg)
 
 
+def _append_public(state_path, session_id, messages):
+    """Append through the 1.0.2 public write verb (SessionDB's
+    append_messages_batch was retired by 1.0.2)."""
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    with open_persistence(profile_scope(home=Path(state_path).parent)) as store:
+        store.messages.append_batch(
+            session_id, [NewMessage.from_live(m) for m in messages])
+
+
 def _seed(state_path, session_id, messages):
     from hermes_state import SessionDB
     db = SessionDB(db_path=state_path)
@@ -88,19 +99,14 @@ def _seed(state_path, session_id, messages):
         db.create_session(session_id, source="cli", model="m",
                           profile_name="hscc-orch")
         db.set_session_title(session_id, "hscc")
-        if messages:
-            db.append_messages_batch(session_id, messages)
     finally:
         db.close()
+    if messages:
+        _append_public(state_path, session_id, messages)
 
 
 def _append(state_path, session_id, messages):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=state_path)
-    try:
-        db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    _append_public(state_path, session_id, messages)
 
 
 def _wire_seams(monkeypatch, state_path):
@@ -113,6 +119,13 @@ def _wire_seams(monkeypatch, state_path):
     monkeypatch.setattr(
         routes_orchestrator, "_open_profile_session_db",
         lambda profile, read_only=False: SessionDB(db_path=state_path))
+    # t_2fbb1a42: the tail's storage-interface read must follow the same
+    # temp state.db — an unpatched reader would resolve the real
+    # ``hscc-orch`` profile dir and read the operator's live state.db.
+    import gateway_driver as gd
+    from persistence_assembly import open_persistence_reader
+    monkeypatch.setattr(gd, "_open_store_reader",
+                        lambda profile: open_persistence_reader(state_path))
 
 
 def _wait_until(pred, timeout=8.0, msg="condition"):

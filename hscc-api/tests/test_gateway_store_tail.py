@@ -85,6 +85,17 @@ def _make_state_db(state_path: Path):
     return SessionDB(db_path=state_path)
 
 
+def _append_public(state_path: Path, session_id: str, messages: list) -> None:
+    """Append rows through the 1.0.2 public write verb (SessionDB's
+    append_messages_batch was retired by 1.0.2; the batch append lives on
+    the store handle from ``open_persistence``)."""
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    with open_persistence(profile_scope(home=state_path.parent)) as store:
+        store.messages.append_batch(
+            session_id, [NewMessage.from_live(m) for m in messages])
+
+
 def _seed_history(state_path: Path, session_id: str, title: str,
                   profile: str, messages: list) -> None:
     db = _make_state_db(state_path)
@@ -92,18 +103,29 @@ def _seed_history(state_path: Path, session_id: str, title: str,
         db.create_session(session_id, source="cli", model="orchestrator-model",
                           profile_name=profile)
         db.set_session_title(session_id, title)
-        if messages:
-            db.append_messages_batch(session_id, messages)
     finally:
         db.close()
+    if messages:
+        _append_public(state_path, session_id, messages)
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):
-    """Redirect the resolver + backfill + tail at a temp state.db."""
+    """Redirect the resolver + backfill + tail at a temp state.db.
+
+    t_2fbb1a42: the driver's own reads go through
+    ``gateway_driver._open_store_reader`` — redirected to a REAL
+    ``open_persistence_reader`` on the temp file (public read path,
+    exercised end to end; the operator's tree is never touched).
+    """
     def _open(profile, read_only=False):
         return _make_state_db(state_path)
     import routes_orchestrator
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db", _open)
+
+    import gateway_driver as gd
+    from persistence_assembly import open_persistence_reader
+    monkeypatch.setattr(gd, "_open_store_reader",
+                        lambda profile: open_persistence_reader(state_path))
 
 
 def _setup(tmp_path, monkeypatch, initial_messages, session_id="20261002_tail_aaa"):
@@ -167,12 +189,9 @@ def test_tail_appends_cli_driven_frames_after_backfill(tmp_path, monkeypatch,
 
 
 def _append_real(state_path: Path, session_id: str, messages: list) -> None:
-    """Write NEW on-disk messages as the CLI REPL does (a fresh SessionDB)."""
-    db = _make_state_db(state_path)
-    try:
-        db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    """Write NEW on-disk messages as the CLI REPL does (public store append;
+    1.0.2 retired the old one-call SessionDB batch write)."""
+    _append_public(state_path, session_id, messages)
 
 
 # --------------------------------------------------------------------------- #
@@ -288,7 +307,9 @@ def test_tail_no_session_skips_cleanly(tmp_path, monkeypatch, hs_state):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty.db"
+    # 1.0.2's writable SessionDB admits a ``state.db`` name only (the profile
+    # folder is its unit of identity); the empty-store test needs that name.
+    state = tmp_path / "state.db"
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 
@@ -309,6 +330,8 @@ def test_tail_state_db_unreachable_is_fail_safe(tmp_path, monkeypatch, hs_state)
         return None
     import routes_orchestrator
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db", _open)
+    import gateway_driver as gd
+    monkeypatch.setattr(gd, "_open_store_reader", lambda profile: None)
 
     result = tail_named_session("hscc", registry_path=reg)
     assert result["tail_appended"] == 0
@@ -316,26 +339,40 @@ def test_tail_state_db_unreachable_is_fail_safe(tmp_path, monkeypatch, hs_state)
 
 
 def test_tail_read_failure_is_fail_safe(tmp_path, monkeypatch, hs_state):
-    """A get_messages read that fails (transient lock) is caught + reported as
-    skipped; the poller loop would simply try again next tick."""
+    """A public store read that fails (transient lock) is caught + reported
+    as skipped; the poller loop would simply try again next tick."""
     base = [{"role": "user", "content": "a", "timestamp": 1}]
     state, sid = _setup(tmp_path, monkeypatch, base)
     reg = str(tmp_path / "registry.yaml")
 
     real = _make_state_db(state)
 
-    class _FlakyDB:
-        """Real resolvable DB whose get_messages read fails mid-poll."""
+    class _ResolverOk:
+        """Real resolvable DB for the resolver only."""
         resolve_session_by_title = real.resolve_session_by_title
-        def get_messages(self, *a, **k):
-            raise RuntimeError("database is locked")
         def close(self):
             pass
 
     def _open(profile, read_only=False):
-        return _FlakyDB()
+        return _ResolverOk()
     import routes_orchestrator
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db", _open)
+
+    class _BrokenReaderCM:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        class messages:  # noqa: N801 — namespace shim, not a class
+            @staticmethod
+            def read_transcript(session_id, request):
+                raise RuntimeError("database is locked")
+
+    import gateway_driver as gd
+    monkeypatch.setattr(gd, "_open_store_reader",
+                        lambda profile: _BrokenReaderCM())
 
     result = tail_named_session("hscc", registry_path=reg)
     assert result["tail_appended"] == 0
