@@ -2437,6 +2437,73 @@ def _refused_orchpad_check() -> dict:
                    "operator's live ~/.hermes."}
 
 
+#: t_ca46414d — three rows over the shared runtime (runtime pin, memori envs,
+#: gateway plist env block), one feature module. Each constant must stay equal
+#: to its ``doctor_hermes_runtime.CHECK_NAME_*`` (pinned by
+#: tests/test_doctor_hermes_runtime_t_ca46414d.py).
+_HERMES_RUNTIME_PIN_CHECK_NAME = "hermes runtime pin (pinned tag + carrier patches)"
+_MEMORI_ENVS_CHECK_NAME = "memori SDK in every env (managed installs + runtime venv)"
+_GATEWAY_PLIST_ENV_CHECK_NAME = "gateway plist HSCC env block (caps + memori augment)"
+
+
+def _load_doctor_hermes_runtime():
+    """Import ``hscc-bootstrap/doctor_hermes_runtime.py`` for the t_ca46414d rows.
+
+    Same rule as :func:`_load_doctor_process_posture`: the verdicts live with
+    the feature; a module that cannot be imported renders UNVERIFIABLE.
+    """
+    try:
+        import doctor_hermes_runtime
+    except ImportError:
+        return None
+    return doctor_hermes_runtime
+
+
+def _refused_hermes_runtime_pin_check() -> dict:
+    """In-suite stand-in for the runtime-pin check when no seam was injected.
+
+    Its real target is the operator's live runtime checkout (git reads); an
+    uninjected suite must never shell out there.
+    """
+    return {"name": _HERMES_RUNTIME_PIN_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "hermes runtime-pin check refused inside a pytest "
+                      "process — inject _hermes_runtime_pin_check",
+            "fix": "Call doctor_hermes_runtime.check_runtime_pin(hermes_root="
+                   "<fake checkout>, _runner=argv->CompletedProcess stub, "
+                   "runtime_versions=..., patches_dir=...), or pass "
+                   "_hermes_runtime_pin_check=lambda: {...}."}
+
+
+def _refused_memori_envs_check() -> dict:
+    """In-suite stand-in for the memori-envs check when no seam was injected.
+
+    Its real targets are the operator's live interpreters (import probes); an
+    uninjected suite must never run them.
+    """
+    return {"name": _MEMORI_ENVS_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "memori-envs check refused inside a pytest process — "
+                      "inject _memori_envs_check",
+            "fix": "Call doctor_hermes_runtime.check_memori_envs(hermes_home="
+                   "<fake tree>, _runner=argv->CompletedProcess stub), or pass "
+                   "_memori_envs_check=lambda: {...}; a suite must never "
+                   "import-probe the operator's interpreters."}
+
+
+def _refused_gateway_plist_env_check() -> dict:
+    """In-suite stand-in for the gateway-plist check when no seam is injected.
+
+    Its real target is the operator's ``~/Library/LaunchAgents``; an
+    uninjected suite must never read it (``doctor_process_posture`` rule).
+    """
+    return {"name": _GATEWAY_PLIST_ENV_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "gateway-plist env check refused inside a pytest "
+                      "process — inject _gateway_plist_env_check",
+            "fix": "Call doctor_hermes_runtime.check_gateway_plist_env("
+                   "plist_path=<tmp plist>), or pass "
+                   "_gateway_plist_env_check=lambda: {...}; a suite must never "
+                   "read ~/Library/LaunchAgents."}
+
+
 # ---------------------------------------------------------------------------
 # FEATURE ROW REGISTRY (t_32a06db9)
 #
@@ -2752,6 +2819,55 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
         missing_detail="hscc-bootstrap/doctor_orchpad.py not importable — "
                        "orchestrator profiles missing the orchpad plugin "
                        "cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # t_ca46414d (the 1.0.2 cutover's three silent-failure shapes): is the
+    # runtime checkout on the pinned tag WITH its carrier patches, does EVERY
+    # interpreter population — managed installs AND the runtime venv, which
+    # ensure_memori_sdk's glob never visits (the 2.5 lesson) — still import the
+    # memori SDK, and does the gateway launchd plist still carry the HSCC env
+    # block (dispatch caps + memori augment pair) the bootstrap writes? Each
+    # drift is otherwise invisible: a half-reverted carrier only shows as dead
+    # kanban cards, a dropped SDK only as "no memory this session", a stripped
+    # env block only as caps silently back at hermes defaults.
+    # NO row_kwargs on all three (t_be690204 reasoning): the checkout, the
+    # installs and ~/Library/LaunchAgents all live under HOME as written by
+    # installers that honour neither HSCC_DIR nor a handed hermes_home for
+    # THESE paths — the feature module keeps per-check caller seams instead.
+    # WARN (fatal=False), never fatal: doctor is bootstrap's Stage-1 gate and
+    # a mid-cutover tree must not hard-stop an install.
+    doctor_rows.FeatureCheckRow(
+        key="hermes_runtime_pin", seam_kwarg="_hermes_runtime_pin_check",
+        row_kwargs=(),
+        loader="_load_doctor_hermes_runtime",
+        refusal="_refused_hermes_runtime_pin_check",
+        fallback_name="_HERMES_RUNTIME_PIN_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_hermes_runtime.py not importable "
+                       "— whether the runtime sits on the pinned tag with its "
+                       "carrier patches cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # (same feature module; see the block comment above the pin row)
+    doctor_rows.FeatureCheckRow(
+        key="memori_envs", seam_kwarg="_memori_envs_check", row_kwargs=(),
+        loader="_load_doctor_hermes_runtime",
+        refusal="_refused_memori_envs_check",
+        fallback_name="_MEMORI_ENVS_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_hermes_runtime.py not importable "
+                       "— whether the memori SDK survived the last env "
+                       "rebuild cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # (same feature module; see the block comment above the pin row)
+    doctor_rows.FeatureCheckRow(
+        key="gateway_plist_env", seam_kwarg="_gateway_plist_env_check",
+        row_kwargs=(),
+        loader="_load_doctor_hermes_runtime",
+        refusal="_refused_gateway_plist_env_check",
+        fallback_name="_GATEWAY_PLIST_ENV_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_hermes_runtime.py not importable "
+                       "— whether the gateway plist still carries the HSCC "
+                       "env block cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
 ]

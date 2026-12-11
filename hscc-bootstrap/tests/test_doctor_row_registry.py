@@ -137,7 +137,10 @@ def test_registry_seam_names_match_the_run_doctor_signature():
                                      "_main_only_surface_check",
                                      "_orch_wake_subs_check",
                                      "_process_posture_check",
-                                     "_orchpad_check"}
+                                     "_orchpad_check",
+                                     "_hermes_runtime_pin_check",
+                                     "_memori_envs_check",
+                                     "_gateway_plist_env_check"}
     assert "_main_board_check" not in declared, \
         "a new row must not add a keyword to run_doctor()'s signature"
 
