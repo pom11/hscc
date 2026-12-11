@@ -82,7 +82,7 @@ real signals on the session row (``input_tokens``, ``compression_failure_error``
 ``compression_fallback_streak``, ``compression_ineffective_count``) and, when
 the session is bloated, ROTATES it: retitles the old session to
 ``<project>-retired-<ts>`` (non-destructive, kept on disk) and creates a fresh
-session titled ``<project>`` (via Hermes' own SessionDB, so ``--continue
+session titled ``<project>`` (through the storage interface, so ``--continue
 <project>`` resolves to the fresh row). Per-project continuity is preserved —
 profile ``<project>-orch``, session ``<project>``, board ``<project>`` are all
 untouched as identities; only the session's accumulated context is reset.
@@ -710,35 +710,135 @@ def _session_guard_config(ctx) -> tuple:
     return enabled, context_window
 
 
-def _open_profile_session_db(profile: str, read_only: bool = False):
-    """Open the orchestrator profile's ``state.db`` via Hermes' own SessionDB.
+def _resolve_profile_state_db(profile: str):
+    """The orchestrator profile's ``state.db`` path, or ``None``.
 
-    Returns a ``SessionDB`` bound to ``<profile>``'s state.db (the same DB the
-    ``hermes -p <profile> chat --continue`` invocation reads and writes), or
-    ``None`` when the profile is unresolvable / has no state.db (fail-safe: the
-    caller then skips the guard rather than guessing). We resolve the profile
-    directory through ``hermes_cli.profiles`` exactly like the session-search
-    tool does, so reads always target the RIGHT profile — never the API process's
-    own default profile.
-
-    ``read_only=True`` opens the DB in read-only mode (no write lock) — the
-    safe choice for surfacing health (``_session_health``), so a busy profile's
-    state.db is never contended for a mere status read. The rotation path
-    (``_guard_session_bloat``) passes ``read_only=False`` (the default) because
-    it must retitle + create.
+    ``None`` means the profile is unresolvable or has no store — the fail-safe
+    answer every caller already expected of the old opener, and never a guess.
+    The profile directory is resolved through ``hermes_cli.profiles`` exactly
+    as before, so reads always target the RIGHT profile — never the API
+    process's own default profile.
     """
     try:
         from hermes_cli import profiles as profiles_mod
-        from hermes_state import SessionDB
-        from pathlib import Path as _Path
         canon = profiles_mod.normalize_profile_name(profile)
         profiles_mod.validate_profile_name(canon)
         if not profiles_mod.profile_exists(canon):
             return None
-        db_path = _Path(profiles_mod.get_profile_dir(canon)) / "state.db"
+        db_path = Path(profiles_mod.get_profile_dir(canon)) / "state.db"
         if not db_path.exists():
             return None
-        return SessionDB(db_path=db_path, read_only=read_only)
+        return db_path
+    except Exception:
+        return None
+
+
+class _ProfileStore:
+    """One profile's session store, spoken only in public repository verbs.
+
+    Hermes 1.0.2 removed the ``hermes_state.SessionDB`` surface this module used
+    to call, so the five verbs it needed are re-implemented HERE as thin
+    wrappers over ``persistence_assembly`` + the public ``SessionRepository``.
+    This is deliberately not a compat shim over the old class: it holds a
+    storage handle, names no private attribute, and each method is exactly one
+    guide-listed repository call. Return types match what the old call sites
+    consumed (an id, a row dict, a title, a bool), so no payload shape changes.
+
+    ``close`` releases the handle; for a reader it also exits the
+    ``open_persistence_reader`` context, which is why the reader needs this
+    adapter at all — that function is ``@contextmanager``, so it hands back a
+    context manager rather than the handle itself.
+    """
+
+    def __init__(self, store, stack=None):
+        self._store = store
+        self._stack = stack
+
+    @property
+    def sessions(self):
+        return self._store.sessions if self._store is not None else None
+
+    def resolve_session_by_title(self, title: str):
+        """The id of the session titled ``title``, or None."""
+        return self.sessions.resolve_by_title(title)
+
+    def get_session_title(self, session_id: str):
+        """The title stored on ``session_id``, or None."""
+        return self.sessions.get_title(session_id)
+
+    def get_session_by_title(self, title: str):
+        """The full row titled ``title`` as a dict, or None."""
+        record = self.sessions.get_by_title(title)
+        return None if record is None else record.as_session_row()
+
+    def set_session_title(self, session_id: str, title: str) -> bool:
+        """Write a user title; True when the row changed."""
+        return self.sessions.set_title(session_id, title)
+
+    def create_session(self, session_id: str, source: str,
+                       model: str | None = None,
+                       profile_name: str | None = None) -> str:
+        """Insert/upsert the row and return its id."""
+        from persistence.conversation.sessions import NewSession
+        return self.sessions.create(NewSession(
+            session_id=session_id, source=source, model=model,
+            profile_name=profile_name))
+
+    def close(self) -> None:
+        stack, self._stack = self._stack, None
+        store, self._store = self._store, None
+        if stack is not None:
+            stack.close()
+        elif store is not None:
+            store.close()
+
+
+def _open_profile_session_db(profile: str, read_only: bool = False):
+    """Open the orchestrator profile's session STORE through the storage interface.
+
+    Returns a :class:`_ProfileStore` over ``<profile>``'s state.db (the same
+    store the ``hermes -p <profile> chat --continue`` invocation reads and
+    writes), or ``None`` when the profile is unresolvable / has no state.db
+    (fail-safe: the caller then skips the guard rather than guessing).
+
+    Hermes 1.0.2 retired ``hermes_state.SessionDB``: its own deprecation notice
+    reads "removed in v0.27.0; use ``persistence_assembly.open_persistence
+    (profile_scope())``, or ``open_persistence_reader(...)`` for read_only
+    instead", and its ``__getattr__`` fence answers any name the plugin guide
+    does not list with ``AttributeError("...use the storage interface
+    instead")``. Two of the five verbs this module used to call
+    (``get_session_by_title``, ``get_session_title``) are not even on the compat
+    class, so they raised on 1.0.2; the other three are exactly the stand-in
+    being removed. Hence the assembly entry point the notice names, and one
+    public repository verb per read or write.
+
+    ``read_only=True`` opens via ``open_persistence_reader`` (no write lock,
+    never creates/migrates/repairs) — the safe choice for surfacing health
+    (``_session_health``), so a busy profile's store is never contended for a
+    mere status read. The rotation path (``_guard_session_bloat``) passes
+    ``read_only=False`` (the default) because it must retitle + create, and the
+    CALLER owns the handle and must ``close()`` it, exactly as before.
+    """
+    db_path = _resolve_profile_state_db(profile)
+    if db_path is None:
+        return None
+    if read_only:
+        # A reader's function is a context manager, so the context is entered
+        # here and owned by the returned adapter: the caller still just closes
+        # what the opener handed it, and the reader is exited even on a raise.
+        from contextlib import ExitStack
+        from persistence_assembly import open_persistence_reader
+        stack = ExitStack()
+        try:
+            reader = stack.enter_context(open_persistence_reader(db_path))
+        except BaseException:
+            stack.close()
+            raise
+        return _ProfileStore(reader, stack=stack)
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        return _ProfileStore(
+            open_persistence(profile_scope(home=db_path.parent)))
     except Exception:
         return None
 
@@ -1113,7 +1213,7 @@ def _rotate_session(db, profile: str, session: str) -> dict:
     Non-destructive and reversible, exactly mirroring the operator's manual
     recovery: (1) retitle the existing ``<session>`` row to
     ``<session>-retired-<timestamp>`` (kept on disk, all messages intact);
-    (2) create a fresh session via Hermes' own ``SessionDB.create_session`` and
+    (2) create a fresh session through the store's ``create_session`` and
     title it ``<session>``, so ``--continue <session>`` — the transport the
     chat job uses — resolves to the clean row. The CREATE MUST happen before
     the job's ``--continue`` (the card's ordering note: ``--continue`` does not
@@ -1162,8 +1262,8 @@ def _ensure_session_exists(profile: str, session: str) -> dict | None:
     <session>`` — the transport ``_backing_invoke`` uses — fails with
     ``orchestrator_unavailable`` (\"create it first, then re-send\") and the
     project can never be chatted with. This makes the chat path CREATE the
-    project's session on first use: we open the profile's state.db via Hermes'
-    own SessionDB (``_open_profile_session_db``) and, when no session is titled
+    project's session on first use: we open the profile's store via
+    ``_open_profile_session_db`` (the storage interface) and, when no session is titled
     ``<session>``, create one (``create_session`` + ``set_session_title``) — the
     SAME machinery ``_rotate_session`` uses to hand a bloated chat a fresh row —
     so the SUBSEQUENT ``--continue <session>`` in the job resolves to it.
@@ -1280,7 +1380,7 @@ def _do_rotation(db, profile: str, session: str, reason: str):
     """Retire + recreate a bloated session, FAIL-SAFE to no-rotation on error.
 
     Wraps the actual mutation so ANY failure (e.g. ``database is locked`` while
-    a kanban worker is mid-turn on the profile, or an unexpected SessionDB
+    a kanban worker is mid-turn on the profile, or an unexpected store
     error) fails SAFE: log it, return ``None``, and leave the chat to proceed on
     the existing session exactly as before this guard existed — never corrupt a
     profile, never wedge the POST on a retry. ``reason`` is the bloat verdict
@@ -2109,7 +2209,7 @@ def handle_orchestrator_chat(server, ctx, query, body):
     # ``hermes chat -Q --continue <session>`` would fail with
     # ``orchestrator_unavailable`` ("create it first, then re-send") and the
     # project could never be chatted with. This CREATEs it (idempotently, via
-    # Hermes' own SessionDB — never clobbers an existing session's history)
+    # the storage interface — never clobbers an existing session's history)
     # BEFORE the guard and the background job, so the subsequent
     # ``--continue <session>`` resolves to the fresh row. Returns a ``created``
     # dict only when it actually created the session; ``None`` when one already
