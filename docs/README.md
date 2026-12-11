@@ -47,6 +47,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/COMPAT-7.30.md` — compat audit of hermes-agent upstream v2026.7.30 (v0.19.1) vs the HSCC fork+patches (patches 0001–0006). **superseded** by `docs/audits/NOTES_t_507108a7.md` (patches re-carried onto v2026.9.11); the live pins live in `hscc-bootstrap/runtime-versions.json`. **record**
 - `docs/hermes-017-new-features.md` — feature digest of hermes-agent 0.17.0 (kanban lifecycle hooks etc.) as adopted by HSCC. **superseded** by later runtime bumps (pin is v2026.9.24 per `hscc-bootstrap/runtime-versions.json`). **record**
 - `docs/UPSTREAM-kanban-wake-once-gate.md` — upstream proposal (t_f26d89c0): make one kanban event wake its recipient once across the two emitters — the hermes root cause (`uuid4` wake identity), the board-DB wake claim, and what `orch_waker` retires when it lands. **live** (pending upstream decision)
+- `docs/RELEASE-PLAN-hermes-1.0-deps.md` — release plan (review artifact, not executed): cut the shared runtime from `v0.23.0` + the seven-commit HSCC patch set onto upstream `v1.0.2` (the 2026-12-04 MCP registration-drift reconcile), safe pattern — venv moved ASIDE with `mv`, never `rm`; `apply_patches`; `ensure_memori_sdk.py --apply` on every env; dispatch caps 10/3 re-checked live; autodown stays disabled. Carries the exact inverse rollback, the cold-MCP acceptance check, and the six memori-line PRs (#932–#937) in scope. **live** (t_2fca5602)
 
 ## Roadmap & handoffs
 
