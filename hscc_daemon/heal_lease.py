@@ -43,9 +43,14 @@ exercise is that the record survives the process that wrote it.
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
+import socket
 import time
+
+LOG = logging.getLogger(__name__)
 
 # Lease file. Same directory as every other durable daemon artefact
 # (~/.hscc/worker_relaunch.json, watchdog-block.json, autodown.lock).
@@ -65,11 +70,72 @@ def _now():
     return time.time()
 
 
+def _hostname():
+    """Host identity for the lease record. Separate function so tests and
+    any future host-override can patch one point."""
+    return socket.gethostname()
+
+
+def _holder_is_dead(rec):
+    """True ONLY when the record's holder is PROVABLY dead on this host.
+
+    The .246 incident (2026-12-11): the daemon died mid-repair, its lease
+    file survived, and the restarted daemon honoured the DEAD holder's pid
+    for the full TTL — every repair path backed off a pid that no longer
+    existed. A lease names a pid for exactly this check; an unvalidated pid
+    is just a TTL claim on a process that may be gone.
+
+    Deliberately conservative — anything we cannot prove dead is HONOURED,
+    so a live holder is never weakened:
+
+      * no pid / unparseable / <= 0 (legacy records): unverifiable, honour;
+      * ``host`` present and != this host: pids are host-scoped and a remote
+        pid cannot be probed from here — honour the TTL;
+      * ``host`` absent: the lease file lives under this machine's ~/.hscc,
+        so a legacy record was written locally — treat it as local;
+      * ``os.kill(pid, 0)``: success or EPERM (exists, not ours) = alive;
+        any other OSError = unverifiable, honour; only ESRCH is a proof.
+    """
+    try:
+        pid = int(rec.get("pid"))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    host = rec.get("host")
+    if host and host != _hostname():
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        return exc.errno == errno.ESRCH
+    return False
+
+
+def _break_dead_lease(rec):
+    """Unlink a lease whose holder is provably gone, logging the offender.
+    Best-effort unlink: a racing creator loses O_EXCL next round anyway."""
+    LOG.warning(
+        "heal-lease: breaking lease of DEAD holder pid=%s who=%s subject=%s "
+        "(stale-on-read; no TTL wait)",
+        rec.get("pid"), rec.get("who") or "?", rec.get("subject") or "?")
+    try:
+        os.unlink(HEAL_LEASE_FILE)
+    except OSError:
+        pass
+
+
 def read_lease(now=None):
     """Return the lease record if one is CURRENTLY held, else None.
 
     Expired leases read as absent (and are left on disk for the next writer to
     overwrite) — callers must never treat an expired lease as held.
+
+    Stale-ON-READ (.246 fix): an unexpired lease whose holder pid is provably
+    dead on this host is broken immediately here — this is the one validate
+    surface every consumer (``held_by``, ``acquire``, ``renew``) passes
+    through, so breaking it here means no repair path ever waits a TTL for a
+    process that no longer exists.
     """
     now = _now() if now is None else now
     try:
@@ -84,6 +150,9 @@ def read_lease(now=None):
     except (TypeError, ValueError):
         return None
     if until <= now:
+        return None
+    if _holder_is_dead(rec):
+        _break_dead_lease(rec)
         return None
     return rec
 
@@ -122,7 +191,7 @@ def acquire(who, subject, ttl=None, now=None):
         pass
     rec = {"who": who, "subject": subject,
            "acquired": now, "until": now + ttl,
-           "pid": os.getpid()}
+           "pid": os.getpid(), "host": _hostname()}
     payload = json.dumps(rec, sort_keys=True).encode()
     for _ in range(2):
         try:
@@ -137,9 +206,14 @@ def acquire(who, subject, ttl=None, now=None):
                     _write(rec, payload)
                     return True, rec
                 return False, current
-            # Present but EXPIRED — a leaked lease must not disable repairs.
+            # Present but EXPIRED, or just BROKEN by read_lease (dead holder —
+            # .246 fix): a leaked lease must not disable repairs. The dead-
+            # holder break has already unlinked, so ENOENT here is expected:
+            # fall through and retry the exclusive create, do not give up.
             try:
                 os.unlink(HEAL_LEASE_FILE)
+            except FileNotFoundError:
+                pass
             except OSError:
                 return False, None
             continue

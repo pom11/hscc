@@ -130,8 +130,14 @@ class TestLeaseDurability:
         """
         heal_lease.acquire("auto-heal", "192.0.2.2:8001", ttl=600)
         now = heal_lease._now()
+        # A LIVE pid (this process): durability means "the FILE decides", not
+        # "a dead claim survives a restart". A record naming a DEAD local pid
+        # is stale-on-read and gets broken immediately (t_8fb1bfad, .246) —
+        # TestLeaseDeadHolder pins that side; this one pins the disk-decides
+        # side, which only means something while the holder is alive.
         foreign = {"who": "auto-heal", "subject": "192.0.2.2:8001",
-                   "acquired": now - 5.0, "until": now + 600.0, "pid": 999999}
+                   "acquired": now - 5.0, "until": now + 600.0,
+                   "pid": os.getpid()}
         with open(lease_file, "w") as f:
             json.dump(foreign, f)
 
@@ -170,3 +176,77 @@ class TestLeaseRace:
         monkeypatch.setattr(heal_lease, "HEAL_LEASE_FILE", path)
         assert heal_lease.acquire("auto-heal", "x")[0] is True
         assert os.path.exists(path)
+
+
+def _write_foreign(lease_file, **over):
+    """Hand-write a lease record the way a DIFFERENT process would, so the
+    liveness of its named pid is exactly what the test says it is."""
+    now = heal_lease._now()
+    rec = {"who": "auto-heal", "subject": "192.0.2.2:8001",
+           "acquired": now - 5.0, "until": now + 600.0}
+    rec.update(over)
+    with open(lease_file, "w") as f:
+        json.dump(rec, f)
+    return rec
+
+
+class TestLeaseDeadHolder:
+    """t_8fb1bfad (.246 incident, 2026-12-11): the daemon died mid-repair and
+    its lease file survived; the restarted daemon honoured the DEAD holder's
+    pid for the full 600s TTL — every heal path deferred to a pid that no
+    longer existed. A lease whose holder is provably dead on this host is
+    stale-on-read and must be broken without waiting out the TTL."""
+
+    DEAD_PID = 999999  # beyond pid_max on macOS/Linux: ESRCH, never recycled
+
+    def test_dead_pid_lease_broken_on_read_without_waiting_ttl(self, lease_file):
+        _write_foreign(lease_file, pid=self.DEAD_PID)
+        # Stale-on-read: a plain read breaks it — no now=+TTL trick.
+        assert heal_lease.read_lease() is None
+        assert heal_lease.held_by() is False
+        assert not os.path.exists(lease_file)
+
+    def test_acquire_succeeds_immediately_over_dead_pid(self, lease_file):
+        _write_foreign(lease_file, pid=self.DEAD_PID)
+        ok, holder = heal_lease.acquire("proxy-relaunch", "proxy :4000")
+        assert ok is True
+        # And the fresh record names a LIVE holder: this process.
+        assert holder["pid"] == os.getpid()
+
+    def test_dead_holder_break_logs_the_holder(self, lease_file, caplog):
+        _write_foreign(lease_file, pid=self.DEAD_PID,
+                       who="auto-heal", subject="node-x:8001")
+        with caplog.at_level("WARNING", logger="hscc_daemon.heal_lease"):
+            heal_lease.read_lease()
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert str(self.DEAD_PID) in text       # names the dead holder
+        assert "auto-heal" in text
+        assert "node-x:8001" in text
+
+    def test_live_pid_lease_still_refuses_double_take(self, lease_file):
+        """The non-regression half: a LIVE holder is honoured to the TTL,
+        exactly as before the fix."""
+        _write_foreign(lease_file, pid=os.getpid())
+        assert heal_lease.held_by() is True
+        ok, holder = heal_lease.acquire("worker-relaunch", "192.0.2.3:8002")
+        assert ok is False
+        assert holder["who"] == "auto-heal"
+
+    def test_foreign_host_dead_looking_pid_is_honoured(self, lease_file):
+        """Pids are host-scoped: a record naming a pid on ANOTHER host is not
+        provably dead from here, so it must NOT be broken locally."""
+        _write_foreign(lease_file, pid=self.DEAD_PID, host="other-host")
+        assert heal_lease.held_by() is True
+        assert heal_lease.acquire("proxy-relaunch", "proxy")[0] is False
+
+    def test_legacy_record_without_pid_is_honoured(self, lease_file):
+        """Pre-pid records (and pid-less garbage) are unverifiable, and
+        unverifiable means held, not broken."""
+        _write_foreign(lease_file)
+        assert heal_lease.held_by() is True
+
+    def test_acquire_records_host_and_pid(self, lease_file):
+        ok, rec = heal_lease.acquire("auto-heal", "x")
+        assert ok is True
+        assert rec["pid"] == os.getpid()
+        assert rec["host"] == heal_lease._hostname()
