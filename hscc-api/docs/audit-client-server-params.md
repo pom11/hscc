@@ -34,7 +34,7 @@ gates below.
 
 | client route | required query param | server handler |
 |---|---|---|
-| GET /v1/sessions | profile | routes_sessions.py:202 (`handle_sessions_list`) |
+| GET /v1/sessions | profile | routes_sessions.py:286 (`handle_sessions_list`) |
 
 Every other GET the client calls — ping, cluster/status|hosts|monitor|jobs|info,
 health, fleet/throughput|stats|streams, autoscale, standup, cards, card-detail,
@@ -51,8 +51,8 @@ satisfied or correctly optional-defaulted.
 |---|---|---|
 | POST /v1/cards | board, title | routes_actions.py:230 (`handle_create_card`) |
 | POST /v1/cluster/stop | container_id | routes_actions.py:334 (`handle_cluster_stop`) |
-| POST /v1/sessions/{id}/retire | profile | routes_sessions.py:254 (`handle_sessions_retire`) |
-| POST /v1/sessions/{id}/compact | profile | routes_sessions.py:293 (`handle_sessions_compact`) |
+| POST /v1/sessions/{id}/retire | profile | routes_sessions.py:338 (`handle_sessions_retire`) |
+| POST /v1/sessions/{id}/compact | profile | routes_sessions.py:377 (`handle_sessions_compact`) |
 | POST /v1/orchestrator/chat | prompt | routes_orchestrator.py:1978-1986 (`_validate_prompt`) |
 
 Posts that require only `confirm` (merge, autodown enable/disable/wake/cancel,
