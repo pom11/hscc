@@ -1,9 +1,10 @@
 """Tests for hscc_daemon.kanban_blocked — SHOW why a card is blocked + recover it.
 
-Card t_ab177036. Hermes' ``reclaim_task`` cannot recover a ``blocked`` card
-(early guard at hermes_cli/kanban_db.py:4491-4493 returns False for a
-non-running task with no claim_lock), so this module provides a working
-recovery path (blocked → ready) plus a SHOW-why listing. These tests use a
+Card t_ab177036. Hermes' ``reclaim_task`` cannot recover a ``blocked`` card —
+its early guard returns False for a non-running task with no ``claim_lock``
+(the guard is quoted in the module docstring as CODE; line numbers went stale
+once already, t_365fcf3d) — so this module provides a working recovery path
+(blocked → ready) plus a SHOW-why listing. These tests use a
 fake kanban lib backed by in-memory sqlite boards (never the operator's live
 ~/.hermes), mirroring the pattern in test_autodown.py::_FakeKb but with the
 richer task schema this feature reads/writes.
@@ -16,6 +17,7 @@ import contextlib
 import datetime
 import inspect
 import json
+import re
 import sqlite3
 import time
 
@@ -439,8 +441,10 @@ class TestBoardEnumerationSeam:
 
 class _FileKb:
     """A kanban lib whose boards are real sqlite FILES and whose write door
-    fails the way the brew venv does: ``connect_closing`` raises
-    ``No module named 'hermes_state'`` while ``kanban_db_path`` still answers.
+    FAILS — the listing must survive that, because hermes' write door
+    (``connect_closing`` -> ``connect()``) is a write path that can fail for
+    runtime reasons a SELECT never needs. The door raises
+    ``No module named 'hermes_state'``, the historical shape of that failure.
     """
 
     def __init__(self, tmp_path, boards):
@@ -505,3 +509,62 @@ class TestListingsReadOnlyDoor:
         assert not [e for e in out["errors"] if "hermes_state" in e]
         assert "a" in out["boards"]
         assert [t["id"] for t in out["tasks"]] == ["t_old"]
+
+
+# ---------------------------------------------------------------------------
+# t_365fcf3d — recovery trail rides the PUBLIC add_comment verb when present
+# ---------------------------------------------------------------------------
+
+class TestRecoveryPublicVerb:
+    """The recovery comment goes through the loaded lib's public add_comment
+    when it has one (1.0.2's kanban_db.add_comment); stubs without it keep the
+    direct insert. Boards are the same in-memory fakes — no live board, ever.
+    """
+
+    def test_recovers_via_public_add_comment(self):
+        kb = _FakeKb({"default": [{"id": "c1", "status": "blocked"}]})
+        calls = []
+
+        def add_comment(conn, task_id, author, body):
+            calls.append((task_id, author))
+            # 1.0.2's verb: insert + paired event + its own commit.
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, "
+                "created_at) VALUES (?,?,?,?)",
+                (task_id, author, body, int(time.time())))
+            conn.commit()
+
+        setattr(kb, "add_comment", add_comment)
+        label, ok = kbx.recover_blocked_task("c1", reason="ladder",
+                                             kanban_db=kb)
+        assert ok is True
+        assert calls == [("c1", "hscc-recover")]
+        _assert_recovery_leaves_trail(kb, "default", "c1", "ladder")
+
+    def test_failing_public_verb_degrades_to_direct_insert(self):
+        kb = _FakeKb({"default": [{"id": "c1", "status": "blocked"}]})
+
+        def add_comment(conn, task_id, author, body):
+            raise RuntimeError("verb exploded")
+
+        setattr(kb, "add_comment", add_comment)
+        label, ok = kbx.recover_blocked_task("c1", reason="degraded",
+                                             kanban_db=kb)
+        assert ok is True
+        # The direct-insert fallback still leaves the full trail.
+        _assert_recovery_leaves_trail(kb, "default", "c1", "degraded")
+
+    def test_module_source_carries_no_hermes_internals_hooks(self):
+        """t_365fcf3d: the module was ported off pre-1.0.2 Hermes-internals
+        citations. It imports no Hermes module, names no hermes_state/
+        SessionDB symbol, and cites hermes only by FUNCTION name — a
+        file:line citation into hermes_cli rots (it did: :4491-4493 and
+        :7789-7809 both died in the 1.0.2 restructure).
+        """
+        src = inspect.getsource(kbx)
+        assert "hermes_state" not in src
+        assert "SessionDB" not in src
+        assert not re.search(r"hermes_cli[^ ]*:\d+", src), \
+            "line-number citation into hermes_cli came back"
+        assert not re.search(r"\bimport hermes_|from hermes_", src), \
+            "kanban_blocked must never import a Hermes module directly"
