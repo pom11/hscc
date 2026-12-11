@@ -101,14 +101,27 @@ def _backing_open_profile_store(profile: str):
 
     ``open_persistence_reader`` is the guide's replacement for
     ``SessionDB(read_only=True)``: it never creates, migrates or repairs the
-    store, and the reader owns its handle — closed by its context manager.
+    store. It is a CONTEXT MANAGER, so the seam enters it through an
+    ExitStack and hands that out — ``store.close()`` is then exactly the
+    ``with`` block's exit, the one owned-handle close the guide prescribes.
     """
     db_path = _resolve_state_db(profile)
     if db_path is None:
         return None
     try:
+        from contextlib import ExitStack
         from persistence_assembly import open_persistence_reader
-        return open_persistence_reader(db_path)
+        stack = ExitStack()
+        try:
+            handle = stack.enter_context(open_persistence_reader(db_path))
+        except BaseException:
+            stack.close()
+            raise
+        # The route closes what it opens; bind the stack's exit to the
+        # handle so one ``store.close()`` releases the reader exactly as a
+        # ``with`` block would.
+        handle.close = stack.close
+        return handle
     except Exception:
         return None
 
@@ -255,7 +268,10 @@ def _backing_list_sessions(profile: str, context_window: int) -> list | None:
             SessionQuery(include_children=False, include_archived=False,
                          include_hidden=False, include_subagents=False,
                          order=SessionOrder.LAST_ACTIVE),
-            SessionWindow(limit=-1),  # every row (SQL -1 = no LIMIT)
+            # limit=None = every row from offset 0. Measured on the real
+            # 1.0.2 SessionWindow: a negative limit RAISES — the stand-in's
+            # ``limit=-1`` is clamped to None before the window sees it.
+            SessionWindow(limit=None),
         )
         rows = [entry.as_list_row() for entry in entries]
     finally:

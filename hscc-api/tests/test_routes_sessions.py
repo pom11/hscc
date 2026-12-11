@@ -81,12 +81,15 @@ class _StrictQuery:
 
 
 class _StrictWindow:
-    """Validates a SessionWindow like 1.0.2 does (``limit`` None, >= 0, or
-    the documented -1 no-LIMIT operand; ``offset`` >= 0)."""
+    """Validates a SessionWindow like 1.0.2 does — measured on the real
+    class: ``limit`` None or >= 0 (a NEGATIVE limit raises, -1 included),
+    ``offset`` >= 0."""
 
     def __init__(self, limit, offset=0):
-        if limit is not None and limit < 0 and limit != -1:
-            raise AssertionError(f"bad window limit {limit!r}")
+        if limit is not None and limit < 0:
+            raise AssertionError(
+                f"real 1.0.2 SessionWindow rejects a negative limit "
+                f"({limit!r}); every-row is limit=None")
         if offset < 0:
             raise AssertionError(f"bad window offset {offset!r}")
         self.limit = limit
