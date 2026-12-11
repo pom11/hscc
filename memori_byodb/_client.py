@@ -230,6 +230,63 @@ class MemoriBYODBClient:
             "reason": "Compaction is a cloud SDK feature. BYODB mode does not support it.",
         }
 
+    # ━━━ curation glue (t_774ede6e) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # The curation tools work on the DB FILE, not a live Memori() session —
+    # thin delegation to the curation module with this client's resolved
+    # db_path. Mutations keep curation's own contract: dry-run default and a
+    # verified timestamped backup before any write.
+
+    def curation_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        from . import curation
+
+        return curation.list_facts(
+            self.db_path,
+            fact_id=params.get("id") or params.get("fact_id"),
+            date_start=params.get("date_start") or params.get("dateStart"),
+            date_end=params.get("date_end") or params.get("dateEnd"),
+            entity=params.get("entity"),
+            contains=params.get("contains"),
+            limit=params.get("limit", 20),
+            offset=params.get("offset", 0),
+        )
+
+    def curation_forget(self, params: dict[str, Any]) -> dict[str, Any]:
+        from . import curation
+
+        return curation.forget_facts(
+            self.db_path,
+            ids=params.get("ids"),
+            older_than=params.get("older_than"),
+            apply=bool(params.get("apply")),
+        )
+
+    def curation_edit(self, params: dict[str, Any]) -> dict[str, Any]:
+        from . import curation
+
+        return curation.edit_fact(
+            self.db_path,
+            # `id` is schema-required; a missing/odd value still lands as a
+            # typed int below so curation reports "no fact with id N"
+            # instead of a raw TypeError.
+            fact_id=int(params.get("id") or 0),
+            content=str(params.get("content") or ""),
+            date=params.get("date"),
+        )
+
+    def curation_compact(self, params: dict[str, Any]) -> dict[str, Any]:
+        from . import curation
+
+        return curation.compact_facts(
+            self.db_path,
+            threshold=float(
+                params.get("threshold", curation.DEFAULT_SIMILARITY_THRESHOLD)
+            ),
+            entity=params.get("entity"),
+            apply=bool(params.get("apply")),
+            keep=params.get("keep", "newest"),
+            max_facts=int(params.get("max_facts", curation.MAX_PAIRWISE_FACTS)),
+        )
+
     def shutdown(self) -> None:
         try:
             self.memori.close()
