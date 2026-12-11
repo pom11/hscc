@@ -105,6 +105,13 @@ WORKER_AUTOHEAL_LOAD_GRACE = int(
 # restart begins clean). Keyed by (node, port) — the unit identity.
 _worker_down_streak = {}     # (node, port) -> consecutive down-checks
 _worker_last_autoheal = {}   # (node, port) -> wall-clock ts of last auto-heal
+# (node, port) -> wall-clock ts of the last per-backend recreate THIS stream's
+# drift repair issued (t_b5d3583d). check_proxy ticks ~every 30 s under a 300 s
+# relaunch cooldown; without a per-unit cooldown of its own a DEAD-but-unfixable
+# unit would be stopped-and-relaunched on every cooldown tick. Same
+# in-memory-only semantics as the two above (a daemon restart resets it, on
+# purpose — a restart may re-attempt, it may not double-issue inside a window).
+_drift_last_scoped_repair = {}
 
 # Durable per-unit container-age bookkeeping — the signal the startup grace
 # keys on. For each (node, port): the container's creation epoch (from docker
@@ -2961,6 +2968,86 @@ def _proxy_wait_gateway_listener():
     return kind, owner, owner_cmd, tracked
 
 
+def _drift_repair_unit(dead_hostport):
+    """The keep-alive unit owning a dead backend hostport, or None.
+
+    Reads the SAME ``keepalive_units`` view the drift verdict probed
+    (:func:`_fleet_unit_backends`), so the repair acts on the very entry the
+    verdict just declared dead — same ``nodes`` span, recipe, port, tp and
+    served names — exactly the contract :func:`_autoheal_find_unit` documents
+    for the worker stream (t_b5d3583d).
+    """
+    node, _, port_s = str(dead_hostport).rpartition(":")
+    try:
+        port = int(port_s)
+    except ValueError:
+        return None
+    if not node:
+        return None
+    return _autoheal_find_unit(node, port)
+
+
+def _repair_drifted_backends(dead_hostports, now=None):
+    """Recreate the units behind DEAD router backends, one unit at a time.
+
+    THE SCOPED DRIFT REPAIR (t_b5d3583d). When the live router points at a
+    fleet backend whose unit stopped answering, the repair is the dead UNIT —
+    the sanctioned per-unit sparkrun stop+run recreate
+    (:func:`_default_autoheal_worker`), NOT a whole-gateway
+    stop + reap + ``proxy start``. Measured .246 incident 16:1x: ONE dead
+    backend took the shared :4000 down for the whole fleet. One backend coming
+    back needs NO proxy-side change: the next tick sees MISSING-only drift and
+    the t_f4ee3ce6 re-attach applies it, and while it is still down a router
+    entry pointing at it is a litellm deployment problem, not a reason to cut
+    every other backend's traffic.
+
+    F2/F5/F1 discipline mirrors the worker stream (check_workers' auto-heal
+    block): the proxy tick already holds the ``proxy-relaunch`` lease (F2) —
+    held ACROSS this call so a sibling stream sees one repair in flight — and
+    the F5 breaker strike is per-UNIT (node, port), the same key the worker
+    stream strikes, so the two streams cannot double- or zero-count a unit.
+    The per-unit cooldown reuses ``WORKER_AUTOHEAL_COOLDOWN_MINUTES`` so the
+    window is one documented knob, not a new one.
+
+    Returns (handled, note). ``handled`` False with a WHY-note means this is
+    not a scoped case and the caller must take the global restart path,
+    logging the note AS THE REASON. ``handled`` True means every dead entry
+    was acted on, skipped-by-cooldown, or refused — the global proxy restart
+    must NOT run for them this tick.
+    """
+    now = time.time() if now is None else now
+    acted = []
+    for hp in sorted(dead_hostports):
+        unit = _drift_repair_unit(hp)
+        if unit is None:
+            return False, (f"{hp} has no keep-alive unit in serving.json — "
+                           "no single-unit repair exists for it")
+        node, port, label = unit["node"], unit["port"], unit["id"]
+        key = (node, port)
+        last = _drift_last_scoped_repair.get(key)
+        cooldown_s = WORKER_AUTOHEAL_COOLDOWN_MINUTES * 60
+        if last is not None and now - last < cooldown_s:
+            log(f"proxy drift repair: backend {hp} recreate already issued "
+                f"{int(now - last)}s ago (cooldown {cooldown_s}s) — not "
+                "re-issuing, and not restarting the proxy for it")
+            acted.append((label, "cooldown"))
+            continue
+        allowed, note = _note_heal_action(node, port, "worker-relaunch",
+                                          f"proxy-drift: {label}")
+        if not allowed:
+            log(f"proxy drift repair: backend {hp} — {note}", "WARN")
+            acted.append((label, f"breaker: {note}"))
+            continue
+        _drift_last_scoped_repair[key] = now
+        res = _autoheal_worker_fn(key, f"proxy-drift: {label}", node, port)
+        status = (res.get("status") or res.get("ok") or res.get("error") or "?")
+        log(f"proxy drift repair: backend {hp} → unit {label} recreate "
+            f"{status} — the gateway keeps serving every other backend")
+        acted.append((label, status))
+    detail = "; ".join(f"{label}: {status}" for label, status in acted)
+    return True, detail
+
+
 def _proxy_adopt_backends(relaunch_hosts):
     """Apply a backend-set change through sparkrun's OWN restart — no stop here.
 
@@ -3705,13 +3792,55 @@ def check_proxy(pause_directory=None):
                         # a full discovery sweep all happen AFTER the port is dead.
                         # `sparkrun proxy start --restart` prepares the same change
                         # while the old gateway still serves, so the re-attach goes
-                        # through that ONE command instead. Anything else — a dead
-                        # backend in the router, a foreign listener, a hollow PID
-                        # record — still takes the orphan repair below, unchanged.
-                        log(f"repairing proxy backend drift on :{PROXY_PORT} — {reason}",
-                            "WARN")
+                        # through that ONE command instead.
+                        #
+                        # ... OR the drift is a DEAD-only one (t_b5d3583d, the
+                        # measured .246 incident 16:1x): the router points at a
+                        # backend whose unit stopped answering, and before this
+                        # branch existed that ONE dead unit bought the whole fleet a
+                        # gateway-wide stop + reap + restart. The repair of a dead
+                        # backend is the dead UNIT — a per-backend recreate through
+                        # the sanctioned sparkrun stop+run path, while the gateway
+                        # keeps routing every other backend.
+                        #
+                        # A full-proxy restart therefore stays ONLY for genuinely
+                        # global shapes — a MISSING-only re-attach (the new backend
+                        # enters the gateway's own config; no per-backend surface
+                        # adds it to a running litellm), a foreign/hollow listener
+                        # (nothing per-unit fixes an untracked :4000 owner), or both
+                        # directions at once — and each one names WHY.
                         kind, owner, owner_cmd, tracked = _proxy_gateway_identity()
-                        if drift_missing_only and kind in PROXY_ADOPTABLE_KINDS:
+                        # DEAD-only drift = the router points at a fleet backend
+                        # whose unit stopped answering, with nothing MISSING.
+                        # Whatever owns :4000, a UNIT recreate does not touch
+                        # it — the gateway keeps serving (or stays exactly as
+                        # broken as it was, which is NOT this drift's fault).
+                        # The gateway-level repair stays for the drift the
+                        # gateway itself must apply: a MISSING backend (its
+                        # config changes) or an unmappable dead hostport.
+                        dead_only_drift = (len(dead_hp) > 0
+                                           and len(missing_hp) == 0)
+                        if dead_only_drift:
+                            handled, why = _repair_drifted_backends(dead_hp)
+                            if handled:
+                                log(f"repairing proxy backend drift on :{PROXY_PORT}"
+                                    f" — SCOPED to the drifted backend(s), the "
+                                    f"gateway is NOT restarted: {why}", "WARN")
+                                r = {"ok": True, "scoped": True,
+                                     "backends": sorted(dead_hp), "detail": why}
+                                message = f"scoped drift repair issued — {why}"
+                            else:
+                                log(f"repairing proxy backend drift on :{PROXY_PORT}"
+                                    f" — global gateway restart because the "
+                                    f"per-backend repair does not cover it "
+                                    f"({why})", "WARN")
+                                r = _proxy_repair_orphan(start_hosts)
+                                message = _proxy_repair_verdict(r, "repaired", "repair")
+                        elif drift_missing_only and kind in PROXY_ADOPTABLE_KINDS:
+                            log(f"repairing proxy backend drift on :{PROXY_PORT} — "
+                                "global re-attach: a returning backend enters the "
+                                "gateway's own config, and no per-backend surface "
+                                "adds it to a running litellm (t_f4ee3ce6)", "WARN")
                             r = _proxy_adopt_backends(start_hosts)
                             if not r.get("ok"):
                                 # The adopt could not prove the gateway came back.
@@ -3724,10 +3853,38 @@ def check_proxy(pause_directory=None):
                                     "unrepaired", "WARN")
                                 r = _proxy_repair_orphan(start_hosts)
                         else:
+                            # Genuinely global drift — name WHY, in the log, per
+                            # the card rule (a full-proxy restart must never be
+                            # a silent default again): a re-attach the gateway
+                            # cannot apply per-deployment, a listener the
+                            # per-unit path cannot fix, or both drift
+                            # directions in one tick.
+                            if len(missing_hp) and len(dead_hp):
+                                global_why = ("drift is BOTH missing and dead — "
+                                              "one gateway config change covers "
+                                              "both directions")
+                            elif len(dead_hp):
+                                global_why = ("no keep-alive unit mapping "
+                                              "covers the dead backend — the "
+                                              "per-backend repair has no unit "
+                                              "to recreate")
+                            else:
+                                global_why = (f"a re-attach is due but the "
+                                              f":{PROXY_PORT} listener is "
+                                              f"{kind or 'absent'}, not "
+                                              "sparkrun's own gateway — the "
+                                              "change can only be applied by "
+                                              "a gateway-level restart")
+                            log(f"repairing proxy backend drift on :{PROXY_PORT}"
+                                f" — global gateway restart because "
+                                f"{global_why}", "WARN")
                             r = _proxy_repair_orphan(start_hosts)
                         # t_640be7a2: the END STATE decides the wording — a proxy
                         # served by the tracked tree is not reported as FAILED.
-                        message = _proxy_repair_verdict(r, "repaired", "repair")
+                        # The scoped branch wrote its own message and restarts
+                        # nothing, so it is excluded here.
+                        if not r.get("scoped"):
+                            message = _proxy_repair_verdict(r, "repaired", "repair")
                     elif escalated:
                         # Carry the PREVIOUS attempt's surfaced error into the
                         # escalation banner — the streak that triggered this
@@ -3774,7 +3931,8 @@ def check_proxy(pause_directory=None):
     # argument as `suppressed` / `deferred`, three lines below).
     if not ok and not suppressed and not deferred and not paused_skip \
             and not inflight_observed:
-        detail = (r.get('output') or r.get('stderr') or 'no command output')[:400]
+        detail = (r.get('output') or r.get('stderr') or r.get('detail')
+                  or 'no command output')[:400]
         if r.get("healthy"):
             # t_640be7a2: the port IS served by the tracked proxy's own process
             # tree, so :4000 answers requests and this tick's verdict is a
