@@ -106,9 +106,19 @@ that at the end (§4); nothing here may flip it (`hscc-bootstrap/`
 ### 2.0 Pre-flight (before the window, T-1h)
 
 1. Boards idle: no card in `running` on any board; dispatcher quiescent.
-2. Re-run `apply_patches.py --check` (dry-run, read-only) against the
-   current checkout to see today's baseline, then again against a throwaway
-   clone at `v1.0.2` to pre-detect re-base conflicts (§1.2 note).
+2. **PRE-WINDOW GATE (hard): `apply_patches.py --check` against a
+   throwaway clone at `v1.0.2` is DONE and green before 22:00.** No
+   green `--check` report ⇒ the window does not open — §2.3 cannot run
+   without it, and a mid-window re-roll of a rejected patch is exactly
+   the blind work this gate exists to prevent:
+   ```bash
+   git clone --branch v1.0.2 --depth 1 <upstream-url> /tmp/hermes-1.0.2-check
+   python3 hscc-bootstrap/apply_patches.py --check \
+     --target /tmp/hermes-1.0.2-check --set hermes   # expect "ok": true
+   ```
+   (This is the §1.2 note made operational: any patch that fails
+   `--check` is re-rolled against pristine 1.0.2 and re-checked BEFORE
+   the window, not during it.)
 3. Snapshot operator state copies (config backups already follow the
    existing `config.yaml.bak-*` convention).
 
@@ -146,29 +156,152 @@ Expect the 0001–0003 + 0009–0012 series plus, once re-captured, 0013. A
 pristine 1.0.2, re-check with `--check`, never hand-edit the checkout
 directly.
 
-### 2.4 Rebuild the runtime venv
+### 2.4 Rebuild the runtime venv — exact commands
 
-Recreate `venv/` per the install surface's normal flow (the
-package-manager-managed install under `~/.hermes/installs/` is the current
-channel — a new install generation is created alongside the old ones, which
-is why "aside, never delete" applies to installs too: old generations stay
-until acceptance passes).
+This is the venv the `ai.hermes.gateway` and `com.hscc.api` launchd plists
+run directly (`venv/bin/python -m hermes_cli.main …`), i.e. rebuilding it
+wrong stops the fleet, not just a REPL. The flow below is the one proven at
+the 0.23 cutover — see `docs/audits/2026-11-06-hermes-0.23-compat.md` §5 —
+measured again against today's tree (the live `venv/` is already a
+uv-managed 3.14.10 tree created by `uv sync`). The rebuild is exactly:
+stop services → freeze the old venv → sync the new one from the
+`v1.0.2`-applied tree's `uv.lock` → restore the pinned extras → re-run
+HSCC bootstrap.
 
-### 2.5 memori SDK on EVERY env
+1. **Freeze the old venv for the diff** (read-only against the tree):
+   ```bash
+   ~/.hermes/hermes-agent/venv/bin/pip freeze \
+     > ~/.hermes/venv-v0.23-freeze-$(date +%Y%m%d).txt
+   ```
+2. **Stop the services that run from this venv** (same control surface
+   that starts them): the gateway launchd job, then the HSCC API and
+   daemon (`hscc api stop`, `hscc stop`).
+3. **Sync the new venv** — the tree is already at 1.0.2 + the §2.3 patch
+   set, so the repo's own `uv.lock` is the source of truth:
+   ```bash
+   cd ~/.hermes/hermes-agent
+   mv venv venv.aside-hermes-1.0.2-<YYYYMMDD-HHMM>   # §2.1 — already done
+   UV_PROJECT_ENVIRONMENT=venv uv sync --frozen --managed-python --python 3.14 \
+     --extra all --extra messaging --extra telegram --extra slack \
+     --extra discord --extra edge-tts --extra anthropic
+   ```
+   **Trap 1 — `uv sync --frozen` alone yields an EMPTY venv on this
+   project.** `v1.0.2` `pyproject.toml` keeps the 0.23 law
+   `[tool.uv] environments = ["python_version >= '3.14'"]`: any non-3.14
+   interpreter makes every core-dep marker evaluate False and syncs zero
+   packages. `--managed-python --python 3.14` is not a preference — use
+   the uv-managed CPython 3.14 (a python.org/Homebrew 3.14 has no CA
+   bundle for stdlib HTTPS). And `--extra` flags are additive decisions:
+   1.0.2's `[all]` deliberately holds only the always-on extras
+   (`cron/pty/mcp/uvloop/sms/acp/google/web/youtube`) — messaging,
+   anthropic, voice and friends are opt-in extras that NO sync installs
+   unless named. The extra list above is exactly today's freeze (telegram
+   is lazy-resolved but pinned here so a first telegram turn never
+   compiles mid-window); anything else the step-1 freeze names that
+   `uv sync` skipped goes to step 4's diff, not to improvisation.
+4. **Restore what `uv sync` structurally cannot carry** (0.23 precedent —
+   these are installed outside the lock and a fresh sync never re-adds
+   them; diff step 1's freeze against the new venv and reinstall):
+   ```bash
+   uv pip install --python ~/.hermes/hermes-agent/venv/bin/python --no-deps \
+     memori==3.3.6 sqlalchemy faiss-cpu numpy grpcio pyfiglet   # memori stack, pinned
+   uv pip install --python ~/.hermes/hermes-agent/venv/bin/python \
+     <hscc-checkout>/hscc-cli   # the `hscc` CLI shim lives IN this venv
+   uv pip install --python ~/.hermes/hermes-agent/venv/bin/python orchpad   # orchestrator pad
+   ```
+   `memori`/`sqlalchemy` are load-bearing beyond memory: 0.23+'s plugin
+   loader refuses any plugin whose `plugin.yaml` `python_dependencies`
+   are missing (`memori_byodb` declares `sqlalchemy>=2.0.0`), so a venv
+   without them silently drops BOTH memori plugins at boot.
+   **`ensure_memori_sdk.py` does NOT cover this venv — §2.5 runs it
+   here by hand.**
+5. **Config migrations on first boot — BACK UP FIRST, DIFF AFTER.**
+   The first `hermes` command after the upgrade runs the config-
+   migration ladder. This home already sits at ladder version 52 (the
+   0.23 cutover); 1.0.2 extends it to 56 — known steps 52→53 lower
+   `agent.clarify_timeout` 3600→90, 54 defaults `prompt_caching.cache_ttl`
+   to `auto`, 55/56 record platform-retirement notes. So:
+   ```bash
+   cp ~/.hermes/config.yaml ~/.hermes/config.yaml.bak-$(date +%Y%m%d-%H%M)
+   # first boot of the new venv, then:
+   diff ~/.hermes/config.yaml.bak-<same-stamp> ~/.hermes/config.yaml
+   ```
+   Re-assert anything HSCC owns (the §2.6 caps block,
+   `auto_review.review_roles`, `sessions.auto_prune: false`) that the
+   diff shows moved.
+6. **Telemetry/onboarding consent prompt — expect it, answer
+   explicitly.** 1.0.2 ships the `telemetry.shared_metrics`
+   (`enabled`/`send`) consent surface plus first-touch onboarding hints;
+   neither block exists in this config today, so the first interactive
+   command may ask. Do not answer reflexively at the prompt: decide
+   beforehand, answer deliberately, then verify the resulting block in
+   `config.yaml` matches the decision (both keys move together).
+7. **Start services and smoke the interpreter:**
+   ```bash
+   ~/.hermes/hermes-agent/venv/bin/python -V          # Python 3.14.x
+   ~/.hermes/hermes-agent/venv/bin/python -c "import hermes_cli"
+   ```
+   then bootstrap the gateway/API/daemon jobs again and continue to §2.5
+   BEFORE §2.6.
+
+**py3.14 behaviour notes (measured today, still law at 1.0.2).** The
+runtime venv carries NO `litellm` and NO `uvx` package — by design: model
+traffic goes through the fleet's LiteLLM proxy service, and `uv`/`uvx` are
+the separate Homebrew binaries on PATH (today `uv 0.13.12`), not venv
+packages. Nothing here may "restore" a litellm into this venv. What 3.14
+does change: (a) any `uvx`-spawned stdio server resolves its own deps in
+its own cache — after the rebuild, confirm one cold spawn of an MCP
+server still succeeds before declaring the gateway healthy, because a
+package with no cp314 wheel builds from sdist on that first spawn; (b)
+extras deliberately marked away from 3.14 (e.g.
+`neutts[all]; python_version < '3.14'`) stay off the step-4 restore list
+— they failed the 0.23 rebuild for the same reason and nothing
+regressed.
+
+### 2.5 memori SDK on EVERY env — the sweep, plus the runtime venv BY HAND
 
 ```bash
 python3 hscc-bootstrap/ensure_memori_sdk.py           # report (JSON) what is missing
 python3 hscc-bootstrap/ensure_memori_sdk.py --apply   # install where missing
 ```
 
-"EVERY env" is load-bearing: the script walks
-`~/.hermes/installs/*/environments/*/venv/bin/python` (current **and** side
-generations, excluding Hermes's own test environments) plus the runtime
-`venv/`. The gateway, every REPL and every worker session runs from a
-managed env, so one missed env = "Memori SDK dependency missing" on every
-session that lands there. The pins are installed `--no-deps` by design
-(memori's `protobuf<6` pin conflicts with Hermes's `protobuf>=6.33.5`; the
+**Coverage, verified against the script today:** `ensure_memori_sdk.py`
+globs `installs/*/environments/*/venv/bin/python` under the Hermes root —
+current **and** side generations, excluding install roots marked
+`test-environment` (Hermes's own CI/test checkouts). That is its ENTIRE
+surface: it does **not** touch the runtime `venv/` under
+`~/.hermes/hermes-agent`. The earlier claim in this doc that it "walks …
+plus the runtime venv" was wrong — an env rebuilt under §2.4 gets NO
+memori from this script. The managed envs still matter: the gateway
+REPLs and worker sessions run from `installs/*/environments/*/venv`, so
+one missed env = "Memori SDK dependency missing" on every session that
+lands there. The pins are installed `--no-deps` by design (memori's
+`protobuf<6` pin conflicts with the 1.0.2 lock's `protobuf==6.33.6`; the
 local BYODB path never imports protobuf).
+
+**Post-2.4 step — the runtime venv, explicitly.** After the venv rebuild,
+install the same pins into it (step 4 of §2.4 already put them there —
+this is the verification, and the standalone command if §2.4's restore
+was skipped) and smoke the exact import the provider does at boot:
+
+```bash
+uv pip install --python ~/.hermes/hermes-agent/venv/bin/python --no-deps \
+  memori==3.3.6 faiss-cpu==1.16.0 grpcio==1.85.3 pyfiglet==1.0.4
+~/.hermes/hermes-agent/venv/bin/python -c "import memori.embeddings"   # exit 0 = smoke green
+```
+
+(These are exactly `PINS` from `ensure_memori_sdk.py`; sqlalchemy stays
+at whatever §2.4 step 4 installed.) The gateway plist and the hscc-api
+serve watchdog both run from this interpreter — a smoke failure here is
+a fleet-wide memory outage, not a per-session one.
+
+**Sweep EVERY env, every time.** Managed envs appear outside this
+plan's control — one landed today at 13:11 with no memori, found only by
+running the report. So the rebuild checklist closes with a full sweep:
+run the `--apply` form above, then the report form again, and require
+zero `missing` across EVERY entry under `installs/*/environments/*`
+(current and side generations) **plus** the post-2.4 runtime-venv smoke
+above — a sweep that predates the newest env proves nothing.
 
 ### 2.6 Bootstrap caps + config re-check
 
