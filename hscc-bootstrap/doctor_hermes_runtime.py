@@ -90,14 +90,23 @@ def _patch_subjects(patches_dir: Path) -> list:
     """
     subjects = []
     for patch in sorted(patches_dir.glob("*.patch")):
-        subject = None
-        for line in patch.read_text(errors="replace").splitlines():
-            if line.startswith("Subject:"):
-                subject = line[len("Subject:"):].strip()
-                break
-        if subject is None:
+        lines = patch.read_text(errors="replace").splitlines()
+        try:
+            i = next(i for i, line in enumerate(lines)
+                     if line.startswith("Subject:"))
+        except StopIteration:
             continue
-        subjects.append(re.sub(r"^Subject:\s*(\[PATCH[^\]]*\]\s*)?", "", subject).strip())
+        # mail headers fold: the subject continues on indented lines until the
+        # first non-indented one.
+        parts = [lines[i][len("Subject:"):].strip()]
+        j = i + 1
+        while j < len(lines) and lines[j][:1] in (" ", "\t"):
+            parts.append(lines[j].strip())
+            j += 1
+        subject = " ".join(p for p in parts if p)
+        # strip() FIRST: the \s* of the prefix pattern has to eat the space
+        # after "Subject:" before the optional [PATCH…] group can match.
+        subjects.append(re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip())
     return subjects
 
 
@@ -170,7 +179,12 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     f"Tag {tag} must exist in the runtime checkout "
                     f"(`git -C {root} fetch --tags`).")
     present = {line.strip() for line in hist.stdout.splitlines() if line.strip()}
-    missing = [s for s in subjects if s not in present]
+    # Match on the DERIVED subject as a prefix: `git am` re-flows long patch
+    # subjects when it writes the commit, so equality is not stable across
+    # wrap width. A prefix match is sound here because the carrier subjects
+    # are distinct by construction (numbered patch series).
+    missing = [s for s in subjects
+               if not any(c.startswith(s) for c in present)]
     if missing:
         return fail(f"{len(missing)} carrier patch(es) missing above {tag}: "
                     + "; ".join(m[:60] for m in missing[:3])

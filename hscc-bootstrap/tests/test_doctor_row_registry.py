@@ -94,7 +94,9 @@ def test_registry_exists_and_covers_the_feature_rows():
                     "kanban_enforce", "main_board", "main_wakeups",
                     "budget_hook", "node_pauses",
                     "node_pause_expiry", "main_only_surface",
-                    "orch_wake_subs", "process_posture", "orchpad"], \
+                    "orch_wake_subs", "process_posture", "orchpad",
+                    "hermes_runtime_pin", "memori_envs",
+                    "gateway_plist_env"], \
         "registry order is row order"
 
 
