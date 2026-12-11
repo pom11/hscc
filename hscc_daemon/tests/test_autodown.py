@@ -3497,6 +3497,74 @@ class TestProbeKanbanActivity:
         assert ad.probe_kanban_activity(_UnreachableKb()) is False
         assert ad.load_config()["last_activity_iso"] == before
 
+    # -- t_94950026: the probe is the ONE-enumeration read door, not a raw ----
+    # -- connect_closing() on the default board only. -------------------------
+    def test_stamps_on_a_non_default_board(self, autodown_file):
+        """Live work on a PROJECT board rolls the window.
+
+        The old probe opened the default board itself, so a fleet working on
+        ``hscc`` (every real card lives on a project board) looked idle to the
+        activity seam: the window never rolled and the wake seam never fired.
+        """
+        cfg = dict(ad.DEFAULT_CONFIG)
+        cfg["last_activity_iso"] = "2000-01-01T00:00:00+00:00"
+        ad.save_config(cfg)
+        kb = _FakeKb({"default": ["done"], "hscc": ["running"]})
+        assert ad.probe_kanban_activity(kb) is True
+        loaded = ad.load_config()
+        assert loaded["last_activity_iso"] != cfg["last_activity_iso"]
+        assert loaded["wake_source"] == "kanban"
+        # It read the boards the enumeration named, by name.
+        assert kb.opened == ["default", "hscc"]
+
+    def test_quiet_boards_open_every_board_once(self, autodown_file):
+        """A genuinely idle fleet is only asserted after EVERY board was read —
+        so all boards are opened, none twice, and nothing is stamped."""
+        cfg = dict(ad.DEFAULT_CONFIG)
+        cfg["last_activity_iso"] = "2000-01-01T00:00:00+00:00"
+        ad.save_config(cfg)
+        kb = _FakeKb({"default": ["done"], "hscc": ["archived"],
+                      "ops": ["blocked"]})
+        assert ad.probe_kanban_activity(kb) is False
+        assert kb.opened == ["default", "hscc", "ops"]
+        assert ad.load_config()["last_activity_iso"] == "2000-01-01T00:00:00+00:00"
+
+    def test_one_unreadable_board_does_not_hide_another(self, autodown_file):
+        """An unreadable board is skipped, not fatal: a LATER readable board
+        with live work still stamps (skipping is per-board, activity polarity
+        only forbids stamping ON the unreadable one)."""
+        cfg = dict(ad.DEFAULT_CONFIG)
+        cfg["last_activity_iso"] = "2000-01-01T00:00:00+00:00"
+        ad.save_config(cfg)
+
+        class _HalfBrokenKb(_FakeKb):
+            @contextmanager
+            def connect_closing(self, board=None):
+                if board == "default":
+                    raise RuntimeError("DB unreachable")
+                with super().connect_closing(board) as conn:
+                    yield conn
+
+        kb = _HalfBrokenKb({"default": [], "hscc": ["ready"]})
+        assert ad.probe_kanban_activity(kb) is True
+        assert ad.load_config()["wake_source"] == "kanban"
+
+    def test_probe_uses_the_read_only_door(self, autodown_file, monkeypatch):
+        """The SELECT goes through ``board_pin.open_board_ro`` — the door that
+        works where ``hermes_state`` is absent (the brew libexec venv). A probe
+        that reintroduces a bare ``connect_closing()`` fails here."""
+        seen = []
+        real_ro = ad.board_pin.open_board_ro
+
+        def _spy(kanban_db, board, **kw):
+            seen.append((board, kw.get("multi")))
+            return real_ro(kanban_db, board, **kw)
+
+        monkeypatch.setattr(ad.board_pin, "open_board_ro", _spy)
+        assert ad.probe_kanban_activity(
+            _FakeKb({"hscc": ["running"]})) is True
+        assert seen == [("hscc", True)], seen
+
     def test_kanban_probe_in_cycle_resets_window(
             self, autodown_file, tmp_path, monkeypatch):
         """Wired through cycle(): active work stamps activity → the window

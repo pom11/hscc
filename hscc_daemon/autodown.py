@@ -3596,8 +3596,22 @@ def probe_kanban_activity(kanban_db=None):
     predicate, which returns True on an unreadable DB — conservative for
     teardown). For an ACTIVITY signal that polarity is backwards: stamping on an
     unreadable DB would fabricate perpetual activity from a dead board. So we
-    query the DB directly and only stamp when the board is POSITIVELY readable
-    AND has active work; an unreadable board returns False (no stamp).
+    only stamp when a board is POSITIVELY readable AND has active work; an
+    unreadable board is skipped (no stamp from it), and False means "no board
+    I could read holds work" — the same reading as ``list_stale_tasks``.
+
+    t_94950026 (off Hermes internals): this was the last read in this module
+    that opened a board itself — ``connect_closing()`` with no ``board=``, i.e.
+    the write-capable door on the default board only. Two contracts it broke,
+    both already held everywhere else here:
+      * ONE enumeration. ``_enum_board_names`` is the single board seam (§1a);
+        a probe that skipped it saw only ``default``, so live work on a project
+        board never rolled the idle window and never fired the wake seam.
+      * The read-only door. A SELECT must not need ``connect_closing()``'s
+        writability preflight, which imports ``hermes_state`` — a module the
+        brew libexec venv does not ship (see ``board_pin.open_board_ro`` and
+        t_a594ce03). Reads of a named board go through ``board_pin`` so an env
+        pin can never answer for a different board (t_b014c2b8).
     """
     if kanban_db is None:
         kb = _load_kanban_db_or_default()
@@ -3605,19 +3619,20 @@ def probe_kanban_activity(kanban_db=None):
             return False   # can't read the board ⇒ can't verify activity
         kanban_db = kb
     try:
-        with kanban_db.connect_closing() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM tasks "
-                "WHERE status IS NULL "
-                "   OR status NOT IN ('done', 'archived', 'blocked') "
-                "LIMIT 1"
-            ).fetchone()
+        boards, multi = _enum_board_names(kanban_db)
     except Exception:
-        # Unreadable board ⇒ cannot positively confirm activity ⇒ no stamp.
+        # Cannot even enumerate ⇒ nothing verifiable to stamp on.
         return False
-    if row is not None:
-        record_activity("kanban")
-        return True
+    for board in boards:
+        try:
+            with board_pin.open_board_ro(kanban_db, board, multi=multi) as conn:
+                row = _probe_active(conn)
+        except Exception:
+            # Unreadable board — no signal from it; keep scanning the rest.
+            continue
+        if row is not None:
+            record_activity("kanban")
+            return True
     return False
 
 
