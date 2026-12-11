@@ -1,15 +1,20 @@
 """Install the `hscc` CLI entry point into the Hermes venv — durably.
 
 The `hscc` CLI runs operator-facing verbs that read the Hermes runtime from the
-SAME interpreter: `hscc project chat/sessions/ask` import ``hermes_cli`` /
-``hermes_state`` (which live ONLY in the Hermes venv), and `hscc check` needs
-the macOS Local Network (TCC) grant that the Hermes venv carries. Installing
-the console script into any OTHER interpreter (e.g. a bare conda p313) bakes a
+SAME interpreter: `hscc project chat/sessions/ask` open a profile's session
+store through the Hermes runtime's PUBLIC storage interface — on 1.0.2 that is
+``persistence_assembly`` / ``persistence``, "the one door from application code
+to persistence" (``hermes_state``/``SessionDB`` is a deprecated stand-in there,
+removal named as v0.27.0, and its errors point AT that door rather than
+working) — and `hscc check` needs the macOS Local Network (TCC) grant that the
+Hermes venv carries. Whatever the current door is named, it ships inside the
+Hermes runtime tree, so only the venv's interpreter can open it. Installing
+the console script into any OTHER interpreter (e.g. a bare conda env) bakes a
 wrong shebang that silently degrades those verbs:
 
     HermesRuntimeUnavailable: cannot import the Hermes runtime
-    (No module named 'hermes_cli'). The `hscc` CLI runs under
-    ~/miniconda3/envs/p313/bin/python3.13
+    (No module named …) — raised by whichever Hermes-runtime import the verb
+    attempted, under the wrong interpreter's python.
 
 The durable fix is to install ``hscc-cli`` INTO the Hermes venv as part of
 bootstrap. ``hscc-cli/pyproject.toml`` declares ``hscc = "hscc_cli:main"``, so
