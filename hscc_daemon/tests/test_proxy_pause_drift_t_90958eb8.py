@@ -425,29 +425,60 @@ class TestPausedBackendsAreExpectedAbsent:
     def test_a_dead_backend_on_an_unpaused_node_still_repairs(
             self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, overlay):
         """THE CONTROL the acceptance names: with nothing parked, a router
-        pointing at a genuinely dead backend must STILL be drift and STILL take
-        the repair. Without this every suppression above is satisfied by a
-        drift check that never fires."""
+        pointing at a genuinely dead backend must STILL be drift and STILL be
+        REPAIRED. t_b5d3583d changed the SHAPE of that repair — a lone dead
+        backend is now recreated as a single UNIT while the gateway keeps
+        serving — so the control proves the repair still RUNDS: a unit-scoped
+        `stop <recipe> --hosts <dead>` must reach the planted CLI. Without
+        this every suppression above is satisfied by a drift check that never
+        fires."""
+        heals = []
+        monkeypatch.setattr(
+            health, "_autoheal_worker_fn",
+            lambda key, label, node, port_: heals.append((node, port_))
+            or {"ok": True, "status": "recreating"})
+        monkeypatch.setattr(health, "_note_heal_action",
+                            lambda node, port_, actor, label,
+                            pause_directory=None: (True, ""))
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
                    live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)})
         health.check_proxy()
-        assert "proxy stop" in commands(fake_sparkrun), \
-            "a genuinely unhealthy backend was not repaired"
+        assert heals == [(DEAD, int(hp(DEAD).rsplit(":", 1)[1]))], \
+            f"a genuinely unhealthy backend was not repaired: {heals}"
         assert rig.state()["backend_drift"] is True
 
     def test_a_pause_on_another_node_does_not_disarm_the_drift_repair(
             self, tmp_hfcc_dir, monkeypatch, overlay, fake_sparkrun):
         """Over-suppression is the same class of bug as the false page: a real
-        fault next to a parked node is still a fault."""
+        fault next to a parked node is still a fault (t_b5d3583d: the repair
+        is the per-unit recreate now — prove THAT runs, not the proxy stop)."""
+        heals = []
+        monkeypatch.setattr(
+            health, "_autoheal_worker_fn",
+            lambda key, label, node, port_: heals.append((node, port_))
+            or {"ok": True, "status": "recreating"})
+        monkeypatch.setattr(health, "_note_heal_action",
+                            lambda node, port_, actor, label,
+                            pause_directory=None: (True, ""))
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
                    live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)})
         park(PARKED, overlay, reason="someone else's training run")
         health.check_proxy(pause_directory=overlay)
-        assert "proxy stop" in commands(fake_sparkrun), \
-            "a pause elsewhere disarmed the fleet's drift repair"
+        assert heals == [(DEAD, int(hp(DEAD).rsplit(":", 1)[1]))], \
+            f"a pause elsewhere disarmed the fleet's drift repair: {heals}"
 
 
 # ── fix 2 — the repair must never leave :4000 down ─────────────────────────
+#
+# RIG SHAPE (t_b5d3583d): every `_Rig` below carries BOTH drift directions
+# (`live` holds a backend whose unit is down AND is missing a healthy one).
+# A DEAD-only drift is now repaired per-UNIT and deliberately never reaches
+# the gateway, so a rig that asked for the gateway-level repair with a
+# DEAD-only drift would silently stop exercising this class's subject — the
+# stop + start/refusal/retry mechanics — and pass by never calling it.
+# The DEAD-only control lives in
+# test_proxy_reattach_no_stop_t_f4ee3ce6.py::TestScopedDeadBackendRepair.
+
 
 class TestRepairNeverLeavesTheProxyDown:
     """Stop-then-start is only safe if the start actually starts.
@@ -467,7 +498,7 @@ class TestRepairNeverLeavesTheProxyDown:
         port = _FakePort(monkeypatch, refuse_plain_start=True,
                          restart_works=True)
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)}, port=port)
+                   live={hp(DEAD)}, healthy_units={hp(UP)}, port=port)
         monkeypatch.setenv("FAKE_REFUSE_PLAIN_START", "1")
         assert health.check_proxy() is True, (
             "a refused plain start was left as the final verdict")
@@ -490,7 +521,7 @@ class TestRepairNeverLeavesTheProxyDown:
         port = _FakePort(monkeypatch, refuse_plain_start=True,
                          restart_works=False)
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)}, port=port)
+                   live={hp(DEAD)}, healthy_units={hp(UP)}, port=port)
         monkeypatch.setenv("FAKE_REFUSE_PLAIN_START", "1")
         assert health.check_proxy() is False
         st = rig.state()
@@ -518,7 +549,7 @@ class TestRepairNeverLeavesTheProxyDown:
         port = _FakePort(monkeypatch, refuse_plain_start=True,
                          restart_works=False)
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)}, port=port)
+                   live={hp(DEAD)}, healthy_units={hp(UP)}, port=port)
         monkeypatch.setenv("FAKE_REFUSE_PLAIN_START", "1")
         assert health.check_proxy() is False          # tick 1: left the port down
         assert rig.state()["cooldown_s"] == health.PROXY_RELAUNCH_DOWN_COOLDOWN_S
@@ -542,7 +573,7 @@ class TestRepairNeverLeavesTheProxyDown:
         port = _FakePort(monkeypatch, refuse_plain_start=False,
                          restart_works=False, foreign_owner_after_start=True)
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)}, port=port)
+                   live={hp(DEAD)}, healthy_units={hp(UP)}, port=port)
         assert health.check_proxy() is False
         st = rig.state()
         assert st["proxy_down"] is False
@@ -582,7 +613,7 @@ class TestBothOrders:
         port = _FakePort(monkeypatch, refuse_plain_start=True,
                          restart_works=True)
         _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-             live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)}, port=port)
+             live={hp(DEAD)}, healthy_units={hp(UP)}, port=port)
         monkeypatch.setenv("FAKE_REFUSE_PLAIN_START", "1")
         assert health.check_proxy() is True
         seq = commands(fake_sparkrun)
@@ -621,7 +652,7 @@ class TestBothOrders:
         with open(os.path.join(overlay, node_pauses.OVERLAY_NAME), "w") as f:
             f.write('{"pauses": [this is not an object')
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)})
+                   live={hp(DEAD)}, healthy_units={hp(UP)})
         health.check_proxy(pause_directory=overlay)
         assert "proxy stop" in commands(fake_sparkrun), \
             "a corrupt overlay froze the fleet's ability to repair itself"

@@ -66,6 +66,9 @@ from hscc_daemon import health
 RESUMED = "192.0.2.31"
 UP = "192.0.2.30"
 DEAD = "192.0.2.40"
+# A backend the live router names that has NO keep-alive unit in serving.json
+# (t_b5d3583d: the scoped repair has nothing to recreate for it → global).
+UNMAPPED = "192.0.2.41"
 PORT = 8001
 
 # The two processes ONE gateway is on this fleet: sparkrun records the uvx
@@ -455,15 +458,33 @@ class TestOrphanRepairStillFires:
             "an untracked listener on :4000 was not reaped and restarted"
         assert rig.reaps, "the cmdline-vetted reap was skipped"
 
-    def test_a_dead_backend_in_the_router_still_gets_the_repair(
-            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun):
-        """NOT the re-attach shape: the router points at a unit that is down."""
-        port = _Port(monkeypatch, fake_sparkrun)
+    def test_a_dead_backend_behind_a_foreign_listener_is_still_repaired(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, logs):
+        """t_b5d3583d reversed this file's old pin: a dead backend used to
+        buy the whole fleet a proxy stop + reap + restart even when the
+        gateway was a foreign orphan (a shape the orphan repair had to fix
+        anyway). A UNIT recreate does not touch :4000 whoever owns it, so the
+        dead backend is now repaired per-unit and the proxy is left alone."""
+        _Port(monkeypatch, fake_sparkrun, owner_pid=FOREIGN_PID,
+              ppid_of_child=1)
+        heals = []
+        monkeypatch.setattr(
+            health, "_autoheal_worker_fn",
+            lambda key, label, node, port_: heals.append((node, port_))
+            or {"ok": True, "status": "recreating"})
+        monkeypatch.setattr(health, "_note_heal_action",
+                            lambda node, port_, actor, label,
+                            pause_directory=None: (True, ""))
+        health._drift_last_scoped_repair.clear()
         rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD],
-                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)}, port=port)
+                   live={hp(UP), hp(DEAD)}, healthy_units={hp(UP)})
         health.check_proxy()
-        assert "proxy stop" in commands(fake_sparkrun), \
-            "a genuinely dead backend in the router was adopted instead of repaired"
+        assert heals, "a dead backend was left unrepaired because a foreign " \
+                      "process happened to own :4000"
+        assert not any(l.startswith("proxy ") for l in
+                       sparkrun_log(fake_sparkrun)), \
+            "one dead backend restarted the shared gateway again: " \
+            f"{sparkrun_log(fake_sparkrun)}"
 
     def test_a_hollow_record_still_gets_the_repair(
             self, tmp_hfcc_dir, monkeypatch, fake_sparkrun):
@@ -495,3 +516,149 @@ class TestOrphanRepairStillFires:
             f"no fallback repair ran: {sparkrun_log(fake_sparkrun)}"
         assert cmds[0] == "proxy start", \
             f"the adopt was not attempted first: {cmds}"
+
+
+# ── 5 — the SCOPED repair: one dead backend, one unit, proxy untouched ─────
+
+def _wire_scoped(monkeypatch, tmp_hfcc_dir, fake_sparkrun, *,
+                 live=None, healthy_units=None, hosts=None):
+    """Rig + the scoped repair's two injectable seams.
+
+    ``_autoheal_worker_fn`` is the sanctioned per-unit recreate seam (the
+    worker stream injects through the same one); ``_note_heal_action`` is the
+    F5 breaker gate, forced open so the test drives the ROUTING, not the
+    ledger. ``_drift_last_scoped_repair`` is this repair's own per-unit
+    cooldown bookkeeping — cleared so a test never inherits a tick's stamp.
+    """
+    port = _Port(monkeypatch, fake_sparkrun)  # tracked gateway owns :4000
+    rig = _Rig(tmp_hfcc_dir, monkeypatch,
+               hosts=hosts or [UP, DEAD],
+               live=live if live is not None else {hp(UP), hp(DEAD)},
+               healthy_units=healthy_units if healthy_units is not None
+               else {hp(UP)},
+               port=port)
+    heals = []
+    monkeypatch.setattr(
+        health, "_autoheal_worker_fn",
+        lambda key, label, node, port_: heals.append((key, label, node, port_))
+        or {"ok": True, "status": "recreating"})
+    monkeypatch.setattr(
+        health, "_note_heal_action",
+        lambda node, port_, actor, label, pause_directory=None: (True, ""))
+    health._drift_last_scoped_repair.clear()
+    return rig, heals
+
+
+class TestScopedDeadBackendRepair:
+    """t_b5d3583d (the measured .246 incident 16:1x). ONE dead backend of N
+    must NOT cut traffic for the other backends behind the shared proxy: the
+    repair is the dead UNIT's recreate, and the gateway is left running."""
+
+    def test_one_dead_backend_recreates_only_that_unit(self, tmp_hfcc_dir,
+                                                       monkeypatch, fake_sparkrun):
+        _rig, heals = _wire_scoped(monkeypatch, tmp_hfcc_dir, fake_sparkrun)
+        health.check_proxy()
+        assert [(k, n, p) for (k, _l, n, p) in heals] == \
+            [((DEAD, PORT), DEAD, PORT)], \
+            f"the scoped repair acted on more than the dead unit: {heals}"
+
+    def test_one_dead_backend_NEVER_touches_the_proxy(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, logs):
+        """THE CARD, asserted as an ABSENCE: no proxy stop, no proxy start, no
+        reap — every sparkrun command this tick are unit-scoped (or reads)."""
+        rig, _heals = _wire_scoped(monkeypatch, tmp_hfcc_dir, fake_sparkrun)
+        health.check_proxy()
+        assert "proxy stop" not in commands(fake_sparkrun), \
+            "one dead backend stopped the fleet proxy — the .246 incident shape"
+        assert start_argvs(fake_sparkrun) == [], \
+            "one dead backend restarted the shared gateway"
+        assert rig.reaps == [], "the reap ran for a single dead backend"
+        assert not rig.issued or all(
+            not (a and a[0] == "proxy") for a, _o in rig.issued), \
+            f"a proxy command was issued: {[a for a, _o in rig.issued]}"
+        assert any("SCOPED to the drifted backend" in m for _lvl, m in logs), \
+            "the scoped path never said so"
+
+    def test_the_scoped_tick_reports_no_failed_repair(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun):
+        """The unit recreate IS this tick's repair — a scoped tick must not
+        write a failed-repair row just because the gateway was not restarted."""
+        rig, _heals = _wire_scoped(monkeypatch, tmp_hfcc_dir, fake_sparkrun)
+        health.check_proxy()
+        st = rig.state()
+        assert st.get("relaunch_failed") is not True, \
+            f"the scoped repair was filed as a failed repair: {st}"
+
+    def test_both_drift_directions_take_the_global_path_and_say_why(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, logs):
+        """missing AND dead in one tick = genuinely global (one gateway config
+        change covers both). Restart runs, reason logged."""
+        _rig, heals = _wire_scoped(
+            monkeypatch, tmp_hfcc_dir, fake_sparkrun,
+            hosts=[UP, DEAD, RESUMED],
+            live={hp(UP), hp(DEAD)},
+            healthy_units={hp(UP), hp(RESUMED)})
+        health.check_proxy()
+        assert heals == [], f"a scoped repair ran for a both-directions drift: {heals}"
+        assert "proxy stop" in commands(fake_sparkrun), \
+            "the both-directions drift did not reach the global repair"
+        assert any("BOTH missing and dead" in m for _lvl, m in logs), \
+            "the global path ran without naming the both-directions reason"
+
+    def test_an_unmapped_dead_backend_says_so_and_stays_global(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, logs):
+        """A dead hostport with no serving.json unit has no single-unit
+        repair — the tick must NOT leave the drift unrepaired silently: it
+        names the missing mapping and takes the global path."""
+        _rig, heals = _wire_scoped(
+            monkeypatch, tmp_hfcc_dir, fake_sparkrun,
+            live={hp(UP), hp(UNMAPPED)},
+            healthy_units={hp(UP)})
+        health.check_proxy()
+        assert heals == []
+        assert "proxy stop" in commands(fake_sparkrun), \
+            "an unmappable dead backend was scoped to nothing"
+        assert any("no keep-alive unit" in m for _lvl, m in logs), \
+            "the per-backend repair failed silently instead of naming why"
+
+    def test_a_dead_backend_with_a_stale_record_and_a_missing_one_stays_global(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, logs):
+        """A hollow-PID record alone no longer forces the global path (see
+        the foreign-listener test above), but DEAD + MISSING drift still
+        does: only a gateway config change re-attaches the missing backend,
+        and that tick must name WHY."""
+        port = _Port(monkeypatch, fake_sparkrun)
+        monkeypatch.setattr(health, "_note_heal_action",
+                            lambda node, port_, actor, label,
+                            pause_directory=None: (True, ""))
+        health._drift_last_scoped_repair.clear()
+        _rig = _Rig(tmp_hfcc_dir, monkeypatch, hosts=[UP, DEAD, RESUMED],
+                    live={hp(UP), hp(DEAD)},
+                    healthy_units={hp(UP), hp(RESUMED)},
+                    port=port)
+        health.check_proxy()
+        assert any("BOTH missing and dead" in m for _lvl, m in logs), (
+            "the global path ran without naming the both-directions reason")
+
+
+# ── 6 — the per-unit cooldown: the scoped repair cannot thrash ─────────────
+
+class TestScopedRepairCooldown:
+    def test_a_repeat_tick_does_not_recreate_the_same_unit_twice(
+            self, tmp_hfcc_dir, monkeypatch, fake_sparkrun, logs):
+        """Two drift ticks in a row (the 30 s loop) must issue ONE recreate
+        and still restart NO proxy."""
+        _rig, heals = _wire_scoped(monkeypatch, tmp_hfcc_dir, fake_sparkrun)
+        # The PROXY-level 300 s relaunch cooldown is a different window,
+        # already proven elsewhere; this pin is about the PER-UNIT one, so
+        # the second tick must be allowed to reach the drift repair at all.
+        monkeypatch.setattr(health, "_proxy_relaunch_cooldown_state",
+                            lambda: None)
+        health.check_proxy()
+        health.check_proxy()
+        assert len(heals) == 1, f"the dead unit was recreated twice: {heals}"
+        assert any("cooldown" in m and "not re-issuing" in m
+                   for _lvl, m in logs), (
+            "the second tick did not say it was holding (or reached for the "
+            "proxy anyway)")
+        assert "proxy stop" not in commands(fake_sparkrun)

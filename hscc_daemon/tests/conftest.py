@@ -421,6 +421,12 @@ def _isolate_hscc(tmp_path, monkeypatch):
             # guard suppress the NEXT test's relaunch — the suite would pass
             # or fail on test ORDER. Rebound fresh, same reason as above.
             (health, "_worker_relaunch_proc", {}),
+            # health.py (t_b5d3583d) — the per-UNIT cooldown stamps of the
+            # scoped backend-drift repair. Same order-hazard as the two above:
+            # a test that recreates (node, port) would stamp the NEXT test's
+            # tick into "cooldown" and silently skip its repair. Rebound
+            # fresh, same reason as above.
+            (health, "_drift_last_scoped_repair", {}),
             # heal_lease.py (F2) — the durable single-flight repair lease. This
             # MUST be redirected: check_workers / check_proxy / recover now all
             # take and release it, so an unredirected path would write a LIVE
