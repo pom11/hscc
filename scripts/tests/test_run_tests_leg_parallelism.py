@@ -277,11 +277,44 @@ _PER_RUN = (
     (re.compile(r"^(  [✓✗] \S+) \(\d+s\)$", re.M), r"\1 (<T>)"),
 )
 
+#: Lines the harness' merged stderr can carry that the SCRIPT never printed.
+#: With `set -m`, bash 3.2's make_child puts each background leg in its own
+#: process group and reports a failed attempt on its OWN stderr as
+#: `<runner-as-$0>: child setpgid (<pid> to <pid>): Operation not permitted`
+#: — a race: a fast-exec'ing leg passes the kernel's fork window before the
+#: parent's setpgid lands, the late change is refused, bash prints the line
+#: and CONTINUES (rc unchanged). Measured, not theorised: 400 fast-launch
+#: backgrounds × 3 rounds at full-core load produced 0, 1, 3 such lines
+#: exactly in this shape; the #937 merge-queue gate caught one in a stub
+#: run's merged log (the diff that reddened the default-equality test) and
+#: one at the tail of the outer gate log, after thousands of clean
+#: launches.
+#:
+#: REMOVED, not folded: every other rule here folds a per-run VALUE that is
+#: present in both streams (a nonce, a seconds count) — the fold keeps a
+#: lost line visible because the token still stands in both. This line is
+#: per-process luck: a race fires for one launching shell and not its
+#: sibling, so a count-preserving token would keep a dirty-vs-clean
+#: mismatch alive, and the claim this file guards is stream EQUALITY between
+#: runs of one plan. The launching shell's scheduler luck is not stream
+#: content; the full-message anchor (bash's own make_child format, $0-
+#: prefixed) cannot match a stub line, a pytest line or a Summary row, and
+#: a real diff on any other line still lands.
+_RACE_DIAGNOSTICS = (
+    (re.compile(r"^(?:\S*/)?run_tests\.sh: child setpgid \(\d+ to \d+\): "
+                r"Operation not permitted\n", re.M), ""),
+)
+
 
 def _fold_stream(log):
     """The stream a READER sees, with per-run nonces folded, the sweep count and
-    Summary seconds normalised, and live completion lines reduced to one token
-    each (counts preserved, so a lost line still shows)."""
+    Summary seconds normalised, live completion lines reduced to one token
+    each (counts preserved, so a lost line still shows), and — removed
+    outright — any job-control race diagnostic from the launching shell
+    (_RACE_DIAGNOSTICS: it is the shell's own stderr, never the script's,
+    and it fires for one run of a pair, not both)."""
+    for pat, repl in _RACE_DIAGNOSTICS:
+        log = pat.sub(repl, log)
     for pat, repl in _NONCES:
         log = pat.sub(repl, log)
     for pat, repl in _PER_RUN:
@@ -332,6 +365,35 @@ def test_the_default_is_a_pack_of_two_and_is_the_explicit_two_stream_exactly(tmp
     assert re.search(r"^parallel: 2 legs at a time", unset["log"], re.M), unset["log"]
     # The block shape the digest anchors need, at the default, unasked for.
     assert re.findall(r"^━━━ (\S+) ━━━$", unset["log"], re.M)[:3] == [LEG_A, LEG_B, LEG_C]
+
+
+def test_a_race_diagnostic_from_the_launching_shell_does_not_redden_a_pair():
+    """#937's first merge-queue attempt: one run's merged log carried
+
+    `<checkout>/scripts/run_tests.sh: child setpgid (81528 to 81528):
+    Operation not permitted`
+
+    — bash's own job-control race report (see _RACE_DIAGNOSTICS) — and
+    reddened the very equality above, because a 1-in-hundreds race fires
+    for one launching shell and not the next. A gate that a scheduler race
+    can redden is a gate that reddens by luck, so the harness must see the
+    two streams as the script's, not its shell's. Planted: the dirty stream
+    is asserted to CONTAIN the line before folding (a plant that never
+    fires proves nothing) and to fold equal to the clean one after, while
+    neighbouring lines — the folded completion token and a FAILED row
+    beside the stray — survive the removal untouched.
+    """
+    clean = ("parallel: done leg=hscc-commands elapsed=1s rc=0 pack=2s\n"
+             "FAILED hscc-commands/tests/test_stub.py::test_breaks - x\n")
+    dirty = clean.replace(
+        "FAILED", "/queue/hscc/scripts/run_tests.sh: child setpgid "
+        "(81528 to 81528): Operation not permitted\nFAILED", 1)
+    assert "Operation not permitted" in dirty            # the plant is present
+    assert dirty != clean                                # and it is a raw diff
+    assert _fold_stream(dirty) == _fold_stream(clean)    # yet it is not content
+    folded = _fold_stream(dirty)
+    assert "<DONE>" in folded                            # neighbour folds intact
+    assert "FAILED" in folded                            # neighbour survives
 
 
 @pytest.mark.parametrize("serial_value", ["1", "0"])
