@@ -44,7 +44,7 @@ from flightdeck.core.project_lifecycle import (
 )
 
 # The probe command resolve_hermes_python() runs against each candidate.
-PROBE_CODE = "import hermes_state, hermes_cli.profiles"
+PROBE_CODE = "import persistence_assembly, hermes_cli.profiles"
 
 
 @pytest.fixture(autouse=True)
@@ -312,9 +312,11 @@ def test_remote_no_runtime_becomes_env_fault(brew_venv_simkey, monkeypatch):
         lifecycle._remote_runtime_op("open_check", {"profile": "p"})
 
 
-def test_in_process_path_unchanged_when_runtime_importable(monkeypatch):
+def test_in_process_path_unchanged_when_runtime_importable(monkeypatch, tmp_path):
     """A hermes-venv interpreter keeps the ORIGINAL in-process semantics: the
-    opener is resolved through hermes_cli.profiles directly, no subprocess."""
+    opener is resolved through hermes_cli.profiles directly, no subprocess —
+    and the handle it returns is a SessionDBHandle on the storage door
+    (t_85aadd36: a read opens via open_persistence_reader, nothing else)."""
     opened = {}
 
     class Mod:
@@ -332,28 +334,38 @@ def test_in_process_path_unchanged_when_runtime_importable(monkeypatch):
 
         @staticmethod
         def get_profile_dir(n):
-            return Path("/fake/profiles") / n
+            return tmp_path / "profiles" / n
 
-    class DB:
-        def __init__(self, db_path=None, read_only=False):
-            opened["db_path"] = db_path
-            opened["read_only"] = read_only
+    class Reader:
+        def __init__(self, target):
+            opened["target"] = target
+            self.db = None
 
         def close(self):
             opened["closed"] = True
 
+    class Pa:
+        @staticmethod
+        def open_persistence_reader(target, **kw):
+            # Mirror the real @contextmanager door: the teardown runs when
+            # the generator is closed, not on the yielded handle.
+            def gen():
+                try:
+                    yield Reader(target)
+                finally:
+                    opened["closed"] = True
+            return gen()
+
     monkeypatch.setattr(lifecycle, "_in_process_runtime",
-                        lambda: (Mod, DB, None))
-    real_exists = Path.exists
-
-    def fake_exists(self):
-        return real_exists(self) or self.name == "state.db"
-
-    monkeypatch.setattr(Path, "exists", fake_exists)
+                        lambda: (Mod, Pa, None))
+    (tmp_path / "profiles" / "proj-orch").mkdir(parents=True)
+    (tmp_path / "profiles" / "proj-orch" / "state.db").write_text("{}")
     db = lifecycle._open_profile_session_db("proj-orch", read_only=True)
-    assert isinstance(db, DB)
-    assert opened["read_only"] is True
-    assert str(opened["db_path"]).endswith("proj-orch/state.db")
+    assert isinstance(db, lifecycle.SessionDBHandle)
+    assert db.read_only is True
+    assert str(opened["target"]).endswith("proj-orch/state.db")
+    db.close()
+    assert opened["closed"] is True
 
 
 # --------------------------------------------------------------------------- #
@@ -400,44 +412,136 @@ def fabricated_hermes(monkeypatch, tmp_path):
         "def get_profile_dir(n):\n"
         "    return pathlib.Path(os.environ['FAKE_HERMES_HOME']) / 'profiles' / normalize_profile_name(n)\n")
     (agent / "hermes_state.py").write_text(
-        "import json, os, pathlib\n"
-        "class SessionDB:\n"
-        "    def __init__(self, db_path=None, read_only=False):\n"
-        "        self.path = pathlib.Path(db_path)\n"
+        "raise RuntimeError('t_85aadd36: the fabricated runtime must not need hermes_state')\n")
+    # Fabricated 1.0.2 storage door: the same public surface the real
+    # persistence_assembly presents (reader/write opens, ProfileScope, and
+    # the repository dataclasses), backed by the JSON state.db the fixture
+    # plants. This is what _REMOTE_OP_SCRIPT imports and calls now.
+    (agent / "persistence_assembly.py").write_text(
+        "import json, pathlib\n"
+        "from contextlib import contextmanager\n"
+        "class ProfileScope:\n"
+        "    def __init__(self, profile_dir, name='default'):\n"
+        "        self.profile_dir = pathlib.Path(profile_dir)\n"
+        "        self.name = name\n"
+        "def profile_scope(profile=None, *, home=None):\n"
+        "    return ProfileScope(home)\n"
+        "class _Store:\n"
+        "    def __init__(self, path, read_only):\n"
+        "        self.path = pathlib.Path(path)\n"
         "        self.read_only = read_only\n"
-        "        self._data = json.loads(self.path.read_text()) if self.path.exists() else {'sessions': {}, 'titles': {}}\n"
-        "    def resolve_session_by_title(self, title):\n"
-        "        return self._data['titles'].get(title)\n"
-        "    def create_session(self, sid, source='cli', **kw):\n"
-        "        self._data['sessions'][sid] = {'source': source}\n"
-        "        return sid\n"
-        "    def set_session_title(self, sid, title):\n"
-        "        self._data['titles'][title] = sid\n"
-        "        return True\n"
-        "    def append_message(self, sid, role, content, **kw):\n"
-        "        self._data.setdefault('messages', {}).setdefault(sid, []).append([role, content])\n"
-        "        return 1\n"
-        "    def get_session(self, sid):\n"
-        "        return self._data['sessions'].get(sid)\n"
-        "    def list_sessions_rich(self, source=None, limit=20):\n"
-        "        rows = [{'id': s} for s in self._data['sessions']]\n"
-        "        if source:\n"
-        "            rows = [r for r in rows if self._data['sessions'][r['id']]['source'] == source]\n"
-        "        return rows[:limit]\n"
-        "    def message_count(self, sid=None):\n"
-        "        if sid is None:\n"
-        "            return sum(len(v) for v in self._data.get('messages', {}).values())\n"
-        "        return len(self._data.get('messages', {}).get(sid, []))\n"
-        "    def get_messages(self, sid):\n"
-        "        return [{'role': r, 'content': c} for r, c in self._data.get('messages', {}).get(sid, [])]\n"
-        "    def get_session_title(self, sid):\n"
-        "        for t, s in self._data['titles'].items():\n"
+        "        self._data = json.loads(self.path.read_text()) if self.path.exists() "
+        "else {'sessions': {}, 'titles': {}, 'messages': {}}\n"
+        "        self.sessions = _Sessions(self)\n"
+        "        self.messages = _Messages(self)\n"
+        "    def _save(self):\n"
+        "        if self.read_only:\n"
+        "            raise RuntimeError('read-only store cannot write')\n"
+        "        self.path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        self.path.write_text(json.dumps(self._data))\n"
+        "    def close(self):\n"
+        "        pass\n"
+        "    def __enter__(self):\n"
+        "        return self\n"
+        "    def __exit__(self, *exc):\n"
+        "        self.close()\n"
+        "        return False\n"
+        "class _SessionRec:\n"
+        "    def __init__(self, sid, rec):\n"
+        "        self._sid, self._rec = sid, rec\n"
+        "    def as_session_row(self):\n"
+        "        return {'id': self._sid, **self._rec}\n"
+        "class _Sessions:\n"
+        "    def __init__(self, store):\n"
+        "        self._s = store\n"
+        "    def resolve_by_title(self, title):\n"
+        "        return self._s._data['titles'].get(title)\n"
+        "    def get(self, sid):\n"
+        "        rec = self._s._data['sessions'].get(sid)\n"
+        "        return None if rec is None else _SessionRec(sid, rec)\n"
+        "    def get_title(self, sid):\n"
+        "        for t, s in self._s._data['titles'].items():\n"
         "            if s == sid:\n"
         "                return t\n"
         "        return None\n"
-        "    def close(self):\n"
-        "        self.path.parent.mkdir(parents=True, exist_ok=True)\n"
-        "        self.path.write_text(json.dumps(self._data))\n")
+        "    def list_sessions(self, query, window, *, order_by_last_active=False, **kw):\n"
+        "        rows = [_ListRow(s) for s in self._s._data['sessions']]\n"
+        "        if query.sources:\n"
+        "            rows = [r for r in rows if self._s._data['sessions'][r.sid]['source'] in query.sources]\n"
+        "        return rows[:window.limit]\n"
+        "    def create_exclusive(self, session_id, *, source, model=None, title=None, **kw):\n"
+        "        if session_id in self._s._data['sessions']:\n"
+        "            raise SessionExists(session_id)\n"
+        "        self._s._data['sessions'][session_id] = {'source': source}\n"
+        "        if title:\n"
+        "            self._s._data['titles'][title] = session_id\n"
+        "        self._s._save()\n"
+        "        return session_id\n"
+        "    def set_title(self, sid, title):\n"
+        "        self._s._data['titles'][title] = sid\n"
+        "        self._s._save()\n"
+        "        return True\n"
+        "class _ListRow:\n"
+        "    def __init__(self, sid):\n"
+        "        self.sid = sid\n"
+        "    def as_list_row(self):\n"
+        "        return {'id': self.sid}\n"
+        "class SessionExists(Exception):\n"
+        "    pass\n"
+        "class _Row:\n"
+        "    def __init__(self, role, content):\n"
+        "        self._r, self._c = role, content\n"
+        "    def as_wire_row(self):\n"
+        "        return {'role': self._r, 'content': self._c, 'active': 1}\n"
+        "class _Messages:\n"
+        "    def __init__(self, store):\n"
+        "        self._s = store\n"
+        "    def read_transcript(self, sid, request=None):\n"
+        "        return [_Row(r, c) for r, c in self._s._data.get('messages', {}).get(sid, [])]\n"
+        "    def display_count(self, sid):\n"
+        "        return len(self._s._data.get('messages', {}).get(sid, []))\n"
+        "    def count_all(self):\n"
+        "        return sum(len(v) for v in self._s._data.get('messages', {}).values())\n"
+        "    def append(self, sid, msg, **kw):\n"
+        "        self._s._data.setdefault('messages', {}).setdefault(sid, []).append([msg.role, msg.content])\n"
+        "        self._s._save()\n"
+        "        return 1\n"
+        "@contextmanager\n"
+        "def open_persistence_reader(target, **kw):\n"
+        "    yield _Store(target, read_only=True)\n"
+        "def open_persistence(scope, *, eager=False):\n"
+        "    return _Store(scope.profile_dir / 'state.db', read_only=False)\n"
+        "# Mirror the real 1.0.2 module: it imports ProfileScope from persistence.core.context.\n"
+        "from persistence.conversation.sessions import NewSession\n")
+    (agent / "persistence").mkdir(parents=True, exist_ok=True)
+    (agent / "persistence" / "__init__.py").write_text("")
+    (agent / "persistence" / "conversation").mkdir(parents=True, exist_ok=True)
+    (agent / "persistence" / "conversation" / "__init__.py").write_text("")
+    (agent / "persistence" / "conversation" / "sessions.py").write_text(
+        "class SessionQuery:\n"
+        "    def __init__(self, sources=None, **kw):\n"
+        "        self.sources = sources\n"
+        "class SessionWindow:\n"
+        "    def __init__(self, limit=None, offset=0, **kw):\n"
+        "        self.limit, self.offset = limit, offset\n"
+        "class NewSession:\n"
+        "    def __init__(self, session_id, source, model=None, profile_name=None, **kw):\n"
+        "        self.session_id, self.source = session_id, source\n"
+        "        self.model, self.profile_name = model, profile_name\n")
+    (agent / "persistence" / "conversation" / "messages.py").write_text(
+        "class TranscriptView:\n"
+        "    ACTIVE = 'active'\n"
+        "    DISPLAY = 'display'\n"
+        "    ALL = 'all'\n"
+        "class TranscriptRead:\n"
+        "    def __init__(self, view=TranscriptView.ACTIVE, **kw):\n"
+        "        self.view = view\n"
+        "class NewMessage:\n"
+        "    def __init__(self, role, content=None, **kw):\n"
+        "        self.role, self.content = role, content\n"
+        "    @classmethod\n"
+        "    def from_live(cls, m):\n"
+        "        return cls(m.get('role'), m.get('content'))\n")
     (agent / "hermes_cli" / "kanban_db.py").write_text(
         "import json, os, pathlib\n"
         "def _boards():\n"

@@ -267,12 +267,12 @@ def ensure_board(slug: str, _kanban=None) -> str:
 
     Under an interpreter that cannot host the Hermes runtime (the brew keg
     venv — t_9a9aeab1) the check + create run as remote ops under the hermes
-    venv interpreter: ``kanban_db.create_board`` touches the board DB (a
-    lazy ``hermes_state`` import behind it dies with ModuleNotFoundError in
+    venv interpreter: ``kanban_db.create_board`` touches the board DB (its
+    own lazy runtime imports behind it die with ModuleNotFoundError in
     the keg), so the in-process path would crash the whole lifecycle there.
     """
     if _kanban is None:
-        profiles_mod, _SessionDB, _import_err = _in_process_runtime()
+        profiles_mod, _pa, _import_err = _in_process_runtime()
         if profiles_mod is None:
             try:
                 if not _remote_runtime_op("board_exists", {"slug": slug}):
@@ -594,7 +594,7 @@ def _report_orchpad(orchpad_report, status: str) -> None:
 
 
 class HermesRuntimeUnavailable(RuntimeError):
-    """Raised when hermes_cli/hermes_state cannot be imported at all.
+    """Raised when the Hermes runtime cannot be imported at all.
 
     Distinct from "profile has no state.db": this means the *interpreter* is
     wrong, so callers must say so rather than reporting an empty result.
@@ -611,9 +611,9 @@ class HermesRuntimeUnavailable(RuntimeError):
 #     import hermes_state -> ModuleNotFoundError
 #     import httpx        -> ModuleNotFoundError
 #
-# so an in-process ``from hermes_cli import ...`` / ``from hermes_state import
-# SessionDB`` dies there. The fix is NOT to vendor hermes_cli/httpx into the
-# keg: that duplicates a moving runtime's package set (version drift turns the
+# so an in-process ``from hermes_cli import ...`` or an import of the Hermes
+# storage door dies there. The fix is NOT to vendor hermes_cli/persistence into
+# the keg: that duplicates a moving runtime's package set (version drift turns the
 # "environment fault rendered as data fact" trap this class exists to prevent
 # into a maintenance treadmill) and widens the tap's supply surface. Instead
 # every runtime touch is executed as a small, bounded op under the HERMES venv
@@ -625,15 +625,15 @@ class HermesRuntimeUnavailable(RuntimeError):
 # A suitable `hermes` CLI verb for "ensure a session titled X exists" does NOT
 # exist (`hermes sessions` has list/rename/repair/recover but no create-titled;
 # `hermes profile create` creates no session), so delegation — not CLI reuse —
-# is the way to keep Hermes' own SessionDB machinery authoritative: the child
-# calls the very same SessionDB APIs the in-process path calls.
+# is the way to keep Hermes' own storage interface authoritative: the child
+# opens the very same `persistence_assembly` door the in-process path opens.
 #
 # The delegation keeps the in-process contract exactly:
 #   * unresolvable hermes runtime   -> raise HermesRuntimeUnavailable (an
 #     environment fault, never rendered as "profile has no data" — the
 #     semantic this class exists for);
 #   * profile unresolvable / no state.db -> None (a data fact, as before);
-#   * otherwise a duck-typed handle exposing the SessionDB methods the
+#   * otherwise a duck-typed handle exposing the session-read verbs the
 #     lifecycle/discovery/digest/seed call paths use; each call is one op;
 #   * a transport/op failure RAISES (a failed LOOK is never a false negative —
 #     the e2a3251 honesty rule).
@@ -658,11 +658,44 @@ _REMOTE_TIMEOUT_SECONDS = 120
 #   no_db      -> profile unresolvable / missing / unusable state.db (a DATA
 #                 fact; the parent maps it to None / an honest step failure)
 #   op_error   -> a data op failed (a LOOK failure; the parent raises)
+#
+# Storage door (t_85aadd36): the session ops open the profile's store through
+# the PUBLIC storage interface — ``persistence_assembly`` and the repository
+# dataclasses under ``persistence`` — and call only public repository verbs.
+# The 1.0.2 runtime retired the old ``hermes_state.SessionDB`` surface: it now
+# carries only the plugin-guide methods, and every other attribute (e.g. the
+# ``message_count`` / ``get_session_title`` this program used to call) raises
+# AttributeError pointing at the storage interface. The board ops keep
+# ``hermes_cli.kanban_db``: that is Hermes' own CLI-adjacent board surface,
+# not a SessionDB internal, and the kanban stores sit outside the session
+# storage interface.
+#
+# Reads open with ``open_persistence_reader`` (an owned read-only handle that
+# never creates, migrates or repairs a store; the file-existence pre-check
+# keeps "no state.db yet" a no_db DATA fact answered without opening). Writes
+# (ensure_session, append_message) open with ``open_persistence`` +
+# ``profile_scope(home=...)``, eager so an unopenable store fails at
+# acquisition, before any partial write; a missing state.db is created
+# natively — a freshly created orchestrator profile legitimately has none
+# (hermes itself creates it on the profile's first run).
 _REMOTE_OP_SCRIPT = r"""
 import sys, json, os
 
 def _emit(obj):
     print(json.dumps(obj, default=str))
+
+def _list_rich_rows(db, args):
+    # Public shape of the old list_sessions_rich defaults: SessionQuery
+    # defaults + the LAST_ACTIVE order are dataclass/enum values the
+    # caller's source/limit map onto; as_list_row() rows are what the
+    # compat forwarded.
+    from persistence.conversation.sessions import (
+        SessionOrder, SessionQuery, SessionWindow)
+
+    query = SessionQuery(sources=(args["source"],) if args.get("source") else None,
+                         order=SessionOrder.LAST_ACTIVE)
+    entries = db.sessions.list_sessions(query, SessionWindow(limit=args.get("limit", 20)))
+    return [entry.as_list_row() for entry in entries]
 
 def _main():
     args = json.loads(sys.argv[1])
@@ -672,8 +705,15 @@ def _main():
     if os.path.isdir(root) and root not in sys.path:
         sys.path.insert(0, root)
     try:
+        import persistence_assembly as _pa
+        from persistence.conversation.messages import NewMessage
+    except Exception as e:
+        _emit({"ok": False, "code": "no_runtime",
+               "error": "cannot import the Hermes runtime: %s: %s"
+                        % (type(e).__name__, e)})
+        return 0
+    try:
         from hermes_cli import profiles as _p
-        from hermes_state import SessionDB
     except Exception as e:
         _emit({"ok": False, "code": "no_runtime",
                "error": "cannot import the Hermes runtime: %s: %s"
@@ -681,9 +721,9 @@ def _main():
         return 0
     if op in ("board_exists", "create_board"):
         # Board access needs NO profile. board_exists is Hermes' own FS
-        # check; create_board touches the board DB (init_db -> lazy
-        # hermes_state -> the same httpx chain), so BOTH run here: Hermes'
-        # own kanban_db stays authoritative on both sides of the seam.
+        # check; create_board touches the board DB (init_db -> the kanban
+        # store), so BOTH run here: Hermes' own kanban_db stays authoritative
+        # on both sides of the seam.
         try:
             from hermes_cli import kanban_db as _kb
             if op == "board_exists":
@@ -705,7 +745,6 @@ def _main():
                "error": "profile %r unresolvable: %s: %s"
                         % (args.get("profile"), type(e).__name__, e)})
         return 0
-    db = None
     try:
         if op == "profile_exists":
             _emit({"ok": True, "result": bool(_p.profile_exists(canon))})
@@ -714,80 +753,102 @@ def _main():
             _emit({"ok": False, "code": "no_db",
                    "error": "profile %r does not exist" % canon})
             return 0
-        db_path = _p.get_profile_dir(canon) / "state.db"
+        pdir = _p.get_profile_dir(canon)
+        db_path = pdir / "state.db"
         create_db = bool(args.get("create_db"))
-        if not create_db and not db_path.exists():
+        if op in ("ensure_session", "append_message") or create_db:
+            # Write door (append always writes, whatever read_only the parent
+            # handle stamped — seeding an EMPTY session is the sanctioned
+            # read-write). An absent state.db is created natively (see the
+            # rationale above); eager so a store that cannot open fails HERE,
+            # before any partial write.
+            with _pa.open_persistence(_pa.profile_scope(home=pdir),
+                                      eager=True) as db:
+                if op == "open_check":
+                    # create_db + open_check: the eager open IS the check.
+                    _emit({"ok": True, "result": True})
+                    return 0
+                if op == "ensure_session":
+                    title = args["title"]
+                    if db.sessions.resolve_by_title(title):
+                        _emit({"ok": True, "result": {"status": "exists"}})
+                        return 0
+                    import time as _t, uuid as _u
+                    new_id = "%s_first_%s" % (_t.strftime("%Y%m%d"),
+                                              _u.uuid4().hex[:6])
+                    try:
+                        # One transaction, title included: an existing id
+                        # raises SessionExists, a held title TitleConflict —
+                        # nothing partial is ever kept (the no-untitled-row
+                        # rule the two-call create+title path enforced).
+                        db.sessions.create_exclusive(
+                            new_id, source="cli",
+                            model="orchestrator-model", title=title)
+                    except Exception as exc:
+                        if type(exc).__name__ == "SessionExists":
+                            # Lost a create race; nothing was written.
+                            _emit({"ok": True, "result": {"status": "exists"}})
+                        else:
+                            raise
+                        return 0
+                    _emit({"ok": True, "result": {"status": "created",
+                                                  "session": new_id,
+                                                  "title": title}})
+                    return 0
+                if op == "append_message":
+                    _emit({"ok": True,
+                           "result": db.messages.append(
+                               args["session_id"],
+                               NewMessage.from_live(
+                                   {"role": args["role"],
+                                    "content": args["content"]}))})
+                    return 0
+                _emit({"ok": False, "code": "op_error",
+                       "error": "unsupported remote op %r" % op})
+                return 0
+        if not db_path.exists():
             _emit({"ok": False, "code": "no_db",
                    "error": "profile %r has no state.db" % canon})
             return 0
-        if op == "ensure_session":
-            # create + title in ONE op (two separate ops could leak an
-            # untitled row when the second fails). Always read-write:
-            # ensuring means the row may be created — and a fresh orchestrator
-            # profile legitimately has NO state.db yet (hermes itself creates
-            # it on the profile's first run), so SessionDB(db_path) opening it
-            # into existence is that native behaviour, not a repair.
-            db = SessionDB(db_path=db_path)
-            title = args["title"]
-            if db.resolve_session_by_title(title):
-                _emit({"ok": True, "result": {"status": "exists"}})
+        with _pa.open_persistence_reader(db_path) as db:
+            if op == "open_check":
+                _emit({"ok": True, "result": True})
+            elif op == "resolve_by_title":
+                _emit({"ok": True,
+                       "result": db.sessions.resolve_by_title(args["title"])})
+            elif op == "get_session":
+                record = db.sessions.get(args["session_id"])
+                _emit({"ok": True,
+                       "result": None if record is None
+                       else record.as_session_row()})
+            elif op == "list_sessions_rich":
+                _emit({"ok": True, "result": _list_rich_rows(db, args)})
+            elif op == "display_count":
+                _emit({"ok": True,
+                       "result": db.messages.display_count(args["session_id"])})
+            elif op == "get_messages":
+                _emit({"ok": True,
+                       "result": [row.as_wire_row() for row in
+                                  db.messages.read_transcript(
+                                      args["session_id"])]})
+            elif op == "get_title":
+                _emit({"ok": True,
+                       "result": db.sessions.get_title(args["session_id"])})
             else:
-                import time as _t, uuid as _u
-                new_id = "%s_first_%s" % (_t.strftime("%Y%m%d"),
-                                          _u.uuid4().hex[:6])
-                db.create_session(new_id, source="cli",
-                                  model="orchestrator-model",
-                                  profile_name=canon)
-                db.set_session_title(new_id, title)
-                _emit({"ok": True, "result": {"status": "created",
-                                              "session": new_id,
-                                              "title": title}})
+                _emit({"ok": False, "code": "op_error",
+                       "error": "unsupported remote op %r" % op})
             return 0
-        read_only = bool(args.get("read_only"))
-        db = SessionDB(db_path=db_path, read_only=read_only)
-        if op == "open_check":
-            _emit({"ok": True, "result": True})
-        elif op == "resolve_by_title":
-            _emit({"ok": True,
-                   "result": db.resolve_session_by_title(args["title"])})
-        elif op == "append_message":
-            _emit({"ok": True,
-                   "result": db.append_message(args["session_id"],
-                                               args["role"],
-                                               args["content"])})
-        elif op == "get_session":
-            _emit({"ok": True, "result": db.get_session(args["session_id"])})
-        elif op == "list_sessions_rich":
-            _emit({"ok": True, "result": db.list_sessions_rich(
-                source=args.get("source"), limit=args.get("limit", 20))})
-        elif op == "message_count":
-            _emit({"ok": True,
-                   "result": db.message_count(args.get("session_id"))})
-        elif op == "get_messages":
-            _emit({"ok": True, "result": db.get_messages(args["session_id"])})
-        elif op == "get_session_title":
-            _emit({"ok": True,
-                   "result": db.get_session_title(args["session_id"])})
-        else:
-            _emit({"ok": False, "code": "op_error",
-                   "error": "unsupported remote op %r" % op})
-        return 0
     except Exception as e:
         detail = "%s: %s" % (type(e).__name__, e)
-        # An open-time failure (db still unbound on a plain open) is the same
-        # class of outcome the in-process opener returns None for; a failure
-        # DURING a data op is a real LOOK failure.
-        if db is None and op in ("open_check", "profile_exists"):
+        # An open/read-time failure on a plain read open (no write door was
+        # taken) is the same class of outcome the pre-port opener returned
+        # None for; a WRITE-door failure may have touched data, so it is
+        # always a real LOOK failure the parent surfaces.
+        if op == "open_check":
             _emit({"ok": False, "code": "no_db", "error": detail})
         else:
             _emit({"ok": False, "code": "op_error", "error": detail})
         return 0
-    finally:
-        try:
-            if db is not None:
-                db.close()
-        except Exception:
-            pass
 
 try:
     sys.exit(_main())
@@ -814,7 +875,7 @@ def reset_hermes_python_cache() -> None:
 def resolve_hermes_python() -> Optional[str]:
     """Absolute path of an interpreter that can import the Hermes runtime.
 
-    Candidates, each VERIFIED by a cheap ``import hermes_state,
+    Candidates, each VERIFIED by a cheap ``import persistence_assembly,
     hermes_cli.profiles`` probe — the probe is the whole point: a *wrong*
     interpreter must never be chosen, or a delegation would fail somewhere the
     environment-vs-data distinction cannot see:
@@ -855,7 +916,7 @@ def _resolve_hermes_python_uncached() -> Optional[str]:
             return None
         try:
             cp = subprocess.run(
-                [cand, "-c", "import hermes_state, hermes_cli.profiles; "
+                [cand, "-c", "import persistence_assembly, hermes_cli.profiles; "
                              "print('HSCC-RUNTIME-OK')"],
                 capture_output=True, text=True, timeout=30,
             )
@@ -950,7 +1011,7 @@ def _remote_runtime_op(op: str, args: dict, runner=None):
     py = resolve_hermes_python()
     if py is None:
         raise HermesRuntimeUnavailable(
-            "cannot import the Hermes runtime (hermes_cli/hermes_state). The "
+            "cannot import the Hermes runtime (hermes_cli/persistence). The "
             f"`hscc` CLI runs under {sys.executable}, and no interpreter with "
             "the Hermes runtime could be resolved (looked under "
             "$HSCC_HERMES_PYTHON, $HERMES_HOME/hermes-agent/venv/bin, "
@@ -983,9 +1044,136 @@ def _remote_runtime_op(op: str, args: dict, runner=None):
         # runtime — an environment fault all the same; say it as one.
         raise HermesRuntimeUnavailable(
             f"cannot import the Hermes runtime ({message}). The `hscc` CLI "
-            f"runs under {sys.executable}; hermes_cli/hermes_state live in "
+            f"runs under {sys.executable}; hermes_cli/persistence live in "
             "the Hermes venv. Session history cannot be read from here.")
     raise RemoteRuntimeError(code, message)
+
+
+class SessionDBHandle:
+    """Duck-typed ``SessionDB`` stand-in over the 1.0.2 storage interface.
+
+    The in-process companion of :class:`RemoteSessionHandle`: same call
+    shapes, but every method is a public repository verb on one
+    ``persistence_assembly`` handle instead of a ``hermes_state.SessionDB``.
+    1.0.2 retired the old surface (only the plugin-guide methods survive, and
+    the module itself is removal-scheduled), so this module opens the door the
+    retirement message names. ``read_only=True`` takes the owned reader door
+    (never creates/migrates/repairs); a write handle is the process-shared
+    door. Write verbs refuse on a read-only handle — same fail-closed
+    posture as the remote handle.
+    """
+
+    def __init__(self, pa, pdir, read_only=False):
+        self.read_only = read_only
+        self.closed = False
+        self._pa = pa
+        self._pdir = Path(pdir)
+        if read_only:
+            self._gen = pa.open_persistence_reader(self._pdir / "state.db")
+            self._db = next(self._gen)
+        else:
+            self._gen = None
+            self._db = pa.open_persistence(pa.profile_scope(home=self._pdir),
+                                           eager=True)
+
+    def _verbs(self):
+        # Lazy: the dataclasses exist exactly when the runtime door does;
+        # importing them at construction would fold a missing package into
+        # the opener's fail-safe-to-None (a data-looking answer for an
+        # import-shape problem).
+        from persistence.conversation import sessions as _s
+        from persistence.conversation.messages import NewMessage, TranscriptRead
+        from persistence.conversation.messages import TranscriptView
+        return _s, NewMessage, TranscriptRead, TranscriptView
+
+    def _require_open(self):
+        if self.closed:
+            raise RuntimeError("session db handle is closed")
+
+    def _write(self):
+        self._require_open()
+        if self.read_only:
+            raise RuntimeError("session db handle is read-only")
+        return self._db
+
+    # -- reads (public repository verbs) ---------------------------------- #
+
+    def resolve_session_by_title(self, title):
+        self._require_open()
+        return self._db.sessions.resolve_by_title(title)
+
+    def get_session(self, session_id):
+        self._require_open()
+        record = self._db.sessions.get(session_id)
+        return None if record is None else record.as_session_row()
+
+    def get_session_title(self, session_id):
+        self._require_open()
+        return self._db.sessions.get_title(session_id)
+
+    def list_sessions_rich(self, source=None, limit=20, **kwargs):
+        self._require_open()
+        _s, _nm, _tr, _tv = self._verbs()
+        query = _s.SessionQuery(sources=(source,) if source else None,
+                                order=_s.SessionOrder.LAST_ACTIVE)
+        entries = self._db.sessions.list_sessions(
+            query, _s.SessionWindow(limit=limit))
+        return [entry.as_list_row() for entry in entries]
+
+    def get_messages(self, session_id, include_inactive=False,
+                     include_compacted=False, **kwargs):
+        self._require_open()
+        _s, _nm, TranscriptRead, TranscriptView = self._verbs()
+        if include_inactive:
+            view = TranscriptView.ALL
+        elif include_compacted:
+            view = TranscriptView.DISPLAY
+        else:
+            view = TranscriptView.ACTIVE
+        rows = self._db.messages.read_transcript(
+            session_id, TranscriptRead(view=view))
+        return [row.as_wire_row() for row in rows]
+
+    def message_count(self, session_id=None):
+        self._require_open()
+        # The 1.0.2 verb for "the session's real message total" is
+        # display_count (the pre-port raw message_count counted every row,
+        # inactive ones included — the callers want the real total, not a
+        # stored-column under-count; 1.0.2 exposes no public all-rows count).
+        if session_id is None:
+            return self._db.messages.count_all()
+        return self._db.messages.display_count(session_id)
+
+    # -- writes (refuse on a read-only handle) ----------------------------- #
+
+    def create_session(self, session_id, source="cli", **kwargs):
+        # 1.0.2 verb shape: create_exclusive(session_id, *, source, model,
+        # title) — exclusive insert in one transaction.
+        db = self._write()
+        return db.sessions.create_exclusive(
+            session_id, source=source, model=kwargs.get("model"))
+
+    def set_session_title(self, session_id, title):
+        return self._write().sessions.set_title(session_id, title)
+
+    def append_message(self, session_id, role, content, **kwargs):
+        db = self._write()
+        _s, NewMessage, _tr, _tv = self._verbs()
+        return db.messages.append(session_id, NewMessage.from_live(
+            {"role": role, "content": content}))
+
+    def close(self):
+        self.closed = True
+        if self._gen is not None:
+            try:
+                self._gen.close()
+            finally:
+                self._gen = None
+        else:
+            try:
+                self._db.close()
+            except Exception:
+                pass
 
 
 class RemoteSessionHandle:
@@ -1037,22 +1225,27 @@ class RemoteSessionHandle:
         return self._call("list_sessions_rich", source=source, limit=limit)
 
     def message_count(self, session_id=None):
-        return self._call("message_count", session_id=session_id)
+        # 1.0.2: the old SessionDB.message_count is gone (AttributeError) —
+        # the display-count verb is the public total the callers want.
+        return self._call("display_count", session_id=session_id)
 
     def get_messages(self, session_id, **kwargs):
         return self._call("get_messages", session_id=session_id)
 
     def get_session_title(self, session_id):
-        return self._call("get_session_title", session_id=session_id)
+        return self._call("get_title", session_id=session_id)
 
     def close(self):
         self.closed = True
 
 
 def _in_process_runtime():
-    """Import the Hermes runtime in-process, or return (None, None, reason).
+    """Import the Hermes runtime door in-process, or return (None, None, reason).
 
-    ``reason`` is the import failure text so the honest environment-fault
+    Returns ``(profiles_module, persistence_assembly_module, None)`` when this
+    interpreter can host the runtime — the storage door (t_85aadd36), not the
+    removal-scheduled ``hermes_state`` compat shim. ``reason`` is the import
+    failure text so the honest environment-fault
     message can name the missing module (the original wording spirit). Any
     import-time exception — not just ImportError — counts as "this
     interpreter cannot host the runtime": what it lacks is delegation, not a
@@ -1060,21 +1253,24 @@ def _in_process_runtime():
     """
     try:
         from hermes_cli import profiles as profiles_mod
-        from hermes_state import SessionDB
-        return profiles_mod, SessionDB, None
+        import persistence_assembly as pa
+        return profiles_mod, pa, None
     except Exception as exc:
         return None, None, f"{type(exc).__name__}: {exc}"
 
 
 def _open_profile_session_db(profile: str, read_only: bool = False,
                              create_db: bool = False):
-    """Open ``<profile>``'s state.db via Hermes' own SessionDB, or None.
+    """Open ``<profile>``'s state.db via the 1.0.2 storage interface, or None.
 
-    Mirrors ``routes_orchestrator._open_profile_session_db`` (same call
-    sequence, same fail-safe-to-None) so this module and the REST chat handler
-    agree on what "the project's session" is. ``read_only=True`` opens the DB
-    HERMES-native read-only (``SessionDB(read_only=...)``, the equivalent of
-    ``mode=ro`` on the underlying connection) — used by the discovery paths
+    Returns a :class:`SessionDBHandle` — a handle whose every verb is public
+    storage-interface surface (t_85aadd36; 1.0.2 retired the
+    ``hermes_state.SessionDB`` surface this used to build, keeping only
+    guide-carried forwarding). Same call sequence as the remote opener,
+    same fail-safe-to-None. ``read_only=True`` opens through
+    ``open_persistence_reader`` — the owned read-only door that never
+    creates, migrates or repairs a store (the replacement for the old
+    ``mode=ro`` posture) — used by the discovery paths
     that must never write to the operator's live session databases. Returns
     ``None`` when the profile is unresolvable or has no state.db — the caller
     then reports an honest step failure rather than guessing.
@@ -1082,8 +1278,8 @@ def _open_profile_session_db(profile: str, read_only: bool = False,
     ``create_db=True`` (used only by the ensure-session path) accepts a
     profile directory whose state.db does not exist yet: a freshly created
     orchestrator profile legitimately has none (hermes itself creates state.db
-    on the profile's first run), and SessionDB opening it into existence IS
-    that native behaviour. Read paths never pass it.
+    on the profile's first run), and the storage door opening it into
+    existence IS that native behaviour. Read paths never pass it.
 
     In-process when this interpreter can import the runtime; otherwise
     DELEGATED to the hermes venv interpreter as remote ops behind a duck-typed
@@ -1092,7 +1288,7 @@ def _open_profile_session_db(profile: str, read_only: bool = False,
     :class:`HermesRuntimeUnavailable`; an unresolvable profile or a missing
     state.db returns None (a data fact).
     """
-    profiles_mod, SessionDB, import_err = _in_process_runtime()
+    profiles_mod, pa, import_err = _in_process_runtime()
     if profiles_mod is None:
         # This interpreter cannot see the Hermes runtime at all. Swallowing it
         # made `project sessions` print "no telegram history" for projects
@@ -1104,7 +1300,7 @@ def _open_profile_session_db(profile: str, read_only: bool = False,
         if resolve_hermes_python() is None:
             raise HermesRuntimeUnavailable(
                 f"cannot import the Hermes runtime ({import_err}). The `hscc` "
-                f"CLI runs under {sys.executable}; hermes_cli/hermes_state "
+                f"CLI runs under {sys.executable}; hermes_cli/persistence "
                 "live in the Hermes venv, and no interpreter with the runtime "
                 "could be resolved ($HSCC_HERMES_PYTHON, "
                 "$HERMES_HOME/hermes-agent/venv/bin, "
@@ -1128,10 +1324,10 @@ def _open_profile_session_db(profile: str, read_only: bool = False,
         profiles_mod.validate_profile_name(canon)
         if not profiles_mod.profile_exists(canon):
             return None
-        db_path = Path(profiles_mod.get_profile_dir(canon)) / "state.db"
-        if not create_db and not db_path.exists():
+        pdir = Path(profiles_mod.get_profile_dir(canon))
+        if not create_db and not (pdir / "state.db").exists():
             return None
-        return SessionDB(db_path=db_path, read_only=read_only)
+        return SessionDBHandle(pa, pdir, read_only=read_only)
     except Exception:
         return None
 
@@ -1165,7 +1361,7 @@ def ensure_session(name: str, profile: str, _session_db=None) -> dict:
     Hermes runtime at all — an environment fault, never a step-shaped lie.
     """
     if _session_db is None:
-        profiles_mod, _SessionDB, _import_err = _in_process_runtime()
+        profiles_mod, _pa, _import_err = _in_process_runtime()
         if profiles_mod is None:
             # Delegation path: the atomic one-op ensure under the hermes venv.
             # create_db=True mirrors the in-process branch: a profile created
@@ -1249,7 +1445,8 @@ def seed_session_with_digest(
     merge — the telegram sessions are never touched, and `text` is a bounded
     SYNTHESIS, not a raw transcript (bounded by ``DIGEST_MAX_CHARS`` upstream).
 
-    Opens the profile's state.db via Hermes' own ``SessionDB`` read-write and
+    Opens the profile's state.db through the storage interface's write door
+    (read-write by definition — seeding writes) and
     appends ``text`` as a single ``user`` message, so the operator lands in a
     session that already knows the project history instead of a blank slate.
 
