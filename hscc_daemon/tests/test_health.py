@@ -1189,6 +1189,47 @@ class TestGentleRelaunchGuards:
         # path (stop first, no --ensure) gets closer, not that it is reset.
         assert health._worker_down_streak[self.KEY] == 1
 
+    def test_exited_job_in_reported_entry_relaunches(self, tmp_hfcc_dir,
+                                                     monkeypatch):
+        """t_f07028a7 (.246 16:1x), acceptance: container=up + job=exited →
+        relaunch ATTEMPTED. The .246 incident: the API server exited inside
+        a still-reported container; the bare host:port match called that
+        'job running' and every tick deferred — the unit sat dead forever,
+        refused by the very check meant to heal it. With the sweep entry's
+        own state read, an Exited entry is not a live job: the gentle
+        relaunch stops the unit's recipe and re-issues it like any other
+        confirmed-dead unit.
+        """
+        health, state_mod, logs, calls, popens = self._setup(
+            tmp_hfcc_dir, monkeypatch)
+        # Reported host entry whose OWN state is exited — the incident probe
+        # result itself (host answered the sweep: NOT an errors row).
+        monkeypatch.setattr(
+            health, "_launch_guard_status_fn",
+            lambda force=False: {
+                "solo_entries": [{
+                    "workload_id": "cid_x", "host": "192.0.2.2",
+                    "status": "Exited (1) 5 minutes ago",
+                    "meta": {"port": 8000, "recipe": "~/r/27b.yaml"},
+                }],
+            })
+
+        ok = health.check_workers()
+
+        # The relaunch path counts the unit `relaunched` (the repair was
+        # ISSUED — the detached client owns the outcome), never `down`.
+        assert ok is True
+        assert len(popens) == 1, (
+            "job=exited inside a reported entry must be RELAUNCH-eligible — "
+            "the .246 refusal was exactly this launch never firing")
+        assert len(self._stops(calls)) == 1, "the stop precedes the re-issue"
+        state = state_mod.read_state("workers") or {}
+        assert state["relaunched"] == ["w-192.0.2.2"]
+        assert state["down"] == []
+        assert not state.get("deferred_running"), (
+            "an exited job must not be deferred as 'still running'")
+        assert any("relaunching" in l for l in logs)
+
     def test_live_client_blocks_second_launch_then_clears(self, tmp_hfcc_dir,
                                                           monkeypatch):
         """Acceptance (b): while the detached client is poll()-alive, a second
@@ -1328,6 +1369,99 @@ class TestSweepReportsUnitRunning:
             "192.0.2.2", 8000,
             status={"errors": {"192.0.2.5": "ssh timeout"},
                     "groups": {}}) is False
+
+
+class TestSweepReportsUnitRunningJobState:
+    """t_f07028a7 (.246, 16:1x): job state decides, not the container flag.
+
+    The .246 incident: the API server EXITED inside a still-reported
+    container, and the host:port match alone read that as "job running" —
+    every tick deferred the one repair that could fix it. A match now
+    counts as running only when the ENTRY's own job state is live; the
+    container-dead/unverifiable paths above are pinned byte-identical
+    there, and the legacy status-less payload shape (every fixture above)
+    stays LIVE — fail-open to deferral is this authority's direction.
+    """
+
+    def _solo(self, host, port, state):
+        return {"solo_entries": [{"host": host, "status": state,
+                                  "meta": {"port": port}}]}
+
+    def test_exited_solo_entry_is_false_relaunchable(self):
+        """container=up (host answered, entry reported) + job=exited → False:
+        the sweep looked and saw NO LIVE job here — relaunch is eligible."""
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status=self._solo("192.0.2.2", 8000, "Exited (1) 5 minutes ago")
+        ) is False
+
+    def test_exited_group_member_is_false_relaunchable(self):
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status={"groups": {"cid": {
+                "meta": {"port": 8000},
+                "containers": [{"host": "192.0.2.2", "status":
+                                "Exited (0) 2 minutes ago"}]}}}
+        ) is False
+
+    def test_live_job_beside_dead_one_still_true(self):
+        """The state is read PER ENTRY: a live entry at this host:port keeps
+        deferring; only an entry CONFIRMED dead at it frees the relaunch."""
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status={"groups": {"cid": {
+                "meta": {"port": 8000},
+                "containers": [
+                    {"host": "192.0.2.2", "status": "Up 3 hours"},
+                    {"host": "192.0.2.3", "status": "Exited (1) 1 minute ago"},
+                ]}}}
+        ) is True
+        # ...and with the .22 entry confirmed dead, .22:8000 is eligible even
+        # though the group meta (port/recipe) still matches.
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status={"groups": {"cid": {
+                "meta": {"port": 8000},
+                "containers": [
+                    {"host": "192.0.2.2", "status": "Exited (1) 1 minute ago"},
+                ]}}}
+        ) is False
+
+    def test_absent_and_unknown_states_stay_true(self):
+        """Fail-open direction: absent status is the legacy payload shape
+        (existing suite pins it live); an unknown future vocabulary must not
+        silently read dead — the false-dead direction stops a possibly-live
+        job, the incident class this authority exists to prevent."""
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status=self._solo("192.0.2.2", 8000, "SomeFutureState")
+        ) is True
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000, status=self._solo("192.0.2.2", 8000, "")) is True
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status=self._solo("192.0.2.2", 8000, None)) is True
+
+    def test_up_and_restart_stay_true_case_insensitive(self):
+        from hscc_daemon import health
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status=self._solo("192.0.2.2", 8000, "Up 2 hours")) is True
+        assert health._sweep_reports_unit_running(
+            "192.0.2.2", 8000,
+            status=self._solo("192.0.2.2", 8000, "RESTARTING (1) 3 seconds")) is True
+
+    def test_dead_prefixes_are_confirmed_dead(self):
+        from hscc_daemon import health
+        for state in ("Exited (137) 2 minutes ago", "Dead", "Created",
+                      "Stopped (0) 1 hour ago"):
+            assert health._sweep_reports_unit_running(
+                "192.0.2.2", 8000,
+                status=self._solo("192.0.2.2", 8000, state)) is False, state
 
 
 class TestCheckWorkersAutoHeal:

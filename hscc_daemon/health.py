@@ -5124,8 +5124,46 @@ def _record_container_served(key, node, port):
     _save_worker_container_state()
 
 
+#: Sweep-entry job states that mean the job has EXITED. Docker's
+#: ``{{.Status}}`` (what sparkrun's executor puts in the entry ``status``
+#: field) leads with ``Up`` for a running container; anything not matched by
+#: a confirmed-dead prefix below is treated as live (fail-open to deferral —
+#: see :func:`_job_state_is_live`). These carry ``--exit-code``-class detail
+#: (``Exited (1) 5 minutes ago``); docker's ``created`` state is
+#: launch-in-progress-but-never-started, which this path's own load grace
+#: already covers, so it reads dead here.
+_DEAD_JOB_STATE_PREFIXES = ("exited", "dead", "created", "stopped")
+
+
+def _job_state_is_live(status):
+    """Is the job state of one sweep entry LIVE? True = live, False = exited.
+
+    JOB STATE, NOT CONTAINER FLAG (t_f07028a7, measured .246 16:1x). A sweep
+    entry's presence at this host:port says the CONTAINER is reported; the
+    entry's own ``status`` says whether the job inside it is alive. An
+    ``Exited (N) …`` entry is a dead job in a reported container — counting
+    it as running is exactly the conflation that made workers-check refuse
+    the relaunch forever (.246's API server exited inside a still-reported
+    container; every tick deferred a job that could only be fixed by the
+    relaunch it was refusing).
+
+    Fail-OPEN to deferral on absent/unknown states: a payload without a
+    status field is the legacy shape (the whole existing suite is built on
+    it) and a future sparkrun vocabulary must not silently read as
+    "exited" — the false-dead direction issues a stop against a possibly
+    live job, which is the incident class this whole authority exists to
+    prevent. Only an entry CONFIRMED dead reads dead.
+    """
+    if not isinstance(status, str) or not status.strip():
+        return True
+    s = status.strip().lower()
+    if s.startswith(_DEAD_JOB_STATE_PREFIXES):
+        return False
+    return True
+
+
 def _sweep_reports_unit_running(node, port, status=None):
-    """Does sparkrun's own status sweep show a live job on (node, port)?
+    """Does sparkrun's own status sweep show a LIVE job on (node, port)?
 
     THE SKIP AUTHORITY for the gentle relaunch (t_aab3403d, adopting #852's
     doctrine on the daemon half): `sparkrun run --ensure` against a job the
@@ -5137,9 +5175,11 @@ def _sweep_reports_unit_running(node, port, status=None):
 
     Reads the SAME sanctioned structured status the A2 launch guard reads
     (``_launch_guard_status_fn`` — sparkrun's ClusterStatusResult.to_dict(),
-    never a hand-rolled ssh/docker): a job is the unit's own span's previous
-    container when a group member / solo entry matches this host at this
-    exact port.
+    never a hand-rolled ssh/docker): a job counts as running only when a
+    group member / solo entry matches this host at this exact port AND that
+    entry's own job state is live (``_job_state_is_live``). Host:port
+    presence alone is the container flag, and the container flag is not the
+    job (t_f07028a7).
 
     Returns True (job running), False (the sweep looked and saw nothing at
     this host:port), or None (UNVERIFIABLE — total status failure or this
@@ -5170,12 +5210,14 @@ def _sweep_reports_unit_running(node, port, status=None):
             continue
         if int(meta["port"]) == port:
             for container in group.get("containers") or []:
-                if container.get("host") == node:
+                if (container.get("host") == node
+                        and _job_state_is_live(container.get("status"))):
                     return True
     for entry in status.get("solo_entries") or []:
         meta = entry.get("meta") or {}
         if (entry.get("host") == node and meta.get("port") is not None
-                and int(meta["port"]) == port):
+                and int(meta["port"]) == port
+                and _job_state_is_live(entry.get("status"))):
             return True
     return False
 
