@@ -37,6 +37,11 @@ import io
 import json
 from contextlib import redirect_stdout
 
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
+
 # Schemas live with the tool (the `template_tools` / `orch_message` precedent)
 # so the tool, its contract and its guards cannot drift apart across files.
 NODE_PAUSE_SCHEMA = {
@@ -94,9 +99,12 @@ NODE_PAUSED_SCHEMA = {
 
 
 def _cli():
-    """The unified CLI module, imported on use (see the module docstring)."""
-    from hscc_daemon import hscc as unified
-    return unified
+    """The unified CLI module, imported on use (see the module docstring).
+
+    Routed through ``daemon_path`` (t_7e02a484): the bare import has no path
+    to the peer package in the 1.0.2 plugin-tool context.
+    """
+    return dp.daemon_module("hscc")
 
 
 def _run(fn, argv):

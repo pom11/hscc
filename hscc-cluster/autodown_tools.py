@@ -45,6 +45,11 @@ import io
 import json
 from contextlib import redirect_stdout
 
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
+
 #: No arguments: the state is a single per-cluster fact, there is nothing to
 #: select and nothing to confirm. `additionalProperties: False` keeps a model
 #: from inventing a `host` or a `confirm` — neither has a meaning here, and a
@@ -63,9 +68,13 @@ _ENVELOPE = ("ok", "rc", "report")
 
 
 def _cli():
-    """The autodown verb module, imported on use (see the module docstring)."""
-    from hscc_daemon import autodown_cli
-    return autodown_cli
+    """The autodown verb module, imported on use (see the module docstring).
+
+    Routed through ``daemon_path`` (t_7e02a484): a bare import dies with
+    ModuleNotFoundError in the 1.0.2 plugin-tool context, where no parent
+    directory of this plugin is on ``sys.path``.
+    """
+    return dp.daemon_module("autodown_cli")
 
 
 def _report_status():

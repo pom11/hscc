@@ -24,6 +24,11 @@ same rule as ``autodown_tools._cli``: importing a daemon module at plugin load
 time would make the plugin's import depend on the daemon's import graph.
 """
 
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
+
 #: No arguments: the breaker ledger is a single per-cluster fact, there is
 #: nothing to select and nothing to confirm. `additionalProperties: False`
 #: keeps a model from inventing a `node` or a `confirm` — a `confirm` in
@@ -64,7 +69,7 @@ def heal_status(args, **kwargs):
     ``None`` and ``clear_verb`` always names the CLI verb that stays
     operator-only.
     """
-    from hscc_daemon import heal_breaker
+    heal_breaker = dp.daemon_module("heal_breaker")  # t_7e02a484: peer-resolved
 
     snap = heal_breaker.snapshot()
     nodes = []
