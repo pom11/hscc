@@ -24,5 +24,6 @@ struct HSCCWidgetList: WidgetBundle {
         TemperaturesWidget()
         OrchpadHealthWidget()
         OrchpadBoardWidget()
+        OrchpadDashboardWidget()
     }
 }
