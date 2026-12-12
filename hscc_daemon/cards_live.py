@@ -63,6 +63,7 @@ import select
 import sqlite3
 import sys
 import time
+from pathlib import Path
 
 from rich.console import Group
 from rich.layout import Layout
@@ -166,35 +167,143 @@ def is_tool_line(line: str) -> bool:
 #
 # Under Hermes v0.23 the worker's transcript is NOT in the per-task log the
 # dispatcher writes; it is the run's own session in the worker profile's
-# ``state.db`` (``sessions`` + ``messages``). Reading it through
-# ``hermes_state`` / ``hermes_state_timeline`` was considered and rejected on
-# two measurements (t_a5c49a41):
+# ``state.db`` (``sessions`` + ``messages``).
 #
-#   * ``hermes_state_timeline.get_session_timeline()`` is a *prompt index*, not
-#     a transcript: it runs ``_display_rows_sql(..., users_only=True)`` and
-#     returns ``{"entries": [{row_id, preview, timestamp}]}`` of user turns
-#     collapsed to 120 chars. There is no assistant text and no tool row in it,
-#     so it cannot render this panel at all (and ``db`` is a live ``SessionDB``
-#     handle, not a path or a connection).
-#   * importing that tree into the interpreter that ships ``hscc`` is not
-#     dependable: the import pulls in ``agent.*`` → ``hermes_cli.config`` →
-#     ``hermes_yaml`` → ``ruamel``, and a probe of it left the process running
-#     the standalone Hermes python (at-fail ``sys.path`` had the managed
-#     interpreter's stdlib and ``hermes-agent`` twice, and no hscc
-#     site-packages) — the signature of ``hermes_bootstrap``'s launch
-#     ``os.execv``. A view that re-renders every 0.5 s must not carry a
-#     mid-render re-exec risk, and a heavy import chain buys a monitor nothing.
+# PRIMARY PATH (t_88172434): hermes' public storage interface — the
+# ``persistence`` package, opened read-only. ``MessageRepository``'s
+# ``read_transcript(session_id, TranscriptRead(view=DISPLAY, after_id=…,
+# limit=…))`` is exactly what this view hand-rolled: ``DISPLAY`` IS the
+# ``active``/``compacted`` display set, ``after_id`` + ``limit`` IS the
+# ``id > ? ORDER BY id`` keyset page. So the display rules and the row shape
+# are hermes' answers, not ours re-spelled.
 #
-# So this reads the same rows with a read-only ``sqlite3`` handle and hermes'
-# own display rules spelled out in the WHERE clause (``active``/``compacted``
-# display set, model-only rows excluded) and hermes' own keyset paging
-# (``get_messages(after_id=...)`` is ``id > ? ORDER BY id``), advancing a row-id
-# cursor so a tick only pays for the rows appended since the last one.
-# Read-only: ``mode=ro``, a 1 s busy timeout, and any ``sqlite3.Error`` is a
-# blank panel, never a traceback. The one ``PRAGMA table_info`` probe per db
-# file (below) rides that same read-only handle.
+# WHY THE PATH WAS CLOSED BEFORE AND IS OPEN NOW (measured, v1.0.2-7-gc1abcb28c1
+# — this supersedes the t_a5c49a41 rejection, which was about the WRONG module):
+#
+#   * ``hermes_state_timeline.get_session_timeline()`` really is unusable — it
+#     is a *prompt index* (``users_only=True``, user turns collapsed to 120
+#     chars), with no assistant text and no tool row, and ``db`` is a live
+#     ``SessionDB`` handle, not a path. That measurement stands. It says
+#     nothing about ``persistence``, which is a different, purpose-built
+#     surface, and ``MessageRepository.read_transcript`` returns the rows.
+#   * The old blocker was the import chain: ``agent.*`` → ``hermes_cli.config``
+#     → ``hermes_yaml`` → ``ruamel``, with a probe leaving the process re-exec'd
+#     into the standalone Hermes python (``hermes_bootstrap``'s launch
+#     ``os.execv``). Measured today, the front half of that chain is GONE at
+#     this boundary: ``import persistence`` adds 103 modules in 0.022 s with
+#     ``agent`` / ``hermes_cli`` / ``hermes_state`` / ``ruamel`` all absent.
+#     The backend is not free — ``persistence.sqlite`` does pull ``hermes_cli``
+#     and ``ruamel`` — so the import runs inside the sanctioned
+#     ``hermes_import.agent_tree_on_path()`` window, which is what puts the
+#     agent tree on the path for ONE import and takes it back out.
+#
+# So the public interface is primary and the read-only ``sqlite3`` page below
+# is the FALLBACK, kept deliberately: the keg interpreter that ships ``hscc``
+# has no hermes packages at all (32 site-packages, none of them hermes'), a
+# tree older than ``persistence`` has no such module, and a backend that fails
+# to open must degrade to the same panel, not to a blank grid. Both paths are
+# read-only — ``mode=ro`` / ``read_only=True``, a 1 s busy timeout, and any
+# read error is a blank panel, never a traceback.
 
 _MESSAGES_TABLE = "messages"
+
+
+# ── the public storage interface, as the primary transcript read ──────────
+#
+# One process-wide backend, opened ``read_only=True``, resolved lazily and
+# cached per resolved db path. Every failure mode here — no agent tree, no
+# ``persistence``, a backend that refuses to open, a row shape we cannot
+# project — returns ``None`` and the caller falls back to the read-only
+# ``sqlite3`` page. A monitor that cannot reach the public interface still
+# renders; it just reads through the door that has always worked.
+
+#: resolved db path -> ``MessageRepository`` | ``_FAILED``. ``_FAILED`` is
+#: remembered so a tick does not retry a backend that already refused (the
+#: loop is 0.5 s and the daemon is long-lived).
+_REPO_CACHE: "collections.OrderedDict[str, object]" = collections.OrderedDict()
+_REPO_CACHE_MAX = 32
+_FAILED = object()
+
+
+def _public_message_repo(path: str):
+    """The ``MessageRepository`` for one ``state.db``, or None.
+
+    Lazy and cached, and every step inside ``hermes_import``'s import window:
+    the agent tree is not on the keg interpreter's path, and the window has to
+    stay open across the ``.open()`` call too because the backend's own
+    first-touch imports are fresh top-levels (see ``hermes_import``'s
+    "keep everything that can trigger an import inside the window").
+    """
+    key = os.path.abspath(path)
+    hit = _REPO_CACHE.get(key)
+    if hit is not None:
+        _REPO_CACHE.move_to_end(key)
+        return None if hit is _FAILED else hit
+    repo = None
+    try:
+        from hscc_daemon import hermes_import
+
+        with hermes_import.agent_tree_on_path():
+            from persistence.core.context import ProfileScope, canonical_home_key
+            from persistence.sqlite import SQLiteBackend
+
+            # ``stores`` is keyed by ``hermes_home_key``, and ``ProfileScope``
+            # derives its own from ``profile_dir`` through the same rule — so
+            # the two are derived here rather than guessed, and the key stays
+            # hers even if the rule changes. ``read_only=True`` is the whole
+            # point: the handle opens a ``mode=ro`` holder and, per the
+            # backend's own contract, never creates, migrates or repairs.
+            home = Path(key).parent                       # profile dir
+            backend = SQLiteBackend({canonical_home_key(home): Path(key)},
+                                    read_only=True, check_drift=False)
+            repo = backend.open(ProfileScope(profile_dir=home,
+                                             name=home.name)).messages
+    except Exception:  # noqa: BLE001 — any failure means: use the fallback
+        repo = _FAILED
+    _REPO_CACHE[key] = repo
+    while len(_REPO_CACHE) > _REPO_CACHE_MAX:
+        _REPO_CACHE.popitem(last=False)
+    return None if repo is _FAILED else repo
+
+
+def _row_value(row, name: str):
+    """One cell of a public row as the renderer wants it, or None.
+
+    Accepts a ``TranscriptRow`` (attributes), a ``TranscriptRow.as_wire_row()``
+    dict, and a ``sqlite3.Row`` or plain dict from the fallback path, so one
+    renderer serves both. Never raises: an absent cell is None, which is what
+    ``_col`` already means to a store without that column.
+    """
+    if isinstance(row, dict):
+        return row.get(name)
+    if hasattr(row, "keys"):                       # sqlite3.Row
+        try:
+            return row[name]
+        except (IndexError, KeyError):
+            return None
+    return getattr(row, name, None)
+
+
+def public_transcript_rows(repo, session_id: str, after, limit: int):
+    """One page of the display set from the public interface.
+
+    ``None`` when the read is unavailable or shaped unexpectedly (→ fallback);
+    a list (possibly empty) when hermes answered. ``(after_id, limit)`` keyset
+    paging is hermes' own contract for this, and the rows come back in
+    insertion order, which is the order the panel prints.
+    """
+    try:
+        from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+        page = repo.read_transcript(
+            session_id,
+            TranscriptRead(view=TranscriptView.DISPLAY, after_id=after,
+                           limit=limit))
+    except Exception:  # noqa: BLE001 — unreadable is the fallback's job
+        return None
+    if page is None:
+        return []
+    return list(page)
 
 
 def _open_ro(path: str):
@@ -286,17 +395,15 @@ def reasoning_columns(conn, path: str) -> tuple:
 
 
 def _col(row, name: str):
-    """``row[name]``, or None when the SELECT did not ask for that column.
+    """``row[name]``, or None when the row does not carry that cell.
 
-    A ``sqlite3.Row`` raises ``IndexError`` and a plain dict (what the tests
-    hand ``render_rows``) ``KeyError`` for an unselected column — which is
-    precisely how the renderer stays correct against a store with no reasoning
-    columns: the row simply has no such cell, and no line is emitted.
+    Delegates to :func:`_row_value` so one renderer serves the public
+    interface's ``TranscriptRow`` (attributes), a ``sqlite3.Row`` and a plain
+    dict (what the tests hand ``render_rows``) — which is precisely how the
+    renderer stays correct against a store with no reasoning columns: the row
+    simply has no such cell, and no line is emitted.
     """
-    try:
-        return row[name]
-    except (IndexError, KeyError):
-        return None
+    return _row_value(row, name)
 
 
 
@@ -495,10 +602,39 @@ class SessionTail:
                            f"WHERE session_id = ?", (self.session_id,)).fetchone()
         return row["hi"] if row and row["hi"] is not None else None
 
-    def poll(self) -> bool:
-        """Read appended rows; True when display lines were added."""
-        if not self.path or not self.session_id or not os.path.isfile(self.path):
-            return False
+    def _public_rows(self):
+        """Rows from the public storage interface.
+
+        ``(rows, ok)``. ``ok=False`` means "the public interface is not
+        reachable for this store" and the caller drops to :meth:`_poll_sqlite`
+        — the same panel, the older door. ``ok=True`` with a non-None ``rows``
+        means hermes answered and those rows are the whole truth for this tick.
+        """
+        repo = _public_message_repo(self.path)
+        if repo is None:
+            return None, False
+        if self.cursor is None:
+            # Not positioned yet: the public read has no cheap MAX(id), so
+            # take a page from the end and let the tail start there.
+            page = public_transcript_rows(repo, self.session_id, None, self.page)
+            if page is None:
+                return None, False
+            self.cursor = (_row_value(page[-1], "id") if page else 0) or 0
+            self.announced.clear()
+            return page, True
+        rows = public_transcript_rows(repo, self.session_id, self.cursor,
+                                      self.page)
+        if rows is None:
+            return None, False
+        return rows, True
+
+    def _poll_sqlite(self) -> bool:
+        """The fallback page: hermes' display rules re-spelled in SQL.
+
+        Kept because the interpreter that ships ``hscc`` has no hermes
+        packages at all, and a store predating ``persistence`` has no such
+        module. Read-only ``mode=ro``, and an unreadable store is no new lines.
+        """
         try:
             with _open_ro(self.path) as conn:
                 # One pragma per db file, cached (see ``reasoning_columns``): a
@@ -523,6 +659,10 @@ class SessionTail:
                                      "limit": self.page}).fetchall()
         except (sqlite3.Error, OSError):
             return False                    # unreadable store = no new lines
+        return self._absorb(rows, fallback_hi=hi)
+
+    def _absorb(self, rows, fallback_hi=None) -> bool:
+        """Render one page into ``self.lines`` and advance the cursor."""
         added = False
         if rows:
             lines = _row_lines(rows, self.announced)
@@ -531,8 +671,21 @@ class SessionTail:
             for entry in lines:
                 self.lines.append(entry)
             added = bool(lines)
-        self.cursor = rows[-1]["id"] if rows else hi
+        self.cursor = (_row_value(rows[-1], "id") if rows else fallback_hi) \
+            or self.cursor or 0
         return added
+
+    def poll(self) -> bool:
+        """Read appended rows; True when display lines were added.
+
+        Public storage interface first, read-only ``sqlite3`` fallback second.
+        """
+        if not self.path or not self.session_id or not os.path.isfile(self.path):
+            return False
+        rows, ok = self._public_rows()
+        if not ok:
+            return self._poll_sqlite()
+        return self._absorb(rows, fallback_hi=self.cursor)
 
     def view(self, tools_only: bool, short: bool = False) -> list[str]:
         rows = list(self.lines)
