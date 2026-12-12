@@ -1069,8 +1069,13 @@ class SessionDBHandle:
         self._pa = pa
         self._pdir = Path(pdir)
         if read_only:
+            # open_persistence_reader hands back a context manager, not an
+            # iterator (t_8524b2aa: first real-door use of this branch
+            # raised TypeError on next()). Enter it at open and exit it at
+            # close() — the handle's documented lifespan is exactly the
+            # block the door would otherwise wrap per op.
             self._gen = pa.open_persistence_reader(self._pdir / "state.db")
-            self._db = next(self._gen)
+            self._db = self._gen.__enter__()
         else:
             self._gen = None
             self._db = pa.open_persistence(pa.profile_scope(home=self._pdir),
@@ -1166,7 +1171,7 @@ class SessionDBHandle:
         self.closed = True
         if self._gen is not None:
             try:
-                self._gen.close()
+                self._gen.__exit__(None, None, None)
             finally:
                 self._gen = None
         else:
