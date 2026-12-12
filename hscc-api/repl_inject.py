@@ -38,9 +38,10 @@ Mechanism (identical to the proven tool):
     dialog). OSC 7501 is push-only and tmux consumes it, so the mirror
     seam :func:`read_program_state` returns None everywhere today and the
     SCREEN-SCRAPE gate (:func:`read_screen_state` — one read-only
-    ``capture-pane`` of the pane BOTTOM, dialog markers only) is the
-    authoritative reader now. Capture error or no marker in the dialog
-    region = no state = the pre-1.0.2 path, unchanged.
+    ``capture-pane`` of the pane BOTTOM, dialog markers only, and only
+    INSIDE a structurally complete panel — prose quoting the words never
+    gates). Capture error or no marker in the dialog region = no state =
+    the pre-1.0.2 path, unchanged.
 
 THE ONE PANE MATCHER LIVES HERE. :func:`pane_chat_command` /
 :func:`pane_chat_profile` are public for the WHOLE repo, not just this
@@ -262,7 +263,11 @@ SCRAPE_BOTTOM_LINES = 24
 
 #: (marker, canonical state) — table order is the tiebreak order. Titles
 #: AND choice/footer lines are listed per dialog so one clipped row cannot
-#: ungate a pane.
+#: ungate a pane. A marker only counts INSIDE a drawn panel
+#: (:func:`_panel_spans`) — prose that merely QUOTES the words (a review
+#: note, a pasted summary, a printed instruction) is the realistic
+#: false-positive on an otherwise clean pane (t_3b50de19 review) and must
+#: never gate an inject.
 SCREEN_MARKERS = (
     ("Dangerous Command", "blocked-on-approval"),
     ("Allow once", "blocked-on-approval"),
@@ -270,19 +275,58 @@ SCREEN_MARKERS = (
     ("Type 1/2/3", "blocked-on-question"),
 )
 
+#: Panel border characters, from the REAL-pane fixtures: every 1.0.2
+#: dialog renders as a rounded box — top border ``╭…╮`` (the clarify
+#: title '… needs your input' sits INSIDE this row), framed body rows
+#: ``│…`` (approval/slash-confirm choice rows), bottom border ``╰…╯``.
+_PANEL_TOP, _PANEL_BODY, _PANEL_BOTTOM = "╭", "│", "╰"
+
+
+def _panel_spans(lines):
+    """Index spans of STRUCTURALLY COMPLETE panels in ``lines``.
+
+    A panel is a top border (``╭…╮``), zero or more framed body rows
+    (``│…``), and a closing bottom border (``╰…╯``) — the geometry every
+    real-pane fixture shows. A run that breaks anywhere (missing top,
+    missing bottom, an unframed row inside) is NOT a panel: quoting a
+    marker in prose, or on a single stray ``│`` row, cannot open one.
+    """
+    spans = []
+    cur = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if cur is None:
+            if len(s) > 1 and s[0] == _PANEL_TOP and s[-1] == "╮":
+                cur = [i]
+        elif len(s) > 1 and s[0] == _PANEL_BOTTOM and s[-1] == "╯":
+            cur.append(i)
+            spans.append(cur)
+            cur = None
+        elif s[:1] == _PANEL_BODY:
+            cur.append(i)
+        else:
+            cur = None
+    return spans
+
 
 def screen_state_from_text(text: str) -> str | None:
     """The dialog a pane-bottom capture shows, or None.
 
-    Pure (no tmux): scans only the last :data:`SCRAPE_BOTTOM_LINES`
-    non-empty lines, so prose in scrollback can never refuse an inject.
-    Unknown or absent markers read as None — a refusal is never invented.
+    Pure (no tmux). Two independent anchors must BOTH hold for a
+    refusal: (1) STRUCTURE — the marker sits inside a structurally
+    complete panel (:func:`_panel_spans`), so prose quoting 'Allow once'
+    never gates; (2) SCOPE — the marker row is among the last
+    :data:`SCRAPE_BOTTOM_LINES` non-empty lines, so a panel long scrolled
+    out of the dialog region never gates either. Unknown or absent
+    markers read as None — a refusal is never invented.
     """
-    tail = [l for l in text.splitlines() if l.strip()]
-    tail = tail[-SCRAPE_BOTTOM_LINES:]
+    lines = text.splitlines()
+    nonempty = [i for i, l in enumerate(lines) if l.strip()]
+    region = set(nonempty[-SCRAPE_BOTTOM_LINES:])
     for marker, state in SCREEN_MARKERS:
-        if any(marker in l for l in tail):
-            return state
+        for span in _panel_spans(lines):
+            if any(i in region and marker in lines[i] for i in span):
+                return state
     return None
 
 

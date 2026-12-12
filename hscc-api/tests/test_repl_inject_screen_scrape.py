@@ -19,6 +19,11 @@ it meets in the field, one marker class at a time:
 The stale-scrollback scope rule is pinned two ways: a STRUCTURAL test of
 the window edge, and an end-to-end test that splices approval rows ABOVE
 the dialog region of a real idle-pane capture and must NOT refuse.
+The STRUCTURAL anchor is pinned the same way the scope rule is: a marker
+only refuses INSIDE a complete drawn panel (╭…╮ / │… / ╰…╯ — the shape
+the real-pane fixtures show); prose on a clean pane that merely QUOTES
+'Allow once' & co. must NOT refuse, and neither may a stray framed row
+or an unclosed panel.
 
 Plus the fail-open rules: a capture that RAISES reads as no state, and a
 refused delivery performs zero mutating tmux calls.
@@ -145,16 +150,67 @@ def test_capture_failure_reads_as_no_state(fake):
 
 
 def test_reader_is_bottom_scoped_by_construction():
-    """A marker BELOW the window's top edge counts; one ABOVE it does not."""
+    """A PANEL in the dialog region counts; one above the window's top
+    edge does not. The rows are a complete minimal panel — under the
+    structural rule a bare marker row is no longer a refusal anywhere,
+    so the edge must be pinned with the shape that DOES refuse."""
     n = repl_inject.SCRAPE_BOTTOM_LINES
-    marker = "Allow once"
-    top = "x " * 2  # filler above the dialog region
-    above = ["stale " + marker + " (long gone)"] + [f"l{i}" for i in range(n + 5)]
+    panel = ["╭────────────────────────╮",
+             "│ ❯ 1. Allow once          │",
+             "╰────────────────────────╯"]
+    above = panel + [f"l{i}" for i in range(n + 5)]
     assert repl_inject.screen_state_from_text("\n".join(above)) is None
-    at_edge = [f"l{i}" for i in range(n - 1)] + ["❯ 4. " + marker]
+    at_edge = [f"l{i}" for i in range(n - 3)] + panel
     assert repl_inject.screen_state_from_text(
         "\n".join(at_edge)) == "blocked-on-approval"
-    assert top  # silence flake8 of an unused local
+
+
+# --------------------------------------------------------------------------- #
+# the structural anchor — prose QUOTING a marker never refuses (t_3b50de19)
+# --------------------------------------------------------------------------- #
+
+# All four shipped markers, quoted as words inside ordinary sentences —
+# the realistic false-positive: a printed instruction, a review note, or a
+# pasted session summary on an otherwise CLEAN pane.
+PROSE_QUOTES = (
+    "Per the review, a bare match on 'Allow once' false-refuses when a\n"
+    "pane merely quotes the words. The approval title is 'Dangerous\n"
+    "Command'; the clarify panel says 'needs your input' and the\n"
+    "slash-confirm footer says 'Type 1/2/3 or use ↑/↓ then Enter'.\n"
+)
+
+
+def test_prose_quoting_markers_on_a_clean_pane_does_not_refuse():
+    text = fixture("idle_clean.txt").rstrip("\n") + "\n" + PROSE_QUOTES
+    assert repl_inject.screen_state_from_text(text) is None
+
+
+def test_prose_quoting_markers_delivers_end_to_end(fake):
+    """The gate half: the same pane plan proceeds and delivery sends."""
+    text = fixture("idle_clean.txt").rstrip("\n") + "\n" + PROSE_QUOTES
+    _feed(fake, text)
+    plan = repl_inject.plan_pane(PANE, "auto", busy_fn=_idle_busy(None),
+                                screen_fn=lambda pane: text)
+    assert plan["program_state"] is None
+    assert plan["refuse"] is False
+
+
+def test_marker_on_a_stray_framed_row_without_a_panel_does_not_refuse():
+    """One `│…│` row quoting a marker is NOT a panel — the frame must
+    come with its top and bottom borders. Pins that the anchor is the
+    PANEL, not the border glyph."""
+    text = (fixture("idle_clean.txt").rstrip("\n") + "\n"
+            "│ (yesterday's run printed 'Allow once' here) │\n")
+    assert repl_inject.screen_state_from_text(text) is None
+
+
+def test_unclosed_panel_does_not_refuse():
+    """Top border + framed rows but NO bottom border = never completed
+    on screen — reads as no state (fail-open, like every other gap)."""
+    text = (fixture("idle_clean.txt").rstrip("\n") + "\n"
+            "╭────────────────────────╮\n"
+            "│ ❯ 1. Allow once          │\n")
+    assert repl_inject.screen_state_from_text(text) is None
 
 
 def test_approval_markers_match_the_102_render_shape():
