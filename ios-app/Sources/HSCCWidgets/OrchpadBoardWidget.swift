@@ -189,8 +189,9 @@ struct LargeOrchpadBoard: View {
         let rows = groups.map { group in
             "\(group.name): " + group.rows.map { row in
                 "#\(row.id) \(row.title)"
-                    + (OrchpadReading.isDone(row.status) ? " (done)" : "")
-                    + (OrchpadBoard.dueWord(row, now: clock).map { ", due \($0.word)" } ?? "")
+                    + (OrchpadReading.isDone(row.status)
+                        ? " (done)"
+                        : (OrchpadBoard.dueWord(row, now: clock).map { ", due \($0.word)" } ?? ""))
             }.joined(separator: ", ")
                 + (group.hidden > 0 ? ", +\(group.hidden) more" : "")
         }.joined(separator: "; ")
@@ -244,8 +245,9 @@ private struct BoardSection: View {
 
 /// One grouped row: a checkbox that only claims what a REAL check is
 /// (`done` — OrchpadReading's own test), the title, a meta line of id ·
-/// tag pills, and the relative due word on the right. A row with no
-/// parseable due prints no due word — the family rule at that field.
+/// tag pills, and the relative due word on the right — OPEN rows only.
+/// A row with no parseable due prints no due word — the family rule at
+/// that field.
 private struct BoardRow: View {
     let item: OrchpadItemRow
     let clock: Date
@@ -271,7 +273,11 @@ private struct BoardRow: View {
                 .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
-            if let due = OrchpadBoard.dueWord(item, now: clock) {
+            // A due WORD is a claim about an unmet obligation — a DONE row
+            // has none, so its past due day prints nothing here (the check
+            // says all the wire knows: it is done).
+            if !OrchpadReading.isDone(item.status),
+               let due = OrchpadBoard.dueWord(item, now: clock) {
                 Text(due.word)
                     .font(NativeStyle.micro())
                     .foregroundStyle(due.dayDelta < 0 ? NativeStyle.bad : style.accentColor)
