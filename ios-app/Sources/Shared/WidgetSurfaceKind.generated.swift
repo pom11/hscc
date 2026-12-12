@@ -17,4 +17,5 @@ enum WidgetSurfaceKind: String, CaseIterable, Codable {
     case widgetOrchpadNextUp = "widget.orchpadNextUp"
     case widgetTemperatures = "widget.temperatures"
     case widgetOrchpadHealth = "widget.orchpadHealth"
+    case widgetOrchpadDashboard = "widget.orchpadDashboard"
 }

@@ -33,6 +33,7 @@ WIDGET_VIEWS=(
   Sources/HSCCWidgets/OrchpadNextDueWidget.swift
   Sources/HSCCWidgets/OrchpadNextUpWidget.swift
   Sources/HSCCWidgets/OrchpadHealthWidget.swift
+  Sources/HSCCWidgets/OrchpadDashboardWidget.swift
   Sources/HSCCLiveActivityMonitor/ClusterHealthLiveActivity.swift
 )
 
@@ -136,6 +137,7 @@ else
       widgetOrchpadNextDue) native_file=Sources/HSCCWidgets/OrchpadNextDueWidget.swift ;;
       widgetOrchpadNextUp) native_file=Sources/HSCCWidgets/OrchpadNextUpWidget.swift ;;
       widgetOrchpadHealth) native_file=Sources/HSCCWidgets/OrchpadHealthWidget.swift ;;
+      widgetOrchpadDashboard) native_file=Sources/HSCCWidgets/OrchpadDashboardWidget.swift ;;
       widgetThroughput) native_file=Sources/HSCCWidgets/ThroughputWidget.swift ;;
       widgetTemperatures) native_file=Sources/HSCCWidgets/TemperaturesWidget.swift ;;
       *) native_file="" ;;
@@ -232,7 +234,7 @@ for f in "${WIDGET_VIEWS[@]}"; do
     continue
   fi
   case "$(basename "$f")" in
-    CardsRunningWidget.swift|NeedsMeWidget.swift|MergeQueueWidget.swift|OrchpadWidget.swift|OrchpadStatsWidget.swift|OrchpadNextDueWidget.swift|OrchpadNextUpWidget.swift|OrchpadHealthWidget.swift|ThroughputWidget.swift|TemperaturesWidget.swift)
+    CardsRunningWidget.swift|NeedsMeWidget.swift|MergeQueueWidget.swift|OrchpadWidget.swift|OrchpadStatsWidget.swift|OrchpadNextDueWidget.swift|OrchpadNextUpWidget.swift|OrchpadHealthWidget.swift|OrchpadDashboardWidget.swift|ThroughputWidget.swift|TemperaturesWidget.swift)
       if grep -q 'NativeStyle' "$f" && grep -q 'AsOfStamp' "$f" \
          && grep -q 'StaleState' "$f" && grep -q 'containerBackground(NativeStyle.surface' "$f"; then
         ok "$(basename "$f"): native kit components are wired"

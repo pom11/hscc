@@ -316,6 +316,9 @@ targets:
       # The health board's two open-filter counts (t_1eb83441), same rule:
       # the view draws only OrchpadHealth/OrchpadStats answers.
       - path: Sources/Shared/OrchpadHealth.swift
+      # The dashboard surface's board roster (t_580d98fe), same rule:
+      # the view draws only what OrchpadDashboard computes.
+      - path: Sources/Shared/OrchpadDashboard.swift
       # "Test connection" probes EVERY saved address (one row each) through
       # this shared implementation, so iOS and macOS report identically.
       - path: Sources/Shared/ConnectionAddressProbe.swift
@@ -507,6 +510,9 @@ targets:
       # view draws only what OrchpadNextUp computes.
       - path: Sources/Shared/OrchpadNextUp.swift
       - path: Sources/Shared/OrchpadHealth.swift
+      # The dashboard surface's board roster (t_580d98fe), same rule:
+      # the view draws only what OrchpadDashboard computes.
+      - path: Sources/Shared/OrchpadDashboard.swift
       # `ClusterFleet`'s host tally IS this projection (t_f2867fb3) — the
       # cluster-health Live Activity runs the same call, so the widget and the
       # bubble cannot disagree about a fleet that is half down.

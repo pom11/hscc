@@ -25,6 +25,7 @@ different widgets never share a row here.
 | Orchpad next up | absent | declared-and-renders (`MediumOrchpadNextUp`) | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadNextUpWidget.swift` |
 | Temperatures | not offered | not offered | declared-and-renders (`LargeTemperatures`) | not offered | not offered | not offered | `ios-app/Sources/HSCCWidgets/TemperaturesWidget.swift` |
 | Orchpad health | absent | declared-and-renders (`MediumOrchpadHealth`) | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadHealthWidget.swift` |
+| Orchpad dashboard | absent | absent | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadDashboardWidget.swift` |
 <!-- END iOS WIDGET ROWS -->
 
 ## 3. macOS desktop widgets × family
@@ -44,4 +45,5 @@ different widgets never share a row here.
 | Orchpad next up | absent | declared-and-renders (`MediumOrchpadNextUp`) | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadNextUpWidget.swift` |
 | Temperatures | not offered | not offered | declared-and-renders (`LargeTemperatures`) | not offered | `ios-app/Sources/HSCCWidgets/TemperaturesWidget.swift` |
 | Orchpad health | absent | declared-and-renders (`MediumOrchpadHealth`) | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadHealthWidget.swift` |
+| Orchpad dashboard | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadDashboardWidget.swift` |
 <!-- END macOS WIDGET ROWS -->
