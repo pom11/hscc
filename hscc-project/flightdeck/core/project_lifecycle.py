@@ -589,6 +589,29 @@ def _roles_python() -> str:
     return resolve_hermes_python() or sys.executable or "python3"
 
 
+def _orch_home_is_bare(profile: str) -> bool:
+    """True when the home still NEEDS the template writer (#988 review gate).
+
+    The bare test, measured on the review round: no ``## Role:`` marker in
+    the home's SOUL.md, OR no config.yaml at all. Such a home holds nothing
+    a human put there — template away. A marked home WITH a config may carry
+    hand-written content inside ``## Role:``: the ``orch`` writer
+    regenerates the SOUL from the spec, and the reviewer measured it deleting
+    a 9-line project section from a customized orchestrator home — so the
+    exists path never templates such a home. A missing/unreadable SOUL.md
+    counts as bare (there is nothing readable left to clobber).
+    """
+    home = os.path.join(_hermes_root_home(), "profiles", profile)
+    if not os.path.isfile(os.path.join(home, "config.yaml")):
+        return True
+    try:
+        with open(os.path.join(home, "SOUL.md"), encoding="utf-8") as fh:
+            soul = fh.read()
+    except OSError:
+        return True
+    return "## Role:" not in soul
+
+
 def _apply_orch_template(name: str, registry_path, profile: str,
                          _run=None) -> str:
     """Render the orchestrator template + config onto ONE home via ``orch``.
@@ -715,8 +738,14 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
     6a-roles — ``template_report`` (``hscc.py orch``: template SOUL +
     config.yaml), ``plugins_report`` (``install_payload.py --profile``: the
     per-profile payload fan) and ``skills_report`` (``hscc.py orch-sync
-    --only``: the shared orchestrator skill pack). All run on BOTH paths and
-    all report tokens; none can fail the step.
+    --only``: the shared orchestrator skill pack). All report tokens; none
+    can fail the step. The payload and skill-pack passes run on BOTH paths;
+    the TEMPLATE writer runs always on the create path but on the exists
+    path only while the home is genuinely bare (no ``## Role:`` SOUL marker,
+    or no config.yaml). Re-measured in review, ``orch`` regenerates the SOUL
+    from the spec and deleted a hand-written project section inside
+    ``## Role:`` from an already-marked home, so a marked home is never
+    re-templated here — it reports ``kept (marked SOUL)`` instead.
     """
     profile = _orch_profile_name(name)
     # Existence probe. A nonzero probe (unreadable environment) is NOT an
@@ -728,7 +757,7 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
     if exists:
         _provision_orch_extras(name, profile, registry_path, _run,
                                tier_report, orchpad_report, template_report,
-                               skills_report, plugins_report)
+                               skills_report, plugins_report, exists=True)
         return "skipped"
     created = _run_cmd(["hermes", "profile", "create", profile], os.getcwd(), _run)
     if created.returncode != 0:
@@ -744,20 +773,34 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
 
 def _provision_orch_extras(name, profile, registry_path, _run,
                            tier_report, orchpad_report, template_report,
-                           skills_report, plugins_report) -> None:
-    """Every post-create provisioning pass, run on BOTH the create and the
-    exists path (the repair posture R5 established for the tier: a re-run
-    after a failed first attempt must be able to finish a half-provisioned
-    home). Each pass is never-fatal and reports a token.
+                           skills_report, plugins_report,
+                           exists=False) -> None:
+    """Every post-create provisioning pass. Each pass is never-fatal and
+    reports a token (the repair posture R5 established for the tier: a
+    re-run after a failed first attempt must be able to finish a
+    half-provisioned home).
+
+    The tier, orchpad, payload and skill-pack passes run on BOTH paths.
+    The TEMPLATE pass runs always on the create path, and on the exists
+    path only while the home is genuinely bare — ``exists=True`` arms the
+    gate, whose decision is taken BEFORE the tier pass because that pass
+    can itself create a config.yaml, which would otherwise mask a
+    half-provisioned home's missing config (no config.yaml means
+    re-template).
 
     Order matters only in one place: the template must precede ``orch-sync``
     (which refuses a SOUL without the ``## Role:`` markers the template
     writes). Everything else is independent.
     """
+    skip_template = (exists and template_report is not None
+                     and not _orch_home_is_bare(profile))
     _report_tier(tier_report, _seed_plugin_tier(profile, _run))
     if template_report is not None:
-        _report_field(template_report, "status",
-                      _apply_orch_template(name, registry_path, profile, _run))
+        if skip_template:
+            _report_field(template_report, "status", "kept (marked SOUL)")
+        else:
+            _report_field(template_report, "status",
+                          _apply_orch_template(name, registry_path, profile, _run))
     _report_orchpad(orchpad_report, _ensure_orchpad(profile, _run))
     if plugins_report is not None:
         _report_field(plugins_report, "status",

@@ -754,11 +754,18 @@ def ensure_orchestrator(
 ) -> dict:
     """Idempotently ensure a project's orchestrator profile exists.
 
-    Re-running is a no-op: an existing profile is left untouched (its memory
-    and sessions are never clobbered). Built on the existing ``hscc-roles``
-    ``generator.generate_profile`` machinery — the same path that mints the
-    shipped role profiles. Returns the resolved identity dict (see
-    :func:`resolve_orchestrator`) with a ``changed`` flag and a
+    Re-running is idempotent for machinery (memory and sessions are never
+    clobbered) but NOT content-preserving for the SOUL: ``generate_profile``
+    regenerates it from the spec, and a reviewer measurement (2026-12-12,
+    #988) deleted a hand-written ``###`` project section from inside
+    ``## Role:`` of a customized home. Callers that must preserve a
+    customized SOUL gate this entry on a genuinely bare home — flightdeck's
+    Step 6a exists path runs the template writer only while the SOUL lacks
+    the ``## Role:`` marker or config.yaml is missing (see
+    ``project_lifecycle._orch_home_is_bare``). Built on the existing
+    ``hscc-roles`` ``generator.generate_profile`` machinery — the same path
+    that mints the shipped role profiles. Returns the resolved identity dict
+    (see :func:`resolve_orchestrator`) with a ``changed`` flag and a
     ``review_skill`` seeding report (B1: the dispatcher force-injects
     ``sdlc-review`` for review-lane spawns to ANY profile, so a freshly
     provisioned orchestrator must resolve it before it can hold a review

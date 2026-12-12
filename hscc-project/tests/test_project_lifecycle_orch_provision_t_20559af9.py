@@ -401,7 +401,8 @@ def test_project_new_provisions_a_usable_orchestrator_home(sandbox, e2e_env,
 @hermes_runtime
 def test_second_run_is_quiet(sandbox, e2e_env, registry_for):
     """Idempotence: a second ensure_profile on the provisioned home re-runs
-    the passes but changes nothing — SOUL bytes stable, sync 'already'."""
+    the payload/skills passes and LEAVES THE TEMPLATE ALONE (the home is
+    marked + has a config) — SOUL bytes stable, sync 'already'."""
     name, profile = "pickolo", "pickolo-orch"
     home = sandbox["root"] / "profiles" / profile
     _seed_shared_skills(sandbox["root"])
@@ -416,5 +417,126 @@ def test_second_run_is_quiet(sandbox, e2e_env, registry_for):
                                     skills_report=s2,
                                     plugins_report={}) == "skipped"
     assert (home / "SOUL.md").read_bytes() == soul1
-    assert t2["status"] == "already", t2
+    assert t2["status"] == "kept (marked SOUL)", t2
     assert s2["status"] == "already", s2
+
+
+# ── 4. #988 review HIGH: exists path templates ONLY genuinely bare homes ─────
+# Measured by the reviewer: a bare `hscc.py orch <p>` run on an ALREADY-
+# TEMPLATED home regenerates the SOUL from the spec and DELETED a hand-
+# written project section inside `## Role:`. The exists path must therefore
+# gate the template writer on the bare test: no `## Role:` marker, OR no
+# config.yaml. A marked home reports `kept (marked SOUL)` and is never
+# touched. The payload pass and orch-sync stay on both paths (orch-sync
+# preserves the role body — reviewer-measured `soul=unchanged`).
+
+MARKED_SOUL = ("# SOUL\n\n## Role: pickolo-orch\n\nrole body\n\n"
+               "## Operational\n\nops body\n")
+BARE_SOUL = "# SOUL\n\nA generic Hermes soul carrying no identity markers.\n"
+
+
+def _seed_orch_home(sandbox, profile, soul, with_config=True):
+    home = sandbox["root"] / "profiles" / profile
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "SOUL.md").write_text(soul, encoding="utf-8")
+    if with_config:
+        (home / "config.yaml").write_text("toolsets: []\n", encoding="utf-8")
+    return home
+
+
+def test_exists_path_marked_home_is_never_retemplated(sandbox):
+    """THE review pin (fake runners): marked SOUL + config.yaml present =>
+    the `orch` writer is NEVER invoked and the token says why."""
+    home = _seed_orch_home(sandbox, "pickolo-orch", MARKED_SOUL)
+    runner = Runner(exists=["pickolo-orch"])
+    t = {}
+    assert lifecycle.ensure_profile("pickolo", _run=runner,
+                                    template_report=t) == "skipped"
+    assert runner.orch_calls == [], runner.calls
+    assert t["status"] == "kept (marked SOUL)"
+    assert (home / "SOUL.md").read_text(encoding="utf-8") == MARKED_SOUL
+
+
+def test_exists_path_home_without_config_still_templates(sandbox):
+    """The reviewer's bare test is a DISJUNCTION: config.yaml missing =>
+    half-provisioned => template pass runs even though the SOUL is marked."""
+    _seed_orch_home(sandbox, "pickolo-orch", MARKED_SOUL, with_config=False)
+    runner = Runner(exists=["pickolo-orch"])
+    t = {}
+    assert lifecycle.ensure_profile("pickolo", _run=runner,
+                                    template_report=t) == "skipped"
+    assert len(runner.orch_calls) == 1
+    assert not t["status"].startswith("kept"), t
+
+
+def test_exists_path_bare_soul_still_repairs(sandbox):
+    """A bare home from a crashed first run — generic SOUL, config present —
+    is still repaired (the R5 posture t_20559af9 established)."""
+    _seed_orch_home(sandbox, "pickolo-orch", BARE_SOUL)
+    runner = Runner(exists=["pickolo-orch"])
+    t = {}
+    assert lifecycle.ensure_profile("pickolo", _run=runner,
+                                    template_report=t) == "skipped"
+    assert len(runner.orch_calls) == 1
+    assert t["status"] != "kept (marked SOUL)"
+
+
+def test_create_path_is_never_gated(sandbox):
+    """The gate is exists-only: a create-path run always templates, even if
+    a stray home dir on disk already looks marked."""
+    _seed_orch_home(sandbox, "pickolo-orch", MARKED_SOUL)
+    runner = Runner()  # pickolo-orch NOT in profile list => create path
+    t = {}
+    assert lifecycle.ensure_profile("pickolo", _run=runner,
+                                    template_report=t) == "created"
+    assert len(runner.orch_calls) == 1
+
+
+def test_gate_swallows_environment_faults(sandbox):
+    """A home dir that cannot exist yet (no profiles tree at all) is bare,
+    not an error: the gate never raises, the template pass runs."""
+    (sandbox["root"] / "profiles").rmdir()  # no home, no profiles dir
+    runner = Runner(exists=["pickolo-orch"])
+    t = {}
+    assert lifecycle.ensure_profile("pickolo", _run=runner,
+                                    template_report=t) == "skipped"
+    assert len(runner.orch_calls) == 1
+
+
+@hermes_runtime
+def test_customized_marked_soul_survives_exists_path_byte_identical(
+        sandbox, e2e_env, registry_for):
+    """THE fixup-round pin, real writers. Provision a home, then hand-write
+    an `### <project> specifics` block INSIDE `## Role:` — the exact shape
+    the reviewer measured a bare `orch` re-run deleting (9 lines gone).
+    The exists path must leave the SOUL BYTE-IDENTICAL: the template writer
+    never runs on a marked home, and the payload/skill passes that DO run
+    preserve the role body."""
+    name, profile = "pickolo", "pickolo-orch"
+    home = sandbox["root"] / "profiles" / profile
+    _seed_shared_skills(sandbox["root"])
+    runner = RealWritersRunner(e2e_env)
+    lifecycle.ensure_profile(name, registry_path=registry_for(name),
+                             _run=runner, template_report={},
+                             skills_report={}, plugins_report={})
+
+    soul_path = home / "SOUL.md"
+    text = soul_path.read_text(encoding="utf-8")
+    custom = "### pickolo specifics\n\nNever delete this project rule.\n\n"
+    role_at = text.index("## Role: ")
+    next_h2 = text.index("\n## ", role_at + len("## Role:"))
+    soul_path.write_text(text[:next_h2 + 1] + custom + text[next_h2 + 1:],
+                         encoding="utf-8")
+    before = soul_path.read_bytes()
+
+    t2, s2 = {}, {}
+    assert lifecycle.ensure_profile(name, registry_path=registry_for(name),
+                                    _run=runner, template_report=t2,
+                                    skills_report=s2,
+                                    plugins_report={}) == "skipped"
+    assert t2["status"] == "kept (marked SOUL)", t2
+    after = soul_path.read_bytes()
+    assert after == before, (
+        "exists path changed a customized marked SOUL — the template gate "
+        f"failed; {len(before)} -> {len(after)} bytes")
+    assert custom.encode("utf-8") in after
