@@ -7,8 +7,11 @@ nothing is re-implemented and nothing is fabricated:
   * which card each worker is on -> ``kill_switch.list_running_tasks()``
     (the running kanban tasks with board/id/title/assignee/pid);
   * the tool calls that profile just made -> its own Hermes ``state.db``
-    ``messages`` table via the exact same ``_open_profile_session_db`` helper
-    the sessions manager uses (routes_orchestrator).
+    through the 1.0.2 public storage interface: recent sessions via
+    ``sessions.list_recent_sessions`` and their transcripts via
+    ``messages.read_transcript`` (rows mapped through ``as_wire_row()``),
+    the same door the gateway driver reads (gateway_driver's
+    ``_open_store_reader`` / ``_read_wire_rows``).
 
 The feed merges these two sources into one chronological timeline so an
 operator can see "queued but GPU 0%" without touching a terminal. Each entry
@@ -42,6 +45,8 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import ExitStack
+from pathlib import Path
 
 from api_server import ApiError, ROUTES
 
@@ -55,10 +60,87 @@ def _backing_running_tasks():
     return kill_switch.list_running_tasks()
 
 
+def _backing_resolve_state_db(profile: str):
+    """The profile's ``state.db`` path, or None (unresolvable / no store).
+
+    Read-only resolution over hermes' profile registry (normalize + validate
+    the name, then the profile dir's ``state.db``). Tests monkeypatch this
+    seam to a temp ``state.db``; nothing here touches the operator's home.
+    """
+    try:
+        from hermes_cli import profiles as profiles_mod
+        canon = profiles_mod.normalize_profile_name(profile)
+        profiles_mod.validate_profile_name(canon)
+        if not profiles_mod.profile_exists(canon):
+            return None
+        db_path = Path(profiles_mod.get_profile_dir(canon)) / "state.db"
+        if not db_path.exists():
+            return None
+        return db_path
+    except Exception:  # fail-safe: no store resolves as None
+        return None
+
+
 def _backing_open_profile_db(profile: str, read_only: bool = True):
-    """Open a profile's state.db read-only (or None when unresolvable)."""
-    import routes_orchestrator as _orch
-    return _orch._open_profile_session_db(profile, read_only=read_only)
+    """Open a profile's state.db read-only (or None when unresolvable).
+
+    Returns a :class:`_ProfileReader` — the store handle plus the owned exit
+    of the ``open_persistence_reader`` context — or None. The CALLER owns
+    the handle and must ``close()`` it, exactly as with the old opener.
+    """
+    db_path = _backing_resolve_state_db(profile)
+    if db_path is None:
+        return None
+    # ``open_persistence_reader`` is a @contextmanager, so a reader handle
+    # only exists INSIDE its context. Enter it here under an owned
+    # ExitStack and hand the caller an adapter whose close() exits the
+    # stack — the route's single close per profile then equals the
+    # with-block exit, and a raise at enter still unwinds the stack.
+    from persistence_assembly import open_persistence_reader
+    stack = ExitStack()
+    try:
+        store = stack.enter_context(open_persistence_reader(db_path))
+    except BaseException:
+        stack.close()
+        raise
+    return _ProfileReader(store, stack)
+
+
+class _ProfileReader:
+    """One profile's store, read through the 1.0.2 public verbs only.
+
+    Mirrors the digest reader pattern (flightdeck/core/digest.py): the
+    assembly reader handle's public repositories — ``sessions`` /
+    ``messages`` — exposed, nothing else, plus ``close()`` owning the exit
+    of the reader context the opener entered.
+    """
+
+    def __init__(self, store, stack):
+        self._store = store
+        self._stack = stack
+
+    @property
+    def sessions(self):
+        return self._store.sessions
+
+    @property
+    def messages(self):
+        return self._store.messages
+
+    def close(self) -> None:
+        stack, self._stack = self._stack, None
+        self._store = None
+        if stack is not None:
+            stack.close()
+
+
+# How much of a profile's store one feed read may cover. The feed is a
+# poll-heavy ops surface, so both bounds are deliberately small: the LAST
+# handful of conversations, each only its LAST handful of rows (tool calls
+# a phone should see are the freshest rows of the freshest sessions).
+_MAX_SCAN_SESSIONS = 8   # recent conversations one read may inspect
+_MIN_SCAN_ROWS = 40      # per-session newest window, at least
+_MAX_SCAN_ROWS = 200     # per-session newest window, at most
 
 
 # --------------------------------------------------------------------------- #
@@ -139,26 +221,40 @@ def _profile_to_running(running_tasks: list) -> dict:
     return mapping
 
 
-def _recent_tool_calls(db, profile: str, limit: int) -> list:
-    """Pull the profile's most recent tool-call messages from its state.db.
+def _recent_tool_calls(reader, profile: str, limit: int) -> list:
+    """Pull the profile's most recent tool-call rows from its state.db.
 
-    Queries its ``messages`` table (via the already-open read-only DB) for
-    the most recent assistant rows that carry a tool call, newest first.
-    Returns a list of raw dict rows. The caller owns the connection's
-    lifecycle — this function never opens or closes it.
+    1.0.2 has no cross-session message query, so the scan is the public
+    two-step: ``sessions.list_recent_sessions`` for the most recently
+    active conversations, then each one's NEWEST transcript window via
+    ``messages.read_transcript`` (``latest=True``, ACTIVE view — the
+    default request is the active view), rows mapped through
+    ``as_wire_row()`` exactly like the gateway driver's ``_read_wire_rows``.
+    Assistant rows that carry a tool (``tool_name`` or ``tool_calls``) are
+    kept, newest first, capped at ``limit`` raw dict rows.
+
+    The caller owns the reader's lifecycle — this opens and closes nothing.
     """
-    rows = db._conn.execute(
-        """
-        SELECT session_id, role, tool_name, tool_calls, timestamp
-        FROM messages
-        WHERE role = 'assistant'
-          AND (tool_name IS NOT NULL OR tool_calls IS NOT NULL)
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
-    return [dict(r) for r in rows]
+    from persistence.conversation.messages import TranscriptRead
+    from persistence.conversation.sessions import RecentBrowseQuery
+
+    window = max(_MIN_SCAN_ROWS, min(limit * 2, _MAX_SCAN_ROWS))
+    sessions = reader.sessions.list_recent_sessions(
+        RecentBrowseQuery(limit=_MAX_SCAN_SESSIONS))
+    rows: list = []
+    for entry in sessions:
+        request = TranscriptRead(latest=True, limit=window)
+        for row in reader.messages.read_transcript(entry.session_id, request):
+            wire = row.as_wire_row() if hasattr(row, "as_wire_row") else row
+            if wire.get("role") != "assistant":
+                continue
+            if not (wire.get("tool_name") or wire.get("tool_calls")):
+                continue
+            rows.append(wire)
+        if len(rows) >= limit:
+            break
+    rows.sort(key=lambda r: r.get("id") or 0, reverse=True)
+    return rows[:limit]
 
 
 def _build_feed(running_tasks: list, limit: int) -> dict:
@@ -189,16 +285,22 @@ def _build_feed(running_tasks: list, limit: int) -> dict:
 
     # 2) The most recent tool calls per running profile, tied to its card.
     for profile, card in by_profile.items():
-        db = _backing_open_profile_db(profile, read_only=True)
-        if db is None:
+        # Opening a profile store is a backing call too: an unreachable or
+        # broken store drops THAT profile's tool rows, never the whole feed
+        # (the route's degrade-to-honest-200 contract).
+        try:
+            reader = _backing_open_profile_db(profile, read_only=True)
+        except Exception:
+            continue
+        if reader is None:
             continue
         try:
-            rows = _recent_tool_calls(db, profile, limit)
+            rows = _recent_tool_calls(reader, profile, limit)
         except Exception:
             rows = []
         finally:
             try:
-                db.close()
+                reader.close()
             except Exception:
                 pass
         for r in rows:
