@@ -44,6 +44,7 @@ from gateway_driver import GatewayConfig, GatewayDriver, backfill_named_session
 # of the gap and cannot drift to three postures (three copies, one skip reason
 # each, was exactly how the resolver's six tests ended up hard-failing).
 from hermes_gap import require_hermes_state
+from db_seed import append_messages
 
 
 @pytest.fixture
@@ -96,7 +97,7 @@ def _seed_history(state_path: Path, session_id: str, title: str,
                           profile_name=profile)
         db.set_session_title(session_id, title)
         if messages:
-            db.append_messages_batch(session_id, messages)
+            append_messages(db, session_id, messages)
     finally:
         db.close()
 
@@ -279,7 +280,7 @@ def test_backfill_no_session_skips_cleanly(tmp_path, monkeypatch, hs_state):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty.db"
+    state = tmp_path / "state.db"   # 1.0.2 basename rule (was "empty.db")
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 

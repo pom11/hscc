@@ -45,6 +45,7 @@ from gateway_driver import GatewayConfig, GatewayDriver
 # reason dropped the import error itself, which is the one thing the runner's
 # stamp rule asks a skip to carry.
 from hermes_gap import require_hermes_state
+from db_seed import append_messages
 from session_event import get_store, reset_stores
 from tests.test_api import RunningServer
 
@@ -89,7 +90,7 @@ def _seed(state_path, session_id, messages):
                           profile_name="hscc-orch")
         db.set_session_title(session_id, "hscc")
         if messages:
-            db.append_messages_batch(session_id, messages)
+            append_messages(db, session_id, messages)
     finally:
         db.close()
 
@@ -98,7 +99,7 @@ def _append(state_path, session_id, messages):
     from hermes_state import SessionDB
     db = SessionDB(db_path=state_path)
     try:
-        db.append_messages_batch(session_id, messages)
+        append_messages(db, session_id, messages)
     finally:
         db.close()
 
