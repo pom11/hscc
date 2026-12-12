@@ -1,13 +1,17 @@
 """One definition of "can THIS interpreter run hermes' runtime?" for the
-hscc-api leg (t_02c98915, and a second capability added by t_2cc3d482).
+hscc-api leg (t_02c98915; a second capability added by t_2cc3d482, a third by
+t_b66740cd).
 
-TWO capabilities, one module, one posture each way:
+THREE capabilities, one module, one posture each way:
 
 * ``require_hermes_state()`` — can this interpreter build a real
   ``hermes_state.SessionDB`` (the gateway / session-resolver family);
 * ``require_hermes_profile_library()`` — can this interpreter reach
   ``hermes_cli.profiles`` at all (the ``HSCC_API_PROFILES_ROOT`` family in
-  ``test_profile_root.py``).
+  ``test_profile_root.py``);
+* ``require_hermes_persistence_doors()`` — can this interpreter reach the
+  1.0.2 public persistence doors at all (the 1.0.2-door reader family in
+  ``test_routes_activity.py``).
 
 They are different capabilities and must stay separately probed: ``hermes_state``
 needs ``ruamel.yaml`` and nothing of the CLI's, and a thin interpreter that
@@ -138,3 +142,49 @@ def require_hermes_profile_library():
                     f"{sys.executable} that resolves and writes through the "
                     "real hermes profile library; needs the hermes-agent "
                     "runtime / hermes venv, not just pytest (t_2cc3d482)")
+
+
+# --------------------------------------------------------------------------- #
+# Capability 3 — can this interpreter reach the 1.0.2 public persistence doors?
+# --------------------------------------------------------------------------- #
+
+def persistence_doors_import_error():
+    """``None`` when the 1.0.2 read doors import here, else the error as text.
+
+    The capability ``test_routes_activity.py`` needs for its fake-reader feed
+    cases is NOT ``SessionDB``: production
+    ``routes_activity._recent_tool_calls`` builds its scan requests from the
+    REAL public request types
+    (``persistence.conversation.messages.TranscriptRead`` and
+    ``persistence.conversation.sessions.RecentBrowseQuery``). On a thin
+    interpreter those imports raise INSIDE the production call, the route's
+    degrade-to-honest-200 path absorbs them as an empty tool-call feed, and
+    the assertions on feed CONTENT go RED instead of skipping — measured on
+    the CI thin leg (run 48954970848, and reproduced locally on a
+    requirements-ci-only venv, 2 failed / 10 passed / 1 skipped).
+
+    Same no-caching posture as capability 2: the check runs at call time,
+    because the hermes tree can reach ``sys.path`` later than collection.
+    """
+    try:
+        from persistence.conversation.messages import TranscriptRead  # noqa: F401
+        from persistence.conversation.sessions import RecentBrowseQuery  # noqa: F401
+        return None
+    except Exception as exc:  # noqa: BLE001 — the exception IS the report
+        return f"{type(exc).__name__}: {exc}"
+
+
+def require_hermes_persistence_doors():
+    """Skip the calling test when the 1.0.2 persistence doors are unreachable.
+
+    Same posture as :func:`require_hermes_state` — a real ``pytest.skip()``
+    carrying the import error itself, visible through the canonical runner's
+    ``-rs``, keyed on a capability and never on a version (t_02c98915).
+    """
+    error = persistence_doors_import_error()
+    if error is not None:
+        pytest.skip("persistence.conversation doors not importable on this "
+                    f"interpreter ({error}) — routes_activity builds its "
+                    "scan requests with the real 1.0.2 request types; needs "
+                    "the hermes-agent runtime / hermes venv, not just pytest "
+                    "(t_b66740cd)")

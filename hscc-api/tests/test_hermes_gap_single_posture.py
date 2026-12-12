@@ -82,7 +82,9 @@ SWEEP_ROOT = "hscc-api/tests"
 #: The owner's API. A ``def`` of one of these names anywhere else is a fork.
 OWNER_PROBES = ("hermes_state_import_error", "require_hermes_state",
                 "hermes_profile_library_import_error",
-                "require_hermes_profile_library")
+                "require_hermes_profile_library",
+                "persistence_doors_import_error",
+                "require_hermes_persistence_doors")
 
 #: Files that must obtain the gate from the owner (the four real-state-DB
 #: families the audit's roster lists for this leg).
@@ -99,6 +101,9 @@ CAPABILITY_REASONS = (
      "".join(("hermes", "_state not importable on this interpreter"))),
     ("hermes_cli.profiles",
      "".join(("hermes", "_cli.profiles not importable on this interpreter"))),
+    ("persistence.conversation doors",
+     "".join(("persistence.conversation doors",
+              " not importable on this interpreter"))),
 )
 
 #: The real session-DB module (assembled: this file sweeps for it).
@@ -517,6 +522,38 @@ def test_the_probes_are_capability_probes_on_both_sides():
     else:
         with pytest.raises(pytest.skip.Exception) as exc:
             require_hermes_state()
+        assert error in str(exc.value), (
+            "the skip must carry the import error itself, which is what the "
+            f"runner's stamp rule reads, got: {exc.value}")
+
+
+def test_the_persistence_door_probe_is_a_capability_probe_on_both_sides():
+    """Capability 3's posture, run in BOTH directions on every interpreter.
+
+    Same shape as the test above (t_02c98915), for the 1.0.2-door gate
+    t_b66740cd added: where the doors import, the gate must NOT skip — a gate
+    that skipped on the hermes venv too would silence the two feed-CONTENT
+    cases on EVERY posture and the leg would go green by erasure. Where the
+    doors do not import, the skip must carry the import error itself, because
+    that text is what the stamp rule reads.
+
+    Deliberately NOT gated by the thing it tests: it has to run on both sides.
+    """
+    from hermes_gap import (persistence_doors_import_error,
+                            require_hermes_persistence_doors)
+
+    error = persistence_doors_import_error()
+    if error is None:
+        try:
+            require_hermes_persistence_doors()
+        except pytest.skip.Exception as exc:
+            pytest.fail(
+                "the gate skipped although the persistence doors import on "
+                "this interpreter — the two feed-CONTENT cases would pass "
+                f"vacuously on every posture ({exc})")
+    else:
+        with pytest.raises(pytest.skip.Exception) as exc:
+            require_hermes_persistence_doors()
         assert error in str(exc.value), (
             "the skip must carry the import error itself, which is what the "
             f"runner's stamp rule reads, got: {exc.value}")

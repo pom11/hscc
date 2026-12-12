@@ -66,7 +66,12 @@ PY="${HSCC_TEST_PY:-$HOME/.hermes/hermes-agent/venv/bin/python}"
 #   hscc-api      tests/hermes_gap.py    require_hermes_state (SessionDB) /
 #                                        require_hermes_profile_library
 #                                        (``hermes_cli.profiles``: resolver +
-#                                        writer, test_profile_root.py)
+#                                        writer, test_profile_root.py) /
+#                                        require_hermes_persistence_doors
+#                                        (``persistence.conversation``: the
+#                                        1.0.2 public read doors the
+#                                        routes_activity scan builds its
+#                                        requests from, t_b66740cd)
 #   hscc-cluster  tests/hermes_gap.py    require_hermes_kanban_board (the board
 #                                        trio: schema + ``connect`` + dispatcher) /
 #                                        require_hermes_cli_plugins (VALID_HOOKS +

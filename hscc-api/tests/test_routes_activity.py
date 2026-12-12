@@ -35,6 +35,12 @@ Coverage required by the card (plus the port's regression pair):
     500 — the running rows survive;
   * t_a7188485: the real-store read returns the seeded tool calls (the old
     ``_conn`` path AttributeError'd and degraded to an empty feed).
+
+The two fake-reader feed-CONTENT cases (tool_call tied to card, tool-name
+shortening) are gated by ``require_hermes_persistence_doors`` (t_b66740cd):
+the fake stands in for the store only — production builds its scan requests
+from the real 1.0.2 request types, so those cases RUN on the hermes venv and
+SKIP, with the import error itself, on the thin sibling.
 """
 import json
 import threading
@@ -44,7 +50,7 @@ import pytest
 
 import api_server
 import routes_activity
-from hermes_gap import require_hermes_state
+from hermes_gap import require_hermes_persistence_doors, require_hermes_state
 
 
 # --------------------------------------------------------------------------- #
@@ -242,6 +248,13 @@ def test_feed_shows_running_card_with_no_tool_calls(running, token, fake_backing
 
 
 def test_feed_tool_call_tied_to_card(running, token, fake_backing):
+    # The fake store stands in for the reader, but production
+    # ``_recent_tool_calls`` still builds its requests from the REAL 1.0.2
+    # types (``TranscriptRead`` / ``RecentBrowseQuery``); on a thin
+    # interpreter that import raises inside the call and the feed degrades
+    # to zero tool rows, so this content assertion is unrunnable there
+    # (t_b66740cd — the two CI reds were exactly this).
+    require_hermes_persistence_doors()
     fake_backing.set_tasks([_A_CARD])
     reader = _fake_store_with_tools(
         dict(tool_name="terminal", timestamp=2000.0),
@@ -269,6 +282,8 @@ def test_feed_tool_call_tied_to_card(running, token, fake_backing):
 
 def test_feed_tool_name_from_tool_calls_json_shortens_namespace(running, token,
                                                                 fake_backing):
+    # Same posture as test_feed_tool_call_tied_to_card (t_b66740cd).
+    require_hermes_persistence_doors()
     fake_backing.set_tasks([_A_CARD])
     reader = _fake_store_with_tools(
         dict(tool_calls=[{"function": {"name": "and_this_is_a_very.long.namespace"}}],
