@@ -434,6 +434,7 @@ struct CardsRunningRectangularView: View {
 
 struct CardsRunningSmallView: View {
     let entry: CardsRunningEntry
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         Group {
@@ -503,7 +504,7 @@ struct CardsRunningSmallView: View {
             Spacer(minLength: 4)
             Text(value)
                 .font(NativeStyle.number(13))
-                .foregroundStyle(warn ? NativeStyle.warn : Color.primary)
+                .foregroundStyle(warn ? NativeStyle.warn : style.primaryTextColor)
         }
     }
 }

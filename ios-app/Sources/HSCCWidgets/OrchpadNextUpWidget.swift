@@ -241,12 +241,14 @@ private struct NextUpRow: View {
 
     /// The box border follows the same bucket test as the ranking and the
     /// P-label — one rank function deciding all three, so colour, word and
-    /// position cannot disagree about what a priority IS.
+    /// position cannot disagree about what a priority IS. The neutral ink is
+    /// the style's secondary text, not a system-scheme Color value (WIDGET-
+    /// THEME-INK: a Color.constant of primary/secondary follows the phone).
     private var ink: Color {
         switch row.priority {
         case 3: return NativeStyle.bad
         case 2: return NativeStyle.warn
-        default: return Color.secondary
+        default: return style.secondaryTextColor
         }
     }
 }

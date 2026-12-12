@@ -56,6 +56,26 @@ for f in "${WIDGET_VIEWS[@]}"; do
   fi
 done
 
+# 1b. No `Color.primary` / `Color.secondary` VALUE anywhere under the widget
+#     tree (WIDGET-THEME-INK, measured on the render harness: a Color VALUE of
+#     these follows the SYSTEM scheme, not the app theme — dark theme on a
+#     light-mode phone drew the P1 bucket row at luminance delta 1 on graphite,
+#     15 on ember/midnight/phosphor, invisible). The `.primary`/`.secondary`
+#     SHAPE STYLES are unaffected and stay; what is refused is the constant,
+#     which can only ever be a wrong fixed ink. Read the role from the style
+#     instead (style.primaryTextColor / style.secondaryTextColor — and
+#     systemTinted(for:) already adapts them for accented/vibrant rendering).
+#     Comments are excluded: prose naming the constant is the warning, not a
+#     call site (KanbanMonitor's Ink doc, w11's statCell note).
+ink_hits=$(grep -rn 'Color\.primary\|Color\.secondary' Sources/HSCCWidgets \
+           | grep -vE ':[0-9]+:[[:space:]]*(//|\*)' || true)
+if [ -z "$ink_hits" ]; then
+  ok "no Color.primary/Color.secondary value under Sources/HSCCWidgets"
+else
+  bad "a widget view draws a system-scheme Color.primary/secondary value (theme-invisible on a mismatched phone):"
+  printf '%s\n' "$ink_hits" | head -8
+fi
+
 # 2. No Theme palette/semantic colour or status helper left in a view.
 for f in "${WIDGET_VIEWS[@]}"; do
   hits=$(grep -nE 'Theme\.(Semantic|Palette|cardStatusColor)' "$f" \
