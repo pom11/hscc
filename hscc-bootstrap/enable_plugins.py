@@ -1186,6 +1186,140 @@ def ensure_memory_provider_everywhere(home=None, dry_run=False):
     return report
 
 
+# ── 1.0.2 tuning assert (card t_499a6f0c) ──────────────────────────────────
+# The reviewer's 2026-12-11 cutover tuning, applied by hand to the root config
+# and all 59 profiles during the Hermes 1.0.2 cutover and verified on-disk
+# this card (root + devops + orchestrator read back 7/7 shared keys, root 8/8).
+# Bootstrap must KEEP asserting them — a config written after the cutover
+# (a fresh profile, a ``--clone-from`` seed, a repaired config) otherwise comes
+# up untuned; in particular profiles do NOT inherit root's
+# ``delegation.max_iterations``, so every profile config needs its own 50.
+#
+# Fill-missing, never clobber — the house rule (see _ensure_goal_judge /
+# _ensure_memory_provider): an explicit value, however strict, is an operator
+# statement and stays byte-identical; only a MISSING key or an explicit
+# ``null`` is a hole and gets the fleet value. A non-mapping section
+# (``compression: on``) is an operator statement we cannot edit safely —
+# skipped, named on stderr, file untouched.
+#
+# The 8 MiB kanban value is ROOT-ONLY (measured: profiles have no ``kanban.
+# worker_log_rotate_bytes``; the rotate knob belongs to the dispatcher that
+# lives at the root, not to a profile).
+TUNING_1_0_2 = (
+    # (dotted key, fleet value, scope)
+    ("compression.idle_compact_after_seconds", 3600, "everywhere"),
+    ("compression.prepare_ahead", True, "everywhere"),
+    ("compression.max_attempts", 6, "everywhere"),
+    ("compression.proactive_prune_tokens", 64000, "everywhere"),
+    ("delegation.auto_resume", True, "everywhere"),
+    ("delegation.max_iterations", 50, "everywhere"),
+    ("skills.index_desc_limit", 200, "everywhere"),
+    ("kanban.worker_log_rotate_bytes", 8 * 1024 * 1024, "root"),
+)
+
+
+def _tuning_match(want, got):
+    """True iff ``got`` IS the fleet value — bool-safe (True != 1) and
+    type-strict, so a float ``50.0`` where an int 50 is the fleet value is a
+    different operator statement, not a match."""
+    if isinstance(want, bool) or isinstance(got, bool):
+        return got is want
+    return type(got) is type(want) and got == want
+
+
+def _ensure_tuning(cfg, is_root):
+    """Assert the 1.0.2 tuning on ONE config dict (in place).
+
+    Returns ``(changed, asserted, skipped)`` key-path lists: filled holes,
+    keys already carrying the fleet value, and explicit operator values left
+    byte-identical (the card's changed / asserted / skipped-stricter report).
+    Skipped entries carry the current value inline (``key=<value>``) so a
+    caller can name it; a non-mapping section is reported the same way.
+    """
+    changed, asserted, skipped = [], [], []
+    for dotted, want, scope in TUNING_1_0_2:
+        if scope == "root" and not is_root:
+            continue
+        section, key = dotted.split(".", 1)
+        sec = cfg.get(section)
+        if sec is None:
+            cfg[section] = {}
+            sec = cfg[section]
+        if not isinstance(sec, dict):
+            skipped.append(f"{dotted}={sec!r} (section is {type(sec).__name__}, "
+                           "not a mapping)")
+            continue
+        if key not in sec:
+            sec[key] = want
+            changed.append(dotted)
+        elif sec[key] is None:                # explicit null — a hole, not a statement
+            sec[key] = want
+            changed.append(dotted)
+        elif _tuning_match(want, sec[key]):
+            asserted.append(dotted)
+        else:
+            skipped.append(f"{dotted}={sec[key]!r}")
+    return changed, asserted, skipped
+
+
+def ensure_tuning_everywhere(home=None, dry_run=False):
+    """Assert the 1.0.2 tuning on the ROOT config AND every profile config.
+
+    Same tree walk and discipline as :func:`ensure_memory_provider_everywhere`
+    — and for the same t_267f9d88-class reason the root is derived from the
+    ARGUMENT, never ambient ``HERMES_HOME``: a dispatched worker carries a
+    profile-scoped home and an env-derived sweep would rewrite the live tree
+    from a test. A config that does not exist is Hermes' to create; a file is
+    backed up and rewritten ONLY when a key actually changes, so the steady
+    state and every re-run writes nothing.
+
+    Reports ``{config_path: {"changed": [...], "asserted": [...],
+    "skipped": [...]}}`` — the card's per-profile changed/asserted/
+    skipped-stricter detail; ``main()`` folds it to one count line. Skipped
+    entries also warn to stderr naming the label, key and current value (the
+    folded stdout count keeps the signal through bootstrap.sh's capture).
+    ``dry_run`` writes nothing and prints one ``[dry-run]`` plan line per
+    config.
+    """
+    root = backup_util._hermes_root(home or os.environ.get("HERMES_HOME")
+                                    or os.path.expanduser("~/.hermes"))
+    targets = [os.path.join(root, "config.yaml")]
+    profiles_dir = os.path.join(root, "profiles")
+    if os.path.isdir(profiles_dir):
+        for name in sorted(os.listdir(profiles_dir)):
+            targets.append(os.path.join(profiles_dir, name, "config.yaml"))
+    report = {}
+    for path in targets:
+        if not os.path.isfile(path):
+            continue                      # Hermes owns config creation
+        home_dir = os.path.dirname(os.path.abspath(path))
+        label = "root" if home_dir == root else os.path.basename(home_dir)
+        cfg, write = _load_config_preserving(path)
+        if cfg is None or write is None:
+            continue                      # unreadable/corrupt: Hermes' problem, not ours
+        if not isinstance(cfg, dict):
+            continue
+        is_root = home_dir == root
+        changed, asserted, skipped = _ensure_tuning(cfg, is_root)
+        report[path] = {"changed": changed, "asserted": asserted,
+                        "skipped": skipped}
+        for note in skipped:
+            print(f"[WARN] {label}: {note} — left as the operator set it",
+                  file=sys.stderr)
+        if dry_run:
+            if changed:
+                print(f"[dry-run] {label}: would assert "
+                      f"{', '.join(changed)} ({path})")
+            elif not skipped:
+                print(f"[dry-run] {label}: already asserted "
+                      f"({len(asserted)} key(s))")
+            continue                      # skipped-only: the WARN line above IS the line
+        if changed:
+            backup_util.backup_file(path)
+            write(path, cfg)
+    return report
+
+
 def _ensure_fallback(cfg):
     """Seed a fallback provider = the worker LB (M5), so a wedged orchestrator
     degrades to the worker tier instead of hanging. Only fills an EMPTY
@@ -1841,13 +1975,14 @@ def main(argv=None):
                              "--home; never runs the toolset/kanban/delegation/"
                              "hooks wiring.")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true",
-                        help="plan only: print the memory-provider wiring "
-                             "(one line per config in the tree, per action) "
-                             "and exit WITHOUT running the full enable() "
-                             "wiring and WITHOUT writing anything. The "
-                             "enable() family has no plan mode, so --dry-run "
-                             "deliberately plans just the memory sweep — the "
-                             "one write a re-run is most likely to make.")
+                        help="plan only: print the memory-provider wiring and "
+                             "the 1.0.2 tuning assert (one line per config in "
+                             "the tree, per action) and exit WITHOUT running "
+                             "the full enable() wiring and WITHOUT writing "
+                             "anything. The enable() family has no plan mode, "
+                             "so --dry-run deliberately plans just the two "
+                             "tree sweeps — the writes a re-run is most "
+                             "likely to make.")
     args = parser.parse_args(argv)
     if args.dry_run:
         # Nothing in the enable() family is plan-capable today, so a dry run
@@ -1855,6 +1990,9 @@ def main(argv=None):
         home = args.home if args.home is not None else _root_home()
         report = ensure_memory_provider_everywhere(home=home, dry_run=True)
         print(f"[dry-run] {len(report)} config(s) examined under {backup_util._hermes_root(home)}; "
+              "nothing written")
+        tune_report = ensure_tuning_everywhere(home=home, dry_run=True)
+        print(f"[dry-run] tuning: {len(tune_report)} config(s) examined; "
               "nothing written")
         return 0
     if args.plugins_tier_only:
@@ -1890,6 +2028,13 @@ def main(argv=None):
     # its current value and is never rewritten.
     mem_report = ensure_memory_provider_everywhere(
         home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
+    # The 1.0.2 tuning assert (TUNING_1_0_2) runs from main() exactly like the
+    # memory sweep above: same root-from-argument rule, same write discipline,
+    # enable()'s result-shape stays untouched. Skipped-stricter values warn to
+    # stderr naming label + key + current value; the folded line below keeps
+    # the count visible through bootstrap.sh's stdout capture.
+    tune_report = ensure_tuning_everywhere(
+        home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
     missing = res.get("config_missing")
     parts = [f"{k}: {', '.join(v)}" for k, v in res.items()
              if v and isinstance(v, (list, tuple))]
@@ -1913,6 +2058,17 @@ def main(argv=None):
             tally[status] = tally.get(status, 0) + 1
         parts.append("memory " + ", ".join(
             f"{n} {status}" for status, n in sorted(tally.items())))
+    # The tuning report is per-config KEY LISTS, so the memory fold above
+    # cannot count it. changed/asserted count CONFIGS; skipped counts KEYS —
+    # a skipped key is the unit an operator has to look at, and each one is
+    # already an individual WARN line on stderr.
+    if tune_report:
+        n_changed = sum(1 for r in tune_report.values() if r["changed"])
+        n_skipped = sum(len(r["skipped"]) for r in tune_report.values())
+        n_asserted = sum(1 for r in tune_report.values()
+                         if not r["changed"] and not r["skipped"])
+        parts.append(f"tuning {n_changed} changed, {n_asserted} asserted, "
+                     f"{n_skipped} skipped-stricter")
     # The hook-script install status is a dict, not a "changed" section; report
     # it separately as a status line if it failed so it is never silent.
     hf = res.get("hooks_file") or {}
