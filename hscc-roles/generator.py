@@ -951,6 +951,17 @@ def _carry_operator_sections(existing, generated):
     own. Generated headings always win: a stale copy of a generated section is
     dropped, never duplicated.
 
+    Generated-identity namespace guard (t_638590b5): the generator OWNS the
+    ``## Role: `` namespace — ``compose_soul`` emits exactly one such heading,
+    named after the role, and it is the only generated heading that varies
+    across generations. So an existing ``## Role: <other-name>`` heading that
+    is not one of the new generated headings is stale generated content from an
+    earlier generation, not operator content, and is DROPPED, never carried.
+    Without this guard a renamed lane keeps its dead identity forever: the
+    pre-#924 devops SOUL carried ``## Role: devops-engineer``, the regen wrote
+    the new ``## Role: devops`` section, and the idempotent carry re-appended
+    the old identity on every run — two identities in one SOUL.
+
     Idempotent: feeding the result back as *existing* yields the same text, so
     a second generator run is a byte-identical no-op. When there are no
     operator sections the generated text is returned byte-for-byte unchanged.
@@ -965,6 +976,7 @@ def _carry_operator_sections(existing, generated):
         section.rstrip("\n")
         for section in _h2_sections(existing)
         if section.splitlines()[0].strip() not in generated_headings
+        and not section.splitlines()[0].strip().startswith("## Role: ")
     ]
     if not kept:
         return generated
