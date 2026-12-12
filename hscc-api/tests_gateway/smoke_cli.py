@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """Smoke test: seed a named session + run `hermes chat --continue <title>`
-against the scratch home to confirm the corrected provider config answers."""
+against the scratch home to confirm the corrected provider config answers.
+
+t_8524b2aa: seeding re-pointed at hscc-api/tests/state_db_seam.py — the old
+``SessionDB.append_messages_batch`` is a shim verb 1.0.2 removed, and the
+former sys.path pin pointed at a long-removed task worktree.
+"""
 import os, subprocess, sys
 from pathlib import Path
-sys.path.insert(0, os.path.expanduser("~/dev/hscc/.worktrees/t_59cc6714/hscc-api"))
-from hermes_state import SessionDB
+
+_HSApi = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_HSApi / "tests"))
+import state_db_seam
 
 HOME = Path("/tmp/hscc_e2e_home")
 SID = "20260930_e2e_named_hscc"
-db = SessionDB(db_path=HOME / "state.db")
-try:
-    db.create_session(SID, source="cli", model="worker-model", profile_name="hscc-orch")
-    db.set_session_title(SID, "hscc")
-    db.append_messages_batch(SID, [
+state_db_seam.seed_state_db(
+    HOME / "state.db", SID, "hscc", "hscc-orch",
+    messages=[
         {"role": "user", "content": "seed user", "timestamp": 1759200000},
-        {"role": "assistant", "content": "seed assistant", "timestamp": 1759200050},
-    ])
-finally:
-    db.close()
+        {"role": "assistant", "content": "seed assistant",
+         "timestamp": 1759200050},
+    ],
+    model="worker-model")
 
 env = dict(os.environ)
 env["HERMES_HOME"] = str(HOME)

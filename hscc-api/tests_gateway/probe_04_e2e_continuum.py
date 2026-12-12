@@ -46,11 +46,20 @@ def check(name, cond, detail=""):
     print(f"[{PASS if cond else FAIL}] {name}" + (f"  — {detail}" if detail else ""))
 
 # --------------------------------------------------------------------------- #
-# Seam: point the resolver/backfill at the SCRATCH home's real state.db.
+# Seam: point the resolver/backfill at the SCRATCH home's real state.db —
+# the PRODUCTION door since t_8524b2aa (persistence_assembly reader/writer
+# over the same file). Seeding goes through the sanctioned test seeder
+# (hscc-api/tests/state_db_seam.py) — the removed shim verb
+# append_messages_batch throws on 1.0.2 (t_546f6aa6 module docstring).
 # --------------------------------------------------------------------------- #
-from hermes_state import SessionDB
+import persistence_assembly as _pa
+import state_store as _ss
+sys.path.insert(0, os.path.join(HSApi, "tests"))
+import state_db_seam
+
+
 def _open_scratch(profile, read_only=False):
-    return SessionDB(db_path=STATE_DB)
+    return _ss.ApiSessionStore(_pa, SCRATCH_HOME, read_only=read_only)
 routes_orchestrator._open_profile_session_db = _open_scratch
 
 # --------------------------------------------------------------------------- #
@@ -71,23 +80,19 @@ PHONE_TAG = "E2EPHONE_7f3a9c2e"
 SID = "20260930_e2e_named_hscc"
 
 def seed_named_session():
-    db = SessionDB(db_path=STATE_DB)
-    try:
-        db.create_session(SID, source="cli", model="worker-model",
-                          profile_name="hscc-orch")
-        db.set_session_title(SID, "hscc")
-        db.append_messages_batch(SID, [
+    state_db_seam.seed_state_db(
+        STATE_DB, SID, "hscc", "hscc-orch",
+        messages=[
             {"role": "user", "content": "first phone-originated continuity seed",
              "timestamp": SEED_TS},
             {"role": "assistant", "content": "first reply from the seed",
              "timestamp": SEED_TS + 50},
-        ])
-    finally:
-        db.close()
+        ],
+        model="worker-model")
 
 def read_session_messages(sid):
     """Return the message list for sid from the real scratch state.db."""
-    db = SessionDB(db_path=STATE_DB)
+    db = _open_scratch("hscc-orch", read_only=True)
     try:
         return db.get_messages(sid)
     finally:
@@ -96,19 +101,15 @@ def read_session_messages(sid):
 def _seed_named(title, profile="hscc-orch", sid=None):
     """Seed a named session (titled `title`) into the scratch state.db."""
     sid = sid or f"20260930_e2e_{title}"
-    db = SessionDB(db_path=STATE_DB)
-    try:
-        db.create_session(sid, source="cli", model="worker-model",
-                          profile_name=profile)
-        db.set_session_title(sid, title)
-        db.append_messages_batch(sid, [
+    state_db_seam.seed_state_db(
+        STATE_DB, sid, title, profile,
+        messages=[
             {"role": "user", "content": f"[{title}] seed user",
              "timestamp": SEED_TS},
             {"role": "assistant", "content": f"[{title}] seed assistant",
              "timestamp": SEED_TS + 50},
-        ])
-    finally:
-        db.close()
+        ],
+        model="worker-model")
     return sid
 
 def main():
@@ -299,8 +300,7 @@ def main():
     _seed_named("wallproj", "wallproj")
     saved_open = routes_orchestrator._open_profile_session_db
     def _broken_open(profile, read_only=False):
-        db = SessionDB(db_path=STATE_DB)
-        orig = db.get_messages
+        db = _open_scratch(profile, read_only=read_only)
         def boom(sid):
             raise RuntimeError("simulated state.db read failure")
         db.get_messages = boom
