@@ -881,6 +881,31 @@ else
   warn "ensure_review_feature failed — auto_review may be inactive"
 fi
 
+hdr "Install: gateway launchd plist invariants"
+# Re-assert the HSCC invariants on the gateway's launchd job definition: the
+# unscoped Label every supervisor transport and restart hint names, the
+# runtime-venv ProgramArguments, and the HSCC EnvironmentVariables block the
+# gateway's children inherit (see ensure_gateway_plist.py for why each one
+# matters and what a Hermes-side regen is measured to do to all three).
+# THIS STAGE IS READ-ONLY: a plist edit is not a reload, and loading or
+# unloading the fleet's own job stays an operator action, so the repair needs
+# an explicit --apply by hand. Non-fatal: warn, not die.
+GP="$BOOT_DIR/ensure_gateway_plist.py"
+GP_HINT="$PYBIN $GP --apply"
+if $DRY_RUN; then
+  plan "gateway plist: $GP --apply re-asserts the HSCC Label, ProgramArguments and EnvironmentVariables on the gateway's launchd job (backup-then-replace; the reload itself stays an operator action)"
+elif GP_OUT=$("$PYBIN" "$GP" 2>&1); then
+  GP_LINE=$(printf '%s\n' "$GP_OUT" | tail -1)
+  ok "gateway plist: ${GP_LINE#*|}"
+else
+  GP_RC=$?
+  GP_LINE=$(printf '%s\n' "$GP_OUT" | tail -1)
+  case "$GP_RC" in
+    10) warn "gateway plist drifted: ${GP_LINE#*|} — nothing written; review, then run: $GP_HINT" ;;
+    *)  warn "gateway plist not checked (${GP_LINE#*|}) — run: $GP" ;;
+  esac
+fi
+
 hdr "Install: default trigger rules"
 # Seed ~/.hscc/triggers.json with default alert rules (idempotent: only adds
 # rules whose id is not already present, preserves operator edits). Non-fatal.
