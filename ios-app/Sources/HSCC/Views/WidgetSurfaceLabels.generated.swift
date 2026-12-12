@@ -21,6 +21,7 @@ extension WidgetSurfaceKind {
         case .widgetThroughput: return "Throughput"
         case .widgetOrchpadNextUp: return "Orchpad next up"
         case .widgetTemperatures: return "Temperatures"
+        case .widgetOrchpadHealth: return "Orchpad health"
         }
     }
 
@@ -40,6 +41,7 @@ extension WidgetSurfaceKind {
         case .widgetThroughput: return "chart.line.uptrend.xyaxis"
         case .widgetOrchpadNextUp: return "list.bullet.rectangle"
         case .widgetTemperatures: return "thermometer.medium"
+        case .widgetOrchpadHealth: return "cross.case"
         }
     }
 }
