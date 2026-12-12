@@ -711,36 +711,28 @@ def _session_guard_config(ctx) -> tuple:
 
 
 def _open_profile_session_db(profile: str, read_only: bool = False):
-    """Open the orchestrator profile's ``state.db`` via Hermes' own SessionDB.
+    """Open the orchestrator profile's ``state.db`` on the 1.0.2 storage interface.
 
-    Returns a ``SessionDB`` bound to ``<profile>``'s state.db (the same DB the
-    ``hermes -p <profile> chat --continue`` invocation reads and writes), or
-    ``None`` when the profile is unresolvable / has no state.db (fail-safe: the
-    caller then skips the guard rather than guessing). We resolve the profile
-    directory through ``hermes_cli.profiles`` exactly like the session-search
-    tool does, so reads always target the RIGHT profile — never the API process's
-    own default profile.
+    Returns an :class:`state_store.ApiSessionStore` bound to ``<profile>``'s
+    state.db (the same DB the ``hermes -p <profile> chat --continue``
+    invocation reads and writes), or ``None`` when the profile is
+    unresolvable / has no state.db (fail-safe: the caller then skips the
+    guard rather than guessing). We resolve the profile directory through
+    ``hermes_cli.profiles`` exactly like the session-search tool does, so
+    reads always target the RIGHT profile — never the API process's own
+    default profile.
 
-    ``read_only=True`` opens the DB in read-only mode (no write lock) — the
-    safe choice for surfacing health (``_session_health``), so a busy profile's
-    state.db is never contended for a mere status read. The rotation path
-    (``_guard_session_bloat``) passes ``read_only=False`` (the default) because
-    it must retitle + create.
+    The door is ``persistence_assembly`` (t_8524b2aa): ``read_only=True``
+    takes the owned reader (never creates/migrates/repairs — the safe choice
+    for surfacing health, so a busy profile's state.db is never contended
+    for a mere status read); the rotation path (``_guard_session_bloat``)
+    takes the process-shared write door because it must retitle + create.
+    The deprecated ``hermes_state.SessionDB`` shim this used to build is
+    exactly what broke under 1.0.2 for this module's callers — see
+    ``state_store``'s module docstring for the verb-by-verb deltas.
     """
-    try:
-        from hermes_cli import profiles as profiles_mod
-        from hermes_state import SessionDB
-        from pathlib import Path as _Path
-        canon = profiles_mod.normalize_profile_name(profile)
-        profiles_mod.validate_profile_name(canon)
-        if not profiles_mod.profile_exists(canon):
-            return None
-        db_path = _Path(profiles_mod.get_profile_dir(canon)) / "state.db"
-        if not db_path.exists():
-            return None
-        return SessionDB(db_path=db_path, read_only=read_only)
-    except Exception:
-        return None
+    import state_store
+    return state_store.open_profile_state(profile, read_only=read_only)
 
 
 # --------------------------------------------------------------------------- #
@@ -1139,17 +1131,27 @@ def _rotate_session(db, profile: str, session: str) -> dict:
         db.set_session_title(old_id, retired_title)
 
     new_id = f"{_time.strftime('%Y%m%d')}_rot_{_uuid.uuid4().hex[:6]}"
-    db.create_session(
+    # One transaction for create+title (ApiSessionStore): a crash can no
+    # longer leave an untitled rot_<id> row titled nothing (the pre-port
+    # create-then-title pair could).
+    action, created = db.ensure_titled_session(
         new_id,
         source="cli",
         model="orchestrator-model",
+        title=session,
         profile_name=profile,
     )
-    db.set_session_title(new_id, session)
+    if action != "created":
+        # Lost the title to a concurrent writer between our retitle and our
+        # create: raise, exactly as the pre-port create/title pair did, so
+        # _do_rotation fails SAFE (reports no rotation) instead of claiming
+        # a fresh row that is not titled ``session``.
+        raise RuntimeError(
+            f"rotation create refused: a session already holds title {session!r}")
     return {
         "retired_session": old_id,
         "retired_title": retired_title if old_id else None,
-        "session": new_id,          # now the live session titled ``session``
+        "session": created or new_id,  # now the live session titled ``session``
         "created_at": new_id,
     }
 
@@ -1185,14 +1187,14 @@ def _ensure_session_exists(profile: str, session: str) -> dict | None:
     import time as _time
     import uuid as _uuid
     try:
-        if db.resolve_session_by_title(session):
-            return None   # already exists — never clobber
         new_id = f"{_time.strftime('%Y%m%d')}_first_{_uuid.uuid4().hex[:6]}"
-        db.create_session(new_id, source="cli", model="orchestrator-model",
-                          profile_name=profile)
-        db.set_session_title(new_id, session)
+        action, created = db.ensure_titled_session(
+            new_id, source="cli", model="orchestrator-model", title=session,
+            profile_name=profile)
+        if action == "exists":
+            return None   # already exists — never clobber
         return {
-            "created_session": new_id,
+            "created_session": created or new_id,
             "profile": profile,
             "title": session,
         }

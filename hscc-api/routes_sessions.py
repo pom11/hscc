@@ -26,9 +26,10 @@ Contract:
 
 Design notes:
 
-  * Session source-of-truth is ``hermes_state.SessionDB`` via the exact same
-    ``routes_orchestrator._open_profile_session_db`` helper the bloat-guard
-    uses — reads target the RIGHT profile's state.db, never the API process's
+  * Session source-of-truth is the 1.0.2 storage interface behind the exact
+    same ``routes_orchestrator._open_profile_session_db`` helper the
+    bloat-guard uses (a ``state_store.ApiSessionStore`` since t_8524b2aa) —
+    reads target the RIGHT profile's state.db, never the API process's
     own default profile. The read path opens it read-only (no write lock,
     so a busy profile's DB is never contended for a status list); mutations
     open it read-write.
@@ -179,17 +180,12 @@ def _backing_list_sessions(profile: str, context_window: int) -> list | None:
     if db is None:
         return None
     try:
-        # The profile's own state.db — every row here is that profile's. Surface
-        # the LISTABLE set (root/branch sessions; sub-agent runs hidden),
-        # non-archived, newest first, mirroring the CLI's `/resume` mental model.
-        rows = db._conn.execute(
-            """
-            SELECT * FROM sessions
-            WHERE archived = 0
-              AND (parent_session_id IS NULL)
-            ORDER BY COALESCE(ended_at, started_at) DESC, started_at DESC, id DESC
-            """
-        ).fetchall()
+        # The profile's own state.db — every row here is that profile's.
+        # Public listing via the state-store handle (t_8524b2aa): full
+        # session rows, non-archived, newest first (see
+        # ApiSessionStore.list_root_sessions for the honest
+        # projection/order deltas vs the old raw SELECT).
+        rows = db.list_root_sessions()
     finally:
         db.close()
     return [_row_to_session(r, context_window) for r in rows]
@@ -300,20 +296,19 @@ def handle_sessions_compact(server, ctx, query, body):
     try:
         row = _resolve_session(db, session_id)
         title = row.get("title") or session_id
-        db._conn.execute(
-            "UPDATE sessions SET "
-            "compression_failure_error = NULL, "
-            "compression_fallback_streak = 0, "
-            "compression_ineffective_count = 0 "
-            "WHERE id = ?",
-            (session_id,),
-        )
-        db._conn.commit()
+        # Public re-arm (t_8524b2aa): zeroes the two public latch columns.
+        # HONEST DELTA: 1.0.2 has no public verb clearing the stored
+        # compression_failure_error TEXT (see
+        # ApiSessionStore.clear_compression_latches) — it survives until the
+        # compressor's own next pass replaces it, and the bloat verdict keys
+        # on any of the three, so the response says exactly what cleared.
+        db.clear_compression_latches(session_id)
         return 200, {
             "session_id": session_id,
             "title": title,
             "message": "compaction re-armed (native compaction will fire on "
-                       "the next turn)",
+                       "the next turn); compression_failure_error text is "
+                       "kept until the compressor's next pass replaces it",
             "speak": f"Re-armed compaction on session '{title}' — the next "
                      f"turn will compact it for real.",
         }

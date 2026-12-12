@@ -48,7 +48,6 @@ so the delta is recorded and accepted, not silently ignored.
 from __future__ import annotations
 
 import logging
-import re
 import sys
 from pathlib import Path
 
@@ -63,10 +62,19 @@ from flightdeck.core import project_lifecycle as _plc  # noqa: E402
 
 log = logging.getLogger("hscc-api.state-store")
 
-# The gateway's own holder shape on the serve window (t_4bcfd5cf): a TUI
-# turn-lease holder string as hermes stamps it, e.g.
-#   "pid=4242:turn=9f3c…:platform=tui"
-_TUI_LEASE_HOLDER = re.compile(r"(^|:)platform=tui$")
+
+def _is_tui_lease_holder(holder: str) -> bool:
+    """True when a ``session_turn_leases`` holder names the TUI platform —
+    the gateway's own classifier (``gateway_driver._is_tui_turn_lease``,
+    tested in test_gateway_driver), imported lazily so this module never
+    drags the driver's dependency tree into a plain state read. Fail-closed:
+    anything but a clean ``:platform=tui`` (prefix) match is False — a lease
+    we would not release is a lease left alone."""
+    try:
+        import gateway_driver
+        return bool(gateway_driver._is_tui_turn_lease(holder or ""))
+    except Exception:  # noqa: BLE001 — fail-closed: never release on a guess
+        return False
 
 
 class ApiSessionStore(_plc.SessionDBHandle):
@@ -77,7 +85,29 @@ class ApiSessionStore(_plc.SessionDBHandle):
     a reader.
     """
 
-    # -- reads ------------------------------------------------------------ #
+    # -- reads (public repository verbs) ------------------------------------ #
+
+    def get_messages(self, session_id, include_inactive=False,
+                     include_compacted=False, limit=None, offset=0,
+                     latest=False, after_id=None, include_ancestors=False,
+                     **kwargs):
+        """Transcript rows, 1:1 with the pre-port shim forward (same
+        TranscriptRead mapping the shim's own get_messages does): the
+        store-tail/backfill callers page with ``after_id``/``latest``/``limit``
+        and the shared handle's version would silently swallow them."""
+        self._require_open()
+        from persistence.conversation.messages import TranscriptRead, TranscriptView
+        if include_inactive:
+            view = TranscriptView.ALL
+        elif include_compacted:
+            view = TranscriptView.DISPLAY
+        else:
+            view = TranscriptView.ACTIVE
+        request = TranscriptRead(view=view, limit=limit, offset=offset,
+                                 latest=latest, after_id=after_id,
+                                 include_lineage=include_ancestors)
+        rows = self._db.messages.read_transcript(session_id, request)
+        return [row.as_wire_row() for row in rows]
 
     def get_session_by_title(self, title):
         """One full session row for a titled session, or None.
@@ -194,7 +224,7 @@ class ApiSessionStore(_plc.SessionDBHandle):
             raise RuntimeError("session db handle is read-only")
         try:
             holder = self._read_tui_lease_holder(session_id)
-            if not holder or not _TUI_LEASE_HOLDER.search(holder):
+            if not _is_tui_lease_holder(holder):
                 return False
             self._db.coordination.release_turn_lease(
                 session_id=session_id, holder=holder)

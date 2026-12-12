@@ -1567,23 +1567,14 @@ class GatewayDriver:
         if db is None:
             return
         try:
-            # hermes' own key derivation (compression-parent walk to the
-            # conversation/lineage root) — the row the serve's acquire used.
-            key = db._session_turn_lease_key(session_id)
-            row = db._read_one(
-                "SELECT holder FROM session_turn_leases WHERE conversation_id = ?",
-                (key,))
-            holder = row[0] if row is not None else None
-            if holder and _is_tui_turn_lease(holder):
-                # First-class, identity-checked, idempotent release; a no-op if
-                # the holder already changed or the row is gone.
-                db.release_session_turn_lease(session_id, holder)
+            if db.release_turn_lease_if_tui(session_id):
+                # First-class, identity-checked, idempotent public release
+                # (t_8524b2aa); a no-op if the holder already changed or the
+                # row is gone. Holder read + TUI scoping live in the seam
+                # (state_store.ApiSessionStore).
                 log.info("gateway: released TUI turn lease on session %s "
                          "(project %s, profile %s)",
                          session_id, self.config.project, profile)
-            elif holder:
-                log.debug("gateway: not releasing %s turn lease on %s (not a "
-                          "TUI holder: %r)", self.config.project, session_id, holder)
         except Exception as exc:  # noqa: BLE001 — never break stop()
             log.warning("gateway: failed to release turn lease on %s: %r",
                         session_id, exc)

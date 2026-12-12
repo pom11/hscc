@@ -419,33 +419,26 @@ def test_interrupt_fails_when_not_connected():
 # --------------------------------------------------------------------------- #
 
 class _FakeLeaseDB:
-    """A minimal SessionDB stand-in recording lease-release behaviour.
+    """A minimal ApiSessionStore stand-in recording lease-release behaviour.
 
-    Mirrors the real SessionDB surface the driver touches: the conversation-key
-    derivation, the holder read, the identity-checked release, and close().
-    ``holder`` is what ``_read_one`` returns for the conversation; ``None``
-    means no lease row (the idle / already-stopped case).
+    Mirrors the seam surface the driver touches since t_8524b2aa:
+    ``release_turn_lease_if_tui()`` — the seam's own compound verb (holder
+    read + TUI scoping + the public ``coordination.release_turn_lease``,
+    all inside :class:`state_store.ApiSessionStore`) — and ``close()``.
+    ``released`` is what the verb returns (True: a lease was released);
+    ``calls`` records the session ids the driver passed. TUI scoping and
+    holder discovery are the SEAM's contract, tested in
+    test_state_store.py, not re-asserted through the driver.
     """
 
-    def __init__(self, holder=None):
-        self.holder = holder
-        self.releases = []      # (session_id, holder) pairs passed to release
-        self.reads = []         # (sql, params) pairs passed to _read_one
+    def __init__(self, released=True):
+        self.released = released
+        self.calls = []         # session_id values passed to the verb
         self.closed = False
-        self.keyed = None       # session_id passed to _session_turn_lease_key
 
-    def _session_turn_lease_key(self, session_id):
-        self.keyed = session_id
-        return f"conv-{session_id}"
-
-    def _read_one(self, sql, params):
-        self.reads.append((sql, params))
-        if self.holder is None:
-            return None
-        return (self.holder,)
-
-    def release_session_turn_lease(self, session_id, holder):
-        self.releases.append((session_id, holder))
+    def release_turn_lease_if_tui(self, session_id):
+        self.calls.append(session_id)
+        return self.released
 
     def close(self):
         self.closed = True
@@ -495,46 +488,44 @@ def test_is_tui_turn_lease():
 
 
 def test_stop_releases_tui_turn_lease(monkeypatch, tui_driver):
-    """stop() releases the serve's TUI turn lease on the pinned session via the
-    first-class primitive, then closes the DB."""
-    fake = _FakeLeaseDB(holder="pid=999:turn=t-1:platform=tui")
+    """stop() runs the seam's lease-release verb on the pinned session, then
+    closes the DB (t_8524b2aa: the verb is the compound public-door release;
+    holder read + TUI scoping are the seam's own contract)."""
+    fake = _FakeLeaseDB(released=True)
     calls = _redirect_profile_db(monkeypatch, fake)
 
     tui_driver.stop()
 
     # The opener was used once, in WRITE mode (the delete needs a writable db).
     assert calls == [False]
-    # The release reached hermes' primitive with the exact discovered holder.
-    assert fake.releases == [("sess-123", "pid=999:turn=t-1:platform=tui")]
-    # The key derivation + holder read went through the same session.
-    assert fake.keyed == "sess-123"
-    assert fake.reads[0][1] == ("conv-sess-123",)
+    # The release verb ran exactly once, for the pinned session.
+    assert fake.calls == ["sess-123"]
     # The db is closed so no handle leaks.
     assert fake.closed is True
 
 
 def test_stop_with_no_lease_is_clean_noop(monkeypatch, tui_driver):
-    """stop() with no turn-lease row is a no-op — no release, no error."""
-    fake = _FakeLeaseDB(holder=None)
+    """stop() with no turn-lease row is a no-op — the verb declines, no error."""
+    fake = _FakeLeaseDB(released=False)
     calls = _redirect_profile_db(monkeypatch, fake)
 
     tui_driver.stop()
 
     assert calls == [False]
-    assert fake.releases == []
+    assert fake.calls == ["sess-123"]   # the verb ran and found nothing
     assert fake.closed is True
 
 
-def test_stop_does_not_release_non_tui_lease(monkeypatch, tui_driver):
-    """A lease from another surface (e.g. telegram) on the SAME conversation is
-    never released — release is scoped to TUI-platform leases only."""
-    fake = _FakeLeaseDB(holder="pid=111:turn=tg-9:platform=telegram")
+def test_stop_release_noop_when_seam_declines(monkeypatch, tui_driver):
+    """When the seam declines to release (no row, or a non-TUI holder — the
+    scoping lives inside ApiSessionStore since t_8524b2aa and is tested in
+    test_state_store.py), stop() is a clean no-op that still closes."""
+    fake = _FakeLeaseDB(released=False)
     calls = _redirect_profile_db(monkeypatch, fake)
 
     tui_driver.stop()
 
     assert calls == [False]
-    assert fake.releases == []
     assert fake.closed is True
 
 
@@ -545,13 +536,13 @@ def test_stop_already_stopped_does_not_open_db(monkeypatch):
                         session_id="sess-123", profile="hscc-orch")
     drv = GatewayDriver(cfg)
     drv._alive = False  # not started / already stopped
-    fake = _FakeLeaseDB(holder="pid=999:turn=t-1:platform=tui")
+    fake = _FakeLeaseDB()
     calls = _redirect_profile_db(monkeypatch, fake)
 
     drv.stop()
 
     assert calls == []
-    assert fake.releases == []
+    assert fake.calls == []
     assert fake.closed is False
 
 
@@ -561,13 +552,13 @@ def test_stop_without_pinned_session_does_not_open_db(monkeypatch):
     cfg = GatewayConfig(host="127.0.0.1", port=1, token="t", project="hscc")
     drv = GatewayDriver(cfg)
     drv._alive = True
-    fake = _FakeLeaseDB(holder="pid=999:turn=t-1:platform=tui")
+    fake = _FakeLeaseDB()
     calls = _redirect_profile_db(monkeypatch, fake)
 
     drv.stop()
 
     assert calls == []
-    assert fake.releases == []
+    assert fake.calls == []
 
 
 def test_stop_unreachable_db_is_clean_noop(monkeypatch, tui_driver):
@@ -584,10 +575,10 @@ def test_stop_release_exception_is_swallowed(monkeypatch, tui_driver):
     """An exception inside the release path never propagates out of stop() —
     the driver always stops cleanly (best-effort contract)."""
     class _ExplodingDB(_FakeLeaseDB):
-        def _session_turn_lease_key(self, session_id):
+        def release_turn_lease_if_tui(self, session_id):
             raise RuntimeError("boom")
 
-    fake = _ExplodingDB(holder="pid=999:turn=t-1:platform=tui")
+    fake = _ExplodingDB()
     calls = _redirect_profile_db(monkeypatch, fake)
 
     tui_driver.stop()  # must not raise
