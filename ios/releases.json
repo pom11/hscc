@@ -1,5 +1,11 @@
 [
   {
+    "build": 10,
+    "notes_url": "https://pom11.github.io/hscc/ios/notes/1.5.0.html",
+    "released_at": "2026-12-12T14:51:28Z",
+    "version": "1.5.0"
+  },
+  {
     "build": 9,
     "notes_url": "https://pom11.github.io/hscc/ios/notes/1.4.4.html",
     "released_at": "2026-11-22T20:20:09Z",
