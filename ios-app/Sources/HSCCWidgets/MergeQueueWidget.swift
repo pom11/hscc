@@ -464,7 +464,6 @@ private struct PipelineTrack: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
->>>>>>> 95acfb75 (ios(widgets): MergeQueue ink follows the theme, not the system scheme)
     }
 }
 
