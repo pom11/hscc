@@ -573,7 +573,10 @@ struct SmallMergeQueue: View {
                 MergeQueueOffView(entry: entry)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 6) {
-                    NativeHeader(title: "Merge Queue", right: head.project)
+                    // No right slot at systemSmall: chip + caption + project
+                    // ellipsize BOTH at 158pt (pixel-proven). The caption is
+                    // the brand — it stays whole; the project rides M and L.
+                    NativeHeader(title: "Merge Queue")
                     Text(head.prLabel)
                         .font(NativeStyle.number(22, weight: .bold))
                         .foregroundStyle(.primary)
