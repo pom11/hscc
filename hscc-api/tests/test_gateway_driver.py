@@ -411,11 +411,13 @@ def test_interrupt_fails_when_not_connected():
     assert drv.interrupt() is False
 
 # --------------------------------------------------------------------------- #
-# t_4bcfd5cf / t_2fbb1a42 — stop() prompts the serve to release its turn lease
-# for a prompt CLI handoff. Hermes 1.0.2 retired the third-process release
-# (SessionDB private surface + an exact-foreign-holder release verb), so the
-# driver now types its stop nudge over the PTY it owns and the lease's OWNER
-# releases it. Hermetic: a recording fake pty stands in for the socket; no
+# PR #949 reviewer fixup — stop() is LOCAL-ONLY. The draft's Ctrl-C + CR nudge
+# into the serve's PTY aborted whatever turn the orchestrator was mid-way
+# through on every app-view close; closing a view must never interrupt a live
+# turn. 1.0.2 offers no sanctioned detach verb (attach mints a ticket, tickets
+# answers ticket requests) and a foreign release is identity-fenced, so stop()
+# performs NO remote call at all: only local socket closes reach the wire.
+# Hermetic: a recording fake pty/events stands in for the sockets; no
 # state.db, no sockets, no live serve is touched.
 # --------------------------------------------------------------------------- #
 
@@ -435,34 +437,34 @@ class _FakePty:
         self.ops.append(("close",))
 
 
-def _nudged_driver(ops, raise_on_send=None):
-    """A live driver with a recording fake pty attached (never started)."""
+def _stopped_driver(ops):
+    """A live driver with recording fake pty+events attached (never started)."""
     cfg = GatewayConfig(host="127.0.0.1", port=1, token="t", project="hscc",
                         session_id="sess-123", profile="hscc-orch")
     drv = GatewayDriver(cfg)
     drv._alive = True
-    drv._pty = _FakePty(ops, raise_on_send=raise_on_send)
+    drv._pty = _FakePty(ops)
+    drv._events = _FakePty(ops)
     return drv
 
 
-def test_stop_nudges_serve_turn_over_pty():
-    """stop() writes Ctrl-C + CR to the pty (the owner-side release nudge)
-    BEFORE the socket closes — the serve then releases its own lease."""
+def test_stop_with_live_turn_sends_no_bytes_over_pty():
+    """stop() types NOTHING into either socket — no Ctrl-C, no CR.
+
+    The reviewer's regression: a view close with a running turn must leave
+    the turn running. Any byte on either socket would be an interrupt
+    surface; only the two local closes may appear, in any order."""
     ops = []
-    drv = _nudged_driver(ops)
+    drv = _stopped_driver(ops)
     drv.stop()
 
-    sends = [rest[0] for op, *rest in ops if op == "send"]
-    assert sends[:2] == ["\x03", "\r"]
-    # The nudge lands before the pty close, or the serve never sees it.
-    first_close = next(i for i, (op, *_) in enumerate(ops) if op == "close")
-    nudge_idx = next(i for i, (op, *rest) in enumerate(ops)
-                     if op == "send" and rest and rest[0] == "\r")
-    assert nudge_idx < first_close
+    assert [op for op in ops if op[0] == "send"] == []
+    assert ops.count(("close",)) == 2  # pty + events, local teardown only
+    assert drv._pty is None and drv._events is None
 
 
 def test_stop_degraded_no_pty_is_clean_noop():
-    """A degraded driver (no pty) stops cleanly — no nudge, no raise."""
+    """A degraded driver (no pty) stops cleanly — no send, no raise."""
     cfg = GatewayConfig(host="127.0.0.1", port=1, token="t", project="hscc",
                         session_id="sess-123", profile="hscc-orch")
     drv = GatewayDriver(cfg)
@@ -470,13 +472,14 @@ def test_stop_degraded_no_pty_is_clean_noop():
     drv.stop()  # must not raise
 
 
-def test_stop_nudge_write_failure_is_swallowed():
-    """A pty write failure during the nudge never propagates out of stop();
-    the remaining teardown (socket closes) still runs."""
+def test_stop_is_idempotent_after_teardown():
+    """A second stop() on a dead driver touches nothing at all."""
     ops = []
-    drv = _nudged_driver(ops, raise_on_send=ConnectionError("gone"))
-    drv.stop()  # must not raise
-    assert ops == [("close",)]  # only the teardown close reached the fake
+    drv = _stopped_driver(ops)
+    drv.stop()
+    ops.clear()
+    drv.stop()
+    assert ops == []
 
 
 def test_no_hermes_internals_reach():

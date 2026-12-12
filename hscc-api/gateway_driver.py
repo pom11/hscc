@@ -1562,65 +1562,35 @@ class GatewayDriver:
 
     # -- teardown ----------------------------------------------------------- #
 
-    def _interrupt_serve_turn(self) -> None:
-        """Ask the serve to stop an in-flight turn so it releases its own lease.
-
-        While this driver held a PTY open on the project's named session, the
-        upstream ``hermes serve`` kept a rolling durable turn-lease row in the
-        profile's ``session_turn_leases`` table (holder
-        ``pid=<serve pid>:turn=<turn id>:platform=tui``). While that lease was
-        live, an immediate ``hermes chat --continue <project>`` on the
-        operator's CLI was refused SESSION_NOT_OWNED.
-
-        The pre-1.0.2 implementation reached into ``SessionDB`` private
-        surface to clear that row from here (conversation-key derivation + a
-        raw holder read + a foreign-holder release). Hermes 1.0.2 removed
-        exactly that access as a class: every non-guide ``SessionDB``
-        attribute now raises AttributeError("...use the storage interface
-        instead"), and the public ``coordination`` repository exposes only
-        ``release_turn_lease(session_id, holder)`` — which deletes a row that
-        names an EXACT holder — with no public verb to read a foreign
-        holder. A third process therefore can no longer name the serve's
-        lease, by design: the fence is identity-checked at release.
-
-        The 1.0.2-correct equivalent keeps the same user-visible goal
-        (prompt CLI handoff) through the one transport this driver owns:
-        the PTY. Typing the same Ctrl-C + CR that the app's cancel button
-        already sends (:meth:`interrupt`) makes the serve stop the turn as
-        its own owner; when the turn ends, the serve's own release path
-        (hermes ``agent/turn_facade_lease.py`` / gateway session teardown)
-        clears the lease, and the CLI handoff proceeds. After the PTY
-        closes, the serve's own client-gone teardown governs the session.
-
-        Best-effort: a degraded driver has no PTY, a write can fail, and
-        a stray Ctrl-C on an idle TUI is harmless — every path here is a
-        clean no-op that never raises from stop().
-        """
-        pty = self._pty
-        if pty is None:
-            return
-        try:
-            with self._send_lock:
-                pty.send_text("\x03")
-                time.sleep(0.1)
-                pty.send_text("\r")
-        except Exception:  # noqa: BLE001 — never break stop()
-            log.debug("gateway: stop nudge to serve turn %s failed",
-                      self.config.project)
-
     def stop(self) -> None:
-        """Close both upstream sockets, stop the reader threads, and prompt the
-        serve to release the pinned session's turn lease for a prompt CLI
-        handoff."""
+        """Close both upstream sockets and stop the reader threads.
+
+        LOCAL-ONLY teardown — closing the app's chat view must never
+        interrupt a live orchestrator turn. The PR #949 draft typed a
+        Ctrl-C + CR nudge into the serve's PTY here so the lease's owner
+        would stop its in-flight turn and release the rolling
+        ``session_turn_leases`` row promptly; the reviewer caught that this
+        ABORTS whatever turn the orchestrator is mid-way through on every
+        view close (and the CR can submit an empty line). Dropped.
+
+        Nothing here is remote now, and that is deliberate:
+        """
         if not self._alive:
             return
         self._alive = False
         self._stop_evt.set()
-        # Ask the serve to stop its in-flight turn so its OWN release path
-        # clears the TUI turn lease promptly (1.0.2 made a third-party
-        # release impossible; see _interrupt_serve_turn). Best-effort and
-        # must never raise; the bytes are flushed before the sockets close.
-        self._interrupt_serve_turn()
+        # No detach verb exists on the sanctioned 1.0.2 client surface —
+        # ``hermes gateway attach`` only mints the WS URL + single-use
+        # ticket and ``hermes gateway tickets`` only answers ticket
+        # requests — and a third-party lease release is identity-fenced to
+        # the holder by design, so stop() drops the local handles and does
+        # NOTHING remote. The reapers, measured 2026-12-12 on a throwaway
+        # 1.0.2 profile via the public coordination verbs (PR #949): a
+        # running turn keeps its lease until the serve's own owner-side
+        # release clears it at turn end; a refreshless (stale-attach) lease
+        # whose holder pid lives is reclaimed 300 s (the TTL) after its
+        # LAST refresh (accepted at +306 s, 10 s probe granularity); a dead
+        # holder's row — even 293 s fresh — is reclaimed instantly.
         # Restore the default (no-op) WS relay hook for our project.
         if self._relay_hook is not None:
             import routes_ws as _routes_ws
