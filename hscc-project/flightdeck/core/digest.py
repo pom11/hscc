@@ -178,18 +178,19 @@ def _open_default_store_reader(profile):
 def _read_active_transcript(reader, session_id: str) -> list[dict]:
     """ACTIVE-view transcript rows for ``session_id`` via the public door.
 
-    ``reader.messages.read_transcript`` with the DEFAULT request is the
-    ACTIVE view — exactly the ``active = 1`` rows, chronological, decoded;
-    ``TranscriptRow.as_wire_row()`` emits the stored row dict (``role``,
-    ``content``, ``tool_calls``, ``active``), the shape the decision
-    whitelist reads. Tests inject a duck-typed reader returning the SAME
-    wire-row dicts directly (rows without ``as_wire_row`` pass through
-    unchanged), so the seam shape stays the production row shape.
+    ``reader.messages.read_transcript`` is called with NO request argument:
+    the door's own default (``request: TranscriptRead = TranscriptRead()``)
+    IS the ACTIVE view — exactly the ``active = 1`` rows, chronological,
+    decoded — so the production read is identical while the call itself
+    needs no runtime import. That matters because tests inject a duck-typed
+    reader (returning the same ``as_wire_row`` dicts directly; rows without
+    ``as_wire_row`` pass through unchanged): an injected seam must run in an
+    interpreter without the Hermes runtime tree on sys.path, and importing
+    ``TranscriptRead`` here made every injected read fail-soft to
+    ``message_count=0`` on such a runner (PR #964's red leg).
     """
-    from persistence.conversation.messages import TranscriptRead
-
     rows = []
-    for row in reader.messages.read_transcript(session_id, TranscriptRead()):
+    for row in reader.messages.read_transcript(session_id):
         rows.append(row.as_wire_row() if hasattr(row, "as_wire_row") else row)
     return rows
 
