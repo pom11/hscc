@@ -688,6 +688,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
              .widgetOrchpadNextDue, .widgetOrchpadNextUp,
+             .widgetOrchpadHealth,
              .widgetThroughput, .widgetTemperatures, .liveActivityClusterHealth:
             return []
         }
