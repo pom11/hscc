@@ -112,6 +112,14 @@ never contacted, operator ~/.hermes never written.
   (e.g. print the FIRST user message verbatim), never a token the prompt
   itself carries.
 
-## Verdict + exit-code contract
+## VERIFIED
 
-TBD.
+Full PATCHED probe, fresh isolated home /tmp/hscc_qa_full + isolated
+`hermes serve --isolated` 127.0.0.1:9212 (qa_full_run.py):
+**RESULT: 13/13 checks passed, PROBE_EXIT 0** — including B3 (feed
+advanced), B4 (phone row in state.db), B5 (verbatim retrieval proof,
+phrase absent from the prompt). Residual non-blocking stderr worth its own
+card later: `gateway: failed to release turn lease on ...:
+hermes_state.SessionDB has no attribute '_session_turn_lease_key'` — a
+1.0.2 retired-private-method survivor in the driver's cleanup path; it did
+not affect the outcome.
