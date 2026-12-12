@@ -94,7 +94,9 @@ def test_registry_exists_and_covers_the_feature_rows():
                     "kanban_enforce", "main_board", "main_wakeups",
                     "budget_hook", "node_pauses",
                     "node_pause_expiry", "main_only_surface",
-                    "orch_wake_subs", "process_posture", "orchpad"], \
+                    "orch_wake_subs", "process_posture", "orchpad",
+                    "hermes_runtime_pin", "memori_envs",
+                    "gateway_plist_env"], \
         "registry order is row order"
 
 
@@ -137,7 +139,10 @@ def test_registry_seam_names_match_the_run_doctor_signature():
                                      "_main_only_surface_check",
                                      "_orch_wake_subs_check",
                                      "_process_posture_check",
-                                     "_orchpad_check"}
+                                     "_orchpad_check",
+                                     "_hermes_runtime_pin_check",
+                                     "_memori_envs_check",
+                                     "_gateway_plist_env_check"}
     assert "_main_board_check" not in declared, \
         "a new row must not add a keyword to run_doctor()'s signature"
 
