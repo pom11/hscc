@@ -11,7 +11,8 @@
 #   2. a Theme palette/semantic colour left in a widget/LA view,
 #   3. a registry surface with no WidgetStyle.resolved(for:) call,
 #   4. an accessory (Lock Screen) body that applies style COLOURS (system-tinted),
-#   5. a view file with no style environment, header switch or icon switch.
+#   5. a view file with no style environment, header switch or icon switch,
+#   6. a Color VALUE of the system-scheme Color.primary/secondary constants.
 #
 # Usage: scripts/widget_style_check.sh
 set -uo pipefail
@@ -269,6 +270,29 @@ if [ "$nla" -eq 1 ]; then
 else
   bad "only $nla/1 Live Activity roots tint from style.backgroundColor"
 fi
+
+# 6. (WIDGET-THEME-INK) no Color VALUE of Color.primary / Color.secondary
+#    anywhere under Sources/HSCCWidgets. Those two constants resolve against
+#    the device's light/dark setting, not the surface's theme: measured on the
+#    render harness, the P1 bucket row of a themed widget drew a luminance
+#    delta of 1–15 per 255 against its own dark-theme background (138 on the
+#    paper theme) — elements silently disappear on the four dark themes.
+#    A widget's neutral ink is style.primaryTextColor / style.secondaryTextColor
+#    read from the .widgetStyle environment. The hierarchical `.primary` /
+#    `.secondary` SHAPE STYLES follow the theme and are not matched here.
+#    Comment lines are excluded — the rule, and the fix comments, name the
+#    forbidden constant in prose.
+inkbad=0
+for f in Sources/HSCCWidgets/*.swift; do
+  hits=$(grep -nE '(^|[^A-Za-z0-9_])Color\.(primary|secondary)' "$f" \
+         | grep -vE '^[0-9]+:[[:space:]]*(//|\*|/\*)' || true)
+  if [ -n "$hits" ]; then
+    bad "$(basename "$f"): a Color.primary/secondary VALUE follows the system scheme, not the theme — read the resolved style"
+    printf '%s\n' "$hits" | head -8
+    inkbad=1
+  fi
+done
+[ "$inkbad" -eq 0 ] && ok "no Color.primary/secondary VALUE under Sources/HSCCWidgets (neutral ink reads the resolved style)"
 
 if [ "$fail" -ne 0 ]; then
   echo "WIDGET STYLE CHECK FAILED — a widget or Live Activity view bypasses WidgetStyle"
