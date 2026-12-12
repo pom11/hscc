@@ -90,6 +90,20 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
    `install_gpu_clock_cap.py --uninstall --apply --hosts ...`). The default is
    a read-only plan; only `--apply` writes. Doctor check:
    `GPU clock cap (node-recovery)`.
+4d. **Install: gateway launchd plist invariants** — `ensure_gateway_plist.py`
+   re-checks the three things HSCC depends on in the gateway's launchd job
+   definition: the unscoped `ai.hermes.gateway` Label that every supervisor
+   transport and restart hint names, a runtime-venv `ProgramArguments`, and the
+   HSCC `EnvironmentVariables` block the gateway's children inherit. Hermes
+   reports this job's service definition stale, and its fix hint is a regen —
+   measured to damage all three surfaces
+   (`docs/RELEASE-PLAN-hermes-1.0-deps.md` §7(e)) — so the invariants are
+   re-checked on every bootstrap instead of living in one operator's memory.
+   **This stage is read-only**: it reports drift and writes nothing. The repair
+   needs an explicit `python3 hscc-bootstrap/ensure_gateway_plist.py --apply`
+   by hand, and even then a plist edit only reaches the running job on an
+   operator reload — the module never touches the service manager. An absent
+   memori-augment value is reported, never invented: it is a routing decision.
 5. **Install: hermes/sparkrun patches** — reapplies the curated upstream patches
    (`apply_patches.py`) so the kanban review + resume hooks land on official
    hermes. `--check`-gated + non-fatal; `--skip-patches` to opt out.
