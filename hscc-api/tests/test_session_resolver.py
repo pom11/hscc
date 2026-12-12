@@ -155,7 +155,11 @@ def test_resolve_no_session_honest_none(tmp_path, monkeypatch):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty-state.db"
+    # The 1.0.2 runtime enforces the profile-store name law: a SessionDB may
+    # only open a file literally named ``state.db`` (hermes_state.py raises
+    # ValueError otherwise). Every other case in this file already obeys it;
+    # these two fixtures were the only ones still named after their content.
+    state = tmp_path / "state.db"
     _make_state_db(state).close()   # an existing but empty sessions table
     _point_profile_db_at(monkeypatch, state)
 
@@ -372,7 +376,7 @@ def test_endpoint_no_session_honest(tmp_path, running, token, monkeypatch):
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
     _configure_registry(running, str(tmp_path / "registry.yaml"))
-    state = tmp_path / "empty.db"
+    state = tmp_path / "state.db"   # name law: see test_resolve_no_session_honest_none
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 
