@@ -7,17 +7,31 @@ sessions. This module makes that history DISCOVERABLE and RESUMABLE from hscc:
     permanent CLI orchestrator session AND the Telegram ones, newest first.
 
 The mapping is the registry ``topic`` -> ``sessions.thread_id`` on the DEFAULT
-profile, ``source='telegram'``. All reads go through Hermes' OWN ``SessionDB``
-API (``list_sessions_rich`` / ``get_session``), opened READ-ONLY — the
-discovery command never writes to the operator's live session databases and
-never hand-rolls SQL.
+profile, ``source='telegram'``. All reads go through the store handle the
+shared opener hands out (``list_sessions_rich`` / ``get_session``), opened
+READ-ONLY — the discovery command never writes to the operator's live session
+databases and never hand-rolls SQL.
 
-Both DB opens use ``SessionDB(..., read_only=True)`` — Hermes' native
-equivalent of ``mode=ro`` on the underlying SQLite connection. That is the
-hermes-API way to satisfy the read-only constraint (no raw ``PRAGMA`` /
-``connect(mode=ro)`` in our code). The ``thread_id == topic`` filter is applied
-in Python on the returned rows because ``list_sessions_rich`` filters by
-source/session_key/cwd but has no ``thread_id`` parameter.
+RUNTIME CONTRACT (measured on v1.0.2+7, read-only introspection, no store
+opened). The opener hands a ``hermes_state.SessionDB`` — a compatibility
+handle that is removed at plugin-API v0.27.0 and whose own ``__getattr__``
+answers every name the plugin guide does not list with
+``AttributeError("...use the storage interface instead")``. So a name is only
+callable here if the runtime carries it: ``list_sessions_rich``,
+``get_session`` and ``close`` are carried (they forward to the public
+``SessionRepository`` — ``list_sessions(SessionQuery, SessionWindow)`` and
+``get(id)``); ``message_count`` is NOT, and calling it raises. The count
+discovery reports is therefore the row's own stored column, decided in one
+place — :func:`_session_row_summary` — and the dead verb is named here so it is
+not re-added as a silently-swallowed call. A count that reads the full lineage
+instead is ``store.messages.display_count(session_id)``, reachable only from a
+store handle, which this module does not own (the opener lives in
+``project_lifecycle``) — carded, not silently worked around here.
+
+Both DB opens are read-only, the hermes-native equivalent of ``mode=ro`` (no
+raw ``PRAGMA`` / ``connect(mode=ro)`` in our code). The ``thread_id == topic``
+filter is applied in Python on the returned rows because ``list_sessions_rich``
+filters by source/session_key/cwd but has no ``thread_id`` parameter.
 """
 
 from __future__ import annotations
@@ -71,7 +85,7 @@ def _load_binding_store(mapping_path: str | None = None) -> dict:
 
 
 def _open_profile_session_db(profile: str):
-    """Open ``<profile>``'s state.db READ-ONLY via Hermes' own SessionDB.
+    """Open ``<profile>``'s session store READ-ONLY via the shared opener.
 
     Thin wrapper over ``project_lifecycle._open_profile_session_db`` with
     ``read_only=True`` forced — discovery never writes to the operator's live
@@ -152,12 +166,21 @@ def _unavailable_result(name: str, topic, orch_profile: str, message: str) -> di
 
 
 def _session_row_summary(row: dict, source: str) -> dict:
-    """Project a hermes `sessions` row dict onto the discovery shape.
+    """Project a session row dict onto the discovery shape.
 
     Uses the stable user-facing name (``title``) and the chain-tip-aware
     activity time (``last_active`` where present, else the newest available
     activity stamp). Every field falls back safely: counts/timestamps may be
     missing on a fresh or partially-written session.
+
+    ``message_count`` is the row's OWN stored column — the same cell Hermes'
+    ``hermes sessions`` listing prints
+    (``hermes_cli/sessions_cmd.py`` reports ``s.session.message_count``), so
+    discovery and the CLI cannot disagree. No second count read is attempted:
+    the ``message_count`` verb this module used to call for a
+    compaction-aware total is not carried by the runtime's session handle, so
+    its call raised and the fail-soft around it turned "could not look" into a
+    silent under-report. See the module docstring for the supported path.
     """
     title = row.get("title") or row.get("display_name") or row.get("id")
     last = (
@@ -343,20 +366,14 @@ def list_project_sessions(
         try:
             row = _find_orchestrator_row(orch_db, orch_session)
             if row:
-                summary = _session_row_summary(row, "orchestrator")
-                # The `message_count` column is the CURRENT-segment (active)
-                # window; under in-place compaction the session's real history
-                # is far larger, so the raw column under-reports the thread.
-                # Surface the full history via Hermes' own count API. A count
-                # refresh failure is NOT worth failing discovery over — degrade
-                # to the column value rather than abend the whole command.
-                try:
-                    total = orch_db.message_count(row.get("id"))
-                    if total:
-                        summary["message_count"] = total
-                except Exception:
-                    pass
-                orch_row = summary
+                # ONE read of ONE sanctioned cell. The compaction-aware total
+                # this call site used to chase is not a verb the runtime's
+                # session handle carries, so it raised and the fail-soft
+                # around it reported the ACTIVE segment as if it were the whole
+                # thread — a wrong number, silently. `_session_row_summary`
+                # says which cell is authoritative and why; the supported
+                # lineage count needs a store handle (module docstring).
+                orch_row = _session_row_summary(row, "orchestrator")
         except Exception as exc:
             # A genuine read failure is NOT "no orchestrator session" — surface
             # it the way HermesRuntimeUnavailable does (e2a3251): honesty over a
