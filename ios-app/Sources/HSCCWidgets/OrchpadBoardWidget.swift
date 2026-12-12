@@ -17,8 +17,10 @@ import WidgetKit
 // THE LAYOUT. `OrchpadReading`'s flat list draws a prefix of the wire
 // order; this surface draws GROUPS — one section per board name, rows in
 // wire order under their own header, a "+n more" tail on a truncated
-// section (see OrchpadBoard's honesty rules). Every number printed is
-// `OrchpadBoard`'s answer over the FULL group, never over the drawn rows.
+// section, and a "+N more boards" footer when whole labelled boards fall
+// outside `groupLimit` (see OrchpadBoard's honesty rules). Every number
+// printed is `OrchpadBoard`'s answer over the FULL group, never over the
+// drawn rows.
 //
 // NOT DRAWN (the card's own rule, the family's §7 ruling at the same
 // fields): the mockup's per-group age words ("oldest 11d", "newest
@@ -166,14 +168,23 @@ struct LargeOrchpadBoard: View {
     /// instant the stamp and the staleness age against (the #870 seam).
     private var clock: Date { entry.dataAt ?? entry.date }
 
-    private var groups: [OrchpadBoardGroup] { OrchpadBoard.groups(entry.items) }
+    private var sections: OrchpadBoardSections { OrchpadBoard.sections(entry.items) }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 4) {
             NativeHeader(title: "Orchpad · board",
                          right: OrchpadBoard.headerTally(entry.items))
-            ForEach(groups, id: \.name) { group in
+            ForEach(sections.groups, id: \.name) { group in
                 BoardSection(group: group, clock: clock)
+            }
+            // Cut boards announce themselves: the header still counts every
+            // item, so a frame drawing two of N sections stays honest only
+            // while it says so. nil footer when nothing was cut — no claim
+            // of a truncation that did not happen.
+            if let footer = sections.footer {
+                Text(footer)
+                    .font(NativeStyle.micro())
+                    .foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
             AsOfStamp(date: entry.dataAt)
@@ -183,8 +194,11 @@ struct LargeOrchpadBoard: View {
     }
 
     /// One spoken line per drawn row, grouped by section name — the
-    /// combine-label the visual section headers say in layout.
+    /// combine-label the visual section headers say in layout. The
+    /// footer, when drawn, is spoken too: a hidden section the ear does
+    /// not hear is the same dishonesty the eye must not see.
     private var accessibilitySummary: String {
+        let groups = sections.groups
         let tallies = groups.map { OrchpadBoard.groupTally($0) }.joined(separator: "; ")
         let rows = groups.map { group in
             "\(group.name): " + group.rows.map { row in
@@ -195,7 +209,9 @@ struct LargeOrchpadBoard: View {
             }.joined(separator: ", ")
                 + (group.hidden > 0 ? ", +\(group.hidden) more" : "")
         }.joined(separator: "; ")
-        return "Orchpad board. \(OrchpadBoard.headerTally(entry.items)). \(tallies). \(rows)"
+        var spoken = "Orchpad board. \(OrchpadBoard.headerTally(entry.items)). \(tallies). \(rows)"
+        if let footer = sections.footer { spoken += ". \(footer)" }
+        return spoken
     }
 }
 

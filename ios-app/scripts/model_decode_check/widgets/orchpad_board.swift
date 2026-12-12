@@ -1,13 +1,16 @@
 import Foundation
 
-/// "Board" surface — the grouping + tallies projection (card t_12b50b10).
+/// "Board" surface — the grouping + tallies projection (card t_12b50b10,
+/// footer fixup t_0e8a22fd).
 ///
 /// Groups, not order: the surface draws SECTIONS, so every assertion pins
 /// the group KEY rule (first non-empty label, trimming), the first-seen
 /// SECTION order, the FULL-group tallies against the TRUNCATED rows, the
-/// `groupLimit` exclusion, and the header's counted string. All against a
-/// FIXED UTC zone (the #903 lesson) — a due count compared against a
-/// self-derived cutoff only proves self-consistency.
+/// `groupLimit` exclusion, the "+N more boards" FOOTER (cut LABELLED
+/// boards only — the no-label group is never counted as a board), and
+/// the header's counted string. All against a FIXED UTC zone (the #903
+/// lesson) — a due count compared against a self-derived cutoff only
+/// proves self-consistency.
 func checkOrchpadBoardWidget(_ c: DecodeCheck) {
     var utc = Calendar(identifier: .gregorian)
     utc.timeZone = TimeZone(identifier: "UTC")!
@@ -38,13 +41,20 @@ func checkOrchpadBoardWidget(_ c: DecodeCheck) {
     }
 
     c.assertions("v1_orchpad_board.json", "sections: first-seen order, full tallies, drawn prefix") {
-        let groups = OrchpadBoard.groups(items, calendar: utc)
+        let sections = OrchpadBoard.sections(items, calendar: utc)
+        let groups = sections.groups
         c.expect("v1_orchpad_board.json",
                  "groupLimit 2 draws exactly [board-1, board-2] — board-1 owns "
                  + "the topmost wire row, board-2 is the next NEW first label; "
                  + "the no-label group exists but is NOT drawn",
                  groups.map(\.name) == ["board-1", "board-2"],
                  "\(groups.map(\.name))")
+        c.expect("v1_orchpad_board.json",
+                 "the hidden no-label group is NOT a hidden BOARD: 3 keys are "
+                 + "cut to 2 yet hiddenBoards is 0 and no footer prints — "
+                 + "'+N more boards' may only count boards the wire named",
+                 sections.hiddenBoards == 0 && sections.footer == nil,
+                 "hiddenBoards=\(sections.hiddenBoards) footer=\(String(describing: sections.footer))")
         let b1 = groups[0]
         c.expect("v1_orchpad_board.json",
                  "board-1's rows are the WIRE order [201,205,206] of a FULL "
@@ -63,6 +73,34 @@ func checkOrchpadBoardWidget(_ c: DecodeCheck) {
                  b2.rows.map(\.id) == [202, 203] && b2.hidden == 0
                  && OrchpadBoard.groupTally(b2) == "0/2 done · 1 due",
                  "\(b2.rows.map(\.id)) \(OrchpadBoard.groupTally(b2))")
+    }
+
+    c.assertions("v1_orchpad_board_truncated.json",
+                 "3 boards over groupLimit 2: the cut board is announced, not dropped") {
+        // The fixture: board-a (301 todo due 01-11, 304 done), board-b
+        // (302 doing), board-c (303 todo) — three LABELLED first-seen keys
+        // and no no-label row, so exactly ONE labelled board falls outside
+        // groupLimit. The reviewer's 3-board set for the footer.
+        let three = OrchpadFeed.from(try JSONDecoder().decode(
+            OrchpadLite.self,
+            from: try c.load("v1_orchpad_board_truncated.json"))).items
+        let sections = OrchpadBoard.sections(three, calendar: utc)
+        c.expect("v1_orchpad_board_truncated.json",
+                 "drawn sections stay at the budget: [board-a, board-b] in "
+                 + "first-seen wire order; board-c is the ONE cut board",
+                 sections.groups.map(\.name) == ["board-a", "board-b"]
+                 && sections.hiddenBoards == 1,
+                 "\(sections.groups.map(\.name)) hidden=\(sections.hiddenBoards)")
+        c.expect("v1_orchpad_board_truncated.json",
+                 "the footer is EXACTLY '+1 more boards' — the view and this "
+                 + "gate print it from the one shipped `footer`, never a copy",
+                 sections.footer == "+1 more boards",
+                 "\(String(describing: sections.footer))")
+        c.expect("v1_orchpad_board_truncated.json",
+                 "the cut board's rows still ride the header tally: '4 items "
+                 + "· 25% done' counts all four; the footer owns the cut",
+                 OrchpadBoard.headerTally(three) == "4 items · 25% done",
+                 OrchpadBoard.headerTally(three))
     }
 
     c.assertions("v1_orchpad_board.json", "the header tally divides the two wire counts") {

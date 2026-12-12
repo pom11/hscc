@@ -429,9 +429,11 @@ struct HarnessEntries {
                                             history: f.temperatures),
                                          failure: nil, refreshMinutes: 30,
                                          paused: false, now: now)
-        // The Board surface renders from an 8-item fixture of the SAME wire:
-        // two board labels first-seen in wire order, a no-label row the
-        // groupLimit excludes, a truncated group, so the shipped
+        // The Board surface renders from a 9-item fixture of the SAME wire:
+        // THREE board labels first-seen in wire order (two drawn, the third
+        // cut by groupLimit — so the shipped footer prints "+1 more
+        // boards"), a no-label row the groupLimit excludes without being
+        // counted as a board, and a truncated group, so the shipped
         // OrchpadBoard projection itself decides the sections, tallies and
         // the "+n more" tails. No surface numbers are harness literals.
         orchpadBoard = OrchpadEntry(date: now, configured: true,

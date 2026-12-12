@@ -13,9 +13,11 @@ import Foundation
 //
 // HONESTY RULES.
 //   * Section names come from the wire and nothing else: no section name is
-//     translated, reworded, invented, or merged. An item on two boards
-//     appears under each of them once (the route dedupes per board, so a
-//     board's own rows never repeat inside that board).
+//     translated, reworded, invented, or merged. Grouping is FIRST-BOARD:
+//     an item's section is the FIRST non-empty label `groupKey` finds, so
+//     an item on two boards appears exactly once, under its first label —
+//     never repeated under the later ones. One row per item, the same
+//     shape every other orchpad surface prints.
 //   * Section order = the first appearance of each first-board label in
 //     the wire order. The route keeps the pad's own order, pinned items
 //     first, so the first-seen rule is "the board that owns the topmost
@@ -28,6 +30,14 @@ import Foundation
 //     "N done / M" with M = the group's row count, the mockup's shape;
 //     the due count is the family's parseable-due rule
 //     (`OrchpadStats.dueDate`), so no malformed date is ever counted.
+//   * A cut BOARD is announced: when the LABELLED groups exceed
+//     `groupLimit`, the surface prints the "+N more boards" footer, with
+//     N = the labelled boards left off screen — the header counts every
+//     item, so the frame must say when whole sections do not show. The
+//     no-label group is never counted into N: it has no board name, and a
+//     footer calling it "a board" would claim a board the wire never
+//     named. The word stays "boards" at any count — the reviewer's copy,
+//     the family's one static string, never re-inflected.
 //   * NOT DRAWN (the card's own rule, the family's §7 ruling at the same
 //     fields): the mockup's age words ("oldest 11d", "+5 more steps")
 //     need `created`/`updated` and the subtask ids, which the stored row
@@ -54,6 +64,24 @@ struct OrchpadBoardGroup: Equatable, Sendable {
     /// Rows cut for space (`total − rows.count`); 0 when nothing is hidden,
     /// in which case the surface draws no tail line.
     var hidden: Int { total - rows.count }
+}
+
+/// The grouped projection's whole answer: the sections to draw, plus how
+/// many LABELLED boards the display budget hid. Carrying the hidden count
+/// out of the projection is what lets the surface announce the truncation
+/// instead of dropping sections silently (the honesty rule above).
+struct OrchpadBoardSections: Equatable, Sendable {
+    /// Drawn sections, first-seen order, never more than `groupLimit`.
+    let groups: [OrchpadBoardGroup]
+    /// Labelled boards beyond `groupLimit` — the ones NOT drawn. The
+    /// no-label group is never counted here: it is not a board name.
+    let hiddenBoards: Int
+
+    /// The footer line when boards are cut, nil when they are not —
+    /// "0 more boards" would claim a truncation that did not happen.
+    var footer: String? {
+        hiddenBoards > 0 ? "+\(hiddenBoards) more boards" : nil
+    }
 }
 
 enum OrchpadBoard {
@@ -85,8 +113,10 @@ enum OrchpadBoard {
     /// The one grouped projection: sections in first-seen order, rows in
     /// wire order, tallies over the full groups, display limits applied.
     /// Every count is of the FULL group, computed before any truncation.
-    static func groups(_ items: [OrchpadItemRow],
-                       calendar: Calendar = .current) -> [OrchpadBoardGroup] {
+    /// The result carries `hiddenBoards` so the surface can print the
+    /// "+N more boards" footer instead of cutting sections silently.
+    static func sections(_ items: [OrchpadItemRow],
+                         calendar: Calendar = .current) -> OrchpadBoardSections {
         var orderedKeys: [String?] = []
         var members: [String?: [OrchpadItemRow]] = [:]
         for item in items {
@@ -94,7 +124,7 @@ enum OrchpadBoard {
             if members[key] == nil { orderedKeys.append(key) }
             members[key, default: []].append(item)
         }
-        return orderedKeys.prefix(groupLimit).map { key in
+        let drawn = orderedKeys.prefix(groupLimit).map { key -> OrchpadBoardGroup in
             let full = members[key] ?? []
             let done = full.filter { OrchpadReading.isDone($0.status) }.count
             let due = full.filter {
@@ -108,6 +138,11 @@ enum OrchpadBoard {
                 done: done,
                 due: due)
         }
+        // Only LABELLED keys count as hidden boards — the no-label group
+        // has no name to announce, so it is never a "board" here.
+        let hiddenBoards = orderedKeys.dropFirst(groupLimit)
+            .filter { $0 != nil }.count
+        return OrchpadBoardSections(groups: Array(drawn), hiddenBoards: hiddenBoards)
     }
 
     /// The section header's right-hand tally — the mockup's "0/9 done · 1 due"
