@@ -638,6 +638,12 @@ struct MediumMergeQueue: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    // The data's clock rides BELOW the status line, as in
+                    // Large — the NativeHeader re-style (#990 review) moved
+                    // the project into the header's right slot, which used to
+                    // carry this stamp; a row joining it to the status line
+                    // clips at 338pt, a 1-line footer row is train-legal.
+                    AsOfStamp(date: entry.dataAt)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .stale(entry.staleState)
