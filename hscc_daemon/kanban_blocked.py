@@ -1,12 +1,20 @@
 """hscc kanban blocked — SHOW why a card is blocked and recover it.
 
 Hermes' operator-driven ``reclaim_task`` CANNOT recover a ``blocked`` card.
-Its early guard at ``hermes_cli/kanban_db.py:4491-4493`` returns False
-whenever a task is NOT running AND has no ``claim_lock`` — exactly the state
-the dispatcher's circuit-breaker auto-block leaves tasks in (``status='blocked'``
-with ``claim_lock=NULL``; see ``kanban_db.py:7789-7809``, which never sets
-``block_kind`` and never posts a comment — hence "blocked with no reason").
-Reproduced live tonight (card t_ab177036): ``kdb.reclaim_task()`` returned
+Its early guard — ``hermes_cli/kanban_db.py``::
+
+    if row["status"] != "running" and row["claim_lock"] is None:
+        return False   # Nothing to reclaim — already ready / blocked / done.
+
+— returns False whenever a task is NOT running AND has no ``claim_lock``.
+That is exactly the state the dispatcher's circuit-breaker auto-block leaves
+tasks in (``status='blocked'`` with ``claim_lock=NULL``; on the 1.0.2 runtime
+the auto-block write lands in ``hermes_cli/kanban_db_dispatch.py``'s
+``_record_task_failure``, which clears the lock, never sets ``block_kind``
+and posts no comment — hence "blocked with no reason"). Both are quoted as
+CODE, not line numbers — the offsets moved with the 1.0.2 restructure, and
+the pre-1.0.2 numbers this docstring used to carry went stale with it.
+Reproduced live on card t_ab177036: ``kdb.reclaim_task()`` returned
 False for two blocked cards, which had to be recovered with a direct DB update.
 
 So this module gives the operator a WORKING recovery path: it uses the same
@@ -44,11 +52,12 @@ HSCC kanban blocked — see WHY a card is blocked and recover it.
 
 Autodown and the dispatcher can both leave cards ``blocked`` with little or no
 explanation (the dispatcher's circuit-breaker auto-block sets ``block_kind``
-NULL and posts no comment — Hermes behaviour, see
-hermes_cli/kanban_db.py:7789-7809). Hermes' ``reclaim_task`` cannot recover a
-blocked card (early guard at kanban_db.py:4491-4493 returns False), so this
-verb provides a WORKING recovery path via the same direct DB update that
-un-stuck tonight's cards.
+NULL and posts no comment — Hermes behaviour, its 1.0.2 auto-block write
+living in ``kanban_db_dispatch._record_task_failure``). Hermes'
+``reclaim_task`` cannot recover such a card — its early guard
+(``status != 'running'`` and ``claim_lock IS NULL`` -> False) refuses
+exactly this state — so this verb provides a WORKING recovery path via the
+same direct DB update that un-stuck those cards.
 
 Usage: hscc kanban <subcommand> [args]
 
@@ -158,9 +167,11 @@ def _block_summary(row):
 def _block_comments(conn, task_id, cap=5):
     """Return up to ``cap`` most-recent comments on a blocked task.
 
-    Reads ``task_comments`` directly (the same table ``kanban_db.list_comments``
-    reads), filtering out the automatic resume/claim noise so the operator sees
-    why the card is actually stuck. Tolerates any table shape a board has.
+    Reads ``task_comments`` directly — hermes' own public ``list_comments``
+    reads the same table, and this is the filter-and-cap over it that a
+    listing needs — dropping the automatic resume/claim noise so the operator
+    sees why the card is actually stuck. Tolerates any table shape a board
+    has: a stubbed or legacy board degrades to "no comments", never an error.
     """
     out = []
     try:
@@ -209,8 +220,10 @@ def list_blocked_tasks(kanban_db=None, registered_only: bool = False):
         try:
             # t_b014c2b8: read of the whole fleet — a worker shell's pin would
             # otherwise re-read one board once per slug.
-            # Read-only door: the brew venv has no hermes_state for
-            # connect_closing()'s writability preflight, and this only SELECTs.
+            # Read-only door: this only SELECTs, and hermes' write door is a
+            # WRITE path even for a caller that means to read — 1.0.2's
+            # connect() runs schema init, column migrations and run backfills
+            # inside the open. A listing has no business standing behind it.
             # Comments are read on the same connection, before it closes.
             # t_4dcb34e6: this door is advertised read-only, and a worker shell's
             # pin conflict is reported by ``board_pin._emit`` appending a WARN to
@@ -257,7 +270,12 @@ def recover_blocked_task(task_id, reason=None, kanban_db=None):
 
     Hermes' ``reclaim_task`` cannot do this (see module docstring) and we must
     not patch Hermes, so recovery uses the SAME direct DB update the operator
-    used to un-stick tonight's cards, via Hermes' public ``connect_closing()``.
+    used to un-stick those cards, opened through Hermes' public
+    ``connect_closing()`` door (via ``board_pin.open_board``). On the 1.0.2
+    runtime a delegated child's board path is fenced READ-ONLY inside that
+    door, so an accidental ``--recover`` from a worker shell fails closed at
+    the door itself — the never-automatic rule is enforced by hermes, not
+    only by this CLI's wording.
 
     Returns ``(label, True)`` on success (``label`` = board slug or 'default').
     Returns ``(None, False)`` when the id is not found on any board, or is not
@@ -292,7 +310,7 @@ def recover_blocked_task(task_id, reason=None, kanban_db=None):
                 # Commit the status change NOW — Hermes' connect_closing does
                 # not auto-commit, and we must not lose the recovery on close.
                 conn.commit()
-                _record_recovery(conn, task_id, reason, board)
+                _record_recovery(kanban_db, conn, task_id, reason, board)
             return (board if board else "default"), True
         except board_pin.BoardPinConflict:
             raise
@@ -302,13 +320,18 @@ def recover_blocked_task(task_id, reason=None, kanban_db=None):
     return None, False
 
 
-def _record_recovery(conn, task_id, reason, board):
+def _record_recovery(kanban_db, conn, task_id, reason, board):
     """Append a durable 'recovered' event + a comment, best-effort.
 
-    Uses the same ``task_events`` / ``task_comments`` tables Hermes'
-    ``_append_event`` / ``add_comment`` write to, so the audit trail is
-    visible via ``hermes kanban tail`` and ``build_worker_context``. Never
-    raises.
+    The comment goes through the loaded Hermes lib's PUBLIC ``add_comment``
+    verb when it provides one (1.0.2: ``hermes_cli.kanban_db.add_comment`` —
+    it writes the ``task_comments`` row, the paired ``commented`` event and
+    its own commit), so the trail is written the way hermes writes it. A lib
+    without that verb (an injected stub, a pre-verb Hermes) falls back to the
+    direct ``task_comments`` insert. There is NO public append-event verb in
+    any Hermes version — ``_append_event`` is private — so the ``task_events``
+    ``recovered`` row stays a direct insert into the tables hermes'
+    ``hermes kanban tail`` and ``build_worker_context`` read. Never raises.
     """
     now_ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     try:
@@ -321,12 +344,19 @@ def _record_recovery(conn, task_id, reason, board):
         )
     except Exception:
         pass
+    body = (
+        "Recovered from blocked to ready by operator (hscc kanban blocked "
+        "--recover)."
+        + (f" Reason: {reason}" if reason else "")
+    )
+    add_comment = getattr(kanban_db, "add_comment", None)
+    if callable(add_comment):
+        try:
+            add_comment(conn, task_id, "hscc-recover", body)
+            return
+        except Exception:
+            pass  # a public-verb failure degrades to the direct insert
     try:
-        body = (
-            "Recovered from blocked to ready by operator (hscc kanban blocked "
-            "--recover)."
-            + (f" Reason: {reason}" if reason else "")
-        )
         conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) "
             "VALUES (?, 'hscc-recover', ?, ?)",
