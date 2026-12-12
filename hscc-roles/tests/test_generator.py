@@ -2316,4 +2316,103 @@ def test_business_logic_lane_soul_carries_the_pr_state_prohibition():
             "roles/business-logic.yaml — missing: " + phrase)
 
 
+# ━━━ carry: the `## Role: ` namespace is generator-owned (t_638590b5) ━━━━━━━
+# After the 2.20.0 bootstrap, devops and api-contract-engineer SOULs carried
+# TWO identities: the regen wrote the honest `## Role: <dir>` heading, and the
+# carry re-appended the pre-#924 heading (`## Role: devops-engineer`,
+# `## Role: backend-engineer`) as if it were operator content — idempotently,
+# forever. The guard: an existing heading matching `^## Role: ` that is not one
+# of the new generated headings is stale generated content and is DROPPED.
+
+def _role_headings(soul):
+    return re.findall(r"(?m)^## Role: .*$", soul)
+
+
+def test_carry_drops_a_stale_generated_role_heading():
+    """The devops regression, reproduced: regen renames the lane, the old
+    `## Role: <source>` section must not survive the carry."""
+    stale = generator.compose_soul(
+        {"name": "devops-engineer", "preload_skills": [],
+         "identity": "You drive devops-engineer pipelines end to end.\n"},
+        base_identity="BASE")
+    generated = generator.compose_soul(
+        {"name": "devops", "preload_skills": [],
+         "identity": "You run the devops lane.\n"},
+        base_identity="BASE")
+    assert _role_headings(stale) == ["## Role: devops-engineer"]
+
+    result = generator._carry_operator_sections(stale, generated)
+
+    assert _role_headings(result) == ["## Role: devops"], (
+        "the carry resurrected the stale generated identity — `## Role: ` is "
+        "generator-owned namespace and a differently-named heading must be "
+        "dropped, not carried")
+    assert "You drive devops-engineer pipelines end to end." not in result, (
+        "the stale identity body survived under its dropped heading")
+    assert "You run the devops lane." in result
+
+
+def test_carry_still_carries_a_genuine_operator_section():
+    """No regression to the t_10ccaf80 intent: a section the generator never
+    emits stays operator-owned and lands after the generated content."""
+    generated = generator.compose_soul(
+        {"name": "devops", "preload_skills": [],
+         "identity": "You run the devops lane.\n"},
+        base_identity="BASE")
+    existing = (generated.rstrip()
+                + "\n\n## Operator note\n\nKeep this fleet convention.\n")
+
+    result = generator._carry_operator_sections(existing, generated)
+
+    assert "## Operator note" in result
+    assert "Keep this fleet convention." in result
+    assert result.index("## Operator note") > result.index("## Role: devops")
+    assert _role_headings(result) == ["## Role: devops"]
+
+
+def test_carry_result_is_idempotent_for_both_dropped_and_carried_sections():
+    """Feeding the carry result back as `existing` is a byte-identical no-op,
+    whether it came from a dropped stale heading or a carried operator note."""
+    stale = generator.compose_soul(
+        {"name": "api-contract-engineer", "preload_skills": [],
+         "identity": "You own the backend-engineer contracts.\n"},
+        base_identity="BASE")
+    generated = generator.compose_soul(
+        {"name": "backend-engineer", "preload_skills": [],
+         "identity": "You build backend services.\n"},
+        base_identity="BASE")
+    first = generator._carry_operator_sections(stale, generated)
+    assert generator._carry_operator_sections(first, generated) == first
+
+    with_note = first.rstrip() + "\n\n## Operator note\n\nKeep this.\n"
+    second = generator._carry_operator_sections(with_note, generated)
+    assert generator._carry_operator_sections(second, generated) == second
+    assert second.count("## Operator note") == 1
+    assert _role_headings(second) == ["## Role: backend-engineer"]
+
+
+def test_census_every_spec_composes_one_role_heading_and_renames_never_stack():
+    """Census over roles/*.yaml: a fresh compose_soul yields exactly ONE
+    `## Role: ` heading per spec; regenerating any spec while carrying from
+    every other spec's SOUL still yields exactly one, named for the NEW spec."""
+    base = open(rolelib.BASE_IDENTITY_PATH, encoding="utf-8").read()
+    souls = []
+    for path in rolelib.list_spec_files():
+        spec = rolelib.load_spec(path)
+        soul = generator.compose_soul(spec, base)
+        assert _role_headings(soul) == [f"## Role: {spec['name']}"], (
+            f"{os.path.basename(path)}: compose_soul must emit exactly one "
+            "`## Role: ` heading named for the spec")
+        souls.append((spec, soul))
+
+    for spec_b, soul_b in souls:
+        for spec_a, soul_a in souls:
+            if spec_a["name"] == spec_b["name"]:
+                continue
+            result = generator._carry_operator_sections(soul_a, soul_b)
+            assert _role_headings(result) == [f"## Role: {spec_b['name']}"], (
+                f"regen {spec_a['name']} -> {spec_b['name']}: the carry "
+                "stacked or renamed an identity")
+
+
 
