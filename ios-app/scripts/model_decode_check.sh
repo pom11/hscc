@@ -79,6 +79,7 @@ real_models=(
   Sources/HSCCWidgets/NodeReading.swift
   Sources/Shared/OrchpadNextDue.swift
   Sources/Shared/OrchpadNextUp.swift
+  Sources/Shared/OrchpadHealth.swift
   # The fleet-throughput projection (w05/w09 "Throughput"): Foundation-only by
   # design, so the per-ts fleet sum, the gap rule and the two formatters are
   # RUN by scripts/model_decode_check/widgets/throughput.swift.

@@ -199,6 +199,7 @@ struct Fixtures {
     let orchpadNextDue: OrchpadLite
     let throughput: ClusterHistoryResponse
     let orchpadNextUp: OrchpadLite
+    let orchpadHealth: OrchpadLite
     let temperatures: ClusterHistoryResponse
 
     static func load(from dir: String) -> Fixtures {
@@ -232,6 +233,7 @@ struct Fixtures {
             throughput: decode(ClusterHistoryResponse.self,
                                "throughput_history.json"),
             orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"),
+            orchpadHealth: decode(OrchpadLite.self, "orchpad_health.json"),
             temperatures: decode(ClusterHistoryResponse.self,
                                  "temperatures_history.json"))
     }
@@ -313,6 +315,7 @@ struct HarnessEntries {
     let orchpadNextDue: OrchpadEntry
     let throughput: ThroughputEntry
     let orchpadNextUp: OrchpadEntry
+    let orchpadHealth: OrchpadEntry
     let temperatures: TemperaturesEntry
 
     init(_ f: Fixtures, now: Date) {
@@ -405,6 +408,15 @@ struct HarnessEntries {
                                      failure: nil, partialReason: nil,
                                      ageMinutes: nil, refreshMinutes: 30,
                                      paused: false, now: now)
+        // The health board renders from a 6-item fixture of the SAME wire:
+        // 4 open items spanning P3/P2/P1 (+1 blocked nil-priority, +1 done
+        // decoy), so the shipped projections alone decide every printed
+        // count. No surface numbers are harness literals.
+        orchpadHealth = OrchpadEntry(date: now, configured: true,
+                                     feed: OrchpadFeed.from(f.orchpadHealth),
+                                     failure: nil, partialReason: nil,
+                                     ageMinutes: nil, refreshMinutes: 30,
+                                     paused: false, now: now)
         // The Temperatures surface projects through the SAME
         // TemperaturesReading.project the shipped provider runs — its own
         // 1 h host fixture (4 nodes, peaks served), so the L frames show
@@ -430,7 +442,8 @@ struct HarnessEntries {
          ("temperatures", temperatures.staleState),
          ("node", node.staleState),
          ("orchpad-next-due", orchpadNextDue.staleState),
-         ("orchpad-next-up", orchpadNextUp.staleState)]
+         ("orchpad-next-up", orchpadNextUp.staleState),
+         ("orchpad-health", orchpadHealth.staleState)]
     }
 }
 
@@ -599,6 +612,15 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
             "l": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
             "xl": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
+        ]),
+        // systemMedium is the only shipped family: every slug arm renders
+        // the one body, so the size axis proves the ONE layout it ships
+        // (the #886 rule).
+        ("orchpad-health", [
+            "s": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
+            "m": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
+            "l": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
+            "xl": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
         ]),
     ]
 }

@@ -658,7 +658,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats, .widgetOrchpadNextDue, .widgetOrchpadNextUp,
-             .widgetThroughput, .widgetTemperatures:
+             .widgetOrchpadHealth, .widgetThroughput, .widgetTemperatures:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -688,6 +688,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
              .widgetOrchpadNextDue, .widgetOrchpadNextUp,
+             .widgetOrchpadHealth,
              .widgetThroughput, .widgetTemperatures, .liveActivityClusterHealth:
             return []
         }
@@ -771,6 +772,11 @@ extension WidgetSurfaceKind {
         // list draws — toggling any off would empty a counted claim into
         // an uncounted one.
         case .widgetOrchpadNextUp: return []
+        // The same ruling for the health board: every cell is one count of
+        // the SAME open population the bars bucket — toggling any off would
+        // empty a counted claim into an uncounted one, and no cell is
+        // optional decoration.
+        case .widgetOrchpadHealth: return []
         // The throughput tile is one read drawn together — the hero rate, its
         // 1 h line, and (medium) the queue rows from the SAME answer — and
         // neither size view reads `showSections` at all, so a toggle here
