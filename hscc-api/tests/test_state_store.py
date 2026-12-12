@@ -2,11 +2,10 @@
 
 Two layers, like the seam itself:
 
-  * HERMETIC tests (no runtime door needed): the TUI classifier reuse, the
-    create-race folding in ``ensure_titled_session``, the TUI scoping +
-    read-only refusal in ``release_turn_lease_if_tui``, and the opener's
-    fail-safe-to-None. These pin the seam's own decision rules, which the
-    gateway driver tests intentionally no longer re-assert.
+  * HERMETIC tests (no runtime door needed): the create-race folding in
+    ``ensure_titled_session``, the write-verb refusal on a read-only
+    handle, and the opener's fail-safe-to-None. These pin the seam's own
+    decision rules, which the route tests intentionally no longer re-assert.
   * One REAL-DOOR case through the actual 1.0.2 store (gated
     ``hermes_gap.require_hermes_state``, t_02c98915): a seeded titled
     session comes back through ``get_session_by_title`` with the row keys
@@ -22,37 +21,15 @@ import state_store as ss
 from hermes_gap import require_hermes_state
 
 
-def _bare_store(read_only=False, holder=None, releases=None, coordination=None):
+def _bare_store(read_only=False):
     """An ApiSessionStore with the door faked — the seam's decision rules
-    without a store. ``holder`` is what the lease page read returns."""
+    without a store."""
     store = ss.ApiSessionStore.__new__(ss.ApiSessionStore)
     store.read_only = read_only
     store.closed = False
     store._gen = None
-    if coordination is None:
-        if releases is None:
-            releases = []
-        coordination = types.SimpleNamespace(
-            release_turn_lease=lambda **kw: releases.append(kw))
-    store._db = types.SimpleNamespace(coordination=coordination)
-    store._read_tui_lease_holder = lambda session_id: holder
+    store._db = types.SimpleNamespace()
     return store
-
-
-# --------------------------------------------------------------------------- #
-# TUI classifier — the gateway's own, reused not re-derived
-# --------------------------------------------------------------------------- #
-
-def test_tui_classifier_is_the_gateways_own():
-    """state_store does not re-derive holder parsing — it defers to
-    gateway_driver._is_tui_turn_lease (whose full matrix is tested in
-    test_gateway_driver.test_is_tui_turn_lease)."""
-    import gateway_driver  # noqa: F401 — the deferral target must import here
-    assert ss._is_tui_lease_holder("pid=9:turn=t:platform=tui") is True
-    assert ss._is_tui_lease_holder("pid=9:turn=t:platform=telegram") is False
-    # Fail-closed on nothing: a lease we cannot classify is never released.
-    assert ss._is_tui_lease_holder(None) is False
-    assert ss._is_tui_lease_holder("") is False
 
 
 # --------------------------------------------------------------------------- #
@@ -94,39 +71,6 @@ def test_write_verbs_refuse_on_a_read_only_handle():
         ro.ensure_titled_session("sid", source="cli", model="m", title="t")
     with pytest.raises(RuntimeError):
         ro.clear_compression_latches("sid")
-    with pytest.raises(RuntimeError):
-        ro.release_turn_lease_if_tui("sid")
-
-
-# --------------------------------------------------------------------------- #
-# release_turn_lease_if_tui — TUI scoping + public-door release
-# --------------------------------------------------------------------------- #
-
-def test_release_only_for_a_tui_holder():
-    releases = []
-    store = _bare_store(holder="pid=9:turn=t:platform=tui", releases=releases)
-    assert store.release_turn_lease_if_tui("sess-1") is True
-    assert releases == [{"session_id": "sess-1",
-                         "holder": "pid=9:turn=t:platform=tui"}]
-
-    releases.clear()
-    store = _bare_store(holder="pid=9:turn=t:platform=telegram",
-                        releases=releases)
-    assert store.release_turn_lease_if_tui("sess-1") is False
-    assert releases == []
-
-    store = _bare_store(holder=None, releases=releases)
-    assert store.release_turn_lease_if_tui("sess-1") is False
-    assert releases == []
-
-
-def test_release_swallows_failures_never_raises():
-    def _boom(**kw):
-        raise RuntimeError("locked")
-    store = _bare_store(holder="pid=9:turn=t:platform=tui",
-                        coordination=types.SimpleNamespace(
-                            release_turn_lease=_boom))
-    assert store.release_turn_lease_if_tui("sess-1") is False
 
 
 # --------------------------------------------------------------------------- #
