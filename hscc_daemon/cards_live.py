@@ -91,7 +91,20 @@ REASON_PREFIX = "░"          # the marker this view prints a row's thinking wi
 #: height. The marker names how much was dropped (house style: ``+N more``).
 REASON_PREVIEW = 320
 SESSION_PAGE = 400           # transcript rows read per tick (appended rows only)
-INITIAL_SESSION_ROWS = 200   # a new session tail starts this many rows back
+#: How much a fresh public-path tail replays, in DISPLAY ROWS — the deduped
+#: rows hermes renders, NOT raw ``messages`` row ids. This unit is explicit
+#: because #961 regressed exactly here: a raw-id window (``MAX(id) - page``,
+#: the fallback's positioning) applied to a deduped DISPLAY read replays a
+#: different, much larger set. Decision (b) of t_702cf86f: the DISPLAY read
+#: has no raw-id window (the contract refuses ``after_id`` on it), so its
+#: initial window is defined in its own unit. 80 rows ≈ what the old raw-id
+#: window typically rendered as display lines (~65 measured), so a fresh
+#: panel opens on a comparable amount of history. Read per tick stays
+#: ``SESSION_PAGE``: a fresh panel replays at most
+#: ``min(SESSION_PAGE, INITIAL_SESSION_ROWS)`` display rows in one read.
+#: The sqlite fallback keeps its historical raw-id window of ``SESSION_PAGE``
+#: ids, unchanged, on purpose (t_745b6289).
+INITIAL_SESSION_ROWS = 80
 TOOL_PREVIEW = 110           # short-mode tool-argument preview length
 PROMPT_PREVIEW = 120         # short-mode user-turn preview (hermes' timeline: 120)
 ANNOUNCED_MAX = 4096         # call ids remembered so results are not repeated
@@ -224,25 +237,25 @@ _REPO_CACHE: "collections.OrderedDict[str, object]" = collections.OrderedDict()
 _REPO_CACHE_MAX = 32
 _FAILED = object()
 
-#: Is the public storage interface the PRIMARY transcript read? **No, yet.**
+#: Is the public storage interface the PRIMARY transcript read? **Yes.**
 #:
-#: The port is written and works — a ``DISPLAY`` page reads through
-#: ``MessageRepository`` and renders byte-identically to the SQL page for any
-#: window it is given (measured). What is NOT settled is the INITIAL WINDOW:
-#: the fallback positions by raw row id (``MAX(id) - page``, then the WHERE
-#: clause filters), so a panel opens on the display rows that happen to survive
-#: inside a raw-id window of ``INITIAL_SESSION_ROWS``. A deduped ``DISPLAY``
-#: read has no raw-id window to take — it refuses ``after_id`` outright and
-#: pages by display-row ``offset`` — so positioning it at ``count - page``
-#: selects a DIFFERENT and much larger set. Measured on one real 1.0.2
-#: session: 600 lines through the public path against 65 through the fallback.
+#: A ``DISPLAY`` page reads through ``MessageRepository`` and renders
+#: identically to the SQL page for any window it is given (measured, seeded
+#: temp stores only — t_88172434). The one thing that was NOT parity-preserving
+#: was the INITIAL WINDOW: the fallback positions by raw row id, while a
+#: deduped ``DISPLAY`` read has no raw-id window (it refuses ``after_id``) and
+#: pages by display-row ``offset`` — the same number in those two units
+#: selects different sets (#961 replayed ~600 lines where the fallback showed
+#: ~65). t_702cf86f decided (b): ``INITIAL_SESSION_ROWS`` is now a DISPLAY-ROW
+#: window with its own retuned value (see its comment), so the public path
+#: positions in its own unit and a fresh panel replays a bounded ~80 display
+#: rows regardless of how much raw history sits under them.
 #:
-#: That is a visible behaviour change on the panel this card was asked not to
-#: change, so the public read stays behind this flag until the window semantic
-#: is decided (raw-id-window parity, or an explicit decision to redefine
-#: ``INITIAL_SESSION_ROWS`` as a display-row window). Flipping it to True is a
-#: one-line change with the parity probe as its gate.
-PUBLIC_PRIMARY = False
+#: Flipping this back to False is the escape hatch: every public read sits
+#: behind it, and the sqlite fallback is untouched, so False restores the old
+#: behaviour exactly. ``test_public_primary_carries_the_window_decision``
+#: pins the ON state together with this rationale.
+PUBLIC_PRIMARY = True
 
 
 def _public_message_repo(path: str):
@@ -610,11 +623,15 @@ def render_rows(rows, announced=None, short: bool = False) -> list[str]:
 class SessionTail:
     """Incremental reader of one run's transcript from the session store.
 
-    Starts at the last ``INITIAL_SESSION_ROWS`` rows and then reads only the
-    rows appended since (``id > cursor``). A missing/unreadable store, a
-    session id that the store has not seen yet or a row set that moved
-    backwards (a rewritten/rewound store) never raise — they restart the tail
-    or add nothing, exactly the guarantees ``LogTail.poll`` gives for a log file.
+    Two read paths, two window units, by decision (t_702cf86f, #961): the
+    public path opens on the last ``INITIAL_SESSION_ROWS`` DISPLAY rows and
+    then reads only the rows appended since (offset paging); the sqlite
+    fallback opens on the last ``SESSION_PAGE`` RAW row ids (``MAX(id) -
+    page``, then the WHERE clause filters) and pages keyset on ``id >
+    cursor``. A missing/unreadable store, a session id that the store has
+    not seen yet or a row set that moved backwards (a rewritten/rewound
+    store) never raise — they restart the tail or add nothing, exactly the
+    guarantees ``LogTail.poll`` gives for a log file.
     """
 
     source = "session"
@@ -664,13 +681,26 @@ class SessionTail:
             return None, False
         if total == 0:
             return [], True                         # the session has no rows yet
-        if self.cursor is None or total < self._offset:
+        # ``_offset is None`` = "this tail has only ever been read through the
+        # sqlite fallback" (it sets None on purpose — see ``_poll_sqlite``).
+        # No display rows have been consumed, so position fresh; WITHOUT this
+        # arm the ``total < self._offset`` below compares against None and the
+        # TypeError escapes ``poll()`` — that comparison is outside the read's
+        # except, so nothing else contains it. Reachable exactly when this
+        # path is primary and a public read fails once (t_745b6289).
+        if self.cursor is None or self._offset is None or total < self._offset:
             # First look, or the display set SHRANK under us (a compaction, a
             # rewind, a deletion). The fallback sees that as `hi < cursor` on
             # stored ids; here it is the count dropping below the offset we
             # have consumed. Restart rather than park past the end forever,
             # where a tail adds nothing and never recovers.
-            self._offset = max(0, total - self.page)
+            #
+            # DISPLAY-ROW window, in its own unit — never a raw-id bound
+            # (decision (b); see ``INITIAL_SESSION_ROWS``). Clamped to one
+            # page: this positions a fresh panel, and a fresh panel is one
+            # read; more would spill the initial replay across ticks anyway.
+            window = min(self.page, INITIAL_SESSION_ROWS)
+            self._offset = max(0, total - window)
             self.cursor = self._offset
             self.announced.clear()
         if self._offset >= total:
