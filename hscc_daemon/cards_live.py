@@ -518,7 +518,7 @@ def _row_lines(rows, announced=None) -> list[tuple[str, str]]:
     seen = announced if announced is not None else set()
     out: list[tuple[str, str]] = []
     for row in rows:
-        role = row["role"]
+        role = _col(row, "role")
         if role == "assistant":
             # Thinking leads: it is what preceded the words, and usually what
             # preceded the tool call on the same row, so it reads as the row's
@@ -526,12 +526,12 @@ def _row_lines(rows, announced=None) -> list[tuple[str, str]]:
             full, short = _reasoning_lines(row)
             if full:
                 out.append((full, short))
-            text = _content_text(row["content"])
+            text = _content_text(_col(row, "content"))
             for para in text.split("\n"):
                 para = clean_line(para)
                 if para.strip():
                     out.append((para, para))
-            calls = row["tool_calls"]
+            calls = _col(row, "tool_calls")
             if isinstance(calls, str):
                 try:
                     calls = json.loads(calls)
@@ -550,12 +550,13 @@ def _row_lines(rows, announced=None) -> list[tuple[str, str]]:
                 out.append((f"{head}{full_arg}".rstrip(),
                             f"{head}{short_arg}".rstrip()))
         elif role == "tool":
-            if row["tool_call_id"] and row["tool_call_id"] in seen:
+            tcid = _col(row, "tool_call_id")
+            if tcid and tcid in seen:
                 continue
-            line = f"{TOOL_PREFIX} {row['tool_name'] or 'tool'}".rstrip()
+            line = f"{TOOL_PREFIX} {_col(row, 'tool_name') or 'tool'}".rstrip()
             out.append((line, line))
         elif role == "user":
-            one = " ".join(_content_text(row["content"]).split())
+            one = " ".join(_content_text(_col(row, "content")).split())
             if one:
                 short = (one[:PROMPT_PREVIEW] + "…"
                          if len(one) > PROMPT_PREVIEW else one)
