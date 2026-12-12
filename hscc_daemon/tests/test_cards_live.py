@@ -1349,22 +1349,75 @@ def test_poll_falls_back_when_public_read_fails(tmp_path, monkeypatch):
     assert [f for f, _ in tail.lines] == ["▸ hi"]
 
 
-def test_poll_uses_public_rows_when_they_arrive(tmp_path, monkeypatch):
-    """Public rows are used as-is: the cursor follows the last row id."""
-    tail = live_session_tail(tmp_path)
+def test_poll_uses_public_rows_and_pages_by_offset(tmp_path, monkeypatch):
+    """Public rows are used as-is, and the page cursor is an OFFSET.
+
+    The assertion that matters is the second poll's offset: 2, not a row id.
+    A deduped display read refuses ``after_id``, so keyset paging is not
+    available here and a regression to it fails LOUDLY in the contract but
+    SILENTLY in production (the raise lands in the fallback's except). This is
+    the only place the difference is pinned.
+    """
+    tail = live_session_tail(tmp_path, page=2)          # page < total, so it positions
     seen = []
+    total = {"n": 10}
 
-    def fake_read(repo, session_id, after, limit):
-        seen.append(after)
-        return [_PublicRow(id=7, role="user", content="from hermes",
-                          tool_name=None, tool_calls=None, tool_call_id=None)]
+    def fake_read(repo, session_id, offset, limit):
+        seen.append(offset)
+        return [_PublicRow(id=70 + i, role="user", content=f"r{offset + i}",
+                           tool_name=None, tool_calls=None, tool_call_id=None)
+                for i in range(min(limit, max(0, total["n"] - offset)))]
 
+    def growing_count(repo, session_id):
+        return total["n"]
+
+    monkeypatch.setattr(cards_live, "PUBLIC_PRIMARY", True)
     monkeypatch.setattr(cards_live, "_public_message_repo", lambda path: object())
     monkeypatch.setattr(cards_live, "public_transcript_rows", fake_read)
+    monkeypatch.setattr(cards_live, "display_count", growing_count)
+
+    assert tail.poll() is True                          # positions at 10-2
+    assert [f for f, _ in tail.lines] == ["▸ r8", "▸ r9"]
+    assert tail.cursor == 10                            # offset + consumed
+
+    total["n"] = 11                                     # the worker appends
     assert tail.poll() is True
-    assert [f for f, _ in tail.lines] == ["▸ from hermes"]
-    assert tail.cursor == 7
-    assert tail.poll() is True and seen == [None, 7]   # positioned -> after_id
+    assert [f for f, _ in tail.lines][-1] == "▸ r10"    # only the new row
+    assert tail.cursor == 11
+    # ONE count + one page per tick, second page starting where the first ended.
+    assert seen == [8, 10]
+
+    total["n"] = 3                                      # a compaction shrinks it
+    assert tail.poll() is True                          # restart, per _public_rows
+    assert tail.cursor == 3                             # max(0, 3-2) + 1 row read
+
+
+def test_public_primary_stays_off_until_the_window_is_decided():
+    """The gate is a DECISION, not a default, so pin it.
+
+    ``PUBLIC_PRIMARY`` is False because a deduped display read cannot take the
+    raw-id window ``INITIAL_SESSION_ROWS`` describes, and flipping it changes
+    how much history a fresh panel replays (measured: 600 lines vs 65 on one
+    real session). Anyone flipping it must resolve that first, and this test
+    is what makes a silent flip a red build.
+    """
+    assert cards_live.PUBLIC_PRIMARY is False
+
+
+def test_flag_off_reads_the_sqlite_page_regardless_of_a_live_repo(tmp_path, monkeypatch):
+    """With the gate off, a resolvable repo changes NOTHING about the output.
+
+    This is the guarantee the flag exists to give: the production path today
+    is byte-for-byte the old one even where the public interface resolves.
+    """
+    tail = live_session_tail(tmp_path, rows=[{"role": "user", "content": "hi"}])
+    monkeypatch.setattr(cards_live, "_public_message_repo",
+                        lambda path: object())          # would succeed if used
+    monkeypatch.setattr(cards_live, "public_transcript_rows",
+                        lambda r, s, o, l: (_ for _ in ()).throw(
+                            AssertionError("public read ran with the gate off")))
+    assert tail.poll() is True
+    assert [f for f, _ in tail.lines] == ["▸ hi"]
 
 
 def test_public_repo_failure_is_remembered_per_path(tmp_path):
