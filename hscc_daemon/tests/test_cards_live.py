@@ -1392,25 +1392,93 @@ def test_poll_uses_public_rows_and_pages_by_offset(tmp_path, monkeypatch):
     assert tail.cursor == 3                             # max(0, 3-2) + 1 row read
 
 
-def test_public_primary_stays_off_until_the_window_is_decided():
-    """The gate is a DECISION, not a default, so pin it.
+def test_public_primary_carries_the_window_decision():
+    """The gate is a DECISION, not a default, so pin it in both directions.
 
-    ``PUBLIC_PRIMARY`` is False because a deduped display read cannot take the
-    raw-id window ``INITIAL_SESSION_ROWS`` describes, and flipping it changes
-    how much history a fresh panel replays (measured: 600 lines vs 65 on one
-    real session). Anyone flipping it must resolve that first, and this test
-    is what makes a silent flip a red build.
+    ``PUBLIC_PRIMARY`` is True by decision (b) of t_702cf86f, carried in this
+    commit: a fresh public panel replays ``INITIAL_SESSION_ROWS`` DISPLAY rows
+    — the read's own unit, because a deduped display read refuses ``after_id``
+    and no public read takes a raw-id window at all. The pre-decision build
+    pinned False to keep a silent flip loud; this pin keeps the DECIDED state
+    from being silently UN-flipped, and the window semantics live in
+    ``test_fresh_public_panel_replays_the_display_row_window``.
     """
-    assert cards_live.PUBLIC_PRIMARY is False
+    assert cards_live.PUBLIC_PRIMARY is True
+
+
+def test_fresh_public_panel_replays_the_display_row_window(tmp_path, monkeypatch):
+    """Initial window = DISPLAY rows, in the public read's own unit (decision (b)).
+
+    A fresh tail over a 1000-display-row session positions at
+    ``total - INITIAL_SESSION_ROWS`` in ONE read — not at a raw-id window.
+    This is the unit the #961 incident was missing: 80 display rows here,
+    where the old raw-id window under the same session showed ~65 display
+    lines and the pre-fix public path replayed ~600 (seeded temp stores).
+    """
+    tail = live_session_tail(tmp_path)          # default page = SESSION_PAGE
+    assert cards_live.INITIAL_SESSION_ROWS <= cards_live.SESSION_PAGE
+    seen = []
+
+    def fake_read(repo, session_id, offset, limit):
+        seen.append((offset, limit))
+        return [_PublicRow(id=4000 + offset + i, role="user",
+                           content=f"r{offset + i}",
+                           tool_name=None, tool_calls=None, tool_call_id=None)
+                for i in range(min(limit, 1000 - offset))]
+
+    monkeypatch.setattr(cards_live, "_public_message_repo", lambda path: object())
+    monkeypatch.setattr(cards_live, "public_transcript_rows", fake_read)
+    monkeypatch.setattr(cards_live, "display_count", lambda repo, sid: 1000)
+
+    assert tail.poll() is True
+    assert seen == [(1000 - cards_live.INITIAL_SESSION_ROWS,
+                     cards_live.SESSION_PAGE)]          # one read, display-row offset
+    assert len(tail.lines) == cards_live.INITIAL_SESSION_ROWS
+    assert tail.cursor == 1000                           # positioned + consumed
+
+
+def test_public_read_after_a_fallback_only_start_repositions(tmp_path, monkeypatch):
+    """A fallback-only tail must not feed its None offset into a public read.
+
+    ``_poll_sqlite`` sets ``_offset = None`` on purpose; the public restart
+    check used to compare ``total < None`` the moment a public read succeeded
+    again, and that TypeError ESCAPED ``poll()`` — the comparison sits
+    outside the read's except, so nothing contained it. Reachable only with
+    the public path primary, so this pin belongs to the flip itself.
+    """
+    tail = live_session_tail(tmp_path, page=2,
+                             rows=[{"role": "user", "content": "hi"}])
+    public = {"on": False}
+
+    monkeypatch.setattr(cards_live, "_public_message_repo",
+                        lambda path: object() if public["on"] else None)
+    monkeypatch.setattr(cards_live, "display_count",
+                        lambda repo, sid: 3 if public["on"] else None)
+    monkeypatch.setattr(cards_live, "public_transcript_rows",
+                        lambda r, s, o, l: [_PublicRow(
+                            id=90 + o + i, role="user", content=f"r{o + i}",
+                            tool_name=None, tool_calls=None, tool_call_id=None)
+                            for i in range(min(l, 3 - o))])
+
+    assert tail.poll() is True                           # sqlite fallback
+    assert [f for f, _ in tail.lines] == ["▸ hi"]
+    assert tail._offset is None                          # the poison the fix drains
+
+    public["on"] = True                                  # hermes becomes reachable
+    assert tail.poll() is True                           # reposition, never raise
+    assert tail.cursor == 3                              # max(0, 3-2) + 1 row read
+    assert [f for f, _ in tail.lines][-1] == "▸ r2"
 
 
 def test_flag_off_reads_the_sqlite_page_regardless_of_a_live_repo(tmp_path, monkeypatch):
-    """With the gate off, a resolvable repo changes NOTHING about the output.
+    """With the gate EXPLICITLY off, a resolvable repo changes NOTHING.
 
-    This is the guarantee the flag exists to give: the production path today
-    is byte-for-byte the old one even where the public interface resolves.
+    The default is now True (the decision), so this test forces False: the
+    flag's guarantee is that False restores the old page byte-for-byte even
+    where the public interface resolves — the escape hatch stays tested.
     """
     tail = live_session_tail(tmp_path, rows=[{"role": "user", "content": "hi"}])
+    monkeypatch.setattr(cards_live, "PUBLIC_PRIMARY", False)
     monkeypatch.setattr(cards_live, "_public_message_repo",
                         lambda path: object())          # would succeed if used
     monkeypatch.setattr(cards_live, "public_transcript_rows",
