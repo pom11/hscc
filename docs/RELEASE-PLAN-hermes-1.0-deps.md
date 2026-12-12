@@ -538,13 +538,16 @@ old-freeze minus new-freeze at the EXACT pinned versions from the freeze,
 installed `--no-deps` (so uv never re-resolves and drifts a pin), minus
 `hscc-cli` — which is served by the Homebrew Cellar venv, not this one
 (§2.4 step 4). Then re-run the diff as the acceptance gate: it must
-report **0 missing**. Tonight's post-restore re-run of exactly that diff
-(both freezes, 2026-12-11): old 151 pkgs vs new 154 — 0 missing, 7
-deliberate pin differences (`edge-tts`, `faiss-cpu`, `grpcio`,
-`oauthlib`, `opentelemetry-api`, `protobuf`, `tornado` — the
-bootstrap/`ensure_memori_sdk` `--no-deps` pins), 3 new (the
-`anthropic`/`telegram` named extras). Import smokes are a floor, not a
-gate.
+report **0 missing**. Measured counts behind the 39: the old freeze has
+**154** packages and the planned-extras sync left **118** — 115 shared,
+39 old-only, 3 new-only. Re-running that diff against the live
+post-restore venv (2026-12-12, 156 entries) reports 0 missing apart
+from the deliberately-excluded `hscc-cli`, the 7 deliberate pin
+differences (`edge-tts`, `faiss-cpu`, `grpcio`, `oauthlib`,
+`opentelemetry-api`, `protobuf`, `tornado` — the
+bootstrap/`ensure_memori_sdk` `--no-deps` pins), and the same 3
+new-only (`anthropic`, `docstring-parser`, `python-telegram-bot`).
+Import smokes are a floor, not a gate.
 
 ### 7(b) First-boot default-plugin install ran over ALL 59 profiles, twice, and the gateway spent ~10 min in post-boot work before serving
 
@@ -622,12 +625,12 @@ and diffing against the live plist:
 
 | Field | live (HSCC-owned) | 1.0.2 regenerated |
 |---|---|---|
-| Label | `ai.hermes.gateway` | profile-scoped, e.g. `ai.hermes.gateway-<profile>` |
+| Label | `ai.hermes.gateway` — measured live: `launchctl print gui/<uid>/ai.hermes.gateway` resolves it, running | `ai.hermes.gateway` — the SAME label, measured 2026-12-12 through the repro below: `get_launchd_label()` appends a suffix only when `HERMES_HOME` is a profile home (`-<profile>`) or some other non-root home (a short path hash). The live gateway's home is the bare-name root, so a regeneration here does NOT rename the job |
 | ProgramArguments | `venv/bin/python -m hermes_cli.main gateway run --replace` (runtime venv, direct) | `/usr/bin/osascript -l JavaScript` wrapper exec'ing `~/.hermes/hermes-agent/.hermes/bin/hermes … gateway run --external-supervisor` |
 | WorkingDirectory | `~/.hermes/hermes-agent` | the profile home |
 | EnvironmentVariables | `HERMES_HOME=~/.hermes`, `VIRTUAL_ENV`, the HSCC block: `HSCC_MAX_IN_PROGRESS=10`, `HSCC_MAX_IN_PROGRESS_PER_PROFILE=3`, and the two memori-augment vars (model name scrubbed here per the repo's name guard; URL `http://127.0.0.1:4000/v1/chat/completions`) | `PATH`/`HERMES_HOME`/`HERMES_SUPERVISED_CHILD` only — **the entire HSCC env block is dropped** |
 
-**Decision (operator, 2026-12-11): do NOT run `hermes gateway start` /
+**Decision (reviewer, 2026-12-11): do NOT run `hermes gateway start` /
 regenerate the plist.** Dispatch caps and memori augmentation resolve
 those env vars at gateway boot; losing the block silently degrades fleet
 dispatch and memory augmentation with the gateway still looking healthy.
