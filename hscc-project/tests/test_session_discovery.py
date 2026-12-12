@@ -55,14 +55,43 @@ def _require_hermes_state():
 # Fakes (mirror the fake session DB shapes in test_project.py)
 # --------------------------------------------------------------------------- #
 
-class FakeOrchDB:
+class FenceDB:
+    """Base that mirrors the runtime handle's name fence.
+
+    ``hermes_state.SessionDB`` on v1.0.2 is a compatibility class carrying only
+    the names the plugin guide lists; every other name raises
+    ``AttributeError("...use the storage interface instead")``. A fake that
+    answered anything — as this file's fakes did — lets a call to a verb the
+    runtime removed pass CI and die in production, which is exactly how
+    ``message_count`` survived here after the runtime stopped carrying it. So
+    the fakes refuse too, and they name the carried set they were measured
+    against (t_7ede4fdd, read-only introspection of v1.0.2+7).
+    """
+
+    #: Names the v1.0.2 compat handle actually declares, of the ones a fake here
+    #: may ever be asked for. Measured, not guessed.
+    CARRIED = ("get_session", "list_sessions_rich", "close",
+               "resolve_session_by_title", "set_session_title",
+               "create_session", "get_messages", "session_count")
+
+    def __getattr__(self, name):
+        raise AttributeError(
+            f"{type(self).__name__} has no attribute {name!r}: the 1.0.2 "
+            f"session handle carries only {', '.join(self.CARRIED)} of these; "
+            "calling anything else is the dead-verb class this fence exists "
+            "to catch (hermes_state.__getattr__ raises at runtime)"
+        )
+
+
+class FakeOrchDB(FenceDB):
     """DEFAULT-less state.db stand-in for the <name>-orch profile.
 
-    Implements ``get_session`` (id lookup), ``list_sessions_rich`` (the title
-    scan fallback) and ``message_count`` (the full-history count enrichment),
-    mirroring the shapes the production ``SessionDB`` exposes. ``full_counts``
-    lets a test model in-place compaction: the ``message_count`` column may own
-    only the ACTIVE current segment while the full-history count is larger.
+    Implements ``get_session`` (id lookup) and ``list_sessions_rich`` (the
+    title scan fallback) — the two reads discovery performs, both carried by
+    the runtime handle — and refuses every other name via :class:`FenceDB`.
+    ``message_count`` deliberately has NO method: the row's own stored column
+    is the reported count, and a fake that answered the removed verb would hide
+    it again (see :class:`FenceDB`).
     """
 
     def __init__(self, rows, full_counts=None):
@@ -76,12 +105,6 @@ class FakeOrchDB:
 
     def list_sessions_rich(self, limit=5000):
         return [dict(r) for r in self._rows.values()]
-
-    def message_count(self, session_id):
-        return self._full_counts.get(
-            session_id,
-            (self._rows.get(session_id) or {}).get("message_count") or 0,
-        )
 
     def close(self):
         self.closed = True
@@ -97,8 +120,13 @@ class FakeOrchProvider:
         return self._db
 
 
-class FakeDefaultDB:
-    """State.db stand-in for the DEFAULT profile (telegram side)."""
+class FakeDefaultDB(FenceDB):
+    """State.db stand-in for the DEFAULT profile (telegram side).
+
+    Carries only ``list_sessions_rich`` + ``close`` — the two reads the telegram
+    half of discovery performs — and refuses every other name via
+    :class:`FenceDB`.
+    """
 
     def __init__(self, rows=()):
         self._rows = [dict(r) for r in rows]
@@ -251,24 +279,79 @@ def test_discovery_title_scan_picks_newest_active_when_titles_collide(tmp_path):
     assert result["orchestrator"]["id"] == "20260908_134933_152c5b"
 
 
-def test_discovery_orchestrator_surfaces_full_history_count(tmp_path):
-    """Under in-place compaction the `message_count` column holds only the
-    active current segment; discovery must surface the FULL history via hermes'
-    own count API, not under-report the thread (the user-facing number)."""
+def test_discovery_orchestrator_reports_the_stored_message_count(tmp_path):
+    """The count discovery prints is the row's own stored `message_count` cell —
+    the same one `hermes sessions` prints — and NO second count verb is
+    reached for.
+
+    This replaces the 2026-11 compaction case, which asserted 1819 over 123 by
+    way of `SessionDB.message_count`. That verb is not carried by the 1.0.2
+    session handle (measured: absent from the compat class, so the runtime's
+    own __getattr__ raises), and the fail-soft wrapped around it turned every
+    call into a silent no-op — so the assertion was pinned to a fake that
+    answered a verb production could not call. Reporting the active segment as
+    the whole thread was the OLD bug this test now pins the other way: a wrong
+    number, confidently.
+    """
     reg = _reg(tmp_path, "ecofire", topic=8891, session="hscc")
     orch = _cli(
         "20260908_134933_152c5b", "hscc",
-        msgs=123, last=1700000100, started=1699999900,  # active window only
+        msgs=123, last=1700000100, started=1699999900,
     )
+    provider = FakeOrchProvider([orch])
     result = session_discovery.list_project_sessions(
         "ecofire", path=reg,
-        _session_db=FakeOrchProvider(
-            [orch], full_counts={"20260908_134933_152c5b": 1819},
-        ),
+        _session_db=provider,
         _default_db=FakeDefaultProvider([]),
     )
     assert result["orchestrator"]["id"] == "20260908_134933_152c5b"
-    assert result["orchestrator"]["message_count"] == 1819  # full history, not 123
+    assert result["orchestrator"]["message_count"] == 123
+
+
+def test_discovery_reaches_no_verb_the_runtime_fence_refuses(tmp_path):
+    """The fence IS the regression test: every verb discovery reaches for must be
+    one the 1.0.2 handle carries.
+
+    `FakeOrchDB`/`FakeDefaultDB` refuse any name outside the measured carried
+    set, so re-adding a call to a verb the runtime dropped — the class of bug
+    that let `message_count` through here — fails this case instead of failing
+    the operator's `project sessions` at runtime. The two fakes are driven
+    through a full discovery, the orch path and the telegram path both.
+    """
+    reg = _reg(tmp_path, "ecofire", topic=8891, session="hscc")
+    result = session_discovery.list_project_sessions(
+        "ecofire", path=reg,
+        _session_db=FakeOrchProvider([_cli("hscc", "hscc", msgs=3)]),
+        _default_db=FakeDefaultProvider([_tg("tg-a", "8891", msgs=2)]),
+    )
+    assert result["orchestrator"]["message_count"] == 3
+    assert [r["id"] for r in result["telegram"]] == ["tg-a"]
+
+    # And the fence bites on BOTH handles: a dead verb raises exactly like the
+    # runtime's own __getattr__ does.
+    for fake in (FakeOrchDB([_cli("hscc", "hscc")]),
+                 FakeDefaultDB([_tg("tg-a", "8891")])):
+        for verb in ("message_count", "get_session_title", "compact_session"):
+            with pytest.raises(AttributeError, match="1.0.2 session handle"):
+                getattr(fake, verb)
+
+
+def test_carried_verb_set_is_measured_not_asserted(tmp_path):
+    """Pin the carried set against the REAL runtime when this interpreter has it.
+
+    The fence fakes hard-code what v1.0.2 declares. If a future runtime carries
+    MORE, this stays green (the fakes only refuse what is not listed); if it
+    carries FEWER, this goes red instead of discovery discovering it live.
+    """
+    _require_hermes_state()
+    from hermes_state import SessionDB
+
+    for name in FakeOrchDB.CARRIED:
+        assert name in vars(SessionDB), (
+            f"the 1.0.2 compat handle no longer declares {name!r}: the fence "
+            "fakes and every caller of it need re-measuring")
+    # The dead verb stays dead until the runtime says otherwise.
+    assert "message_count" not in vars(SessionDB)
 
 
 def test_discovery_orchestrator_read_failure_is_surfaced_not_swallowed(tmp_path):
