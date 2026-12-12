@@ -8,7 +8,9 @@ import datetime
 import inspect
 import io
 import json
+import os
 import sqlite3
+import time
 
 import pytest
 
@@ -332,16 +334,77 @@ def test_hscc_kanban_dispatcher_keeps_json_for_delegated_verbs(monkeypatch, caps
 _CACHE_COLS = ("cache_read_tokens", "cache_write_tokens")
                                  # the two cache columns v0.23 writes per session;
                                  # 'in' in this view is input + both of them
-_SESSION_COLS = ("id", "source", "started_at", "input_tokens", "output_tokens",
+_SESSION_COLS = ("session_id", "source", "started_at", "input_tokens", "output_tokens",
                  "ended_at", "title", "last_activity_at", "last_activity_description",
                  "cache_read_tokens", "cache_write_tokens")
-                                 # the reader-facing subset of the live 65 columns;
-                                 # legacy rows are the first 5 (see the CREATE TABLE)
+                                 # the projection the ported reader serves
+                                 # (kanban_live._ROW_FIELDS plus the title a
+                                 # legacy 9-tuple carries but nothing reads);
+                                 # legacy rows are the first 5 (see _state_db)
+
+
+class _FakeDoor:
+    """``kanban_live.PublicStoreReader`` spelled out: exactly the three
+    methods, answered from seeded rows. No file is opened by either side —
+    the product door reads a 1.0.2 store through its own interface and this
+    door reads a dict, so a test can hand the readers rows without either
+    inventing a schema (t_4885e120: the readers no longer can)."""
+
+    def __init__(self):
+        self.stores = {}
+
+    def seed(self, path, rows, leases=(), *, lease_table=True):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()          # the ONE fact kanban_live checks itself: it exists
+        padded = [dict(zip(_SESSION_COLS,
+                           tuple(r) + (None,) * (len(_SESSION_COLS) - len(r))))
+                  for r in rows]
+        self.stores[str(path)] = {"rows": padded, "leases": list(leases),
+                                  "lease_table": lease_table}
+
+    def _store(self, path):
+        # Unseeded = a store the door refuses to open: the caller's
+        # except-skip, not a silent empty fleet.
+        return self.stores[str(path)]
+
+    def row_by_id(self, path, session_id):
+        for r in self._store(path)["rows"]:
+            if r["session_id"] == session_id:
+                return dict(r)
+        return None
+
+    def rows(self, path):
+        return sorted((dict(r) for r in self._store(path)["rows"]),
+                      key=lambda r: r["started_at"])
+
+    def live_turns(self, path):
+        store = self._store(path)
+        if not store["lease_table"]:
+            # pre-v0.23 store: the public lease verb has nothing behind it
+            raise sqlite3.OperationalError("no such table: session_turn_leases")
+        live = {cid for cid, _acq, exp in store["leases"] if exp > NOW}
+        return [dict(r) for r in store["rows"] if r["session_id"] in live]
+
+
+_DOOR = {"fake": None}
+
+
+@pytest.fixture(autouse=True)
+def _fake_door(monkeypatch, request):
+    """Every test of this file reads through a fake door unless marked
+    ``real_door`` (the integration cases that build a real, temporary 1.0.2
+    store). No test of this file may open a live store — or need one."""
+    if request.node.get_closest_marker("real_door") is not None:
+        _DOOR["fake"] = None
+        return
+    fake = _FakeDoor()
+    monkeypatch.setattr(kanban_live, "PUBLIC_STORE_READER", fake)
+    _DOOR["fake"] = fake
 
 
 def _state_db(path, rows, leases=(), *, lease_table=True, nullable_source=False):
-    """One profile store: the ``sessions`` table plus (v0.23) the
-    ``session_turn_leases`` table hermes writes for every in-flight turn.
+    """One profile store: the seeded rows plus (v0.23) the live-lease facts a
+    reader may ask for.
 
     ``rows`` keeps the historical ``(id, source, started_at, input_tokens,
     output_tokens)`` shape — the columns the token tests read — padded with
@@ -354,51 +417,23 @@ def _state_db(path, rows, leases=(), *, lease_table=True, nullable_source=False)
     is roughly 1685 M cache reads against 230 M plain input, so a token test
     without cache rows depicts a fleet that does not exist.
 
-    ``nullable_source=True`` drops the live ``NOT NULL`` on ``source``. A real
-    store cannot hand the readers a NULL source (measured: ``source IS NULL`` = 0
-    of 7 223 session rows over 51 stores), so this builds the legacy-shaped store
-    whose ONLY purpose is to keep the two readers' NULL-defensive clauses pinned
-    (``_LIVE_TURNS``' ``s.source IS NULL``, the token table's complement, where a
-    bare ``NOT IN`` silently drops the row).
+    ``nullable_source=True`` is a SEEDING label, not a schema: a real store
+    cannot hand the readers a NULL source (measured: ``source IS NULL`` = 0
+    of 7 223 session rows over 51 stores), and this door serves whatever rows
+    it was given. The rows it names keep pinning the readers' NULL-defensive
+    clauses — the live-turn source filter (a NULL source is an orchestrator,
+    not a worker) and the token table's complement (a bare ``NOT IN`` would
+    silently drop it).
 
     ``leases`` are ``(conversation_id, acquired_at, expires_at)``: one row per
-    turn that is running RIGHT NOW. ``lease_table=False`` builds a pre-v0.23
-    store with no lease table at all.
+    turn that is running RIGHT NOW, evaluated against this file's ``NOW`` —
+    the value every caller here passes. ``lease_table=False`` marks a pre-v0.23
+    store: the lease verb then fails like the table that is not there, and
+    ``attach_orchestrators`` skips the store.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(path)
-    # The reader-facing columns of the live `sessions` table (65 columns measured
-    # by PRAGMA table_info on this host's root store) plus every NOT NULL column
-    # with its measured default — so a fixture row has to satisfy the same insert
-    # contract the kernel's does, instead of a schema this file invented.
-    c.execute("CREATE TABLE sessions (id TEXT, "
-              + ("source TEXT NOT NULL" if not nullable_source else "source TEXT")
-              + ", "
-              "started_at REAL NOT NULL, input_tokens INTEGER, output_tokens INTEGER, "
-              "ended_at REAL, title TEXT, last_activity_at REAL, "
-              "last_activity_description TEXT, "
-              "cache_read_tokens INTEGER, cache_write_tokens INTEGER, "
-              "rewind_count INTEGER NOT NULL DEFAULT 0, "
-              "archived INTEGER NOT NULL DEFAULT 0, "
-              "hidden INTEGER NOT NULL DEFAULT 0, "
-              "pinned INTEGER NOT NULL DEFAULT 0, "
-              "compression_fallback_streak INTEGER NOT NULL DEFAULT 0, "
-              "compression_ineffective_count INTEGER NOT NULL DEFAULT 0, "
-              "git_metadata_generation INTEGER NOT NULL DEFAULT 0, "
-              "runtime_revision INTEGER NOT NULL DEFAULT 0, "
-              "runtime_generation INTEGER NOT NULL DEFAULT 0, "
-              "transcript_revision INTEGER NOT NULL DEFAULT 0)")
-    c.executemany(f"INSERT INTO sessions ({','.join(_SESSION_COLS)}) VALUES "
-                  f"({','.join('?' * len(_SESSION_COLS))})",
-                  [tuple(r) + (None,) * (len(_SESSION_COLS) - len(r)) for r in rows])
-    if lease_table:
-        c.execute("CREATE TABLE session_turn_leases (conversation_id TEXT PRIMARY KEY, "
-                  "holder TEXT, acquired_at REAL, expires_at REAL)")
-        c.executemany("INSERT INTO session_turn_leases VALUES (?,?,?,?)",
-                      [(cid, f"pid=20411:turn={cid}:platform=cli", acq, exp)
-                       for cid, acq, exp in leases])
-    c.commit()
-    c.close()
+    fake = _DOOR["fake"]
+    assert fake is not None, "_state_db only runs with the _fake_door fixture"
+    fake.seed(path, rows, leases=leases, lease_table=lease_table)
 
 
 def test_attach_tokens_matches_worker_session_and_sums_24h(tmp_path):
@@ -741,11 +776,9 @@ def test_a_workers_growth_can_never_make_the_orchestrator_row_grow(tmp_path):
     assert d["tokens"]["orchestrators"]["24h"] == [0, 0, 0]        # first sample: no history
     assert json.loads(ledger.read_text()) == [[NOW, 0, 0, 0]]   # worker tokens are not in it
 
-    c = sqlite3.connect(db)                                     # the card keeps working
-    c.execute("UPDATE sessions SET input_tokens=input_tokens+500, "
-              "output_tokens=output_tokens+50")
-    c.commit()
-    c.close()
+    for r in _DOOR["fake"].stores[str(db)]["rows"]:             # the card keeps working
+        r["input_tokens"] += 500
+        r["output_tokens"] += 50
     d2 = _collect()
     kanban_live.attach_tokens(d2, hermes_home=str(tmp_path), now=NOW + 400,
                               ledger_path=str(ledger))
@@ -992,7 +1025,12 @@ def test_orchestrator_detection_keeps_no_process_list_dependency():
 
 def test_a_live_turn_lease_is_the_only_thing_that_makes_a_working_orchestrator(tmp_path):
     """One row per live lease, read from the store that owns it: profile, session
-    id, turn age, lifetime tokens, and `last_activity_description` as state."""
+    id, turn age, lifetime tokens, and `last_activity_description` as state.
+
+    ``turn_s`` is the age of ``last_activity_at``, not of the lease's
+    ``acquired_at`` — the public door exposes no foreign-lease acquisition
+    (t_4885e120), and the activity stamp is refreshed by every turn inside a
+    live lease, so it ages with the work."""
     _state_db(tmp_path / "profiles" / "hscc-orch" / "state.db",
               [("local-41d4ee6a", "local", NOW - 7200, 1_685_225, 10_065,
                 None, "hscc", NOW - 40, "receiving stream response")],
@@ -1000,7 +1038,7 @@ def test_a_live_turn_lease_is_the_only_thing_that_makes_a_working_orchestrator(t
     d = _collect()
     kanban_live.attach_orchestrators(d, hermes_home=str(tmp_path), now=NOW)
     assert d["orchestrators"] == [{
-        "profile": "hscc-orch", "session": "local-41d4ee6a", "turn_s": 323,
+        "profile": "hscc-orch", "session": "local-41d4ee6a", "turn_s": 40,
         "tok_in": 1_685_225, "tok_out": 10_065, "state": "receiving stream response"}]
 
 
@@ -1066,7 +1104,9 @@ def test_two_live_turns_in_one_store_are_two_rows_oldest_turn_first(tmp_path):
     d = _collect()
     kanban_live.attach_orchestrators(d, hermes_home=str(tmp_path), now=NOW)
     assert [r["session"] for r in d["orchestrators"]] == ["b", "a"]   # like running_table
-    assert [r["turn_s"] for r in d["orchestrators"]] == [3600, 900]
+    # Age of the session's last activity (the public turn clock, see the
+    # first orchestrator test), oldest work first.
+    assert [r["turn_s"] for r in d["orchestrators"]] == [20, 10]
 
 
 def test_the_root_store_is_profile_default(tmp_path):
@@ -1592,4 +1632,93 @@ def test_merge_queue_table_stays_for_the_widget_parity_golden():
          "state": "queued", "age_s": 60, "last_result": None, "detail": None}])
     assert [c.header for c in t.columns] == [
         "Pos", "PR", "Card", "Branch", "State", "Age", "Last result"]
+
+
+# ── the real door, against a real 1.0.2 temporary store (t_4885e120) ──────
+#
+# The fakes above prove the READER logic; they cannot prove the DOOR. These
+# cases build a genuine 1.0.2 store in a tmp dir through the public WRITE
+# interface, then read it back through kanban_live's public READ door — the
+# one case no fake can forge: that the door really opens a store the kernel
+# wrote, and returns the shape the readers expect. A temporary store only —
+# these never open a live board or a live profile database.
+#
+# They need the Hermes tree importable, so a leg whose interpreter cannot
+# import it (the thin p313 leg) skips rather than fails — the same
+# skip-not-fail discipline the other hermes-integration cases use.
+
+def _persistence_or_skip():
+    """Import the 1.0.2 public write side through the sanctioned window, or skip.
+
+    The tree is NOT on the test interpreter's path, so a bare
+    ``pytest.importorskip("persistence")`` would skip even where the runtime
+    exists — the probe import goes through the same window the product door
+    uses, and only a failure there means "this leg has no 1.0.2 runtime".
+    """
+    ns = {}
+    try:
+        with kanban_live.hermes_import.agent_tree_on_path(
+                kanban_live._hermes_agent_path()):
+            import importlib
+            ns["pa"] = importlib.import_module("persistence_assembly")
+            ns["sess"] = importlib.import_module("persistence.conversation.sessions")
+            ns["usage"] = importlib.import_module("persistence.conversation.usage")
+    except ImportError as e:
+        pytest.skip(f"no 1.0.2 runtime importable on this leg: {e}")
+    return ns
+
+
+@pytest.mark.real_door
+def test_the_public_door_reads_a_real_1_0_2_store_end_to_end(tmp_path):
+    ns = _persistence_or_skip()
+    pa, sess, usage = ns["pa"], ns["sess"], ns["usage"]
+    # Build the store through the public WRITE door (open_persistence is
+    # write-capable and creates it); a reader cannot, by contract.
+    with pa.open_persistence(pa.profile_scope(home=tmp_path), eager=True) as w:
+        w.sessions.create(sess.NewSession(session_id="k1", source="kanban"))
+        w.sessions.create(sess.NewSession(session_id="k2", source="kanban"))
+        w.usage.queue_usage("k1", usage.UsageDelta(tokens=usage.TokenCounts(
+            input_tokens=100, output_tokens=50, cache_read_tokens=7,
+            cache_write_tokens=3)))
+        w.usage.queue_usage("k2", usage.UsageDelta(tokens=usage.TokenCounts(
+            input_tokens=10, output_tokens=5, cache_read_tokens=0,
+            cache_write_tokens=0)))
+        w.usage.flush_usage(timeout=5.0)
+        w.coordination.try_acquire_turn_lease(
+            session_id="k2", holder=f"{os.getpid()}@pytest", ttl_seconds=600)
+
+    # Identity read: attach_tokens finds k1's FULL prompt (input+cache) by id.
+    d = {"running": [{"worker": "default", "session_id": "k1",
+                      "started_at": int(time.time())}]}
+    out = kanban_live.attach_tokens(d, hermes_home=str(tmp_path),
+                                    ledger_path=str(tmp_path / "led.json"))
+    r = out["running"][0]
+    assert (r["tok_in"], r["tok_out"], r["tok_cached"], r["tok_match"]) == \
+        (110, 50, 7, "session")
+
+    # Window-sum read: the same two rows the listing enumerates, both
+    # kanban-source, both active now -> the workers/24h cell.
+    assert out["tokens"]["workers"]["24h"] == [120, 55, 7]
+
+    # Live-turn read: k2 holds the lease acquired a moment ago; the public
+    # door names it — and kanban is worker-family, so it is EXCLUDED from
+    # the orchestrators section, proving that filter runs on a real store,
+    # not only on a seeded row.
+    d2 = kanban_live.attach_orchestrators({"running": []},
+                                          hermes_home=str(tmp_path))
+    assert d2["orchestrators"] == []
+
+
+@pytest.mark.real_door
+def test_the_public_door_reports_a_row_that_is_not_there(tmp_path):
+    """An identity miss reads as None (a dash), never a raise and never a
+    guessed substitute — the whole reason the identity path replaced the
+    window heuristic."""
+    ns = _persistence_or_skip()
+    pa, sess = ns["pa"], ns["sess"]
+    with pa.open_persistence(pa.profile_scope(home=tmp_path), eager=True) as w:
+        w.sessions.create(sess.NewSession(session_id="only", source="cli"))
+    reader = kanban_live.PUBLIC_STORE_READER
+    assert reader.row_by_id(tmp_path / "state.db", "absent") is None
+    assert reader.row_by_id(tmp_path / "state.db", "only")["source"] == "cli"
 

@@ -615,6 +615,169 @@ def _open_ro(path):
     return contextlib.closing(conn)
 
 
+# ── session stores (state.db): ONE door, the public 1.0.2 storage interface ─
+#
+# Three reads below (``attach_tokens``, the window sums, ``attach_orchestrators``)
+# used to open each ``state.db`` themselves with raw SQL over the
+# ``sessions`` / ``session_turn_leases`` tables. Those tables are Hermes'
+# storage BACKEND internals — the same class of surface the deprecated
+# ``hermes_state`` shim forwarded to, and schema is not contract. The reads
+# now go through the 1.0.2 public storage interface:
+# ``persistence_assembly.open_persistence_reader`` — "The store must exist: a
+# reader never creates, migrates or repairs it" — plus public repository
+# verbs only:
+#
+# * identity row      — ``sessions.get(session_id)``;
+# * window fallback   — the store's full listing (``include_preview=False``,
+#                       documented for "bulk membership scans"), filtered to
+#                       the first ``source='kanban'`` row in Python;
+# * window sums       — the same full listing, summed here by the same rule;
+# * live turns        — ``coordination.list_active_turn_lease_ids()``, then
+#                       ``sessions.get`` for each live id.
+#
+# Two behaviour deltas, both measured on a temporary 1.0.2 store and both
+# honest (they were the reason the raw reads cannot be kept):
+#
+# * a foreign lease's ``acquired_at`` has NO public reader, so ``turn_s``
+#   ages from the session's ``last_activity_at`` — refreshed every turn
+#   inside a live lease — instead of the lease's own acquisition time;
+# * the public lease listing drops leases whose holder process is gone, so
+#   a process that died mid-turn leaves the panel when the OS reaps it,
+#   not whenever the lease TTL expires.
+#
+# Everything Hermes-side lives under the agent tree, which is not on this
+# interpreter's path, so every import AND every call sits inside a
+# :func:`hermes_import.agent_tree_on_path` window — a first call can trigger
+# its own fresh top-level import. A store that cannot be read — absent,
+# 0-byte, garbage, locked, or a tree that ships no such module —
+# contributes nothing and never raises, exactly the posture of the old
+# ``sqlite3.Error``-skip, with one warn-once note (``_note_store_unreadable``)
+# instead of a silent fleet-wide dash when the door itself has no import.
+
+#: The 1.0.2 storage interface's names, imported once through one
+#: :func:`hermes_import.agent_tree_on_path` window; ``None`` until first use.
+_PERSISTENCE = None
+
+
+def _hermes_agent_path():
+    return os.path.expanduser(
+        os.environ.get("HERMES_AGENT_PATH", _HERMES_AGENT_PATH))
+
+
+def _load_persistence():
+    """Resolve ``persistence_assembly`` + the listing query classes once."""
+    global _PERSISTENCE
+    if _PERSISTENCE is None:
+        import importlib
+        import pathlib  # noqa: F401  (used per-open; resolved once, kept here)
+        with hermes_import.agent_tree_on_path(_hermes_agent_path()):
+            pa = importlib.import_module("persistence_assembly")
+            sess = importlib.import_module("persistence.conversation.sessions")
+            pathlib.Path  # touch inside the window: first use may import more
+        _PERSISTENCE = {
+            "open_reader": pa.open_persistence_reader,
+            "path": pathlib.Path,
+            "query": sess.SessionQuery,
+            "window": sess.SessionWindow,
+            "order": sess.SessionOrder,
+        }
+    return _PERSISTENCE
+
+
+_STORE_READ = {"reason": "", "warned": False}
+
+
+def _note_store_unreadable(reason):
+    """Remember the last whole-door failure; WARN once per process, not per tick."""
+    _STORE_READ["reason"] = str(reason)
+    if not _STORE_READ["warned"]:
+        _STORE_READ["warned"] = True
+        log(f"kanban monitor: session stores unreadable: {reason}", "WARN")
+
+
+def _clear_store_note():
+    if _STORE_READ["reason"] and _STORE_READ["warned"]:
+        _STORE_READ["reason"] = ""
+        _STORE_READ["warned"] = False
+
+
+@contextlib.contextmanager
+def _open_store_ro(path):
+    """One read-only public handle over one session store, closed on exit."""
+    try:
+        ns = _load_persistence()
+    except Exception as e:  # noqa: BLE001 — the ONE failure worth a WARN:
+        # no storage interface at all means every store reads as a dash,
+        # which otherwise looks exactly like an empty fleet.
+        _note_store_unreadable(f"{type(e).__name__}: {e}")
+        raise
+    _clear_store_note()
+    # A str target would read as a PROFILE NAME to the door — only a Path
+    # naming an existing file (or named state.db) opens as a database path.
+    with hermes_import.agent_tree_on_path(_hermes_agent_path()):
+        with ns["open_reader"](ns["path"](path)) as store:
+            yield store
+
+
+_ROW_FIELDS = ("session_id", "source", "started_at", "ended_at",
+               "last_activity_at", "last_activity_description",
+               "input_tokens", "output_tokens",
+               "cache_read_tokens", "cache_write_tokens")
+
+
+def _project(record):
+    """Plain-dict projection of a public ``SessionRecord`` — no Hermes type
+    leaves this module, so callers and tests handle dicts only."""
+    return {name: getattr(record, name, None) for name in _ROW_FIELDS}
+
+
+class PublicStoreReader:
+    """The three store facts this monitor reads, via the public 1.0.2 door.
+
+    Injectable: every consumer takes ``reader=`` and defaults to the module's
+    own :data:`PUBLIC_STORE_READER`, so a test hands rows directly instead of
+    writing a store the door would (correctly) refuse to recognise.
+    """
+
+    def row_by_id(self, path, session_id):
+        """One projected row by identity, or None for no such row."""
+        with _open_store_ro(path) as store:
+            record = store.sessions.get(session_id)
+        return None if record is None else _project(record)
+
+    def rows(self, path):
+        """Every stored session row, ascending ``started_at`` — compact
+        listing, no per-row preview subqueries (the documented bulk-scan
+        shape)."""
+        ns = _load_persistence()
+        query = ns["query"](include_children=True, include_archived=True,
+                            include_hidden=True, include_pinned=True,
+                            include_subagents=True,
+                            project_compression_tips=False,
+                            order=ns["order"].STARTED_AT)
+        with _open_store_ro(path) as store:
+            entries = store.sessions.list_sessions(
+                query, ns["window"](limit=None),
+                compact_rows=True, include_preview=False)
+        return [_project(e.session) for e in entries]
+
+    def live_turns(self, path):
+        """Projected rows for sessions holding a live turn lease (a
+        dead-holder lease is already gone from the public listing)."""
+        with _open_store_ro(path) as store:
+            ids = store.coordination.list_active_turn_lease_ids()
+            out = []
+            for sid in ids:
+                record = store.sessions.get(sid)
+                if record is not None:
+                    out.append(_project(record))
+        return out
+
+
+#: The default reader every consumer uses unless a test injects one.
+PUBLIC_STORE_READER = PublicStoreReader()
+
+
 def _open_board_ro(kanban_db, board, multi=True):
     """A read-only connection to exactly ``board``, without ``hermes_state``.
 
@@ -644,7 +807,8 @@ def _open_board_ro(kanban_db, board, multi=True):
     return board_pin.open_board(kanban_db, board, multi=multi)
 
 
-def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
+def attach_tokens(data, hermes_home=None, now=None, ledger_path=None,
+                  reader=None):
     """Add worker-session token counts to a ``collect()`` result, in place.
 
     Each running card gets ``tok_in``/``tok_out``/``tok_cached`` from ITS OWN
@@ -658,10 +822,10 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
     ``cache_read_tokens``, the share the renderer prints as a %.
 
     ``"session"`` — the run's ``owner_admitted`` event named the session, so it
-    is read by identity (``WHERE id=?``). This is the normal v0.23 path and the
-    window query does not run at all: several cards claimed in the same second
-    under one profile are otherwise indistinguishable, and were reported as one
-    shared token pair.
+    is read by identity (one ``sessions.get``). This is the normal v0.23 path
+    and the listing does not run at all: several cards claimed in the same
+    second under one profile are otherwise indistinguishable, and were reported
+    as one shared token pair.
 
     ``"window"`` — labelled FALLBACK only, for a run with no ``owner_admitted``
     event yet (the owner admits ~2 s after the claim): the first
@@ -669,17 +833,19 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
     the run's claim. A guess, and it is only ever used when identity is absent.
 
     Either way the row is honestly blank (``None`` → dash, ``tok_match`` None)
-    when nothing matched — including a store that predates the cache columns,
-    where the whole SELECT raises and no half-quantity is kept.
+    when nothing matched — including a store the public door cannot read,
+    where no half-quantity is kept.
     ``data["tokens"]`` holds the 24 h / 7 d totals per group
     (``_token_windows``: workers / scheduled / orchestrators / total, each session
     charged to the windows it was *active* in) and ``data["tokens_24h"]`` is that
     table's workers/24 h cell — the same list object, not a second measurement.
-    The databases are read-only; the one write is the orchestrator token ledger.
-    An unreadable database is skipped, never raised.
+    The databases are read through the read-only public door; the one write is
+    the orchestrator token ledger. An unreadable database is skipped, never
+    raised. ``reader`` overrides the public door wholesale (tests).
     """
     home = hermes_home or HERMES_HOME
     now_s = int(now if now is not None else time.time())
+    store = reader or PUBLIC_STORE_READER
     for r in data["running"]:
         r["tok_in"] = r["tok_out"] = r["tok_cached"] = r["tok_match"] = None
         # The owner's own path when its event named one, else the profile default.
@@ -687,23 +853,20 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
         if not os.path.exists(path):
             continue
         sid = r.get("session_id")
-        if sid:
-            sql, args, match = ("SELECT input_tokens, output_tokens, "
-                                "cache_read_tokens, cache_write_tokens FROM sessions "
-                                "WHERE id=?", (sid,), "session")
-        elif r.get("started_at"):
-            sql = ("SELECT input_tokens, output_tokens, "
-                   "cache_read_tokens, cache_write_tokens FROM sessions "
-                   "WHERE source='kanban' AND started_at BETWEEN ? AND ? "
-                   "ORDER BY started_at LIMIT 1")
-            args = (r["started_at"] - 5, r["started_at"] + SESSION_MATCH_S)
-            match = "window"
-        else:
-            continue
         try:
-            with _open_ro(path) as conn:
-                row = conn.execute(sql, args).fetchone()
-        except sqlite3.Error:
+            if sid:
+                row, match = store.row_by_id(path, sid), "session"
+            elif r.get("started_at"):
+                lo = r["started_at"] - 5
+                hi = r["started_at"] + SESSION_MATCH_S
+                hits = [x for x in store.rows(path)
+                        if x["source"] == "kanban" and x["started_at"] is not None
+                        and lo <= x["started_at"] <= hi]
+                row = min(hits, key=lambda x: x["started_at"]) if hits else None
+                match = "window"
+            else:
+                continue
+        except Exception:  # noqa: BLE001 — a store the door cannot read is a dash
             continue
         if row:
             r["tok_in"] = ((row["input_tokens"] or 0) + (row["cache_read_tokens"] or 0)
@@ -717,7 +880,7 @@ def attach_tokens(data, hermes_home=None, now=None, ledger_path=None):
                   for e in os.scandir(os.path.join(home, "profiles")) if e.is_dir()]
     except OSError:
         pass
-    data["tokens"] = _token_windows(paths, now_s, ledger_path)
+    data["tokens"] = _token_windows(paths, now_s, ledger_path, reader=reader)
     # One number, one measurement. `tokens_24h` is the table's own workers/24 h cell
     # rather than a second query with its own window semantics: it stays because
     # `--json` has carried it since 2.14.0, and it can no longer disagree with the
@@ -789,9 +952,6 @@ SCHEDULED_SOURCES = ("cron",)
 #: local 2, NULL 0 — no other value exists here today.
 GROUPS = ("workers", "scheduled", "orchestrators")
 
-#: A session counts in a window when it moved inside it, not when it began.
-_ACTIVE_SINCE = "COALESCE(last_activity_at, ended_at, started_at) >= ?"
-
 
 def group_of(source):
     """The one token-table group a session source is billed to.
@@ -808,32 +968,69 @@ def group_of(source):
     return "orchestrators"
 
 
-def _sum_tokens(paths, queries):
-    """Run every ``(sql, args)`` over each readable store, one connection each.
+def _active_since(row, window_start):
+    """The old ``COALESCE(last_activity_at, ended_at, started_at) >= ?`` predicate.
 
-    One open per database for the whole window set: this scans ~50 stores every
-    tick and the four window queries used to open each of them four separate
-    times. Returns one ``[in, out, cache_read]`` per query — ``None`` for a
-    query no store could answer, which is how "there is no state.db here"
-    reaches the renderer as a dash rather than a zero. A store that raises is
-    skipped, never raised.
+    A session counts in a window when it MOVED inside it, not when it began
+    (see the block above ``WINDOWS``); first non-``None`` cell wins, exactly as
+    SQL COALESCE did, and a row with no stamp at all is not active.
     """
-    total = [[0, 0, 0] for _ in queries]
-    seen = [False] * len(queries)
+    ts = row["last_activity_at"]
+    if ts is None:
+        ts = row["ended_at"]
+    if ts is None:
+        ts = row["started_at"]
+    return ts is not None and ts >= window_start
+
+
+def _row_sums(row):
+    """The old three-column SUM inputs for one row: full prompt, out, cache."""
+    return ((row["input_tokens"] or 0) + (row["cache_read_tokens"] or 0)
+            + (row["cache_write_tokens"] or 0),
+            row["output_tokens"] or 0,
+            row["cache_read_tokens"] or 0)
+
+
+def _sum_tokens(store, paths, now_s):
+    """Read every store once and return the five sums the window table needs.
+
+    ``{(key): [in, out, cache_read]}`` for the same keys the old SQL served —
+    ``("workers"|"scheduled", "24h"|"7d")`` and ``("orchestrators", "cum")``.
+    One listing per database for the whole window set: this scans ~50 stores
+    every tick, and the four window queries used to open each of them four
+    separate times. A store the door cannot read (absent, 0-byte, garbage,
+    locked) is skipped, never raised; returns ``None`` when NO store answered,
+    which is how "there is no state.db here" reaches the renderer as a dash
+    rather than a zero.
+    """
+    keys = [(g, name) for g in ("workers", "scheduled") for name, _ in WINDOWS]
+    keys.append(("orchestrators", "cum"))
+    total = {k: [0, 0, 0] for k in keys}
+    answered = False
     for path in paths:
         if not os.path.exists(path):
             continue
         try:
-            with _open_ro(path) as conn:
-                for i, (sql, args) in enumerate(queries):
-                    row = conn.execute(sql, args).fetchone()
-                    total[i][0] += row[0] or 0
-                    total[i][1] += row[1] or 0
-                    total[i][2] += row[2] or 0
-                    seen[i] = True
-        except sqlite3.Error:
+            rows = store.rows(path)
+        except Exception:  # noqa: BLE001 — old store, garbage, or locked: skip
             continue
-    return [t if s else None for t, s in zip(total, seen)]
+        answered = True
+        for row in rows:
+            grp, per_row = group_of(row["source"]), _row_sums(row)
+            if grp == "orchestrators":
+                cell = total[("orchestrators", "cum")]
+                cell[0] += per_row[0]
+                cell[1] += per_row[1]
+                cell[2] += per_row[2]
+                continue
+            for name, span in WINDOWS:
+                if not _active_since(row, now_s - span):
+                    continue
+                cell = total[(grp, name)]
+                cell[0] += per_row[0]
+                cell[1] += per_row[1]
+                cell[2] += per_row[2]
+    return None if not answered else total
 
 
 def _ledger_delta(samples, since_s):
@@ -885,7 +1082,7 @@ def _update_ledger(path, now_s, cum):
     return samples
 
 
-def _token_windows(paths, now_s, ledger_path=None):
+def _token_windows(paths, now_s, ledger_path=None, reader=None):
     """``{"workers", "scheduled", "orchestrators", "meta"}`` with 24 h/7 d ``[in, out, cache_read]``.
 
     Every cell is a 3-list: ``in`` is the FULL prompt
@@ -895,7 +1092,7 @@ def _token_windows(paths, now_s, ledger_path=None):
     separate only so the renderer can show its share of ``in``.
     ``workers`` and ``scheduled`` are windowed sums over the sources ``group_of``
     puts in that group, and a session is in a window when it was **active** in it
-    (``_ACTIVE_SINCE``) rather than when it began — see the block above
+    (``_active_since``) rather than when it began — see the block above
     ``WINDOWS``. ``orchestrators`` is the growth of the remaining sources between
     the monitor's own ledger samples, with ``since`` = the ledger's first sample
     when it covers less than 7 days; those are the sessions that outlive the
@@ -907,31 +1104,14 @@ def _token_windows(paths, now_s, ledger_path=None):
     nothing falls between the rows. ``reasoning_tokens`` is tracked by v0.23 and
     is still deliberately not shown — it is output-side, not part of the prompt.
     """
-    marks = "(" + ",".join("?" * len(WORKER_SOURCES + SCHEDULED_SOURCES)) + ")"
-    _prompt_sums = (
-        "SUM(COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) "
-        "+ COALESCE(cache_write_tokens, 0)), "
-        "SUM(COALESCE(output_tokens, 0)), SUM(COALESCE(cache_read_tokens, 0))")
-    queries, keys = [], []
-    for group, sources in (("workers", WORKER_SOURCES), ("scheduled", SCHEDULED_SOURCES)):
-        sql = (f"SELECT {_prompt_sums} FROM sessions "
-               "WHERE source IN (" + ",".join("?" * len(sources)) + ") AND "
-               + _ACTIVE_SINCE)
-        for name, span in WINDOWS:
-            queries.append((sql, sources + (now_s - span,)))
-            keys.append((group, name))
-    queries.append((f"SELECT {_prompt_sums} FROM sessions "
-                    "WHERE source IS NULL OR source NOT IN " + marks,
-                    WORKER_SOURCES + SCHEDULED_SOURCES))
-    keys.append(("orchestrators", "cum"))
-    vals = dict(zip(keys, _sum_tokens(paths, queries)))
+    vals = _sum_tokens(reader or PUBLIC_STORE_READER, paths, now_s)
 
     out = {"workers": {}, "scheduled": {}}
     for group in ("workers", "scheduled"):
         for name, _ in WINDOWS:
-            out[group][name] = vals[(group, name)]
+            out[group][name] = None if vals is None else vals[(group, name)]
     orch = {}
-    cum = vals[("orchestrators", "cum")]
+    cum = None if vals is None else vals[("orchestrators", "cum")]
     if cum is None:                                   # no readable store at all
         for name, _ in WINDOWS:
             orch[name] = None
@@ -970,15 +1150,18 @@ def _token_windows(paths, now_s, ledger_path=None):
 # silently disappeared instead of showing a wrong answer. Decision D3: the
 # session store is the authority, not `ps`, and no argv heuristic is kept.
 #
-# `session_turn_leases(conversation_id, holder, acquired_at, expires_at)` is one
-# row per in-flight turn. Measured on this host: 52 stores are yielded (the root
-# db plus 51 `profiles/` directories), 51 of them have a `state.db` and 50 of
-# those carry the table — the exception is `profiles/default/state.db`, a 0-byte
-# file. It is renewed while the turn runs (a 6238 s-old lease was still 254 s from
-# expiry) and it self-expires, so a process that died mid-turn stops being listed
-# after one lease TTL rather than forever. A `sessions` row alone proves nothing:
-# 871 `source='cli'` sessions here have `ended_at IS NULL` purely because they
-# died before anything stamped it, which is why `ended_at` is not consulted below.
+# Turn liveness is still a store fact, but a PUBLIC one since t_4885e120:
+# ``coordination.list_active_turn_lease_ids()`` names the sessions holding an
+# unexpired lease, already dropping a lease whose holder process is dead (the
+# raw-SQL era listed a dead process's lease until its TTL, i.e. up to a few
+# minutes after it stopped being true). The lease's own ``acquired_at`` has no
+# public reader, so ``turn_s`` is now the age of the session's
+# ``last_activity_at`` — refreshed by every turn inside a live lease — labelled
+# the same way. A `sessions` row alone still proves nothing, and ``ended_at``
+# is still not consulted: 871 dead `source='cli'` rows on this host have
+# ``ended_at IS NULL`` purely because they died before anything stamped it, and
+# a live REPL keeps writing to a session already stamped ended (seen on
+# ecofire-bc-orch).
 
 #: Sessions that are a dispatched worker, a scheduler or a subagent run — never
 #: an operator at a REPL. Census over the 51 stores on this host: `cron` 3617,
@@ -989,18 +1172,6 @@ def _token_windows(paths, now_s, ledger_path=None):
 #: EXCLUDE list: an unknown or NULL source renders rather than vanishing, because
 #: a false negative here is an empty panel that looks like an idle fleet.
 NON_ORCHESTRATOR_SOURCES = ("kanban", "cron", "subagent", "oneshot")
-
-# Cheap indexed probe first: this runs every DEFAULT_INTERVAL over ~50 stores,
-# and the join only earns its keep where a live lease actually exists.
-_LIVE_LEASE = "SELECT 1 FROM session_turn_leases WHERE expires_at > ? LIMIT 1"
-
-_LIVE_TURNS = (
-    "SELECT s.id AS id, s.input_tokens AS tok_in, s.output_tokens AS tok_out, "
-    "       s.last_activity_description AS state, l.acquired_at AS acquired_at "
-    "FROM session_turn_leases l JOIN sessions s ON s.id = l.conversation_id "
-    "WHERE l.expires_at > ? "
-    "  AND (s.source IS NULL OR s.source NOT IN (%s)) "
-    "ORDER BY l.acquired_at" % ",".join("?" * len(NON_ORCHESTRATOR_SOURCES)))
 
 _PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -1053,52 +1224,51 @@ def _clean(text):
     return None if text is None else _CONTROL_RE.sub("", str(text))
 
 
-def attach_orchestrators(data, hermes_home=None, now=None):
+def attach_orchestrators(data, hermes_home=None, now=None, reader=None):
     """Add ``data["orchestrators"]``: one row per orchestrator holding a live turn.
 
-    A row is a session whose ``session_turn_leases`` entry has not expired, read
+    A row is a session whose public turn-lease listing still names it, read
     from the store that owns it: ``profile``, ``session`` (the session id),
-    ``turn_s`` (age of the lease's ``acquired_at``), lifetime ``tok_in`` /
-    ``tok_out`` and ``state`` (``sessions.last_activity_description``). A REPL
-    with no lease row is idle and is NOT listed — the section claims *in a turn
-    right now*, which is what its ``(N running)`` header says. Turn liveness
-    comes from the lease alone: ``ended_at`` is not consulted, because a live
-    REPL keeps writing to a session already stamped ended (seen on
-    ecofire-bc-orch) while 871 dead sessions on this host were never stamped at
-    all.
+    ``turn_s`` (age of the session's ``last_activity_at`` — see the section
+    note), lifetime ``tok_in`` / ``tok_out`` and ``state``
+    (``last_activity_description``). A REPL with no live lease is idle and is
+    NOT listed — the section claims *in a turn right now*, which is what its
+    ``(N running)`` header says. Turn liveness comes from the lease alone:
+    ``ended_at`` is not consulted, because a live REPL keeps writing to a
+    session already stamped ended (seen on ecofire-bc-orch) while 871 dead
+    sessions on this host were never stamped at all.
 
     Worker-family sources (``NON_ORCHESTRATOR_SOURCES``) never render here, so a
     dispatched card's turn cannot masquerade as an orchestrator — a live kanban
     lease in a worker profile is exactly what a running card looks like from the
     store side.
 
-    Read-only: every database goes through ``_open_ro`` and nothing here writes.
-    A store that is missing, unreadable, locked, or predates
-    ``session_turn_leases`` contributes no row and never raises — the rest of the
-    view still renders.
+    Read-only: every store goes through the public read-only door and nothing
+    here writes. A store that is missing, unreadable, locked, or whose lease
+    verb fails contributes no row and never raises — the rest of the view still
+    renders.
     """
     home = hermes_home or HERMES_HOME
     now_s = int(now if now is not None else time.time())
+    store = reader or PUBLIC_STORE_READER
     rows = []
     for prof, path in _profile_stores(home):
         if not os.path.exists(path):
             continue
         try:
-            with _open_ro(path) as conn:
-                if not conn.execute(_LIVE_LEASE, (now_s,)).fetchone():
-                    continue          # nothing in flight in this store
-                hits = conn.execute(_LIVE_TURNS,
-                                    (now_s, *NON_ORCHESTRATOR_SOURCES)).fetchall()
-        except sqlite3.Error:
-            continue                  # old store, garbage, or locked: no row
+            hits = store.live_turns(path)
+        except Exception:  # noqa: BLE001 — old store, garbage, or locked: no row
+            continue
         for h in hits:
+            if h["source"] in NON_ORCHESTRATOR_SOURCES:
+                continue
             rows.append({
                 "profile": prof,
-                "session": _clean(h["id"]),
-                "turn_s": None if h["acquired_at"] is None
-                          else now_s - int(h["acquired_at"]),
-                "tok_in": h["tok_in"], "tok_out": h["tok_out"],
-                "state": _clean(h["state"])})
+                "session": _clean(h["session_id"]),
+                "turn_s": None if h["last_activity_at"] is None
+                          else now_s - int(h["last_activity_at"]),
+                "tok_in": h["input_tokens"], "tok_out": h["output_tokens"],
+                "state": _clean(h["last_activity_description"])})
     rows.sort(key=lambda r: -(r["turn_s"] if r["turn_s"] is not None else -1))
     data["orchestrators"] = rows
     return data
