@@ -1211,7 +1211,7 @@ def _unusable_hermes_runtime(monkeypatch, tmp_path):
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     boom = _BoomOpener(project_lifecycle.HermesRuntimeUnavailable(
-        "cannot import the Hermes runtime (hermes_cli/hermes_state)"))
+        "cannot import the Hermes runtime (hermes_cli/persistence)"))
     monkeypatch.setattr(session_discovery, "_open_profile_sdb_ro", boom,
                         raising=False)
     ensure_calls = []
