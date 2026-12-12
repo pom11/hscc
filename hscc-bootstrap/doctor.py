@@ -2830,15 +2830,17 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
     # drift is otherwise invisible: a half-reverted carrier only shows as dead
     # kanban cards, a dropped SDK only as "no memory this session", a stripped
     # env block only as caps silently back at hermes defaults.
-    # NO row_kwargs on all three (t_be690204 reasoning): the checkout, the
-    # installs and ~/Library/LaunchAgents all live under HOME as written by
-    # installers that honour neither HSCC_DIR nor a handed hermes_home for
-    # THESE paths — the feature module keeps per-check caller seams instead.
+    # Row_kwargs carry ONLY the row's dispatch name (the doctor CHECK_NAME
+    # constant run_doctor supplies) — never a root (t_be690204 reasoning): the
+    # checkout, the installs and ~/Library/LaunchAgents all live under HOME as
+    # written by installers that honour neither HSCC_DIR nor a handed
+    # hermes_home for THESE paths — the feature module keeps per-check caller
+    # seams instead.
     # WARN (fatal=False), never fatal: doctor is bootstrap's Stage-1 gate and
     # a mid-cutover tree must not hard-stop an install.
     doctor_rows.FeatureCheckRow(
         key="hermes_runtime_pin", seam_kwarg="_hermes_runtime_pin_check",
-        row_kwargs=(),
+        row_kwargs=("pin_row",),
         loader="_load_doctor_hermes_runtime",
         refusal="_refused_hermes_runtime_pin_check",
         fallback_name="_HERMES_RUNTIME_PIN_CHECK_NAME",
@@ -2849,7 +2851,8 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                     "(re-run bootstrap)."),
     # (same feature module; see the block comment above the pin row)
     doctor_rows.FeatureCheckRow(
-        key="memori_envs", seam_kwarg="_memori_envs_check", row_kwargs=(),
+        key="memori_envs", seam_kwarg="_memori_envs_check",
+        row_kwargs=("memori_row",),
         loader="_load_doctor_hermes_runtime",
         refusal="_refused_memori_envs_check",
         fallback_name="_MEMORI_ENVS_CHECK_NAME",
@@ -2861,7 +2864,7 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
     # (same feature module; see the block comment above the pin row)
     doctor_rows.FeatureCheckRow(
         key="gateway_plist_env", seam_kwarg="_gateway_plist_env_check",
-        row_kwargs=(),
+        row_kwargs=("plist_row",),
         loader="_load_doctor_hermes_runtime",
         refusal="_refused_gateway_plist_env_check",
         fallback_name="_GATEWAY_PLIST_ENV_CHECK_NAME",
@@ -2976,7 +2979,12 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
     # plugin-tree root the budget-hook row reads.
     checks += doctor_rows.render_rows(
         sys.modules[__name__], FEATURE_CHECK_ROWS, seams,
-        hscc_dir=os.environ.get("HSCC_DIR"), hermes_home=home)
+        hscc_dir=os.environ.get("HSCC_DIR"), hermes_home=home,
+        # t_ca46414d: the three rows sharing doctor_hermes_runtime dispatch on
+        # doctor's own CHECK_NAME constants (no new string vocabulary).
+        pin_row=_HERMES_RUNTIME_PIN_CHECK_NAME,
+        memori_row=_MEMORI_ENVS_CHECK_NAME,
+        plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME)
     if fleet_checks:
         # A pytest process must never acquire sparkrun's production ssh
         # transport, even when a test forces fleet_checks=True: the transport

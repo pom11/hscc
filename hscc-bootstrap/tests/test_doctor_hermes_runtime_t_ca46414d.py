@@ -292,3 +292,17 @@ def doctor_rows_render(seams):
     return doctor_rows.render_rows(
         doctor, [s for s in doctor.FEATURE_CHECK_ROWS
                  if s.seam_kwarg in seams], seams)
+
+
+def test_registry_entry_point_dispatches_per_row_and_refuses():
+    """build_row calls feature.doctor_check(**row_kwargs); with the marker set
+    and no seam injected, each dispatch name must route to its own check and
+    each must REFUSE — never raise, never read."""
+    assert dhr.doctor_check(pin_row=dhr.CHECK_NAME_PIN)["name"] \
+        == dhr.CHECK_NAME_PIN
+    res_m = dhr.doctor_check(memori_row=dhr.CHECK_NAME_MEMORI)
+    res_p = dhr.doctor_check(plist_row=dhr.CHECK_NAME_PLIST)
+    for res in (res_m, res_p):
+        assert res["ok"] is False and "refused" in res["detail"], res
+    assert res_m["name"] == dhr.CHECK_NAME_MEMORI
+    assert res_p["name"] == dhr.CHECK_NAME_PLIST

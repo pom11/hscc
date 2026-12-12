@@ -328,6 +328,33 @@ def check_gateway_plist_env(*, plist_path=None,
                       f"gateway plist ({path.name})", "fix": ""}
 
 
+def doctor_check(pin_row=None, memori_row=None, plist_row=None):
+    """The registry entry point — :meth:`doctor_rows.build_row` calls exactly
+    ``feature.doctor_check(**context)``, and a row forwards ONLY the
+    ``row_kwargs`` name it declares (``pin_row`` / ``memori_row`` /
+    ``plist_row``). ``run_doctor`` supplies each name's value as doctor's own
+    CHECK_NAME constant, so dispatch keys on an existing constant — no new
+    string vocabulary between the two files. Called bare (possible only when
+    no marker and no seam are in sight — a direct human call), runs all three
+    and aggregates.
+    """
+    dispatch = {
+        CHECK_NAME_PIN: check_runtime_pin,
+        CHECK_NAME_MEMORI: lambda: check_memori_envs(),
+        CHECK_NAME_PLIST: lambda: check_gateway_plist_env(),
+    }
+    for name in (pin_row, memori_row, plist_row):
+        if name is not None:
+            return dispatch[name]()
+    results = [check_runtime_pin(), check_memori_envs(),
+               check_gateway_plist_env()]
+    bad = [r for r in results if not r["ok"]]
+    return {"name": "hermes runtime group (pin + memori envs + gateway plist)",
+            "ok": not bad, "fatal": False,
+            "detail": "; ".join(r["detail"] for r in results),
+            "fix": "; ".join(r["fix"] for r in bad) or ""}
+
+
 def _refused(name: str, seam: str, how: str) -> dict:
     """The shared in-suite ERROR: names the seam, never a silent pass."""
     return {"name": name, "ok": False, "fatal": False,
