@@ -5124,8 +5124,46 @@ def _record_container_served(key, node, port):
     _save_worker_container_state()
 
 
+#: Sweep-entry job states that mean the job has EXITED. Docker's
+#: ``{{.Status}}`` (what sparkrun's executor puts in the entry ``status``
+#: field) leads with ``Up`` for a running container; anything not matched by
+#: a confirmed-dead prefix below is treated as live (fail-open to deferral —
+#: see :func:`_job_state_is_live`). These carry ``--exit-code``-class detail
+#: (``Exited (1) 5 minutes ago``); docker's ``created`` state is
+#: launch-in-progress-but-never-started, which this path's own load grace
+#: already covers, so it reads dead here.
+_DEAD_JOB_STATE_PREFIXES = ("exited", "dead", "created", "stopped")
+
+
+def _job_state_is_live(status):
+    """Is the job state of one sweep entry LIVE? True = live, False = exited.
+
+    JOB STATE, NOT CONTAINER FLAG (t_f07028a7, measured .246 16:1x). A sweep
+    entry's presence at this host:port says the CONTAINER is reported; the
+    entry's own ``status`` says whether the job inside it is alive. An
+    ``Exited (N) …`` entry is a dead job in a reported container — counting
+    it as running is exactly the conflation that made workers-check refuse
+    the relaunch forever (.246's API server exited inside a still-reported
+    container; every tick deferred a job that could only be fixed by the
+    relaunch it was refusing).
+
+    Fail-OPEN to deferral on absent/unknown states: a payload without a
+    status field is the legacy shape (the whole existing suite is built on
+    it) and a future sparkrun vocabulary must not silently read as
+    "exited" — the false-dead direction issues a stop against a possibly
+    live job, which is the incident class this whole authority exists to
+    prevent. Only an entry CONFIRMED dead reads dead.
+    """
+    if not isinstance(status, str) or not status.strip():
+        return True
+    s = status.strip().lower()
+    if s.startswith(_DEAD_JOB_STATE_PREFIXES):
+        return False
+    return True
+
+
 def _sweep_reports_unit_running(node, port, status=None):
-    """Does sparkrun's own status sweep show a live job on (node, port)?
+    """Does sparkrun's own status sweep show a LIVE job on (node, port)?
 
     THE SKIP AUTHORITY for the gentle relaunch (t_aab3403d, adopting #852's
     doctrine on the daemon half): `sparkrun run --ensure` against a job the
@@ -5137,9 +5175,11 @@ def _sweep_reports_unit_running(node, port, status=None):
 
     Reads the SAME sanctioned structured status the A2 launch guard reads
     (``_launch_guard_status_fn`` — sparkrun's ClusterStatusResult.to_dict(),
-    never a hand-rolled ssh/docker): a job is the unit's own span's previous
-    container when a group member / solo entry matches this host at this
-    exact port.
+    never a hand-rolled ssh/docker): a job counts as running only when a
+    group member / solo entry matches this host at this exact port AND that
+    entry's own job state is live (``_job_state_is_live``). Host:port
+    presence alone is the container flag, and the container flag is not the
+    job (t_f07028a7).
 
     Returns True (job running), False (the sweep looked and saw nothing at
     this host:port), or None (UNVERIFIABLE — total status failure or this
@@ -5170,14 +5210,107 @@ def _sweep_reports_unit_running(node, port, status=None):
             continue
         if int(meta["port"]) == port:
             for container in group.get("containers") or []:
-                if container.get("host") == node:
+                if (container.get("host") == node
+                        and _job_state_is_live(container.get("status"))):
                     return True
     for entry in status.get("solo_entries") or []:
         meta = entry.get("meta") or {}
         if (entry.get("host") == node and meta.get("port") is not None
-                and int(meta["port"]) == port):
+                and int(meta["port"]) == port
+                and _job_state_is_live(entry.get("status"))):
             return True
     return False
+
+
+# ── Dead-in-Up API-probe liveness (t_cbc4daa7, PR #943 review) ────────────
+# The Exited fast path above covers a DEAD JOB STATE. The reviewer-measured
+# .246 shape (2026-12-11 16:19) is different: the docker status stayed
+# `Up 2 hours` while the vLLM API server INSIDE had shut down
+# (NV_ERR_NO_MEMORY, 'API server shut down' in the container log, :8003
+# refusing connections). `_job_state_is_live('Up ...')` reads live, the
+# sweep-skip defers, and the unit sits dead forever — the container flag
+# standing in for the job, one layer deeper than the sweep-entry fix.
+#
+# Liveness here is therefore THE UNIT'S OWN API ANSWERING: a parseable-body
+# GET of its own /v1/models (the same never-raises probe surface
+# _proxy_models_probe, used by the proxy catalogue check and the per-unit
+# alias check). An Up entry whose API refuses across
+# WORKER_AUTOHEAL_DEBOUNCE CONSECUTIVE checks (N — the same debounce the
+# /health-driven auto-heal runs, default 3, env HSCC_WORKER_AUTOHEAL_DEBOUNCE;
+# one N for both down-signals so a blip behaves identically) is dead-in-Up:
+# the sweep-skip must NOT defer it, and the sanctioned sparkrun stop +
+# re-issue below is the only verb that reaches it. "After the load grace"
+# holds BY PLACEMENT: this site is downstream of every load-grace continue
+# in check_workers (the `_worker_relaunch_at` stamp and
+# `_unit_is_still_loading`/WORKER_AUTOHEAL_LOAD_GRACE), so a still-loading
+# unit never opens a streak — tested, not assumed.
+#
+# The action is stop-of-THAT-job + re-issue ONLY (the path's existing
+# `sparkrun stop <recipe> --hosts <span>` + `_unit_run_cmd`), never a
+# hand-rolled docker call.
+_worker_api_dead_streak = {}   # (node, port) -> consecutive refused /v1/models
+
+
+def _worker_api_answers(node, port, timeout=5):
+    """Did the unit's own API answer GET /v1/models? Never raises.
+
+    "Answered" = a parseable /v1/models body came back
+    (`_proxy_models_probe`'s contract): connection-refused, HTTP error or
+    unparseable body all read DEAD (the 16:19 shape was :8003 refusing).
+    An answered-but-EMPTY catalogue is a LIVE api — an empty catalogue is
+    an alias-catalogue gap (check_unit_serving_aliases owns it), not a
+    dead server; reading it dead would stop healthy units.
+    """
+    res = _proxy_models_probe(f"http://{node}:{port}/v1/models",
+                             timeout=timeout)
+    return bool(res.get("ok"))
+
+
+#: Tests patch this seam (the `_launch_guard_status_fn` pattern), never a
+#: socket. A rig that forgets to stub it dials the TEST-NET address and
+#: flips its own tick — loud by design (hermeticity skill, step 2).
+_worker_api_probe_fn = _worker_api_answers
+
+
+def _worker_api_dead_in_up(node, port):
+    """One probe decision for a sweep-skipped tick: DEAD in an Up container?
+
+    True = confirmed dead-by-probe — the caller proceeds to stop THAT job
+    and re-issue it (the sanctioned sparkrun stop + re-issue on the gentle
+    path; no new transport). False = defer this tick: either the API
+    answered, or the refusal streak is below N.
+
+    * API ANSWERS -> streak resets, defer — a job with a live API is
+      exactly what the sweep-skip exists to protect (`run --ensure` of a
+      running job hangs its readiness observation, 3944 s observed).
+    * refused < N -> streak accrues, defer, ONE log line with counter
+      state — the debounce rule: a single blip must never stop a serving
+      unit.
+    * refused >= N -> streak resets, proceed. The deferral authority has
+      run out of arguments: the container flag said live, the entry state
+      said live, and the job itself has now refused to answer N times.
+    """
+    key = (node, port)
+    if _worker_api_probe_fn(node, port):
+        prev = _worker_api_dead_streak.pop(key, None)
+        if prev:
+            log(f"Worker {node}:{port} — /v1/models ANSWERED after "
+                f"{prev}/{WORKER_AUTOHEAL_DEBOUNCE} refusals — dead-in-Up "
+                f"streak reset, still deferring", "WARN")
+        return False
+    streak = _worker_api_dead_streak.get(key, 0) + 1
+    if streak < WORKER_AUTOHEAL_DEBOUNCE:
+        _worker_api_dead_streak[key] = streak
+        log(f"Worker {node}:{port} — reported live but /v1/models refused "
+            f"{streak}/{WORKER_AUTOHEAL_DEBOUNCE} checks — deferring, no "
+            f"stop yet", "WARN")
+        return False
+    _worker_api_dead_streak.pop(key, None)
+    log(f"Worker {node}:{port} — reported live and /v1/models refused "
+        f"{streak}/{WORKER_AUTOHEAL_DEBOUNCE} consecutive checks — job DEAD "
+        f"in an Up container (the .246 16:19 shape) — NOT deferring; the "
+        f"stop + re-issue below is the only verb that reaches it")
+    return True
 
 
 # ── Worker auto-heal helper ────────────────────────────────────────────────
@@ -5535,6 +5668,10 @@ def check_workers(pause_directory=None):
             # timestamp is deliberately NOT reset: it still guards against an
             # immediate re-fire if this unit flaps back down within the window.
             _worker_down_streak.pop(key, None)
+            # Dead-in-Up probe streak dies with the down verdict too — an
+            # answering /health means the API is back; a stale refusal
+            # streak must not count toward a later dead-in-Up trigger.
+            _worker_api_dead_streak.pop(key, None)
             # Durable: this container HAS served. Exempts it from the startup
             # grace so a later stop is a genuine failure healed promptly (the
             # has-served flag persists across daemon restarts).
@@ -5612,6 +5749,9 @@ def check_workers(pause_directory=None):
                     f"consecutively — recreating this unit only")
                 _worker_last_autoheal[key] = now_wall
                 _worker_down_streak[key] = 0  # finalise this debounce round
+                # The recreate supersedes any dead-in-Up count — a fresh
+                # container starts its own bookkeeping from zero.
+                _worker_api_dead_streak.pop(key, None)
                 heal_result = _autoheal_worker_fn(key, label, node, port)
             finally:
                 heal_lease.release("auto-heal")
@@ -5696,7 +5836,16 @@ def check_workers(pause_directory=None):
         # does not count as something (pause-seam rule). NONE (unverifiable)
         # proceeds — this path's fail-open house style; a status outage must
         # not strand every dead unit.
-        if _sweep_reports_unit_running(node, port) is True:
+        # DEAD-IN-UP SECOND TRIGGER (t_cbc4daa7, PR #943 review): the entry
+        # being reported-live is the CONTAINER flag; it no longer defers on
+        # its own. The deferral also requires the unit's own API to ANSWER
+        # (`_worker_api_dead_in_up`) — the .246 16:19 incident was exactly a
+        # reported-live entry whose API server had died inside (':8003
+        # refusing'), and deferring on the flag left the unit dead forever.
+        # Confirmed dead-by-probe falls through to the stop + re-issue —
+        # the sanctioned action of THAT job, below, unchanged.
+        if (_sweep_reports_unit_running(node, port) is True
+                and not _worker_api_dead_in_up(node, port)):
             down.append(label)
             deferred_labels.append(label)
             log(f"Worker {label} ({node}:{port}) down but sparkrun status "

@@ -427,6 +427,11 @@ def _isolate_hscc(tmp_path, monkeypatch):
             # tick into "cooldown" and silently skip its repair. Rebound
             # fresh, same reason as above.
             (health, "_drift_last_scoped_repair", {}),
+            # health.py (t_cbc4daa7) — the dead-in-Up /v1/models refusal
+            # streaks. In-process only, but a test leaving a 1..N-1 streak on
+            # a shared (node, port) would make the NEXT test's first refusal
+            # count as 2..N — the probe-sequence tests would run on ORDER.
+            (health, "_worker_api_dead_streak", {}),
             # heal_lease.py (F2) — the durable single-flight repair lease. This
             # MUST be redirected: check_workers / check_proxy / recover now all
             # take and release it, so an unredirected path would write a LIVE
