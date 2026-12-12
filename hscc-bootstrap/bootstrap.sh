@@ -832,6 +832,32 @@ else
   warn "plugin/toolset enable reported issues"
 fi
 
+hdr "Install: gateway plist HSCC env (preserve, never clobber)"
+# The gateway plist carries the hscc-owned EnvironmentVariables block (dispatch
+# caps + memori augmentation route + pinned venv). RELEASE-PLAN §7e measured
+# that Hermes' generate_launchd_plist() would drop it; the standing decision is
+# NOT to regenerate the plist, so bootstrap RE-ASSERTS the block: fill-missing
+# only (an operator-set value stays byte-identical), never creates a plist,
+# fails closed on one it cannot parse. A real change backs up first and asks
+# for the supervised-gateway reload that restart_daemon.sh owns.
+if $DRY_RUN; then
+  if PENV_DRY=$("$PYBIN" "$BOOT_DIR/preserve_gateway_env.py" --dry-run 2>/dev/null); then
+    plan "gateway plist HSCC env: $PENV_DRY"
+  else
+    plan "gateway plist HSCC env: check FAILED this dry-run (would retry, plist left untouched)"
+  fi
+elif PENV_JSON=$("$PYBIN" "$BOOT_DIR/preserve_gateway_env.py" 2>/dev/null); then
+  PENV_STATUS=$("$PYBIN" -c "import sys,json;print(json.loads(sys.argv[2])['status'])" _ "$PENV_JSON" 2>/dev/null || echo unknown)
+  case "$PENV_STATUS" in
+    no-plist)         ok "gateway plist: none installed (left absent)" ;;
+    already-asserted) ok "gateway plist HSCC env: already asserted" ;;
+    re-asserted)      ok "gateway plist HSCC env: RE-ASSERTED — reload the supervised gateway (restart_daemon.sh) to load it" ;;
+    *)                warn "gateway plist HSCC env not checked ($PENV_STATUS)" ;;
+  esac
+else
+  warn "gateway plist env check failed — plist left untouched (run: $PYBIN $BOOT_DIR/preserve_gateway_env.py)"
+fi
+
 hdr "Install: agent instructions (SOUL + ops personality)"
 if $DRY_RUN; then
   plan "SOUL/personality: install_soul.py updates the Hermes ROOT SOUL.md + personality ($HERMES_HOME resolved up; --home for a profile wire)"
