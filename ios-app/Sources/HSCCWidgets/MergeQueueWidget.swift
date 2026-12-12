@@ -324,9 +324,7 @@ private struct MergeQueueGateView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Merge queue")
-                .font(NativeStyle.label())
-                .foregroundStyle(.secondary)
+            NativeHeader(title: "Merge Queue")
             Spacer(minLength: 0)
             Text(entry.shortGateLabel)
                 .font(NativeStyle.hero(24))
@@ -350,6 +348,7 @@ private struct MergeQueueFailureView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            NativeHeader(title: "Merge Queue")
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(NativeStyle.bad)
@@ -377,9 +376,7 @@ private struct MergeQueueOffView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Merge queue")
-                .font(NativeStyle.label())
-                .foregroundStyle(.secondary)
+            NativeHeader(title: "Merge Queue")
             Text("Merge queue off for \(entry.offProject ?? "project")")
                 .font(NativeStyle.hero(detailed ? 26 : 20))
                 .foregroundStyle(.primary)
@@ -401,6 +398,7 @@ private struct MergeQueueEmptyView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            NativeHeader(title: "Merge Queue")
             Text("Nothing queued")
                 .font(NativeStyle.hero(24))
                 .foregroundStyle(.secondary)
@@ -555,16 +553,7 @@ struct SmallMergeQueue: View {
                 MergeQueueOffView(entry: entry)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Merge queue")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        Text(head.project)
-                            .font(NativeStyle.small())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    NativeHeader(title: "Merge Queue", right: head.project)
                     Text(head.prLabel)
                         .font(NativeStyle.number(22, weight: .bold))
                         .foregroundStyle(.primary)
@@ -604,14 +593,7 @@ struct MediumMergeQueue: View {
                 MergeQueueOffView(entry: entry)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Merge queue · \(head.project)")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        AsOfStamp(date: entry.dataAt)
-                    }
+                    NativeHeader(title: "Merge Queue", right: head.project)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(head.prLabel)
                             .font(NativeStyle.number(22, weight: .bold))
@@ -657,13 +639,7 @@ struct LargeMergeQueue: View {
                 MergeQueueOffView(entry: entry, detailed: true)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Merge queue · \(head.project)")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        AsOfStamp(date: entry.dataAt)
-                    }
+                    NativeHeader(title: "Merge Queue", right: head.project)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(head.prLabel)
                             .font(NativeStyle.number(22, weight: .bold))
