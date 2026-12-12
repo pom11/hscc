@@ -775,6 +775,19 @@ if __name__ == "__main__":
                     help="install into the main orchestrator's profile home "
                          "only (the post-provisioning pass; no-op when the "
                          "profile does not exist yet)")
+    # t_20559af9: a profile created OUTSIDE bootstrap (``flightdeck project
+    # new`` making <name>-orch) otherwise keeps a payload-less plugins/ dir —
+    # the fan-out only ever ran over homes that existed at bootstrap time.
+    # This targets the SAME DEFAULT_PAYLOAD at ONE named profile home
+    # (<root>/profiles/<NAME>/plugins), so a new profile gets exactly the set
+    # bootstrap fans per profile — no cherry-picking, same drift guard.
+    ap.add_argument("--profile", metavar="NAME",
+                    help="install into the named profile's plugins dir "
+                         "(<root>/profiles/NAME/plugins) only; creates it "
+                         "when absent")
+    ap.add_argument("--hermes-home", metavar="DIR",
+                    help="the Hermes ROOT home whose plugins/ + profiles/ "
+                         "this pass targets (default: ~/.hermes)")
     ap.add_argument("--check-curation", action="store_true",
                     help="read-only: report whether the main orchestrator's "
                          "plugin tree carries the memori curation pair "
@@ -785,6 +798,31 @@ if __name__ == "__main__":
     boot_dir = Path(__file__).resolve().parent
     repo_root = os.environ.get("REPO_ROOT") or str(boot_dir.parent)
     plugins_dir = os.environ.get("PLUGINS") or os.path.expanduser("~/.hermes/plugins")
+    if ns.hermes_home:
+        plugins_dir = os.path.join(os.path.expanduser(ns.hermes_home), "plugins")
+    if ns.profile:
+        if ns.main_only:
+            print("--profile and --main-only are mutually exclusive",
+                  file=sys.stderr)
+            sys.exit(2)
+        name = ns.profile
+        if os.sep in name or (os.altsep and os.altsep in name) or name in ("", ".", ".."):
+            print(f"--profile: not a profile name: {name!r}", file=sys.stderr)
+            sys.exit(2)
+        if Path(plugins_dir).name != "plugins":
+            print(f"--profile: plugins dir {plugins_dir} is not a plugins root",
+                  file=sys.stderr)
+            sys.exit(2)
+        # install_payload mkdirs the destination; a fresh profile home gets the
+        # full DEFAULT_PAYLOAD exactly as bootstrap's per-profile fan installs it.
+        p_dir = Path(plugins_dir).parent / "profiles" / name / "plugins"
+        result = install_payload(repo_root, p_dir, DEFAULT_PAYLOAD,
+                                 backup=not ns.no_backup, force=ns.force)
+        result["profile"] = name
+        print(json.dumps(result, indent=2))
+        if result.get("drift_detected"):
+            sys.exit(3)
+        sys.exit(0)
     if ns.check_curation:
         main = main_profile_name()
         pdir = (Path(plugins_dir).expanduser().parent

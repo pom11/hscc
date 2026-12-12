@@ -1159,3 +1159,100 @@ def test_drifted_family_keeps_its_own_retain_window(tmp_path):
     assert whole[-1] == "hscc-cluster.bak-20260106-000000"
     assert drifted[-1] == "hscc-cluster.drifted.bak-20260106-000000"
 
+
+def test_profile_flag_installs_named_home_only(tmp_path):
+    """t_20559af9: ``--profile NAME`` fans the payload into ONE named profile home.
+
+    The generation-path gap this closes: ``flightdeck project new`` makes a
+    ``<name>-orch`` home AFTER bootstrap, so that home's ``plugins/`` was never
+    populated — the orchestrator ran with no memori_byodb / hscc-cluster and the
+    REPL warned 'Memory provider ... configured but not installed'. This is the
+    single-profile door bootstrap's per-profile fan hands to the lifecycle: it
+    installs the SAME payload into <root>/profiles/NAME/plugins, creating it, and
+    touches NO other home.
+    """
+    import json
+    import subprocess
+    import sys
+
+    repo = _make_repo(tmp_path)
+    root = tmp_path / "hermes"
+    plugins = root / "plugins"
+    plugins.mkdir(parents=True)
+    # An unrelated profile home that must NOT be written by a --profile pass.
+    other = root / "profiles" / "gateclerk-orch" / "plugins"
+    other.mkdir(parents=True)
+
+    script = pathlib.Path(install_payload.__file__)
+    empty_hscc = tmp_path / "hscc-sealed"
+    empty_hscc.mkdir()
+    env = {**os.environ, "REPO_ROOT": str(repo), "HSCC_DIR": str(empty_hscc)}
+    env.pop("PLUGINS", None)  # the target is the --hermes-home root, not a stray PLUGINS
+    for k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE"):
+        env.pop(k, None)
+
+    r = subprocess.run(
+        [sys.executable, str(script), "--hermes-home", str(root),
+         "--profile", "vigil-orch"],
+        capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 0, r.stderr[-800:]
+    res = json.loads(r.stdout)
+    assert res["profile"] == "vigil-orch"
+    assert set(res["installed"]) == {"hscc-cluster", "README.md"}
+
+    dest = root / "profiles" / "vigil-orch" / "plugins"
+    assert (dest / "hscc-cluster" / "__init__.py").read_text() == "x=1\n"
+    assert (dest / "README.md").read_text() == "# hscc\n"
+    # caches/tests still excluded on this path
+    assert not (dest / "hscc-cluster" / "__pycache__").exists()
+    # the other profile home was NOT fabricated with a payload by this run
+    assert list(other.iterdir()) == []
+
+
+def test_profile_and_main_only_are_exclusive(tmp_path):
+    """--profile + --main-only is a contradiction: rc 2, nothing written."""
+    import subprocess
+    import sys
+
+    repo = _make_repo(tmp_path)
+    root = tmp_path / "hermes"
+    (root / "plugins").mkdir(parents=True)
+    script = pathlib.Path(install_payload.__file__)
+    empty_hscc = tmp_path / "hscc-sealed"
+    empty_hscc.mkdir()
+    env = {**os.environ, "REPO_ROOT": str(repo), "HSCC_DIR": str(empty_hscc)}
+    env.pop("PLUGINS", None)
+    for k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE"):
+        env.pop(k, None)
+
+    r = subprocess.run(
+        [sys.executable, str(script), "--hermes-home", str(root),
+         "--profile", "x", "--main-only"],
+        capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 2
+    assert "mutually exclusive" in r.stderr
+
+
+def test_profile_rejects_path_separator(tmp_path):
+    """A profile name with a separator would escape <root>/profiles — rc 2."""
+    import subprocess
+    import sys
+
+    repo = _make_repo(tmp_path)
+    root = tmp_path / "hermes"
+    (root / "plugins").mkdir(parents=True)
+    script = pathlib.Path(install_payload.__file__)
+    empty_hscc = tmp_path / "hscc-sealed"
+    empty_hscc.mkdir()
+    env = {**os.environ, "REPO_ROOT": str(repo), "HSCC_DIR": str(empty_hscc)}
+    env.pop("PLUGINS", None)
+    for k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE"):
+        env.pop(k, None)
+
+    r = subprocess.run(
+        [sys.executable, str(script), "--hermes-home", str(root),
+         "--profile", "../escape"],
+        capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 2
+    assert not (root.parent / "escape").exists()
+
