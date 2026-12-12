@@ -181,10 +181,10 @@ struct MediumOrchpadHealth: View {
         return VStack(alignment: .leading, spacing: 3) {
             NativeHeader(title: "Orchpad · health")
             HStack(alignment: .top, spacing: 8) {
-                statCell("\(stats.open)", label: "open", ink: .primary)
+                statCell("\(stats.open)", label: "open", neutral: true)
                 statCell("\(stats.done)", label: "done", ink: NativeStyle.ok)
                 statCell("\(notes)", label: "notes", ink: style.accentColor)
-                statCell("\(due)", label: "due", ink: .primary)
+                statCell("\(due)", label: "due", neutral: true)
             }
             VStack(alignment: .leading, spacing: 3) {
                 bucketRow("P3", stats.p3, max: stats.maxBucket, tint: NativeStyle.bad)
@@ -204,15 +204,27 @@ struct MediumOrchpadHealth: View {
                             + "P3 \(stats.p3), P2 \(stats.p2), P1 \(stats.p1).")
     }
 
-    /// One stat cell: the number, the word under it. A nil-shaped count
-    /// never reaches here — every cell is a non-negative count.
-    private func statCell(_ value: String, label: String, ink: Color) -> some View {
+    /// One stat cell: the number, the word under it. The neutral cells take
+    /// the SHAPE STYLE `.primary`, never the `Color.primary` constant —
+    /// the constant renders surface-BLACK through ImageRenderer (pixel-
+    /// proven t_7e1e2139), the shape style is what every w11 hero prints.
+    /// Two concrete call sites, no ink value to carry (a ShapeStyle is not
+    /// a Color, the w13 PriorityBox ruling).
+    private func statCell(_ value: String, label: String, neutral: Bool = false,
+                          ink: Color = NativeStyle.accent) -> some View {
         VStack(alignment: .leading, spacing: 1) {
-            Text(value)
-                .font(NativeStyle.hero(22))
-                .foregroundStyle(ink)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
+            Group {
+                if neutral {
+                    Text(value)
+                        .foregroundStyle(.primary)
+                } else {
+                    Text(value)
+                        .foregroundStyle(ink)
+                }
+            }
+            .font(NativeStyle.hero(22))
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
             Text(label)
                 .font(NativeStyle.label())
                 .foregroundStyle(.secondary)
