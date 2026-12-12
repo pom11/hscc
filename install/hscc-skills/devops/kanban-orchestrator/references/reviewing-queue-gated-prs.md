@@ -493,9 +493,15 @@ discriminator is a rerun of the failed leg *on the merged commit itself*: same c
 conclusion is a definitive flake proof, and it costs one API call instead of tearing up the queue.
 
 ```sh
-gh api -X POST "repos/<r>/actions/runs/<run_id>/rerun-failed-jobs"
+gh run rerun <run_id> --repo <o>/<r> --failed
 gh api "repos/<r>/actions/runs/<run_id>" --jq '{attempt:.run_attempt,status:.status,conclusion:.conclusion}'
 ```
+
+The rerun is first-class (`gh run rerun --failed`), not a raw gh-api verb —
+Hermes 1.0.2 refuses `-X`/`--method`/`-f` gh-api writes in unattended turns, so a
+raw-write recipe here would be a command every woken reviewer merely fails on. The
+follow-up read stays raw `gh api` GET `--jq`: reads are allowed and there is no
+first-class equivalent for that field projection.
 
 `gh run rerun <id> --failed` prints **nothing** on success, and a follow-up API call then answers
 `This workflow is already running` — so confirm with `run_attempt` + `status` rather than inferring
