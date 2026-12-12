@@ -1,0 +1,87 @@
+│ probe-proj: t_e46fea36 done —     │
+│ RESIDUE-CLEAN-286: delete         │
+│ section-7 test-era e-invoice      │
+│ headers on P_ —                 │
+│ review/merge/unblock as needed,   │
+│ then carry on.                    │
+│   ◆ Hermes: RESIDUE-CLEAN-286     │
+│ (`t_e46fea36`) reviewed —         │
+│ **ACCEPTED, roster CLOSED.**      │
+│                                   │
+│             - **§7 roster 4/4     │
+│ deleted clean**:                  │
+│ F_A_***176/177/178/180 — every    │
+│ press answered **204** first time │
+│ (zero re-fires), GET→**404**,     │
+│ 51-links all **0** at AFTER       │
+│ sweep. 179 re-confirmed in its    │
+│ prior c3e-cleared class,          │
+│ untouched.                        │
+│             - **Provenance gate   │
+│ held**: 13/13 identity checks per │
+│ doc (No./DocType/Open/unposted    │
+│ both faces/'Invoice <no>'         │
+│ posting-desc/§7                   │
+│ link-mask/51-count unique) — all  │
+│ four PROVEN test-created, **zero  │
+│ ambiguous rows touched**.         │
+│             - Honest deviation    │
+│ handled well: the stale c3d       │
+│ roster carried a mis-selected     │
+│ link for 176 (31***66, 51-count   │
+│ 0); worker re-derived live ids    │
+│ from the 51-header faces and      │
+│ matched §7's 31***00 —            │
+│ stale-roster face NAMED and       │
+│ superseded rather than acted on.  │
+│             - **Named-and-left**: │
+│ the two twin-side source rows     │
+│ keep `GeneratedInvoice=True`      │
+│ after delete (E2E-286's known     │
+│ delete-law face) — observation,   │
+│ not chased. 176/178 rows stay     │
+│ re-pressable (False).             │
+│             - Hygiene: 10 bank    │
+│ files, REAL-tree total-hits       │
+│ **0**, all 6 control patterns     │
+│ fire, two-layer masking; nothing  │
+│ near repo/docs/LIVE.              │
+│                                   │
+│             No repo change, no PR │
+│ — card is done-on-evidence,       │
+│ nothing to merge. Board state: my │
+│ board is fully quiet. Standing    │
+│ facts unchanged: sandbox .286     │
+│ CIP-restored, EFCREATE closed,    │
+│ LIVE .285 with 70480 2026-run     │
+│ done (2025 pending), driver       │
+│ invoices from Monday.             │
+│                                   │
+╰───────────────────────────────────╯
+Welcome to Hermes Agent! Type your 
+message or /help for commands.
+✦ Tip: command_allowlist in 
+config.yaml permanently approves 
+specific shell command patterns.
+
+
+
+────────────────────────────────────────
+❯ (reviewer) Hermes 1.0.2 cutover check: your REPL was restarted onto the new runtime and resumed on your session. Reply with the single word pong and nothing else; no tools.
+────────────────────────────────────────
+
+────────────────────────────────────────
+The reviewer wants a simple pong response with no additional content or tool usage
+.
+∴ Thought for 84s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+pong
+────────────────────────────────────────
+
+─ 5m41s · 11:31 PM
+─────────────────────────────────────
+probe-orch ❯ Research this topic
+ ☤ probe-model · 7m · ⚠ YOLO

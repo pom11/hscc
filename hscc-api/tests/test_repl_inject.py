@@ -433,7 +433,9 @@ def test_dry_run_sends_nothing_and_reports_the_target(monkeypatch, fake):
     assert r["text"] == "do the thing" and r["chars"] == len("do the thing")
     # THE point of --dry-run: not one keystroke, not one buffer.
     assert fake.loaded() == [] and fake.pasted() == [] and fake.sent_keys() == []
-    assert fake.calls == []            # no tmux call at all beyond discovery
+    # t_357a7cd6: the screen-scrape gate is a READ — dry-run may capture the
+    # pane, but every call past discovery must be exactly that (no mutation).
+    assert all(c[0][0] in ("list-panes", "capture-pane") for c in fake.calls)
 
 
 def test_dry_run_idle_chooses_plain(monkeypatch, fake):
@@ -441,7 +443,8 @@ def test_dry_run_idle_chooses_plain(monkeypatch, fake):
     monkeypatch.setattr(repl_inject, "is_busy", lambda pane: False)
     r = repl_inject.inject("pom-orch", "x", dry_run=True, sleep_fn=lambda s: None)
     assert r["busy"] is False and r["mode"] == "plain" and r["verb"] == ""
-    assert fake.calls == []
+    # the gate's read-only capture-pane is the ONLY call a dry run may make
+    assert all(c[0][0] == "capture-pane" for c in fake.calls)
 
 
 def test_dry_run_reports_interrupt_when_plain_meets_busy(monkeypatch, fake):
@@ -450,7 +453,7 @@ def test_dry_run_reports_interrupt_when_plain_meets_busy(monkeypatch, fake):
     r = repl_inject.inject("pom-orch", "x", mode="plain", dry_run=True,
                            sleep_fn=lambda s: None)
     assert r["mode"] == "plain" and r["interrupts"] is True
-    assert fake.calls == []
+    assert all(c[0][0] == "capture-pane" for c in fake.calls)
 
 
 def test_dry_run_reads_busy_from_the_real_screen_and_still_sends_nothing(
@@ -458,8 +461,9 @@ def test_dry_run_reads_busy_from_the_real_screen_and_still_sends_nothing(
     """The --dry-run contract: the idle/busy it prints is the REAL one.
 
     is_busy is NOT stubbed here — only the seams are — so this pins that a dry
-    run really captures the pane (one capture-pane, no send-keys), rather than
-    printing a made-up state.
+    run really captures the pane (no send-keys), rather than printing a
+    made-up state. Two captures, both READS: the screen-scrape gate's
+    -S -40 dialog scan (t_357a7cd6) and is_busy's -S -12 busy scan.
     """
     fake.responses["list-panes"] = PANE_LINES
     fake.responses["capture-pane"] = (
@@ -468,7 +472,8 @@ def test_dry_run_reads_busy_from_the_real_screen_and_still_sends_nothing(
                         lambda tty: "/Users/hscc-fixture/hermes -p pom-orch chat\n")
     r = repl_inject.inject("pom-orch", "x", dry_run=True, sleep_fn=lambda s: None)
     assert r["busy"] is True and r["mode"] == "queue"
-    assert [c[0][0] for c in fake.calls] == ["list-panes", "capture-pane"]
+    assert [c[0][0] for c in fake.calls] == ["list-panes", "capture-pane",
+                                             "capture-pane"]
 
 
 def test_dry_run_still_validates(monkeypatch, fake):

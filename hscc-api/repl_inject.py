@@ -31,16 +31,16 @@ Mechanism (identical to the proven tool):
     ``send-keys``.
   * delivery: tmux bracketed paste (load-buffer + ``paste-buffer -p -d``) so
     a multi-line message arrives as ONE message, then Enter.
-  * block-awareness: a pane whose Hermes program state is
-    ``blocked-on-approval`` / ``blocked-on-question`` / ``blocked-on-auth``
-    (OSC 7501, the 12-04 trap: an injected Enter answered an approval
-    dialog) REFUSES delivery — InjectError kind ``blocked``. Program state is
-    a push-only terminal report with no query surface under tmux, so
-    :func:`read_program_state` (the ONE reader seam) returns None everywhere
-    today and None keeps the pre-1.0.2 screen-scrape path byte-identical.
-    The decision table and refusal path are real and unit-tested; they
-    activate the moment any reader can answer. See the PROGRAM STATE
-    section for the 2026-12-12 measurements that chose this shape.
+  * block-awareness: a pane showing a Hermes dialog — approval
+    ("Dangerous Command" / "Allow once"), question (clarify / slash-confirm)
+    or any blocked-* state — REFUSES delivery: InjectError kind
+    ``blocked`` (the 12-04 trap: an injected Enter answered an approval
+    dialog). OSC 7501 is push-only and tmux consumes it, so the mirror
+    seam :func:`read_program_state` returns None everywhere today and the
+    SCREEN-SCRAPE gate (:func:`read_screen_state` — one read-only
+    ``capture-pane`` of the pane BOTTOM, dialog markers only) is the
+    authoritative reader now. Capture error or no marker in the dialog
+    region = no state = the pre-1.0.2 path, unchanged.
 
 THE ONE PANE MATCHER LIVES HERE. :func:`pane_chat_command` /
 :func:`pane_chat_profile` are public for the WHOLE repo, not just this
@@ -201,18 +201,109 @@ def parse_program_status(payload: str) -> str | None:
 
 
 def read_program_state(pane_id: str, target: str) -> str | None:
-    """THE pane program-state reader seam — returns None on every host today.
+    """THE 7501 pane program-state reader seam — returns None on every host today.
 
     Nothing may be queried as long as OSC 7501 stays a push-only terminal
     report that tmux consumes (see the section note for the 2026-12-12
     measurements — capture-pane leaves zero trace, the state/gateway surface
     has no such field, and a pipe-pane tap sees only future bytes). This
-    seam is where a reader lands WHEN a mirror producer exists (the
+    seam is where a MIRROR reader lands WHEN a mirror producer exists (the
     smallest hermes-side addition: persist each report as it is emitted);
     until then it must not touch tmux, ps or a database at all, so the
     inject path costs exactly what it cost before block-awareness.
+
+    None here means "no mirror", and the gate then falls through to the
+    SCREEN-SCRAPE reader below, which is the reader that answers TODAY.
     """
     return None
+
+
+# --------------------------------------------------------------------------- #
+# SCREEN-SCRAPE — the dialog gate that answers TODAY (t_357a7cd6)
+#
+# While no 7501 mirror exists, the gate reads the pane itself: one
+# ``capture-pane -p -J -t <pane> -S -40`` — a READ, the same tmux verb
+# is_busy already uses, so the gate adds no new mutation to the inject path.
+# The 1.0.2 dialogs are visible on the BOTTOM of the pane by construction:
+# every modal renders as a bordered panel directly above the input line and
+# its footer hint, so only the last SCRAPE_BOTTOM_LINES non-empty lines of
+# the capture are scanned. Scrolling a dialog away retires it, and a marker
+# sitting in older scrollback (a dialog dismissed an hour ago) never
+# refuses today's inject — that stale-prose false-positive is exactly why
+# a whole-screen grep would be the wrong implementation.
+#
+# Markers are the 1.0.2 locale catalog's dialog strings (locales/en.yaml,
+# cli.tui.*), pinned by fixtures captured from REAL panes
+# (tests/fixtures/repl_inject_panels/):
+#   approval    — the Dangerous Command panel ("Dangerous Command",
+#                 "Allow once"), reviewer-measured on live 1.0.2 panes
+#                 2026-12-11. A throwaway reproduction was ATTEMPTED
+#                 five times 2026-12-12 and every synthetic-scratch
+#                 delete request was auto-approved by the smart-approval
+#                 Guardian before a panel could render; this class is
+#                 pinned by its RENDER CONTRACT in the test file until a
+#                 real live-dialog pane can be captured.
+#   question    — the clarify panel ("… needs your input") and the
+#                 slash-confirm footer ("Type 1/2/3 …"), both REPRODUCED
+#                 2026-12-12 on a throwaway tmux server and captured from
+#                 those real panes.
+# Fail-open stays the rule: a capture error or no marker in the bottom
+# region reads as None — "no state" — and inject proceeds as today.
+# --------------------------------------------------------------------------- #
+
+#: History depth for the scrape capture (the reviewer-pinned shape).
+SCRAPE_CAPTURE_LINES = 40
+
+#: How many non-empty BOTTOM lines of a capture form the dialog region.
+#: Measured 2026-12-12: a rendered approval panel + its footer + input
+#: rule spans ~20 lines above the pane's last line on a 32-row pane; 24
+#: rows covers a taller terminal without reaching ordinary scrollback.
+SCRAPE_BOTTOM_LINES = 24
+
+#: (marker, canonical state) — table order is the tiebreak order. Titles
+#: AND choice/footer lines are listed per dialog so one clipped row cannot
+#: ungate a pane.
+SCREEN_MARKERS = (
+    ("Dangerous Command", "blocked-on-approval"),
+    ("Allow once", "blocked-on-approval"),
+    ("needs your input", "blocked-on-question"),
+    ("Type 1/2/3", "blocked-on-question"),
+)
+
+
+def screen_state_from_text(text: str) -> str | None:
+    """The dialog a pane-bottom capture shows, or None.
+
+    Pure (no tmux): scans only the last :data:`SCRAPE_BOTTOM_LINES`
+    non-empty lines, so prose in scrollback can never refuse an inject.
+    Unknown or absent markers read as None — a refusal is never invented.
+    """
+    tail = [l for l in text.splitlines() if l.strip()]
+    tail = tail[-SCRAPE_BOTTOM_LINES:]
+    for marker, state in SCREEN_MARKERS:
+        if any(marker in l for l in tail):
+            return state
+    return None
+
+
+def read_screen_state(pane: str, screen_fn=None) -> str | None:
+    """The screen-scrape reader: the pane's bottom region, mapped to a state.
+
+    ``capture-pane -p -J`` at -S -40 (a read; ``-J`` joins soft-wrapped
+    rows so a wrapped marker still matches whole). A capture that FAILS is
+    "no state" (None), never a refusal and never a raise: the gate may
+    cost a delivery nothing it cannot survive, matching the fail-open rule
+    the 7501 reader already follows.
+    """
+    def _default_capture(p: str) -> str:
+        return run_tmux("capture-pane", "-p", "-J", "-t", p,
+                        "-S", f"-{SCRAPE_CAPTURE_LINES}")
+
+    try:
+        text = (screen_fn or _default_capture)(pane)
+    except Exception:
+        return None
+    return screen_state_from_text(text)
 
 
 class InjectError(Exception):
@@ -720,7 +811,7 @@ def resolve_pane(profile: str, panes: list[dict] | None = None,
 # --------------------------------------------------------------------------- #
 
 def plan_pane(pane: dict, mode: str = "auto", busy_fn=None,
-              state_fn=None) -> dict:
+              state_fn=None, screen_fn=None) -> dict:
     """Decide how a message WOULD go to an already-resolved pane. Sends nothing.
 
     One shared decision for the dry-run path and the real delivery: the pane's
@@ -730,20 +821,29 @@ def plan_pane(pane: dict, mode: str = "auto", busy_fn=None,
     come from :func:`resolve_pane` / :func:`plan`).
 
     Plan: {pane, target, profile, busy, mode, verb, interrupts,
-    program_state, refuse, refuse_reason}. ``program_state`` is None on every
-    host today (:func:`read_program_state`); the refuse fields are the
-    block-awareness gate any future reader activates.
+    program_state, refuse, refuse_reason}. The program-state decision is:
+    the 7501 reader answers (``state_fn``), otherwise the SCREEN-SCRAPE
+    gate answers (:func:`read_screen_state` — the reader that exists
+    today), and only when both say "no state" does the plan carry None and
+    delivery proceed as before block-awareness.
 
-    ``state_fn(pane_id, target)`` overrides the reader (tests drive every
-    state value with it). A reader that RAISES is a reader that failed: the
-    plan treats it as "no state" (None) rather than invent a refusal or
-    break a delivery path that works today.
+    ``state_fn(pane_id, target)`` overrides the 7501 reader;
+    ``screen_fn(pane_id)`` overrides the scrape's pane capture (tests feed
+    real-pane fixtures through it). A reader or capture that RAISES is one
+    that failed: the plan treats it as "no state" (None) rather than
+    invent a refusal or break a delivery path that works today.
     """
     state_fn = state_fn or read_program_state
     try:
         state = state_fn(pane["pane"], pane["target"])
     except Exception:
         state = None
+    if state is None:
+        # No 7501 mirror — the screen-scrape gate is authoritative TODAY.
+        try:
+            state = read_screen_state(pane["pane"], screen_fn=screen_fn)
+        except Exception:
+            state = None
     refuse = program_state_blocks(state)
     busy_fn = busy_fn or is_busy
     busy = bool(busy_fn(pane["pane"]))
@@ -766,7 +866,7 @@ def plan_pane(pane: dict, mode: str = "auto", busy_fn=None,
 
 def plan(profile: str, mode: str = "auto",
          pane_override: str | None = None, busy_fn=None,
-         state_fn=None) -> dict:
+         state_fn=None, screen_fn=None) -> dict:
     """Resolve + plan for ``profile`` without touching the pane.
 
     Raises InjectError exactly as :func:`inject` does for a bad mode, no pane
@@ -776,7 +876,8 @@ def plan(profile: str, mode: str = "auto",
     """
     normalize_mode(mode)      # refuse up front, before touching any pane
     pane = resolve_pane(profile, pane_override=pane_override)
-    return plan_pane(pane, mode=mode, busy_fn=busy_fn, state_fn=state_fn)
+    return plan_pane(pane, mode=mode, busy_fn=busy_fn, state_fn=state_fn,
+                     screen_fn=screen_fn)
 
 
 def format_plan(p: dict) -> str:
@@ -808,7 +909,7 @@ def paste(pane: str, text: str) -> None:
 
 def deliver(pane: dict, text: str, mode: str = "auto",
             sleep_fn=time.sleep, dry_run: bool = False,
-            busy_fn=None, state_fn=None) -> dict:
+            busy_fn=None, state_fn=None, screen_fn=None) -> dict:
     """Deliver to an ALREADY-RESOLVED pane dict (no re-discovery).
 
     Splits resolve from delivery so callers that resolved the pane earlier
@@ -833,7 +934,8 @@ def deliver(pane: dict, text: str, mode: str = "auto",
     if not text or not text.strip():
         raise InjectError("empty", "empty message")
     text = text.rstrip("\n")
-    decision = plan_pane(pane, mode=mode, busy_fn=busy_fn, state_fn=state_fn)
+    decision = plan_pane(pane, mode=mode, busy_fn=busy_fn, state_fn=state_fn,
+                         screen_fn=screen_fn)
     if decision["refuse"] and not dry_run:
         raise InjectError("blocked", decision["refuse_reason"])
     if dry_run:
@@ -850,7 +952,7 @@ def deliver(pane: dict, text: str, mode: str = "auto",
 def inject(profile: str, text: str, mode: str = "auto",
            pane_override: str | None = None,
            sleep_fn=time.sleep, dry_run: bool = False,
-           state_fn=None) -> dict:
+           state_fn=None, screen_fn=None) -> dict:
     """Deliver ``text`` to the profile's REPL pane. Returns a receipt dict.
 
     ``mode``: auto (plain if idle, /queue add if busy — NEVER interrupts a
@@ -863,7 +965,7 @@ def inject(profile: str, text: str, mode: str = "auto",
     """
     pane = resolve_pane(profile, pane_override=pane_override)
     return deliver(pane, text, mode=mode, sleep_fn=sleep_fn, dry_run=dry_run,
-                   state_fn=state_fn)
+                   state_fn=state_fn, screen_fn=screen_fn)
 
 
 def wait_for_reply(pane: str, before: str, timeout: float = 900.0,
