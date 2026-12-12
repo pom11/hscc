@@ -201,6 +201,7 @@ struct Fixtures {
     let orchpadNextUp: OrchpadLite
     let orchpadHealth: OrchpadLite
     let temperatures: ClusterHistoryResponse
+    let orchpadBoard: OrchpadLite
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -235,7 +236,8 @@ struct Fixtures {
             orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"),
             orchpadHealth: decode(OrchpadLite.self, "orchpad_health.json"),
             temperatures: decode(ClusterHistoryResponse.self,
-                                 "temperatures_history.json"))
+                                 "temperatures_history.json"),
+            orchpadBoard: decode(OrchpadLite.self, "orchpad_board.json"))
     }
 }
 
@@ -317,6 +319,7 @@ struct HarnessEntries {
     let orchpadNextUp: OrchpadEntry
     let orchpadHealth: OrchpadEntry
     let temperatures: TemperaturesEntry
+    let orchpadBoard: OrchpadEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -426,6 +429,16 @@ struct HarnessEntries {
                                             history: f.temperatures),
                                          failure: nil, refreshMinutes: 30,
                                          paused: false, now: now)
+        // The Board surface renders from an 8-item fixture of the SAME wire:
+        // two board labels first-seen in wire order, a no-label row the
+        // groupLimit excludes, a truncated group, so the shipped
+        // OrchpadBoard projection itself decides the sections, tallies and
+        // the "+n more" tails. No surface numbers are harness literals.
+        orchpadBoard = OrchpadEntry(date: now, configured: true,
+                                    feed: OrchpadFeed.from(f.orchpadBoard),
+                                    failure: nil, partialReason: nil,
+                                    ageMinutes: nil, refreshMinutes: 30,
+                                    paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -443,7 +456,8 @@ struct HarnessEntries {
          ("node", node.staleState),
          ("orchpad-next-due", orchpadNextDue.staleState),
          ("orchpad-next-up", orchpadNextUp.staleState),
-         ("orchpad-health", orchpadHealth.staleState)]
+         ("orchpad-health", orchpadHealth.staleState),
+         ("orchpad-board", orchpadBoard.staleState)]
     }
 }
 
@@ -621,6 +635,16 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
             "l": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
             "xl": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
+        ]),
+        // systemLarge is the ONLY shipped board family (#886 rule again):
+        // the other slugs render the same large body the widget's own
+        // defensive arm answers with, so the size axis proves the ONE
+        // layout it ships.
+        ("orchpad-board", [
+            "s": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+            "m": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+            "l": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+            "xl": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
         ]),
     ]
 }
