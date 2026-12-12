@@ -11,6 +11,704 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.20.0] - 2026-12-12
+
+### Added
+- **`hscc-bootstrap`: new `ensure_gateway_plist.py` re-asserts the three HSCC
+  invariants on the gateway launchd plist, checked on every bootstrap.** The
+  job the fleet runs under had no owner in bootstrap, and Hermes reports its
+  service definition stale — so the standing fix hint is the one command
+  measured to swap in a wrapper exec, scope the `Label` to a profile, and drop
+  the whole HSCC `EnvironmentVariables` block (release-plan §7(e)). This
+  module checks only those three surfaces — unscoped `Label`, runtime-venv
+  `ProgramArguments`, the HSCC env block — leaves everything Hermes owns
+  untouched, and derives every value instead of hardcoding one. Two
+  refusals are the point of it: the memori-augment pair is preserved when
+  present and reported when absent rather than invented, and a
+  profile-shaped `HERMES_HOME` from the environment is never baked into the
+  job (measured: a worker session's `HERMES_HOME` names a profile, and a
+  gateway relaunched under one is a fleet-wide regression). Read-only without
+  `--apply`, backup-then-replace with it, and it never touches the service
+  manager — an edit reaches the running job only on an operator reload, which
+  it reports rather than performs. New WARN-not-die stage in `bootstrap.sh`.
+- **`hscc-bootstrap/ensure_memori_sdk.py` — a passing import check is now additionally smoked with a real write+recall round-trip.** New `smoke_byodb()` runs each live environment's own interpreter (`python -I -c`) against a throwaway SQLite database in a private temp directory: it writes one synthetic fact through the plugin's own BYODB wiring (entity/conversation/fact create with embeddings), recalls it back, and exits 0 only when the recall round-trip returns the fact — mirroring `memori_byodb/_client.py` setup and `local_augmentation.py` driver writes, with the provider's own `FASTEMBED_CACHE_DIR` rule (explicit wins, else the already-warmed host-global `~/.cache/fastembed`) so a bare environment never mints an 87 MB cache copy in the caller's cwd. `ensure()` gains an opt-in `smoke=True`; with it, every environment whose status is present/installed reports `env["smoke"] = "ok"/"fail"`, and a failure is a warning only — it never moves `ok` or the exit code, and any runner error, timeout, or non-zero exit reads as fail. The temp directory is removed again; a smoke run touches nothing outside the database path it is handed — never the live `memori_byodb.db`, the live config, or `~/.hermes`. With the flag unset the report is exactly what it was before the smoke existed. Covered by `scripts/tests/test_ensure_memori_sdk_smoke.py`: ok keeps the report clean, fail warns without moving ok/exit code, smoke runs only where the SDK exists and only under the flag, the db stays under the temp parent and is cleaned up, and a raising runner is swallowed into fail.
+- hscc-bootstrap(ensure_orchpad): a new sweep installs the pinned orchpad
+  git ref (`--no-deps`, the `install_orchpad.py` PIN by import) into EVERY
+  live Hermes interpreter — each
+  `installs/<id>/environments/<env>/venv` (Hermes's own `test-environment`
+  install roots excluded) PLUS the runtime `hermes-agent/venv` as an
+  explicit target — report by default, `--apply` to repair, user-managed
+  (local/editable) installs never touched, idempotent second run. Root
+  cause of the dead orchestrator pads: bootstrap had installed the package
+  only into the runtime venv, so all 7 managed environments threw
+  `No module named orchpad` and the per-profile orchpad plugin never
+  loaded anywhere since 11-25. A plugin.yaml `python_dependencies` fix was
+  measured and rejected: Hermes 1.0.2's loader never auto-installs them
+  (0 subprocess calls during full discovery; the load-time warning itself
+  reads "Discovery does not install dependencies"), and `hermes pm repair`
+  only rebuilds the recorded graph of PM-admitted plugins, never a
+  directory-copied per-profile one. bootstrap runs the sweep as its own
+  stage (same posture as the memori SDK stage), honoring
+  `--skip-orchpad-package`.
+- **`hscc-bootstrap` now KEEPS the 1.0.2 cutover tuning tuned, and KEEPS the
+  gateway plist's HSCC env block.** Two fill-missing asserts, both
+  idempotent and both hands-off to anything an operator set:
+  1. `enable_plugins.ensure_tuning_everywhere` asserts the reviewer's
+     2026-12-11 fleet values (compression `idle_compact_after_seconds=3600`
+     / `prepare_ahead=true` / `max_attempts=6` /
+     `proactive_prune_tokens=64000`, delegation `auto_resume=true` /
+     `max_iterations=50` — profiles do NOT inherit root's — skills
+     `index_desc_limit=200`, and root-only kanban
+     `worker_log_rotate_bytes=8 MiB`) on the ROOT config and every
+     `profiles/*/config.yaml`, so fresh, `--clone-from`-seeded and repaired
+     configs come up tuned. An explicit value — however strict, however
+     typed — is an operator statement: kept byte-identical and reported
+     skipped-stricter by name. The report is per-config
+     changed/asserted/skipped; `main()` folds it to one count line and
+     `--dry-run` now plans both tree sweeps.
+  2. `preserve_gateway_env.py` (new bootstrap step) re-asserts the
+     hscc-owned `EnvironmentVariables` block on the gateway launchd plist —
+     the one RELEASE-PLAN §7e measured Hermes' `generate_launchd_plist()`
+     would drop. It repairs a regeneration's damage only: never creates a
+     plist, never overwrites a present value, fails closed (byte-identical)
+     on one it cannot parse, backs up before the fill, and reports
+     `reload_required` so the supervised-gateway restart that
+     `restart_daemon.sh` owns loads it.
+Memori curation is registered for the main orchestrator profile alone.
+The mutating memori tools (list / forget / edit / compact, delivered by
+the curation-tools change) now reach a model only where the home
+resolves to the bootstrap-named main — resolved through the SAME
+resolver the cluster tool catalog uses
+(`main_orch.plugin_tools_allowed(ctx)`), but DELIBERATELY fail-CLOSED:
+a missing/unresolvable ctx, an unloadable or throwing resolver, or any
+non-truthy answer denies curation, and the provider flag defaults to
+deny. Only a positive resolver answer registers the write surface —
+never a second identity comparison. Every
+other home — worker profiles, project orchestrators, the root/gateway —
+keeps the recall-side tools and gains nothing new. The main
+orchestrator's generated SOUL carries a matching "Curating memori"
+section: discard stale, edit wrong, compact duplicates; dry-run first,
+backup is automatic. The bootstrap step that installs the main's toolset
+also proves the gate's two siblings (`memori_byodb` + `hscc-roles`)
+landed in that tree: a read-only `install_payload.py --check-curation`
+door, warn-only from bootstrap.sh.
+- **`hscc-bootstrap/enable_plugins.py` — bootstrap's ninth wiring: every root AND every profile config now names `memory.provider: memori_byodb`.** New `ensure_memory_provider_everywhere()` (run from `main()`, the installer entry — `enable()`'s result-shape is pinned by a legacy contract test and stays frozen) sweeps the root config and each profile's own config tree — profiles are separate roots, same rule as the goal-judge sweep. `_ensure_memory_provider()` fills-empty, never clobbers: a missing `memory:` block is created with `memory_enabled: true` + `provider: memori_byodb` (`created-section`), an explicit foreign `provider:` is an operator statement — warned with its current value and left untouched (`foreign-provider-warned`), and a present-but-None or blank provider is treated as a hole, not a statement, and filled (`wired`); a config already naming memori_byodb is a no-op (`already-wired`). Round-trip discipline: the file is rewritten only when a status says a key actually changes, re-emitting through ruamel when importable (comments, key order, per-node styles survive) else this file's house PyYAML shape; `--dry-run` writes nothing, a missing config file stays Hermes' to create, an unreadable one stays Hermes' problem. Covered by `hscc-bootstrap/tests/test_enable_plugins_memory_provider.py`: absent provider set and created, None provider filled, foreign provider warned and untouched, second run idempotent, dry-run writes nothing, round-trip preserves comments and other keys.
+* `hscc orch inject` is BLOCK-AWARE and REFUSES TODAY: a pane whose
+  BOTTOM shows a Hermes 1.0.2 dialog — the Dangerous Command approval
+  panel (`blocked-on-approval`), a clarify or slash-confirm question
+  (`blocked-on-question`) — refuses delivery with InjectError kind
+  `blocked` (the 2026-12-04 trap where an injected Enter answered an
+  approval prompt). The authoritative reader today is the SCREEN SCRAPE
+  (`read_screen_state`): one read-only
+  `capture-pane -p -J -t <pane> -S -40`; a marker refuses only INSIDE a
+  structurally complete dialog panel (`╭…╮` / `│…` / `╰…╯`, the geometry
+  the real-pane fixtures show) AND on the last 24 non-empty lines —
+  prose that merely QUOTES 'Allow once' &co. on a clean pane, and a
+  dialog long scrolled away, can never refuse an inject. Capture error
+  or no anchored marker = no state = today's pre-1.0.2
+  path, byte-identical. The OSC 7501 wire parser (`parse_program_status`)
+  and the mirror seam (`read_program_state`, None everywhere) stay for
+  the per-pane mirror producer still needed upstream; the moment it
+  answers, its value wins and the scrape steps back. The decision runs
+  through the one shared plan path, so `--dry-run` previews refusals
+  exactly as delivery enforces them.
+- **`hscc doctor` gains the runtime check group (3 rows):** the Hermes
+  runtime checkout must sit on the upstream tag pinned in
+  `hscc-bootstrap/runtime-versions.json` with **every** `patches/hermes/`
+  carrier patch present above it; `import memori.embeddings` is probed in
+  **every** interpreter population — the managed
+  `installs/*/environments/*/venv` **and** the runtime `hermes-agent/venv`
+  under the Hermes home (`~/.hermes/hermes-agent/venv` — resolved through
+  the one shared runtime-root helper, the same point the pin row aims at;
+  the 2.5 lesson: `ensure_memori_sdk`'s glob never visits the runtime venv,
+  so a rebuild that dropped the SDK there had no detector); and the gateway
+  launchd plist must still carry the HSCC env block the bootstrap writes
+  (dispatch caps + the memori augment pair). Each row is read-only, renders
+  ok/fail with a one-line fix hint, and is WARN — a mid-cutover tree must
+  not hard-stop the Stage-1 gate.
+
+### Changed
+- **`hscc_daemon/kanban_blocked.py` ported off Hermes internals onto the
+  1.0.2 public surface.** The module never imported Hermes code — its board
+  access already rides the two sanctioned seams (`autodown`'s kanban-lib
+  loader and the `board_pin` doors, the latter measured already-sanctioned
+  by t_d768a8bb) — but it still carried pre-1.0.2 internals dependencies in
+  prose and in one write. The dead citations went first: `kanban_db.py:4491-4493`
+  and `kanban_db.py:7789-7809` no longer exist (the 1.0.2 file is 4170 lines;
+  `reclaim_task` sits far above its old offset and the circuit-breaker
+  blocked-write moved to `kanban_db_dispatch._record_task_failure`) — both
+  guards are now quoted as CODE, which does not rot, re-grounded read-only
+  against the 1.0.2 runtime this card. The false claim that the read-only
+  listing door exists because "the brew venv has no `hermes_state`" is gone:
+  1.0.2's write-door preflight is `sqlite_support.preflight_db_writability`
+  and no `hermes_state` symbol stands behind any kanban door — the door's
+  real reason is that hermes' `connect()` is a WRITE path (schema init,
+  column migrations, run backfills) a SELECT never belongs behind. The one
+  behavioral change: the recovery comment now rides the loaded lib's PUBLIC
+  `add_comment` verb when it provides one (1.0.2 writes the
+  `task_comments` row, the paired `commented` event and its own commit
+  there), degrading to the direct insert for stubs and pre-verb libs; the
+  `task_events` `recovered` row stays a direct insert — no public
+  append-event verb exists. Temp-state tests only, never a live board; the
+  1.0.2 door's READ-ONLY fence on delegated children now also documents why
+  `--recover` from a worker shell fails closed by itself.
+- **`hscc kanban monitor` reads session stores through the public 1.0.2
+  storage interface, not raw SQL over their tables.** `attach_tokens`, the
+  24 h / 7 d token sums, and `attach_orchestrators` each used to open every
+  profile's `state.db` themselves with SELECTs over the `sessions` and
+  `session_turn_leases` tables — the schema behind the deprecated
+  `hermes_state` shim, i.e. backend internals, not contract. All three now
+  go through one injectable door:
+  `persistence_assembly.open_persistence_reader` (read-only by contract —
+  a reader never creates, migrates or repairs) plus public repository
+  verbs only: `sessions.get` for identity, a compact
+  `sessions.list_sessions` scan for the window fallback and the sums, and
+  `coordination.list_active_turn_lease_ids` for live turns. Two honest
+  deltas, both measured on temporary 1.0.2 stores: an orchestrator's
+  `turn_s` ages from the session's `last_activity_at` (a foreign lease's
+  `acquired_at` has no public reader), and the public lease listing drops
+  leases whose holder process is already gone, so a dead process leaves
+  the panel when the OS reaps it, not when its lease TTL expires.
+  Aggregation (groups, active-in-window rule, ledger growth) is unchanged,
+  now summed in Python over the same rows the SQL summed.
+- **`flightdeck/core/digest.py` reads the session store through the 1.0.2
+  public storage interface, not the deprecated `hermes_state`/`SessionDB`.**
+  Production message-count and decision reads now go through
+  `persistence_assembly.profile_scope` + `open_persistence_reader` +
+  `messages.read_transcript` (default ACTIVE view — the same rows the old
+  `SessionDB.get_messages` default served; the 1.0.2 compat shim is itself a
+  thin forward to that call). The probe names the public door when it is
+  unimportable, and — one honest tightening — a store that fails to OPEN is
+  now recorded as `runtime_error` instead of opening as None: a reader door
+  cannot tell an absent store from an unopenable one, and the digest's own
+  law is that a failed LOOK is never rendered as "no history". Over a store
+  the CLI could actually open, behaviour and output are unchanged. Proven
+  with a REAL-door round trip over a temp store created via the public
+  writer door (no `hermes_state` anywhere), plus read-only-bytes,
+  missing-store, and import-fault pins. One CI-posture fix folded in: the
+  read calls `read_transcript(session_id)` with NO explicit request (the
+  door's own default IS `TranscriptRead()`, the ACTIVE view) so a test
+  seam's injected reader no longer needs the runtime importable — the
+  runner's venv has no `persistence_assembly`, and an injected-seam read
+  that imports the runtime fails-soft to `message_count=0` there.
+- **`hscc cards monitor` reads worker transcripts through the public storage
+  interface by default.** #970 gated the port off because its initial window
+  was undecided: the sqlite fallback positions on a raw row-id window
+  (`MAX(id) - 400`, then hermes' display rules filter), while a deduped
+  `DISPLAY` read has no raw-id window at all — the contract refuses
+  `after_id` on it, and no public read carries both a raw-id bound and the
+  display set. Left at the fallback's magnitude, a fresh panel replayed ~600
+  lines where the old one showed ~65 (#961).
+
+  Decision (b) of t_702cf86f resolves the units instead of approximating the
+  old coupling: `INITIAL_SESSION_ROWS` now means **display rows** — the
+  public read's own unit, 80 of them — and is finally wired to the
+  positioning it always described (it had no consumer at all before this).
+  A fresh public panel therefore opens on the last 80 display rows in one
+  read, clamped to `SESSION_PAGE`, and no raw-id number is anywhere near it.
+  A side benefit the raw-id window could never give: after a large
+  compaction, a raw 400-row window can be almost all compacted rows and the
+  panel opens nearly empty; a display-row window cannot.
+
+  `PUBLIC_PRIMARY = True` is now the default, and
+  `test_public_primary_carries_the_window_decision` pins it with this
+  rationale, so flipping it back to `False` is still a one-line escape hatch
+  that restores the sqlite page exactly — `test_flag_off_reads_the_sqlite_page_regardless_of_a_live_repo`
+  keeps that guarantee tested by forcing the flag off rather than relying on
+  the default. The sqlite fallback itself is byte-for-byte untouched: the
+  interpreter that ships `hscc` has no hermes packages, and a store predating
+  `persistence` has no such module.
+
+  One fix travels with the flip because it is only reachable with the public
+  path primary: the fallback sets `_offset = None` on purpose, and the public
+  restart check compared `total < self._offset` outside the read's `except` —
+  so a tail that started on the fallback raised `TypeError` the moment a
+  public read succeeded again, and nothing contained it. A None offset now
+  positions the tail fresh
+  (`test_public_read_after_a_fallback_only_start_repositions`).
+- **`hscc-bootstrap/install_cli.py` rationale ported off the deprecated Hermes
+  internals.** The module never imported Hermes code — it installs `hscc-cli`
+  into the Hermes venv and verifies the console-script shebang — but its
+  docstring documented `hermes_cli`/`hermes_state` as the CLI's permanent
+  dependency, a claim 1.0.2 breaks: `hermes_state` is there a deprecated
+  stand-in (removal named v0.27.0) whose errors point at the public storage
+  interface (`persistence_assembly`/`persistence`). The rationale now names
+  that door and says why the requirement is unchanged: it ships inside the
+  Hermes runtime tree, so only the venv's interpreter opens it. One
+  machine-specific conda path in the quoted example error is generalised
+  along the way (same posture as the t_ad3bd82e scrub). Zero behaviour change;
+  the runner-mocked install/verify/repair tests cover it.
+- **Worker PR-lifecycle compliance: worker-facing instructions no longer
+  carry PR-state verbs at all.** Preventive hardening, no incident claim —
+  the scrub IS the deliverable. A rule that RECITES the forbidden commands
+  hands a worker the command vocabulary it must never hold, so
+  `generator._PR_STATE_PROHIBITION` and the `reviewer` / `business-logic`
+  role identities name no ready/queue/merge command anywhere. They state
+  the ONE sanctioned step mechanically — `gh pr create --draft`, the
+  --draft flag REQUIRED, not prose — the seat rule (ready/queue/merge/
+  close/label/approve are the human reviewer's alone; need one, ping the
+  reviewer), the identity rule (worker comments never sign as or like the
+  reviewing seat), and that the human reviewer moves PRs forward.
+- **Ban scope: the forbidden PR move is CHANGING A PR'S BASE BRANCH, never
+  a rebase.** Rebasing your own card branch onto origin/main when a resolve
+  card asks for it is ordinary card work and stays allowed — the block now
+  says so out loud, and a pinned scan proves the forbidden enumeration
+  catches base-branch changes and nothing rebase-shaped.
+- **The card-body boilerplate (HANDOFF template) in the kanban-orchestrator
+  skill now spells the mechanical line**: `gh pr create --draft --base
+  main` with "`--draft` is a REQUIRED flag, never prose" and the closing
+  "the human reviewer moves the PR".
+- **Mechanized by the roles leg**: `test_worker_pr_state_prohibition.py`
+  scans EVERY composed worker SOUL (all tracked `roles/*.yaml` specs,
+  shipped identity text included) for the banned verb list and for
+  reviewing-seat signatures, proves the scans can fire via a positive
+  control, pins the HANDOFF template for `--draft` + the seat sentence,
+  and pins the ban's rebase/base-branch scope.
+  `test_generator.py` pins the reviewer identity as one folded paragraph.
+  The old pins that REQUIRED the recited verbs are re-pinned onto the
+  scrubbed wording.
+- **No generated instruction prescribes a raw gh-api write anymore.**
+  Hermes 1.0.2 REFUSES `gh api` writes (`-X`/`--method`
+  POST|PATCH|PUT|DELETE, piped `--input`) in unattended turns — kanban
+  workers, cron, wakes — so an instruction we generate that carries one is
+  a command the worker merely fails on, mid-run. One such recipe survived
+  in the installed skill set: the flake-proof rerun step in
+  `install/hscc-skills/devops/kanban-orchestrator/references/reviewing-queue-gated-prs.md`
+  told the reviewer to `POST .../rerun-failed-jobs` through raw `gh api`;
+  it now uses the first-class `gh run rerun --failed` (the very command
+  that section already documents as silent-on-success). Read-only
+  `gh api ... --jq` GETs are allowed by 1.0.2 and stay untouched. The
+  class is kept dead mechanically by
+  `hscc-roles/tests/test_remote_write_guard.py`: every composed SOUL
+  (all 31 tracked role specs) and every installed skill template under
+  `install/hscc-skills/` is scanned, with bite-proofs that a write string
+  reddens and sanctioned shapes (`-X GET -f`, `--jq` reads,
+  `gh pr comment`) do not.
+- **`hscc project sessions` reports the session's own stored `message_count`
+  cell, the same one `hermes sessions` prints, and reaches for no other count
+  verb.** The orchestrator row used to chase a compaction-aware total through
+  a session-store verb the 1.0.2 runtime no longer carries: measured by
+  read-only introspection of v1.0.2+7 (no store opened), the compatibility
+  handle declares `list_sessions_rich`, `get_session` and `close`, and answers
+  any name outside the plugin guide — `message_count` among them — with its own
+  `AttributeError(…use the storage interface instead)`. The call raised every
+  time and the fail-soft around it swallowed it, so the number the operator
+  read was the ACTIVE segment of a compacted thread, presented as the whole
+  thread: a wrong count, silently, on the one field a human compares against
+  the CLI. The count is now read in one place, `_session_row_summary`, and the
+  supported lineage-wide read is named in the module docstring rather than
+  approximated here — it needs a store handle, which the opener that hands out
+  this one does not own (a `project_lifecycle` follow-on card).
+- **The discovery fakes now mirror the runtime's name fence.** Both session
+  handles in `test_session_discovery.py` refuse any verb outside the measured
+  carried set, and the carried set itself is pinned against the real runtime
+  when the interpreter has it. This is the regression net for the class, not
+  for one call: the old fake answered `message_count`, which is precisely why
+  a dead verb kept passing CI while production could not call it.
+- **`flightdeck/core/project_lifecycle.py` ported off the deprecated
+  `hermes_state.SessionDB` onto the 1.0.2 public storage interface.** The
+  delegated runtime program (the child that runs under the hermes venv
+  interpreter, t_9a9aeab1) drove `SessionDB` methods directly. Measured
+  against the 1.0.2 runtime, two of those ops are dead: `SessionDB` now
+  carries only the plugin-guide methods, and `message_count` /
+  `get_session_title` raise `AttributeError` — so
+  `session_discovery`'s message-count refresh silently degraded to the
+  under-reporting column value on every delegated run. Every op now opens
+  the profile's store through `persistence_assembly`
+  (`open_persistence_reader` for reads, `open_persistence` +
+  `profile_scope` for the ensure/append writes) and calls only public
+  repository verbs (`sessions.resolve_by_title/create_exclusive/set_title/
+  get/list_sessions/get_title`, `messages.read_transcript/display_count/
+  append` with the dataclass commands). The in-process opener returns a
+  `SessionDBHandle` adapter over the same door so the digest/discovery/seed
+  call shapes are unchanged; the remote-handle wire protocol (op names,
+  one JSON line, the `no_runtime`/`no_db`/`op_error` classification) is
+  unchanged. The fabricated-venv E2E fixture now plants a fabricated
+  `persistence_assembly`/`persistence` surface instead of the fake
+  `hermes_state`, and pins the count op that was dead at 1.0.2.
+- **`hscc cards monitor` gained a public-storage-interface transcript read,
+  gated OFF.** `cards_live.SessionTail` follows a worker by polling that run's
+  session in `state.db`. It did so with a hand-written `TRANSCRIPT_SQL` that
+  re-spelled Hermes' private display rules (`active`/`compacted`, the
+  `display_metadata` `$.model_only` exclusion) and its keyset paging —
+  schema-shaped coupling to internals, which breaks on the reader's side,
+  silently, when the store changes. The module now also carries the port:
+  a `persistence` backend opened `read_only=True` inside
+  `hermes_import.agent_tree_on_path()`, reading the display set through
+  `MessageRepository`. It sits behind `PUBLIC_PRIMARY = False`, which
+  `test_public_primary_stays_off_until_the_window_is_decided` pins, so
+  **behaviour today is unchanged** and the read-only `sqlite3` page stays the
+  one path in use.
+
+  Two measurements drove this. The header note that closed the door
+  (t_a5c49a41) was about `hermes_state_timeline`, a different module, and
+  objected to an import chain this boundary does not have — measured on
+  v1.0.2-7-gc1abcb28c1, `import persistence` adds 103 modules in 0.022 s with
+  `agent` / `hermes_cli` / `hermes_state` / `ruamel` all absent. But the
+  port cannot be switched on yet, for two reasons found while proving it:
+
+  1. **A deduped display read refuses `after_id`** —
+     `TranscriptRead.__post_init__` raises `ValueError("after_id is
+     incompatible with include_compacted (deduped display reads use offset
+     paging)")`. So the public path pages by display-row `offset`, not by row
+     id. This is the failure mode worth naming: that raise lands in the
+     fallback's `except`, so a keyset-paging implementation degrades to the old
+     path **silently, with a green suite**.
+  2. **The initial window cannot be reproduced.** `INITIAL_SESSION_ROWS` is a
+     RAW-row-id window (`MAX(id) - page`, then the `WHERE` clause filters). A
+     display read has no raw-id window to take, so positioning it at
+     `count - page` selects a different, larger set — a fresh panel replays
+     more history. Switching the primary read is therefore a behaviour change
+     to the panel, not a mechanical port, and it needs a decision: parity by
+     raw-id window, or an explicit redefinition of `INITIAL_SESSION_ROWS`.
+- **`autodown`: the kanban activity probe now reads every board through the
+  sanctioned read-only door.** `probe_kanban_activity` was the last read in the
+  module that opened a board itself — a bare `connect_closing()` with no
+  `board=`, i.e. the write-capable door on the default board only. Two
+  contracts the rest of the module already held were broken there: the
+  one-enumeration seam (`_enum_board_names`) and the `board_pin` read door
+  that works where Hermes' `hermes_state` is absent (the brew libexec venv).
+  Live work on a *project* board — where every real card lives — was invisible
+  to the activity seam: the idle window never rolled and the wake seam never
+  fired for it. The probe now enumerates once, opens each named board
+  read-only, stamps on the first board that positively holds work, and skips a
+  board it cannot read instead of stopping (activity polarity is unchanged:
+  nothing is stamped *on* an unreadable board).
+* runner: **`HSCC_TEST_PARALLEL`'s default is 2, not 1.** Unset or empty now selects
+  the pack of two; `HSCC_TEST_PARALLEL=1` (or `0`) is still the serial loop, still
+  byte-identical to the pre-concurrency runner apart from one self-reporting line,
+  and `loadstress` still falls back to it. This is the contract half of what
+  t_4fc35c1f unblocked: the roster was already green packed (12/12, 713 s wall for
+  1396 s of leg work), and what kept the default at 1 was the stream two readers
+  anchor on, not a red. Both readers were checked before the flip and both pins now
+  run at the default posture too, because `merge_queue._selected_leg_gate` sets
+  `HSCC_TEST_LEGS` and never a width — the default is what the queue's digest
+  actually parses. `during suite:` has no parser in the repo (checked by grep, not
+  argued) and names the live SET at both postures. A one-leg selection — CI's
+  one-leg-per-job shape — stays serial *and* silent at the default, so no workflow
+  changes and none was made. The `WHY THE DEFAULT IS 1 AND NOT 2` header is
+  rewritten as why it is 2 and the three things that would move it back.
+* test(runner): two main-shipped pins that had used `"parallel:" not in log` as
+  the marker of a serial run now **ask for serial by name** (`HSCC_TEST_PARALLEL=1`
+  in their own env). With UNSET meaning packed, an unset run was no longer a serial
+  run — they reddened deterministically in both postures on the leg's first
+  post-rebase pass, before the marker was the bug rather than the finding. The
+  serial-path pin's marker is now exactly one self-reporting line naming the serial
+  path, and the sweep-stays-pack-only claim is pinned at its real subject.
+`hscc-api/routes_activity.py` is ported off Hermes internals onto the 1.0.2
+storage interface. Its tool-call feed used to run private SQL through
+`db._conn.execute` over a profile's `messages` table — on 1.0.2 the
+SessionDB fence raises `AttributeError` for that name, the route's
+fail-safe absorbed it, and the feed SILENTLY degraded to zero tool-call
+entries (running rows only). There is now no raw SQL and no private
+attribute in the file.
+
+`_backing_open_profile_db` opens the profile's store through
+`persistence_assembly.open_persistence_reader` — entered at the seam under
+an owned `ExitStack`, with the returned `_ProfileReader` adapter owning the
+exit (the caller's `close()` equals the `with`-block exit; a raise at
+enter still unwinds the stack). `_recent_tool_calls` then uses two public
+verbs: `sessions.list_recent_sessions` for the most recently active
+conversations, and each one's newest window via `messages.read_transcript`
+(`latest=True`, the default ACTIVE view), rows mapped through
+`as_wire_row()` exactly as the gateway driver's `_read_wire_rows`
+pattern serves them. The scan is bounded: at most 8 sessions, each at most
+its newest `max(40, 2*limit)` rows (cap 200), so the poll-heavy feed never
+reads a profile's whole history.
+
+1.0.2 has no cross-session message query, so "the profile's recent tool
+calls" is necessarily the recent-sessions scan above; the old
+whole-`messages`-table sweep is gone by construction, not by omission.
+Route payloads and the degrade-to-honest-200 contract are unchanged, and
+opening a profile store is now itself fail-safe per profile: an opener that
+raises drops THAT profile's tool rows, never the whole feed.
+
+Evidence:
+- `hscc-api/tests/test_routes_activity.py` rewritten onto the public
+  surface — the store fake exposes ONLY `sessions.list_recent_sessions` +
+  `messages.read_transcript` with `as_wire_row()` rows, so a
+  private-attribute reintroduction cannot pass by faking it.
+- New real-store test: a temp `state.db` seeded through the 1.0.2 public
+  write door, then the UNPATCHED opener + `_recent_tool_calls` read it
+  back — a seeded session with tool calls yields a populated feed
+  (the acceptance read; the old path returned nothing but an
+  AttributeError).
+- Measured at base `7706ee76` (`wt/t_fb1249b3`, PR #947 — the opener this
+  port follows): `pytest hscc-api/tests/test_routes_activity.py` — 13
+  passed under the leg interpreter (hermes venv, runtime deps present).
+- Fixup (t_b66740cd): the two fake-reader feed-CONTENT cases gate on the
+  leg's new third capability probe `require_hermes_persistence_doors`
+  (hermes_gap.py, roster-registered). Root cause of the 2 CI reds: the
+  production scan imports the real `persistence.conversation` request
+  types inside the call; on the thin sibling that import raises and the
+  route's honest-degrade path swallows it as an empty tool feed, so the
+  content assertions were unrunnable there. They RUN on the hermes venv
+  and SKIP, with the import error itself, on the thin sibling.
+- No `hermes_state` / `SessionDB` / `db._conn` reference remains in the
+  deliverable file; tests keep the sanctioned temp-state posture.
+* `hscc project` commands are audited and pinned off the Hermes internals: the
+  command module imports no Hermes storage/runtime module, never opens a
+  `state.db`, and never dereferences a db handle — the `_session_db` /
+  `_default_db` seams pass straight through to `session_discovery` /
+  `project_lifecycle`, which own the open. The stale docstring posture that
+  still called the retired compat `SessionDB` "Hermes' own" sanctioned opener is
+  re-grounded on the 1.0.2 surface.
+* Release-plan instructions renamed to the 1.0.2 command names: the two
+  `/reload-mcp` mentions in `docs/RELEASE-PLAN-hermes-1.0-deps.md` now read
+  `/reload mcp`. Tree-wide grep for `/reload-skills` and `/heartbeat`-as-command
+  found no other live hits — every remaining `heartbeat` string is the HSCC
+  daemon's own liveness file/stream naming (unchanged by 1.0.2) or a record doc.
+- **`memori_byodb/__init__.py` — `prefetch()` now auto-recalls the top-K memories for the turn's query instead of returning empty.** It calls the tool's own recall surface (`_client.agent_recall` through `_with_project_defaults`) and returns the hits as one marker-framed evidence block, so relevant past state is already in context when the turn starts. Three env knobs, read at call time and defaulting when unparseable: `HSCC_MEMORI_PREFETCH_K` (5), `HSCC_MEMORI_PREFETCH_MAX_CHARS` (1500, trims whole entries from the tail when the set is oversized, never mid-entry), and `HSCC_MEMORI_PREFETCH_TIMEOUT_S` (1.5); any of them set to 0 or below disables prefetch. The recall runs on a daemon thread abandoned on timeout, and the fail-open contract is absolute — exception, timeout, blank query, or uninitialized SDK all yield `''` and a turn is never blocked. Covered by `scripts/tests/test_memori_prefetch.py`: top-K block, evidence framing, whole-entry tail trim and per-entry budget floor, timeout non-blocking (and a slow-but-in-bound recall still delivering), raising recall, blank query, K=0 and any-zero-knob disable, no-client, unparseable-knob default fallback.
+
+### Fixed
+Fix the hscc-cluster agent tools whose handlers resolve their CLI-verb door
+through a lazy `from hscc_daemon import ...`: on the 1.0.2 plugin-tool import
+context no parent of the plugin is on `sys.path`, so `autodown_status` (and
+`node_pause`, `node_resume`, `merge_queue_status`, `heal_status`,
+`main_status`, `orchpad_overview`) raised `ModuleNotFoundError:
+No module named 'hscc_daemon'` at call time inside REPLs. All doors now route
+through one self-anchoring resolver, `hscc-cluster/daemon_path.py` — the
+proven sibling-injection mechanism `fleet._daemon_mod` already shipped (which
+now delegates to it): resolve the parent of the plugin dir from `__file__`
+(checkout root or installed plugins root, both carry `hscc_daemon` as a
+sibling), import, remove the entry again. Interpreter-agnostic: no reliance
+on an editable path or a cwd, which the tool context cannot guarantee.
+- **The hscc-api session reads run on the 1.0.2 storage interface.**
+  `routes_orchestrator._open_profile_session_db` returned a deprecated
+  `hermes_state.SessionDB`; when 1.0.2 thinned that shim to the plugin-guide
+  methods, exactly the verbs this API reaches for started raising
+  `AttributeError` into fail-safe `None` answers — the bloat guard and the
+  read-only health route (`get_session_by_title`), the sessions list and the
+  compact route's raw SQL (`db._conn`). The seam now opens the
+  `persistence_assembly` door through a new `hscc-api/state_store.py`:
+  a reuse of the project lifecycle's `SessionDBHandle` plus the api-only
+  public verbs (`get_session_by_title`, the public-listing read,
+  one-transaction `ensure_titled_session`, `clear_compression_latches`).
+  Honest deltas, all stated at the code:
+  the sessions listing shows branch/reset children and compression-chain
+  TIPS under the public listing rules and orders by lineage last-activity;
+  `compression_failure_error` TEXT has no public clear verb, so the compact
+  route zeroes the two public latches and says so in its response; sessions
+  hscc creates no longer stamp the unused `profile_name` column. The
+  gateway's stop() TUI turn-lease release is DROPPED, not ported: 1.0.2
+  releases the TUI turn lease itself at every turn end (settled by the
+  #974 measurement — 0 live `platform=tui` lease rows while serving), so the
+  release path, its raw lease-holder read and their tests are removed
+  with no replacement. The manual `tests_gateway/` probes
+  (not leg-collected) re-point at the sanctioned `tests/state_db_seam.py`
+  seeder instead of the removed `append_messages_batch`; that seeder writes
+  rows ONLY through `tests/db_seed.py::append_messages` — the leg keeps its
+  single row-seeding loop.
+- **A heal lease whose holder pid was dead on this host blocked every
+  repair path for the full TTL.** Measured during the .246 incident
+  (2026-12-11 16:1x): the daemon died mid-repair, `heal-lease.json`
+  survived, and the restarted daemon honoured the dead pid until
+  `HEAL_LEASE_TTL_S` elapsed. `read_lease` now validates the record:
+  a locally-provable-dead holder (`os.kill` ESRCH) is broken on read —
+  unlink plus a WARN naming pid/who/subject — so `held_by`, `acquire`
+  and `renew` never wait a TTL for a process that no longer exists.
+  Anything unverifiable is still honoured — live pids (incl. EPERM),
+  pid-less legacy records, and records whose new `host` field names a
+  different machine, since pids are host-scoped and cannot be probed
+  remotely. `acquire` records `host` alongside `pid` going forward.
+- **`hscc-cluster/orch_message.py` — a named orchestrator's cron REPL signs its own name, not `default`.** On the 1.0.2 runtime a profile-scoped context (a cron tick fired in the gateway process, a routed turn) re-binds the runtime to the owning profile via the context-local `hermes_constants.set_hermes_home_override` and deliberately mutates no env, so the sender read in `running_profile()` — an env-only check of `HERMES_PROFILE` / `HERMES_HOME` — saw the launcher's environment, named nothing, and answered `default`; every nudge from a cron REPL was audited and signed as the operator's unprofiled identity. `running_profile()` now asks hermes' own identity resolver (`hermes_cli.profiles.current_profile_name`: bound context first, then a launcher pin, then the process home — env pins read only outside a binding) through a new fail-soft `_resolver_profile_name()` reach; no runtime importable, or a throwing resolver, keeps the pre-1.0.2 env rule. Covered by three cases in `test_orch_message.py`: a bound named-profile context decides and outranks a stale launch pin, a bound default-home context stays honestly `default`, and the seam preference holds on a thin interpreter.
+- **One dead backend no longer restarts the whole fleet proxy.** The
+  `check_proxy` backend-drift repair answered EVERY drift shape with a
+  gateway-wide `proxy stop` + orphan reap + `proxy start`, so a single
+  backend whose vLLM stopped answering cut traffic for all backends behind
+  the shared `:4000` (measured on a worker at 16:1x). A DEAD-only drift —
+  the live router points at a fleet backend whose unit is not healthy, with
+  nothing missing — is now repaired per-backend: the drifted hostport is
+  mapped back to its own `serving.json` unit and recreated through the same
+  sanctioned per-unit `sparkrun stop <recipe> --hosts <span>` + run path the
+  worker auto-heal uses (`_autoheal_worker_fn`, injectable, guard- and
+  lease-respecting). The gateway is not stopped, not reaped, not restarted,
+  and the per-unit cooldown (`WORKER_AUTOHEAL_COOLDOWN_MINUTES`, no new
+  knob) keeps a still-dead unit from being recreated on every tick.
+  Full-proxy repair stays for genuinely global drift only — a missing
+  backend that only a gateway config change can re-attach, a dead hostport
+  with no keep-alive unit mapping, or both directions in one tick — and each
+  of those now logs WHY the global path was taken rather than being a
+  silent default. Covered state-driven in
+  `hscc_daemon/tests/test_proxy_reattach_no_stop_t_f4ee3ce6.py` (1 dead of N
+  → only that unit acted on, no proxy command issued at all, repeat tick
+  stays in cooldown; global cases → gateway repair runs with its reason
+  logged) and the controls in
+  `hscc_daemon/tests/test_proxy_pause_drift_t_90958eb8.py`.
+- **`GET /v1/sessions` 500-ed on the 1.0.2 runtime.** `routes_sessions` reached into `SessionDB._conn` at two call sites; 1.0.2's stand-in refuses every private attribute with `AttributeError: ... use the storage interface instead`. Both paths now run on `persistence_assembly`: the list reads via `open_persistence_reader` + `store.sessions.list_sessions`, retire writes via `store.sessions.set_title`, and compact clears the compaction latch through its three public verbs (`messages.clear_compression_cooldown`, `lineage.set_compression_fallback_streak`/`set_compression_ineffective_count`). Route payloads unchanged.
+- **`tests_gateway` probes and `smoke_cli` seed through the 1.0.2 public
+  write verb again — they had been silently dead.** All three
+  `append_messages_batch` call sites (`probe_04_e2e_continuum.py` x2,
+  `smoke_cli.py`) hit the verb 1.0.2 retired from the `hermes_state.SessionDB`
+  compat shim, so the probes that exist to prove session continuity
+  end-to-end raised `AttributeError` on their first seed. CI never saw it:
+  the `hscc-api` leg is one pytest process over `hscc-api/tests`, and
+  pytest's default pattern never collects `probe_*.py` / `smoke_cli.py`.
+  Same port PR #949 applied to the leg's seeders —
+  `open_persistence(profile_scope(home=…))` +
+  `store.messages.append_batch(...NewMessage.from_live(m)...)`.
+  `smoke_cli.py` additionally no longer hardcodes a `sys.path` into a
+  long-deleted worktree (it failed at import, before ever reaching the
+  retired verb) and takes its scratch home from `SMOKE_HOME`.
+- **`workers-check` refused to relaunch a job whose API server exited
+  inside a LIVE container (measured .246, 16:1x).** The sweep-skip
+  authority `_sweep_reports_unit_running` answered "job running" from a
+  bare host:port match on sparkrun's structured status — the container
+  flag stood in for the job. A reported entry whose own state is
+  `Exited (N) …` is a DEAD job in a live/reported container, and every
+  tick deferred the one repair that could fix it: the unit sat dead
+  forever, refused by the check meant to heal it. The decision is now
+  state-driven: an entry counts as running only when its own job state
+  is live (`_job_state_is_live`), read per group member / solo entry;
+  an entry confirmed exited leaves the gentle relaunch eligible (the
+  same sanctioned `sparkrun` stop + re-issue, no new transport).
+  Fail-open to deferral preserved in every other direction: absent
+  status (the legacy payload shape) and unknown future vocabularies
+  stay LIVE — the false-dead direction stops a possibly-live job.
+  Container-dead / host-error / NO_STATUS paths unchanged.
+- **`workers-check` still refused to relaunch the measured .246 16:19
+  shape: a container still `Up 2 hours` with the API server DEAD inside**
+  (NV_ERR_NO_MEMORY, ':8003 refusing'). The entry-state fix above reads
+  'Up' as LIVE, so that incident still deferred forever — the container
+  flag standing in for the job one layer deeper. Liveness is now the
+  unit's OWN API: a parseable-body GET of its `/v1/models` (the
+  `_proxy_models_probe` surface). A reported-live entry whose API refuses
+  `WORKER_AUTOHEAL_DEBOUNCE` (N, default 3) consecutive checks — the
+  count opening only AFTER the path's existing load-grace gates, so a
+  still-loading unit is never probed — is dead-in-Up: the sweep-skip
+  releases it and the sanctioned `sparkrun` stop of THAT job + re-issue
+  runs (no new transport). Refusals below N defer with the counter state
+  in the log; an answering probe resets the count (flapping counts 0).
+  The Exited fast path is unchanged and never probes — a proven-dead job
+  has no N to wait out.
+- **hscc-api gateway: the stop()-time turn-lease release is gone, and it no longer raises on every stop.** The release path still called three SessionDB members that Hermes 1.0.2 retired (`_session_turn_lease_key`, the raw holder read, `release_session_turn_lease`); since the shim removal, every `GatewayDriver.stop()` failed into its fail-soft with a loud `AttributeError` in stderr (measured in the probe_04 full run on t_4a881570). The workaround it implemented is obsolete upstream: 1.0.2 releases the serve's durable turn lease at the end of every relay turn (`agent/turn_facade.py:234`, retrying until the row lands) and reclaims any expired or dead-pid row at the next acquire, so an idle pinned TUI session holds no lease row at all — a live fleet scan measured zero live `platform=tui` rows against a serving gateway. The public storage interface also cannot reproduce the old release: `coordination.release_turn_lease(session_id, holder)` is holder-qualified and no public verb reads a row's holder. `gateway_driver.py` drops `_release_turn_lease()` + `_is_tui_turn_lease()`, documents the lifecycle at the former call site, and `tests/test_gateway_driver.py` replaces the six private-verb tests with two pins: a source scan refusing the retired verbs back into code, and a stop() that must never open a profile state.db.
+
+### Verified
+- `hscc_daemon/tests/test_cards_live.py`: 82 → **91** cases, green. Added: a
+  `TranscriptRow`-shaped row renders (it is *not* subscriptable — a real
+  `TypeError` on the public path); the offset-paging cursor, append, and
+  shrink/restart transitions; both fallback seams; one-probe-per-path caching;
+  the gate pinned off; and `test_flag_off_reads_the_sqlite_page_regardless_of_a_live_repo`,
+  which throws if a public read runs while the gate is off. Autouse seal on the
+  new repository cache (it is process state).
+- **Evidence-quality note, stated rather than smoothed over:** an earlier
+  commit in this branch claimed byte-identical output between the two paths.
+  That claim is WITHDRAWN. It came from probes that copied the *live*
+  `state.db` — a store this session itself was writing — and re-running the
+  same code path twice returned 196 and 600 lines. Two runs of identical code
+  disagreeing is the tell: those numbers measured a moving store, not a
+  difference between paths. The card's own rule was temp-state, never live
+  stores; re-doing the parity gate on a seeded temp store is the first task of
+  whatever flips `PUBLIC_PRIMARY`.
+- Legs at this head: `HSCC_TEST_LEGS=scripts` 863 passed / 4 skipped,
+  `HSCC_TEST_LEGS=hscc_daemon` 5634 passed / 1 skipped / 9 deselected. Those
+  ran at `236ecb0d`, before the gate existed; the gate only *removes* a path
+  from use, but the two legs are re-run by CI on the merge tree and are the
+  evidence to trust for the final head.
+* runner: **the narrowed `hscc_daemon scripts` gate, timed — serial AND packed,
+  not derived.** Post-#791 (the queue builds no `taskpolicy` prefix any more and
+  the daemon runs `ProcessType => Standard`), four sequential runs at the
+  rebased tree, drain-verified host, unset posture unless stated:
+  **serial** (`HSCC_TEST_PARALLEL=1`) gate wall **623 s** — `ALL GREEN`, both
+  legs inside it (`hscc_daemon` 409 s + `scripts` 214 s, serial by construction);
+  **packed** (unset → 2) gate wall **412 s** — `ALL GREEN`, and the wall equals
+  the longest leg to the second because `scripts` (204 s) hides entirely inside
+  `hscc_daemon` (412 s). Both sides of the **1.51×** are measured this time —
+  there is no derivation left in the gate claim. Which is the honest post-#791
+  ratio: the 1.81× this card first measured was a throttled-era artefact
+  (`taskpolicy -c utility` under a Background-class daemon, superseded by #791);
+  a throttle does not tax serial and packed alike. At 1.51× the flip is worth
+  ~211 s per gate run, not a rescue — the serial gate alone is ~10.4 min,
+  already inside the <30 min target. It lands on the longest leg's wall, which
+  is also why a third slot cannot help a two-leg gate. The `579 s → ~340 s`
+  figure in `docs/audits/packed-roster-reds_t_4fc35c1f.md` was arithmetic on
+  per-leg durations and had never been run; these two measured walls supersede
+  it.
+* runner: **two consecutive green full-roster runs at the new default**, unset
+  posture, immediately before/after the packed gate: **747 s** wall for 1445 s of
+  leg work (**1.93×**) and **753 s** for 1456 s (**1.93×**), both `ALL GREEN` with
+  12/12 `rc=0` and zero `^✗`/`^FAILED` lines in any of the four logs. `scripts`
+  came back `838 passed, 4 skipped` green in both rosters and in both gates
+  (204–214 s) — seven packed samples across both waves, still no `FAILED` line,
+  so the parent's unreproduced `1 failed of 702` stays unresolved rather than
+  absorbed. Recycling trace from the 12-10 runs: `sparkrun-hermes elapsed=4s
+  pack=235s` (into the slot `hscc-bootstrap`/230 s vacated, 512 s before the pack
+  ended), `memori_byodb 4s at pack=497s`, `hscc-project 7s at pack=75s`. An
+  earlier 11-25 pair (708 s/1.96×, 712 s/1.95×, plus one 718 s run whose only red
+  was this card's own identity pin, since fixed) is recorded and labelled
+  historical in `docs/audits/parallel-default-two_t_97013930.md` §3. The audit
+  carries all of it, plus why the default is 2 and not 3, and the mutation probe
+  of the digest pin (dropping the `FAILED` line reddens both params; an
+  indentation-only change survives because `merge_queue._failure_lines` strips
+  indentation — not a reader-visible difference).
+* 2026-12-12 measurements (11 live operator REPL panes, read-only; tmux 3.8
+  throwaway server with a clean-marker probe): Hermes writes OSC 7501
+  unwrapped and tmux consumes it — `capture-pane` -p/-e/scrollback leave
+  zero trace and no program-status format/hook exists; a `pipe-pane` raw
+  tap captures only future bytes of a change-only stream (Hermes re-reports
+  solely on a state change); the session/gateway surface has no program
+  state either (`gateway service-status` answers service facts, a profile
+  state.db carries no program/approval table). Neither read path is a
+  queryable state surface — hence the screen-scrape gate, whose dialog
+  shapes are now pinned by real-capture fixtures (clarify and
+  slash-confirm reproduced on the throwaway server, busy mid-turn and
+  idle captured read-only from live panes; the APPROVAL panel could not
+  be reproduced — 1.0.2 smart approval auto-approved every synthetic
+  request — so that one class ships pinned by its 1.0.2 render contract,
+  and sudo/secret panels are tool-request-driven, not reproducible
+  without a live credential flow).
+* 123 pre-existing repl_inject tests green (the four dry-run
+  zero-capture contracts re-pinned: the gate adds exactly one
+  read-only `capture-pane`, zero mutations) + 16 new screen-scrape
+  tests: each marker class refuses, clean/busy panes deliver,
+  stale-scrollback markers do not.
+* 2026-12-12 fixup-2 (review): a bare substring marker refused whenever
+  pane text merely QUOTED the words — verified live, all 8 operator
+  panes read no dialog today, so quoted prose is the realistic
+  false-positive. Markers are now anchored to the panel structure the
+  real-pane fixtures show (top/bottom borders + framed rows);
+  the window-edge pin was re-anchored with a complete minimal panel and
+  3 must-not-refuse cases added (prose quoting all 4 markers, a stray
+  framed row, an unclosed panel) — 146 inject-gate tests green across
+  the five repl_inject files.
+* 1.0.2 fence measured against the runtime checkout read-only
+  (`hermes_state._SessionDB.__getattr__`) and on a temp-dir instance: the two
+  verbs the flightdeck flow still reaches for — `message_count`,
+  `get_session_title` — raise `AttributeError` naming the storage interface,
+  while the guide verbs the flow depends on stay callable.
+* New gate `hscc-project/tests/test_project_hermes_surface.py` (6 cases): no
+  Hermes import, no private-attribute access, no fenced verb, seams default to
+  None, plus the two temp-store runtime proofs (skipped on the thin pytest
+  sibling, same posture as `test_session_discovery.py`).
+- `hscc-api/tests/test_routes_sessions.py`: 14 cases re-based on a
+  fake persistence handle (exact repository surface, contract-validating
+  `SessionQuery`/`SessionWindow`). New
+  `hscc-api/tests/test_routes_sessions_real_storage.py`: 5 cases driving
+  the shipped route code over a genuine 1.0.2 store on a temp
+  `state.db` — list, compact (latch physically cleared, session stays
+  live), retire, unknown-id 404, and the `_conn` AttributeError
+  tripwire. 19 passed.
+- `hscc_daemon/tests/test_health.py`:
+  `TestSweepReportsUnitRunningJobState` (6 cases — exited solo/group →
+  False relaunchable, live-beside-dead still True, absent/unknown stay
+  True, dead prefixes confirmed);
+  `TestGentleRelaunchGuards`
+  `::test_exited_job_in_reported_entry_relaunches` — state-driven
+  end-to-end: container=up + job=exited → stop + relaunch attempted, no
+  `deferred_running`; the pre-existing
+  `test_sweep_running_suppresses_everything` pins the container-live
+  path byte-identical.
+- `hscc_daemon/tests/test_health.py`:
+  `TestDeadInUpProbe` (7 cases, probe-sequence driven): Up + refused x3
+  after grace → stop + relaunch attempted, exact call order
+  probe,probe,probe,stop,popen asserted; refused x1 → defer with the
+  1/3 counter in the log; API ok → skip, counter never opens; flapping
+  below N → nothing across 4 ticks; both load-grace gates → probe never
+  called; Exited fast path → unchanged, never probes. Red-before-green
+  executed: 4 of the 7 FAIL behaviourally on the pre-fix code. Suite
+  hermeticity proven with a throwaway session guard over
+  `hscc_daemon/tests` (no rig reaches the real probe surface;
+  conftest rebinds the streak fresh per test).
 ## [2.19.0] - 2026-12-10
 
 ### Added
