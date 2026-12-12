@@ -32,6 +32,7 @@ import pytest
 import gateway_driver as gd
 from gateway_driver import (backfill_named_session, tail_named_session)
 from hermes_gap import require_hermes_state
+import state_db_seam
 from session_event import get_store, reset_stores
 
 
@@ -80,22 +81,14 @@ def _write_registry(tmp_path: Path, projects):
 def _make_state_db(state_path: Path):
     # Every real-SessionDB case in this file opens through here, so the gate is
     # on the helper, not on each test (t_02c98915).
-    require_hermes_state()
-    from hermes_state import SessionDB
-    return SessionDB(db_path=state_path)
+    return state_db_seam.open_state_db(state_path)
 
 
 def _seed_history(state_path: Path, session_id: str, title: str,
                   profile: str, messages: list) -> None:
-    db = _make_state_db(state_path)
-    try:
-        db.create_session(session_id, source="cli", model="orchestrator-model",
-                          profile_name=profile)
-        db.set_session_title(session_id, title)
-        if messages:
-            db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    # The one seeder shape this family shares (t_546f6aa6).
+    state_db_seam.seed_state_db(state_path, session_id, title=title,
+                                profile=profile, messages=messages)
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):
@@ -168,11 +161,7 @@ def test_tail_appends_cli_driven_frames_after_backfill(tmp_path, monkeypatch,
 
 def _append_real(state_path: Path, session_id: str, messages: list) -> None:
     """Write NEW on-disk messages as the CLI REPL does (a fresh SessionDB)."""
-    db = _make_state_db(state_path)
-    try:
-        db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    state_db_seam.append_to_state_db(state_path, session_id, messages)
 
 
 # --------------------------------------------------------------------------- #
@@ -288,7 +277,9 @@ def test_tail_no_session_skips_cleanly(tmp_path, monkeypatch, hs_state):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty.db"
+    # state.db, never empty.db — the shim's write open refuses other names
+    # (state_db_seam). Still created empty: that IS the case.
+    state = tmp_path / "state.db"
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 

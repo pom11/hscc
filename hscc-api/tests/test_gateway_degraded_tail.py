@@ -45,6 +45,7 @@ from gateway_driver import GatewayConfig, GatewayDriver
 # reason dropped the import error itself, which is the one thing the runner's
 # stamp rule asks a skip to carry.
 from hermes_gap import require_hermes_state
+import state_db_seam
 from session_event import get_store, reset_stores
 from tests.test_api import RunningServer
 
@@ -82,37 +83,26 @@ def _registry(tmp_path):
 
 
 def _seed(state_path, session_id, messages):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=state_path)
-    try:
-        db.create_session(session_id, source="cli", model="m",
-                          profile_name="hscc-orch")
-        db.set_session_title(session_id, "hscc")
-        if messages:
-            db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    # model="m" is this file's own seed shape; the rest is the shared seeder
+    # (t_546f6aa6).
+    state_db_seam.seed_state_db(state_path, session_id, title="hscc",
+                                profile="hscc-orch", messages=messages,
+                                model="m")
 
 
 def _append(state_path, session_id, messages):
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=state_path)
-    try:
-        db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    state_db_seam.append_to_state_db(state_path, session_id, messages)
 
 
 def _wire_seams(monkeypatch, state_path):
     import routes_orchestrator
-    # Local on purpose: the module-level probe is gone (``hermes_gap`` owns it),
-    # and this lambda is called later by production code, from inside a case the
-    # gate has already let through — the same seam shape as
-    # ``test_gateway_store_tail._make_state_db``.
-    from hermes_state import SessionDB
+    # Deliberately NOT gated: the gate is on ``state_db_seam.open_state_db``,
+    # which this lambda mirrors so production opens the same store the seeders
+    # wrote (``hermes_gap`` owns the probe; every case reaching here already
+    # passed it — the same seam shape as ``test_gateway_store_tail``).
     monkeypatch.setattr(
         routes_orchestrator, "_open_profile_session_db",
-        lambda profile, read_only=False: SessionDB(db_path=state_path))
+        lambda profile, read_only=False: state_db_seam.open_state_db(state_path))
 
 
 def _wait_until(pred, timeout=8.0, msg="condition"):

@@ -44,6 +44,7 @@ from gateway_driver import GatewayConfig, GatewayDriver, backfill_named_session
 # of the gap and cannot drift to three postures (three copies, one skip reason
 # each, was exactly how the resolver's six tests ended up hard-failing).
 from hermes_gap import require_hermes_state
+import state_db_seam
 
 
 @pytest.fixture
@@ -76,9 +77,7 @@ def _write_registry(tmp_path: Path, projects):
 def _make_state_db(state_path: Path):
     # Every real-SessionDB case in this file opens through here, so the gate is
     # on the helper, not on each test (t_02c98915).
-    require_hermes_state()
-    from hermes_state import SessionDB
-    return SessionDB(db_path=state_path)
+    return state_db_seam.open_state_db(state_path)
 
 
 def _seed_history(state_path: Path, session_id: str, title: str,
@@ -89,16 +88,12 @@ def _seed_history(state_path: Path, session_id: str, title: str,
     fields where relevant), written via SessionDB so ``backfill_named_session``
     reads a genuine store — the same seam ``hermes -p <profile> chat`` persists
     to. Closes the DB afterwards (mirrors _seed_session).
+
+    The writing itself is ``state_db_seam``'s, shared with the other three
+    files in this family (t_546f6aa6).
     """
-    db = _make_state_db(state_path)
-    try:
-        db.create_session(session_id, source="cli", model="orchestrator-model",
-                          profile_name=profile)
-        db.set_session_title(session_id, title)
-        if messages:
-            db.append_messages_batch(session_id, messages)
-    finally:
-        db.close()
+    state_db_seam.seed_state_db(state_path, session_id, title=title,
+                                profile=profile, messages=messages)
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):
@@ -279,7 +274,9 @@ def test_backfill_no_session_skips_cleanly(tmp_path, monkeypatch, hs_state):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty.db"
+    # state.db, never empty.db — the shim's write open refuses other names
+    # (state_db_seam). Still created empty: that IS the case.
+    state = tmp_path / "state.db"
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 

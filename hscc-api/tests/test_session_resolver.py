@@ -38,6 +38,7 @@ import routes_session  # noqa: F401  (registers the new /session route)
 # project-less cases below derive their expectation from instead of restating.
 import main_orch
 from hermes_gap import require_hermes_state
+import state_db_seam
 from routes_orchestrator import (
     OrchestratorError,
     UnknownProjectError,
@@ -73,9 +74,7 @@ def _make_state_db(state_path: Path):
     tests that never touch a state.db (unknown project, no board, read failure)
     are unaffected and keep running on a thin interpreter.
     """
-    require_hermes_state()
-    from hermes_state import SessionDB
-    return SessionDB(db_path=state_path)
+    return state_db_seam.open_state_db(state_path)
 
 
 def _seed_session(state_path: Path, title: str, session_id: str,
@@ -155,7 +154,9 @@ def test_resolve_no_session_honest_none(tmp_path, monkeypatch):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty-state.db"
+    # The FILENAME is load-bearing, not decoration: a write-mode SessionDB
+    # refuses any path not named state.db (1.0.2 shim; see state_db_seam).
+    state = tmp_path / "state.db"
     _make_state_db(state).close()   # an existing but empty sessions table
     _point_profile_db_at(monkeypatch, state)
 
@@ -372,7 +373,9 @@ def test_endpoint_no_session_honest(tmp_path, running, token, monkeypatch):
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
     _configure_registry(running, str(tmp_path / "registry.yaml"))
-    state = tmp_path / "empty.db"
+    # state.db, never empty.db: the shim's write open refuses other names
+    # (state_db_seam). The file is still created empty — that IS the case.
+    state = tmp_path / "state.db"
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 
