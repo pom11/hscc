@@ -46,6 +46,11 @@ import io
 import json
 from contextlib import redirect_stdout
 
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
+
 #: No arguments: the main orchestrator is a single cluster-wide identity, so
 #: there is nothing to select and nothing to confirm. ``additionalProperties:
 #: False`` keeps a model from inventing a ``profile``, ``confirm`` or ``wake``
@@ -64,15 +69,18 @@ _ENVELOPE = ("rc", "report", "waker")
 
 
 def _cli():
-    """The ``hscc main`` verb module, imported on use (see the module docstring)."""
-    from hscc_daemon import main_cli
-    return main_cli
+    """The ``hscc main`` verb module, imported on use (see the module docstring).
+
+    Routed through ``daemon_path`` (t_7e02a484): the bare import has no path
+    to the peer package in the 1.0.2 plugin-tool context.
+    """
+    return dp.daemon_module("main_cli")
 
 
 def _waker_status():
     """The waker's own status function, or an honest unavailable marker."""
     try:
-        from hscc_daemon import orch_waker
+        orch_waker = dp.daemon_module("orch_waker")
         status = orch_waker.waker_status()
     except Exception as exc:  # noqa: BLE001 — a read must not crash the answer
         return {"ok": False, "detail": f"orch_waker status unavailable: {exc}"}

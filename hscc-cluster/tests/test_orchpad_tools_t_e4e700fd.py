@@ -40,7 +40,9 @@ def test_handler_delegates_and_owns_no_transport():
     src = open(os.path.join(PLUGIN_DIR, "orchpad_tools.py")).read()
     for forbidden in ("subprocess", "shutil", "PATH", "popen"):
         assert forbidden not in src, f"orchpad_tools.py must not own {forbidden}"
-    assert "from hscc_daemon import orchpad_overview" in src
+    # The door is the peer resolver, not a hand-rolled path (t_7e02a484);
+    # the delegation pin is the call itself.
+    assert 'dp.daemon_module("orchpad_overview")' in src
 
 
 def test_handler_returns_the_backend_payload_verbatim(monkeypatch):

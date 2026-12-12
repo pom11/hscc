@@ -12,6 +12,11 @@ The main-orchestrator-only requirement is satisfied by the existing gate:
 resolves to the configured main orchestrator (R3/D-B, ``cluster_tools_allowed``).
 """
 
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
+
 ORCHPAD_OVERVIEW_SCHEMA = {
     "type": "object",
     "properties": {},
@@ -20,6 +25,11 @@ ORCHPAD_OVERVIEW_SCHEMA = {
 
 
 def orchpad_overview() -> dict:
-    """Cross-pad orchestrator overview — the passthrough receipt."""
-    from hscc_daemon import orchpad_overview as backend  # noqa: PLC0415
+    """Cross-pad orchestrator overview — the passthrough receipt.
+
+    The backend import is routed through ``daemon_path`` (t_7e02a484): the
+    bare import has no path to the peer package in the 1.0.2 plugin-tool
+    context.
+    """
+    backend = dp.daemon_module("orchpad_overview")
     return backend.run_overview()

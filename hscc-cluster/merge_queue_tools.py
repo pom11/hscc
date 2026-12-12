@@ -51,6 +51,11 @@ import io
 import json
 from contextlib import redirect_stdout
 
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
+
 #: No arguments: the queue is a single per-cluster ledger, there is nothing to
 #: select and nothing to confirm. `additionalProperties: False` keeps a model
 #: from inventing a `project` or a `confirm` — neither has a meaning here, and a
@@ -74,9 +79,12 @@ _ENVELOPE = ("rc", "report")
 
 
 def _cli():
-    """The merge-queue verb module, imported on use (see the module docstring)."""
-    from hscc_daemon import merge_queue_cli
-    return merge_queue_cli
+    """The merge-queue verb module, imported on use (see the module docstring).
+
+    Routed through ``daemon_path`` (t_7e02a484): the bare import has no path
+    to the peer package in the 1.0.2 plugin-tool context.
+    """
+    return dp.daemon_module("merge_queue_cli")
 
 
 def _report_status():

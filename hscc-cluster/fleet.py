@@ -1,21 +1,17 @@
 """Read-only fleet tools: verify, throughput, stats, autoscale advice."""
-import importlib
-import os
-import sys
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:
+    import daemon_path as dp  # direct import context (tests)
 
 
 def _daemon_mod(name):
-    """Import a module from the sibling hscc_daemon plugin, path-robustly."""
-    plugins = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    idx = None
-    if plugins not in sys.path:
-        sys.path.insert(0, plugins)
-        idx = 0
-    try:
-        return importlib.import_module(f"hscc_daemon.{name}")
-    finally:
-        if idx is not None:
-            sys.path.pop(idx)
+    """Import a module from the sibling hscc_daemon plugin, path-robustly.
+
+    The mechanism lives in ``daemon_path`` now (t_7e02a484) so every tool
+    module shares the ONE resolver; this stays as the seam tests patch.
+    """
+    return dp.daemon_module(name)
 
 
 # ── Schemas (OpenAI function-parameters style) ──
