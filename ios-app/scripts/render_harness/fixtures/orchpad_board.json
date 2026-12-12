@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "boards": ["board-1", "board-2"],
+  "boards": ["board-1", "board-2", "board-3"],
   "items": [
     { "id": 41, "kind": "task", "description": "Sample board task alpha", "boards": ["board-1"],
       "status": "todo", "priority": 3, "due": "2026-12-06", "tags": ["sample", "cluster"],
@@ -34,9 +34,13 @@
     { "id": 48, "kind": "note", "description": "Sample unboarded note", "boards": [],
       "status": "review", "priority": null, "due": null, "tags": ["note"],
       "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
-      "created": "2026-12-03T09:00:00+00:00", "updated": "2026-12-05T09:00:00+00:00" }
+      "created": "2026-12-03T09:00:00+00:00", "updated": "2026-12-05T09:00:00+00:00" },
+    { "id": 49, "kind": "task", "description": "Sample board task theta", "boards": ["board-3"],
+      "status": "todo", "priority": 2, "due": "2026-12-09", "tags": [],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-12-04T09:00:00+00:00", "updated": "2026-12-04T09:00:00+00:00" }
   ],
-  "stats": { "pads": 1, "total": 8 },
+  "stats": { "pads": 1, "total": 9 },
   "error": null,
   "speak": null
 }
