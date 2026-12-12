@@ -4,12 +4,16 @@
 human extract sized for a few thousand tokens — NEVER the raw transcripts.
 
 The DECISION CONTENT and message COUNTERS come from the DEFAULT profile's
-``state.db`` ``messages`` table, read through Hermes' OWN ``SessionDB``
-(``get_messages``, default = ``active = 1`` only). The archive markdown export
-``~/.hermes/archive/telegram/<project>/`` is used ONLY for the per-session
-header metadata (title / session_id / started / ended) — never for bodies or
-counts, because its renderer re-inlines raw ``tool_calls`` JSON as text, which
-is exactly the corruption this module must never repeat.
+``state.db`` ``messages`` table, read through Hermes' PUBLIC storage
+interface — ``persistence_assembly.open_persistence_reader`` + the store's
+``messages.read_transcript`` (default view = ACTIVE only, i.e. exactly the
+``active = 1`` rows). ``hermes_state``/``SessionDB`` is a deprecated
+stand-in there (removal named v0.27.0) and is NOT imported by this module.
+The archive markdown export ``~/.hermes/archive/telegram/<project>/`` is used
+ONLY for the per-session header metadata (title / session_id / started /
+ended) — never for bodies or counts, because its renderer re-inlines raw
+``tool_calls`` JSON as text — exactly the corruption this module must never
+repeat.
 
 Decision extraction applies a strict whitelist over the ``messages`` rows (all
 must hold): ``role in ('user','assistant')`` (excludes ``tool``/``system``/
@@ -21,7 +25,9 @@ This is a SYNTHESIS, never a merge: it reads/mutates nothing about the sessions
 themselves. It never physically merges sessions (no tool_call adjacency, no
 compaction-header hijack), never writes to ``state.db``, the registry, or a
 kanban board. It only ever READS archive markdown headers and ``state.db``
-messages via the sanctioned read-only ``SessionDB`` opener.
+messages through the public read-only storage door
+(``open_persistence_reader`` — a reader never creates, migrates or repairs a
+store).
 
 Bounding (the hard requirement)
 ------------------------------
@@ -35,17 +41,23 @@ never emits a raw transcript body.
 
 ENV FAULT VS DATA (mandatory)
 -----------------------------
-An unreadable Hermes runtime raises ``HermesRuntimeUnavailable`` and surfaces
-as ``runtime_error`` on the digest — never as an empty digest implying the
-project has no history. The archive files themselves need no runtime to read,
-but the resume lines reference Hermes profiles, so an environment fault must
-still be reported distinctly rather than silently rendered as \"no data\".
+An unreadable Hermes runtime — one where the public storage door cannot be
+imported, or where it refuses to open/read the DEFAULT profile's store —
+raises into ``runtime_error`` on the digest, never an empty digest implying
+the project has no history. A store that does not exist yet is ALSO rendered
+as ``runtime_error`` here, because the digest's reader door cannot tell
+"absent" from "unopenable" without a second privileged look; either way the
+honest answer is "cannot read", never "no history". The archive files
+themselves need no runtime to read, but the resume lines reference Hermes
+profiles, so an environment fault must still be reported distinctly rather
+than silently rendered as "no data".
 """
 
 from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import Path
 
 # Default archive export root (matches archive.py DEFAULT_OUT_DIR). The digest
@@ -83,27 +95,154 @@ def _resolve(path: str | None, default: str) -> Path:
     return Path(os.path.expanduser(path or default))
 
 
-def _probe_runtime() -> str | None:
-    """Return a message when the Hermes runtime is unimportable, else None.
+def _door_import_fault() -> str | None:
+    """Return import-fault text when the public storage door is unimportable.
 
-    Mirrors ``session_discovery._runtime_error``: an unreadable runtime must
-    render as ``runtime_error``, never as an empty digest implying \"no
-    history\". Reading archive FILES needs no runtime, but the resume lines
-    reference Hermes profiles, so an env fault is still surfaced distinctly.
+    The door is ``persistence_assembly`` + ``persistence`` — "the one door
+    from application code to persistence" on the 1.0.2 runtime. Its import
+    pulls the runtime's own config/YAML deps, so any import-time exception
+    means THIS interpreter cannot host the runtime; the digest must surface
+    that as ``runtime_error``, never as an empty digest implying "no
+    history". Deliberately does NOT touch the deprecated
+    ``hermes_state``/``SessionDB`` stand-in (removal named v0.27.0).
     """
-    from . import project_lifecycle as _lifecycle
-
     try:
-        _lifecycle._open_profile_session_db("default", read_only=True)
-    except _lifecycle.HermesRuntimeUnavailable as exc:
-        return str(exc)
-    except _lifecycle.RemoteRuntimeError as exc:
-        # t_9a9aeab1: a failed delegated op is a failed LOOK — report it,
-        # never leave rt None so message_count=0 renders as "no history".
-        return str(exc)
-    except Exception:
-        return None
+        import persistence  # noqa: F401  (the probe IS the import)
+        import persistence_assembly  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 — the exception IS the report
+        return (
+            f"cannot import the Hermes public storage interface "
+            f"(persistence/persistence_assembly): {type(exc).__name__}: {exc}. "
+            f"The `hscc` CLI runs under {sys.executable}; the door ships inside "
+            "the Hermes runtime tree, so run e.g. "
+            "~/.hermes/hermes-agent/venv/bin/hscc project digest — or install "
+            "hscc-cli into that venv (hscc-bootstrap)."
+        )
     return None
+
+
+class _DoorReader:
+    """One open public-door reader: forwards ``.messages`` / ``.scope`` to the
+    bound handle, ``close()`` releases the door exactly once. The seam shape
+    a test fake mirrors (``.messages.read_transcript`` + ``.close()``).
+    """
+
+    def __init__(self, ctx, handle):
+        self._ctx = ctx
+        self._handle = handle
+        self._closed = False
+
+    @property
+    def messages(self):
+        return self._handle.messages
+
+    @property
+    def scope(self):
+        return self._handle.scope
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            self._ctx.__exit__(None, None, None)
+
+
+def _open_default_store_reader(profile):
+    """Open ``profile``'s store READ-ONLY through the public storage door.
+
+    1.0.2 public surface: ``persistence_assembly.profile_scope`` +
+    ``open_persistence_reader`` + the handle's ``ready()`` eager open.
+    ``profile`` is a profile NAME or a pre-resolved ``ProfileScope`` (tests
+    target a temp home that way). A reader never creates, migrates or
+    repairs a store, so an absent store is indistinguishable from an
+    unopenable one from here — either raises, and the caller records the
+    honest ``runtime_error`` rather than rendering "no history". Returns the
+    opened door (a duck-typed reader: ``.messages`` + ``.close()``).
+    """
+    import persistence_assembly as assembly
+
+    if not isinstance(profile, assembly.ProfileScope):
+        profile = assembly.profile_scope(profile)
+    # open_persistence_reader is a context manager; drive its protocol by
+    # hand so the digest owns ONE door across the session loop, released by
+    # close() in build_digest's finally.
+    ctx = assembly.open_persistence_reader(profile.profile_dir)
+    try:
+        handle = ctx.__enter__()
+        handle.ready()  # eager open: an unopenable store raises HERE, not mid-loop
+    except BaseException:
+        ctx.__exit__(*sys.exc_info())
+        raise
+    return _DoorReader(ctx, handle)
+
+
+def _read_active_transcript(reader, session_id: str) -> list[dict]:
+    """ACTIVE-view transcript rows for ``session_id`` via the public door.
+
+    ``reader.messages.read_transcript`` is called with NO request argument:
+    the door's own default (``request: TranscriptRead = TranscriptRead()``)
+    IS the ACTIVE view — exactly the ``active = 1`` rows, chronological,
+    decoded — so the production read is identical while the call itself
+    needs no runtime import. That matters because tests inject a duck-typed
+    reader (returning the same ``as_wire_row`` dicts directly; rows without
+    ``as_wire_row`` pass through unchanged): an injected seam must run in an
+    interpreter without the Hermes runtime tree on sys.path, and importing
+    ``TranscriptRead`` here made every injected read fail-soft to
+    ``message_count=0`` on such a runner (PR #964's red leg).
+    """
+    rows = []
+    for row in reader.messages.read_transcript(session_id):
+        rows.append(row.as_wire_row() if hasattr(row, "as_wire_row") else row)
+    return rows
+
+
+def _resolve_session_reader(_session_db):
+    """Resolve the reader-provider seam (default: the public-door opener).
+
+    ``None`` means "open the DEFAULT profile's store read-only via
+    ``_open_default_store_reader``"; an injected callable (the test seam) is
+    used as-is and must return a duck-typed public-door reader (``.messages``
+    + ``.close()``).
+    """
+    return _session_db if _session_db is not None else _open_default_store_reader
+
+
+def _read_transcript_fn():
+    """The transcript-read seam (module-indirected for tests; production
+    reads the real door — a swap here would be a mutation, never a bypass).
+    """
+    return _read_active_transcript
+
+
+def _fill_from_reader(entry: dict, reader) -> None:
+    """Populate ``entry``'s ``message_count`` and ``decision`` from ``reader``.
+
+    ``reader`` is an opened public-door reader (production: read-only via
+    ``open_persistence_reader``) or ``None`` (then the fields keep their
+    defaults: count 0, empty decision). ``message_count`` counts the
+    session's ACTIVE rows — the exact number ``project sessions`` shows — so
+    digest and sessions reconcile by construction. The ``decision`` extract
+    uses ONLY the whitelisted subset of those rows (see
+    ``_is_message_whitelisted``).
+
+    All reads go through the public ``messages.read_transcript`` (default
+    ACTIVE view = ``active = 1`` only); no hand-rolled SQL, no
+    ``hermes_state``. Fail-soft: any per-session error leaves the entry at
+    its defaults rather than sinking the whole digest.
+    """
+    sid = entry.get("session_id")
+    if reader is None or not sid:
+        entry.setdefault("message_count", 0)
+        entry.setdefault("decision", "")
+        return
+    try:
+        messages = _read_transcript_fn()(reader, sid)  # default view = ACTIVE only
+    except Exception:
+        entry.setdefault("message_count", 0)
+        entry.setdefault("decision", "")
+        return
+    entry["message_count"] = len(messages)
+    whitelisted = [m for m in messages if _is_message_whitelisted(m)]
+    entry["decision"] = _bounded_decision(whitelisted)
 
 
 # --------------------------------------------------------------------------- #
@@ -116,7 +255,7 @@ def _parse_session_header(path: Path) -> dict:
     Returns ``title``, ``session_id``, ``started``, ``ended`` (raw strings from
     the header; ``(unknown)``-style when absent). The body and message count are
     deliberately NOT read from this file — they come from ``state.db`` (see
-    ``_fill_from_state_db``) because the archive renderer re-inlines raw
+    ``_fill_from_reader``) because the archive renderer re-inlines raw
     ``tool_calls`` JSON as text. Never raises on a malformed file — everything
     falls back to defaults so one bad file cannot sink the whole digest.
     """
@@ -203,48 +342,6 @@ def _bounded_decision(messages: list[dict]) -> str:
     return sample
 
 
-def _resolve_session_db(_session_db):
-    """Resolve the session-db provider seam (default: open the real profile).
-
-    Mirrors ``project_lifecycle._resolve_session_db``: ``None`` means "open the
-    DEFAULT profile's state.db read-only" via the sanctioned opener; an injected
-    callable (the test seam) is used as-is.
-    """
-    from .project_lifecycle import _open_profile_session_db as _open
-
-    return _session_db if _session_db is not None else _open
-
-
-def _fill_from_state_db(entry: dict, db) -> None:
-    """Populate ``entry``'s ``message_count`` and ``decision`` from ``db``.
-
-    ``db`` is an opened ``SessionDB`` (read-only in production) or ``None``
-    (then the fields keep their defaults: count 0, empty decision). ``message_count``
-    counts the session's ACTIVE rows — the exact number ``project sessions``
-    shows — so digest and sessions reconcile by construction. The ``decision``
-    extract uses ONLY the whitelisted subset of those rows (see
-    ``_is_message_whitelisted``).
-
-    All reads go through Hermes' OWN ``get_messages`` (default = ``active = 1``
-    only); no hand-rolled SQL. Fail-soft: any error leaves the entry at its
-    defaults rather than sinking the whole digest.
-    """
-    sid = entry.get("session_id")
-    if db is None or not sid:
-        entry.setdefault("message_count", 0)
-        entry.setdefault("decision", "")
-        return
-    try:
-        messages = db.get_messages(sid)  # default = active=1 only
-    except Exception:
-        entry.setdefault("message_count", 0)
-        entry.setdefault("decision", "")
-        return
-    entry["message_count"] = len(messages)
-    whitelisted = [m for m in messages if _is_message_whitelisted(m)]
-    entry["decision"] = _bounded_decision(whitelisted)
-
-
 # --------------------------------------------------------------------------- #
 # Assembly
 # --------------------------------------------------------------------------- #
@@ -276,17 +373,21 @@ def build_digest(
 
     Reads each session's HEADER metadata (title/session_id/started/ended) from
     the per-project archive markdown files (``<archive_dir>/<name>/``), and the
-    session's `message_count` and `decision` from Hermes' OWN `state.db`
-    ``messages`` table via SessionDB — the exact source ``project sessions``
-    uses — so digest and sessions reconcile. ``mapping_path`` is the optional
-    canonical binding store. Returns a dict::
+    session's `message_count` and `decision` from Hermes' `state.db`
+    ``messages`` table via the PUBLIC storage door
+    (``open_persistence_reader`` + ``messages.read_transcript``, ACTIVE view)
+    — the same rows ``project sessions`` shows — so digest and sessions
+    reconcile. ``mapping_path`` is the optional canonical binding store.
+    Returns a dict::
 
         {
           "project": name,
           "archive_dir": "<resolved absolute path>",
           "sessions": [ <entry>, ... ],   # newest first
           "total_messages": <int>,
-          "runtime_error": <str | None>,  # set when Hermes runtime unimportable
+          "runtime_error": <str | None>,  # set when the session store cannot
+                                         # be imported/opened/read (never
+                                         # rendered as "no history")
         }
 
     Each ``entry`` is ``{title, session_id, message_count, started, ended,
@@ -295,37 +396,40 @@ def build_digest(
     count of ACTIVE rows — identical to ``project sessions``). The digest NEVER
     merges or mutates sessions — it only reads. ``archive_dir``/``mapping_path``
     default to the real paths and are injectable for tests; ``_runtime_error_fn``
-    injects the env-fault probe and ``_session_db`` injects the session-db
-    provider (see ``_resolve_session_db``) so tests control both deterministically.
+    injects the env-fault probe and ``_session_db`` injects the store-reader
+    provider (see ``_resolve_session_reader``) so tests control both
+    deterministically.
     """
     root = _resolve(archive_dir, DEFAULT_ARCHIVE_DIR)
     proj_dir = root / name
 
     rt = None
     if _runtime_error_fn is None:
-        rt = _probe_runtime()
+        rt = _door_import_fault()
     else:
         rt = _runtime_error_fn()
 
     files = list_session_files(proj_dir)
     entries = [_parse_session_header(p) for p in files]
 
-    # Open the DEFAULT profile's state.db read-only (sanctioned opener) once and
-    # fill message_count + decision from its messages table; WITHOUT a usable
-    # runtime the entries keep message_count=0 and empty decision (honest).
-    db = None
+    # Open the DEFAULT profile's store read-only through the public door ONCE
+    # and fill message_count + decision from its transcripts. An open failure
+    # is a failed LOOK, not a data fact: it lands in runtime_error (the
+    # digest's reader door cannot tell an absent store from an unopenable
+    # one), so message_count=0 can never silently render as "no history".
+    reader = None
     if rt is None:
         try:
-            db = _resolve_session_db(_session_db)("default", read_only=True)
-        except Exception:
-            db = None
+            reader = _resolve_session_reader(_session_db)("default")
+        except Exception as exc:
+            rt = (f"cannot read the session store: {type(exc).__name__}: {exc}")
     try:
         for e in entries:
-            _fill_from_state_db(e, db)
+            _fill_from_reader(e, reader)
     finally:
-        if db is not None:
+        if reader is not None:
             try:
-                db.close()
+                reader.close()
             except Exception:
                 pass
 

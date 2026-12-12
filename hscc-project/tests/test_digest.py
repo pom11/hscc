@@ -95,19 +95,24 @@ def _write_big_file(tmp_path, project, sid="big", title="Big session"):
     return d
 
 
-class _FakeSessionDB:
-    """Minimal SessionDB stand-in: ``get_messages(sid)`` returns that session's
-    rows (already structured like Hermes' ``messages`` rows: ``role``, ``content``,
-    ``tool_calls`` (list), ``active``). ``close`` is a no-op so the digest's
-    try/finally teardown is exercised."""
+class _FakeReader:
+    """Minimal public-door reader stand-in: ``messages.read_transcript(sid,
+    request)`` returns that session's ACTIVE rows as wire-row dicts (``role``,
+    ``content``, ``tool_calls``, ``active``) — the shape the door's
+    ``TranscriptRow.as_wire_row()`` emits. ``close`` records teardown so the
+    digest's try/finally is exercised."""
 
     def __init__(self, by_sid):
-        self._by_sid = by_sid
         self.closed = False
+        self.reads = []
 
-    def get_messages(self, sid):
-        # Faithful to real SessionDB.get_messages default: only active rows.
-        return [dict(m) for m in self._by_sid.get(sid, []) if m.get("active", 1)]
+        class _Messages:
+            def read_transcript(inner, sid, request=None):
+                # Default request == the ACTIVE view: only active rows pass.
+                self.reads.append(sid)
+                return [dict(m) for m in by_sid.get(sid, []) if m.get("active", 1)]
+
+        self.messages = _Messages()
 
     def close(self):
         self.closed = True
@@ -115,14 +120,19 @@ class _FakeSessionDB:
 
 def _session_db_provider(by_sid):
     """The seam `build_digest(_session_db=...)` expects: a callable mirroring
-    ``_open_profile_session_db(profile, read_only=True)`` returning the fake db."""
+    ``_open_default_store_reader(profile)`` returning the fake door reader.
+    Returns ONE shared reader per build (like the production door: opened
+    once for the whole session loop), exposed as ``.reader`` for assertions."""
 
-    def provider(profile, read_only=True):
-        assert profile == "default"
-        assert read_only is True
-        return _FakeSessionDB(by_sid if by_sid is not None else {})
+    class Provider:
+        def __init__(self):
+            self.reader = _FakeReader(by_sid if by_sid is not None else {})
 
-    return provider
+        def __call__(self, profile):
+            assert profile == "default"
+            return self.reader
+
+    return Provider()
 
 
 def _default_messages():
@@ -451,11 +461,178 @@ def test_digest_never_writes(tmp_path):
         _runtime_error_fn=lambda: None, _session_db=provider,
     )
 
+    # The ONE door the digest opened was released on the way out.
+    assert provider.reader.closed is True
+    assert provider.reader.reads == ["s1"]
+
     assert sorted(p.name for p in d.iterdir()) == before_files
     for p in d.iterdir():
         assert p.read_text(encoding="utf-8") == snapshot[p.name]
     # The binding store was NOT created by a read-only digest.
     assert not mapping.exists()
+
+
+# --------------------------------------------------------------------------- #
+# The public storage door — REAL reader over a REAL temp store (t_6925daa4)
+# --------------------------------------------------------------------------- #
+#
+# digest.py no longer imports hermes_state/SessionDB: production reads go
+# through persistence_assembly (profile_scope + open_persistence_reader) and
+# the store's messages.read_transcript. These tests exercise THAT code, not a
+# fake — the same posture as test_session_discovery's real-SessionDB proofs,
+# ported to the public door.
+
+try:
+    import persistence_assembly as _assembly  # noqa: F401  (the probe IS the import)
+    _DOOR_ERROR = None
+except Exception as _exc:  # noqa: BLE001 — the exception IS the report
+    _DOOR_ERROR = f"{type(_exc).__name__}: {_exc}"
+
+
+def _require_door():
+    """Skip the calling test when this interpreter cannot host the door."""
+    if _DOOR_ERROR is not None:
+        pytest.skip("persistence/persistence_assembly not importable on this "
+                    f"interpreter ({_DOOR_ERROR}) — needs the hermes-agent "
+                    "runtime, not just pytest (t_02c98915 posture)")
+
+
+def _seed_temp_store(home):
+    """Create + seed a store under ``home`` via the PUBLIC writer door.
+
+    session ``tg-rt`` gets 2 active rows (one user, one assistant) plus one
+    assistant row carrying ``tool_calls``. Returns the session id.
+    """
+    from persistence.conversation.messages import NewMessage
+    from persistence.conversation.sessions import NewSession
+
+    scope = _assembly.profile_scope(home=home)
+    store = _assembly.open_persistence(scope, eager=True)
+    try:
+        store.sessions.create(NewSession(session_id="tg-rt", source="telegram"))
+        store.messages.append("tg-rt", NewMessage(role="user", content="fix the pipeline"))
+        store.messages.append("tg-rt", NewMessage(role="assistant", content="deployed, green"))
+        store.messages.append("tg-rt", NewMessage(
+            role="assistant", content="", tool_calls=(
+                {"id": "c1", "type": "function",
+                 "function": {"name": "terminal", "arguments": "{}"}},)))
+    finally:
+        store.close()
+    return "tg-rt"
+
+
+def test_real_door_round_trip_over_temp_store(tmp_path):
+    """THE sanctioning proof: the production read path — digest's
+    ``_open_default_store_reader`` + ``_read_active_transcript`` — over a REAL
+    store created through the public writer door. No hermes_state anywhere.
+    """
+    _require_door()
+    home = tmp_path / "home"
+    home.mkdir()
+    _seed_temp_store(home)
+    d = _write_archive(tmp_path, "ecofire", [("tg-rt", "Real door session")])
+
+    scope = _assembly.profile_scope(home=home)
+    digest = digest_core.build_digest(
+        "ecofire", archive_dir=str(tmp_path),
+        _runtime_error_fn=lambda: None,
+        _session_db=lambda profile: digest_core._open_default_store_reader(scope),
+    )
+
+    assert digest["runtime_error"] is None
+    assert len(digest["sessions"]) == 1
+    e = digest["sessions"][0]
+    # ALL appended rows are ACTIVE — the count is what the store holds, read
+    # through the public door by the production reader.
+    assert e["message_count"] == 3
+    assert e["decision"]  # non-empty
+    # The decision whitelist still bites on REAL rows: the tool_calls-carrying
+    # assistant row never surfaces, and no raw tool-call JSON leaks.
+    assert "terminal" not in e["decision"]
+    assert "fix the pipeline" in e["decision"]
+    assert "deployed, green" in e["decision"]
+    assert d is not None  # the archive dir was the digest source, untouched
+
+
+def test_real_door_reader_is_read_only(tmp_path):
+    """Two digest reads over the same store agree, and the digest wrote
+    nothing: the store file's bytes are unchanged across the reads (a reader
+    door cannot create/mutate — this pins that the digest never tries)."""
+    _require_door()
+    home = tmp_path / "home"
+    home.mkdir()
+    _seed_temp_store(home)
+    _write_archive(tmp_path, "ecofire", [("tg-rt", "Real door session")])
+
+    db_file = home / "state.db"
+    before = db_file.read_bytes()
+
+    scope = _assembly.profile_scope(home=home)
+    run = lambda: digest_core.build_digest(
+        "ecofire", archive_dir=str(tmp_path),
+        _runtime_error_fn=lambda: None,
+        _session_db=lambda profile: digest_core._open_default_store_reader(scope),
+    )
+    first, second = run(), run()
+    assert first["runtime_error"] is None and second["runtime_error"] is None
+    assert first["total_messages"] == second["total_messages"] == 3
+    assert db_file.read_bytes() == before
+
+
+def test_missing_store_is_runtime_error_never_no_history(tmp_path):
+    """An absent store is indistinguishable from an unopenable one through a
+    reader door — the digest says so (runtime_error, exit-3 class), and the
+    door's reader-open creates nothing on disk."""
+    _require_door()
+    missing_home = tmp_path / "no-home"
+    missing_home.mkdir()
+    _write_archive(tmp_path, "ecofire", [("s1", "One")])
+
+    scope = _assembly.profile_scope(home=missing_home)
+    d = digest_core.build_digest(
+        "ecofire", archive_dir=str(tmp_path),
+        _runtime_error_fn=lambda: None,
+        _session_db=lambda profile: digest_core._open_default_store_reader(scope),
+    )
+    assert d["runtime_error"]
+    assert "cannot read the session store" in d["runtime_error"]
+    assert d["sessions"][0]["message_count"] == 0  # defaults, but SHOUTED about
+    assert not (missing_home / "state.db").exists()
+
+
+def test_door_import_fault_names_the_door(monkeypatch):
+    """With the door unimportable the default probe reports the honest env
+    fault and names the public door — never an empty digest."""
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _blocked(name, *a, **k):
+        if name in ("persistence", "persistence_assembly"):
+            raise ModuleNotFoundError(f"No module named {name!r}")
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked)
+    fault = digest_core._door_import_fault()
+    assert fault and "public storage interface" in fault
+    assert "persistence_assembly" in fault
+
+
+def test_open_failure_surfaces_as_runtime_error(tmp_path):
+    """A reader-provider that fails to open is a failed LOOK: runtime_error,
+    count defaults stay 0, nothing implies 'the project has no history'."""
+    _write_archive(tmp_path, "ecofire", [("s1", "One")])
+
+    def _boom(profile):
+        raise RuntimeError("store locked")
+
+    d = digest_core.build_digest(
+        "ecofire", archive_dir=str(tmp_path),
+        _runtime_error_fn=lambda: None, _session_db=_boom,
+    )
+    assert d["runtime_error"] and "cannot read the session store" in d["runtime_error"]
+    assert "store locked" in d["runtime_error"]
+    assert d["sessions"][0]["message_count"] == 0
 
 
 # --------------------------------------------------------------------------- #

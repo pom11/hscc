@@ -111,21 +111,32 @@ class FakeOrchProvider:
 
 class FakeDefaultDB:
     """State.db stand-in for the DEFAULT profile (telegram side): covers the
-    read slice the chat flow uses — ``list_sessions_rich`` (discovery) and
-    ``get_messages(sid)`` (the digest's message source). ``Close`` is a no-op so
-    read-only teardown is exercised."""
+    read slice the chat flow uses — ``list_sessions_rich`` (discovery) and,
+    since t_6925daa4, the public-door reader shape the digest reads:
+    ``.messages.read_transcript(sid, request)`` (ACTIVE view only) +
+    ``close``. ``Close`` is a no-op so read-only teardown is exercised."""
 
     def __init__(self, rows=(), messages_by_sid=None):
         self._rows = [dict(r) for r in rows]
         self._messages = messages_by_sid or {}
         self.closed = False
+        outer = self
+
+        class _Messages:
+            def read_transcript(inner, sid, request=None):
+                # Default request == the ACTIVE view, like the real door.
+                return [dict(m) for m in outer._messages.get(sid, [])
+                        if m.get("active", 1)]
+
+        self.messages = _Messages()
 
     def list_sessions_rich(self, source, limit=5000):
         assert source == "telegram"
         return [dict(r) for r in self._rows]
 
     def get_messages(self, sid):
-        # Faithful to real SessionDB.get_messages default: only active rows.
+        # Legacy SessionDB shape, kept so a provider doubles as discovery's
+        # `_default_db` without a second fake.
         return [dict(m) for m in self._messages.get(sid, []) if m.get("active", 1)]
 
     def close(self):
@@ -133,13 +144,24 @@ class FakeDefaultDB:
 
 
 class FakeDefaultProvider:
-    """A ``_default_db`` seam value: an opener returning a shared default fake."""
+    """A ``_default_db`` seam value: an opener returning a shared default fake.
+
+    Accepts the legacy ``(profile, read_only=...)`` call shape so the
+    discovery seam keeps working; the digest's seam (t_6925daa4) calls it
+    with one positional arg and reads rows off ``.messages`` (public-door
+    reader shape, see test_digest.py).
+    """
 
     def __init__(self, rows=(), messages_by_sid=None):
         self._db = FakeDefaultDB(rows, messages_by_sid)
 
-    def __call__(self, profile, read_only=True):
+    def __call__(self, profile, read_only=None):
         return self._db
+
+    @property
+    def messages(self):
+        # Public-door reader shape (digest seam): the same rows as wire-dicts.
+        return self._db.messages
 
 
 def _reg(tmp_path, name="ecofire", topic=8891, session="20260921_abc"):
