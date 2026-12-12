@@ -28,6 +28,20 @@ def _no_real_hermes_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_shared_repo_cache(monkeypatch):
+    """Hermeticity (t_88172434): the public-interface cache is process state.
+
+    ``_REPO_CACHE`` maps a resolved db path to a live repository handle, and a
+    handle opened on one test's temp store must not be handed to the next
+    test's identically-named path. Cleared both sides so every test resolves
+    its own store (or fails to), never inheriting a neighbour's.
+    """
+    cards_live._REPO_CACHE.clear()
+    yield
+    cards_live._REPO_CACHE.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_real_project_registry(tmp_path, monkeypatch):
     """Hermeticity (t_6702105c): no test here may read the operator's registry.
 
@@ -1280,3 +1294,103 @@ def test_merge_queue_view_reports_nothing_when_the_read_fails(monkeypatch):
     monkeypatch.setattr(cards_live.kanban_live, "attach_merge_queue", boom)
     assert cards_live.merge_queue_view() == {}
     assert cards_live.merge_queue_view(board="hscc") == {}
+
+
+# ── the public storage interface is the primary read (t_88172434) ─────────
+#
+# Two things are pinned here and neither is the SQL:
+#   * a store whose public read is unreachable still renders (the fallback is
+#     load-bearing, not decorative — the keg interpreter ships no hermes at all);
+#   * a public row renders. A TranscriptRow exposes attributes and is NOT
+#     subscriptable, so a renderer that only ever saw sqlite3.Row would raise
+#     TypeError on the primary path — which is exactly the bug the parity check
+#     against a real 1.0.2 store caught.
+
+
+class _PublicRow:
+    """A row shaped like ``TranscriptRow``: attributes, no ``__getitem__``."""
+
+    def __init__(self, **cells):
+        self.__dict__.update(cells)
+
+
+def test_public_row_renders_without_subscript():
+    rows = [_PublicRow(id=1, role="user", content="do the thing",
+                       tool_name=None, tool_calls=None, tool_call_id=None),
+            _PublicRow(id=2, role="assistant", content="on it", tool_name=None,
+                       tool_calls=json.dumps([call("terminal", {"command": "ls"}, "c1")]),
+                       tool_call_id=None, reasoning="checking the dir")]
+    lines = render_rows(rows)
+    assert lines == ["▸ do the thing", "░ checking the dir", "on it",
+                     "┊ terminal  ls"]
+
+
+def test_public_row_absent_cell_is_none_not_error():
+    """A public row that carries no reasoning cell renders no thought line."""
+    row = _PublicRow(id=1, role="assistant", content="bare")
+    assert render_rows([row]) == ["bare"]
+
+
+def test_poll_falls_back_when_public_interface_unreachable(tmp_path, monkeypatch):
+    """No public repo -> the sqlite page still fills the panel."""
+    monkeypatch.setattr(cards_live, "_public_message_repo", lambda path: None)
+    tail = live_session_tail(tmp_path, rows=[{"role": "user", "content": "hi"}])
+    assert tail.poll() is True
+    assert [f for f, _ in tail.lines] == ["▸ hi"]
+
+
+def test_poll_falls_back_when_public_read_fails(tmp_path, monkeypatch):
+    """A repo that resolves but whose read raises -> fallback, never a raise."""
+    tail = live_session_tail(tmp_path, rows=[{"role": "user", "content": "hi"}])
+    monkeypatch.setattr(cards_live, "_public_message_repo", lambda path: object())
+    monkeypatch.setattr(cards_live, "public_transcript_rows",
+                        lambda repo, sid, after, limit: None)
+    assert tail.poll() is True
+    assert [f for f, _ in tail.lines] == ["▸ hi"]
+
+
+def test_poll_uses_public_rows_when_they_arrive(tmp_path, monkeypatch):
+    """Public rows are used as-is: the cursor follows the last row id."""
+    tail = live_session_tail(tmp_path)
+    seen = []
+
+    def fake_read(repo, session_id, after, limit):
+        seen.append(after)
+        return [_PublicRow(id=7, role="user", content="from hermes",
+                          tool_name=None, tool_calls=None, tool_call_id=None)]
+
+    monkeypatch.setattr(cards_live, "_public_message_repo", lambda path: object())
+    monkeypatch.setattr(cards_live, "public_transcript_rows", fake_read)
+    assert tail.poll() is True
+    assert [f for f, _ in tail.lines] == ["▸ from hermes"]
+    assert tail.cursor == 7
+    assert tail.poll() is True and seen == [None, 7]   # positioned -> after_id
+
+
+def test_public_repo_failure_is_remembered_per_path(tmp_path):
+    """Each resolved db path is probed ONCE, however that probe ends.
+
+    The 0.5 s loop is the reason: a store that has no public reader (the keg
+    interpreter ships no hermes at all) or one that does must not be reopened
+    every tick. Asserted on the cache, not on the outcome, because the outcome
+    legitimately differs by interpreter — under the hermes venv this store
+    resolves, under a keg venv it would not.
+    """
+    db = make_store(tmp_path / "profiles" / "w" / "state.db")
+    key = os.path.abspath(db)
+    cards_live._REPO_CACHE.clear()
+    first = cards_live._public_message_repo(db)
+    for _ in range(3):
+        assert cards_live._public_message_repo(db) is first
+    assert list(cards_live._REPO_CACHE) == [key]      # probed once, remembered
+    cards_live._REPO_CACHE.clear()
+
+
+def test_repo_cache_stays_bounded():
+    cards_live._REPO_CACHE.clear()
+    for i in range(cards_live._REPO_CACHE_MAX + 25):
+        cards_live._REPO_CACHE[f"/p/{i}"] = cards_live._FAILED
+    while len(cards_live._REPO_CACHE) > cards_live._REPO_CACHE_MAX:
+        cards_live._REPO_CACHE.popitem(last=False)
+    assert len(cards_live._REPO_CACHE) == cards_live._REPO_CACHE_MAX
+    cards_live._REPO_CACHE.clear()
