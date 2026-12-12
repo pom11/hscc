@@ -540,8 +540,23 @@ installed `--no-deps` (so uv never re-resolves and drifts a pin), minus
 (§2.4 step 4). Then re-run the diff as the acceptance gate: it must
 report **0 missing**. Measured counts behind the 39: the old freeze has
 **154** packages and the planned-extras sync left **118** — 115 shared,
-39 old-only, 3 new-only. Re-running that diff against the live
-post-restore venv (2026-12-12, 156 entries) reports 0 missing apart
+39 old-only, 3 new-only. The two counting commands, with outputs:
+
+```bash
+wc -l < ~/.hermes/venv-v0.23-freeze-<YYYYMMDD-HHMM>.txt   # → 154
+uv pip list --python ~/.hermes/hermes-agent/venv/bin/python \
+  --format=freeze | wc -l                                 # → 118
+```
+
+Two traps, both measured. A whole-file count is mandatory — the earlier
+`grep -c '=='` pair (151/154) silently dropped the freeze's 3 non-`==`
+lines (`-e file://…`, `hscc-cli @ file://…`, `orchpad @ git+…`). And the
+synced venv has no pip (uv never installs it), so the sync-side count is
+`uv pip list --format=freeze`, not `pip freeze` — an empty-piped `pip
+freeze` exits non-zero with 0 lines. The 154 is persisted at the freeze
+path above; the 118 is reproducible by re-running the §2.4 step 3 sync at
+the carrier commit into a throwaway env. Re-running that diff against the
+live post-restore venv (2026-12-12, 156 entries) reports 0 missing apart
 from the deliberately-excluded `hscc-cli`, the 7 deliberate pin
 differences (`edge-tts`, `faiss-cpu`, `grpcio`, `oauthlib`,
 `opentelemetry-api`, `protobuf`, `tornado` — the
