@@ -524,8 +524,191 @@ def _ensure_orchpad(profile: str, _run=None) -> str:
         return f"failed:{type(exc).__name__}: {exc}"[:400]
 
 
-def ensure_profile(name: str, _run=None, tier_report=None,
-                   orchpad_report=None) -> str:
+# --------------------------------------------------------------------------- #
+# Step 6a-roles — the orchestrator TEMPLATE, the plugin payload, the skill pack
+# --------------------------------------------------------------------------- #
+# WHY THIS EXISTS. ``hermes profile create`` leaves a bare home: the generic
+# 667-byte Hermes SOUL, NO config.yaml at all, and no ``plugins/``. Measured on
+# a live per-project orchestrator 2026-12-12: it had no toolsets, no model block
+# (so ``hermes -p <name>-orch chat`` dies with "No inference provider
+# configured"), and a plugins dir missing memori_byodb + hscc-cluster — the REPL
+# warned 'Memory provider memori_byodb is configured but not installed' while
+# its own config NAMED that provider. A bootstrap pass after the fact does not
+# repair it either: ``orch-sync`` refuses SOULs without the ``## Role:``
+# markers such a home never got.
+#
+# WHY THESE THREE WRITERS. Each is the single implementation of its own
+# surface, reached subprocess-style exactly as ``_seed_plugin_tier`` reaches
+# ``enable_plugins.py`` (this package runs in the brew keg with no import path
+# to them):
+#   * ``hscc-roles/hscc.py orch <project>`` — the template writer
+#     (``orchestrators.ensure_orchestrator`` — the same generator path that
+#     mints the shipped role profiles): composes the
+#     ``## Role:``/``## Operational`` SOUL, the config.yaml
+#     (toolsets, memory, agent/delegation, compression) and the per-project-orch
+#     model block whose ``api_key`` a direct invocation needs; also seeds the
+#     review-lane skills and the subscription policy. Measured to repair an
+#     EXISTING bare home in ONE pass — it is idempotent for content the
+#     operator owns, and it is the reason no bespoke "repair bare SOUL" path
+#     was invented here.
+#   * ``hscc-bootstrap/install_payload.py --profile <p>`` — the per-profile
+#     plugin fan, the exact payload set bootstrap installs everywhere else
+#     (memori_byodb, hscc-cluster, ... — no cherry-picking).
+#   * ``hscc-roles/hscc.py orch-sync --only <p>`` — copies the shared
+#     ``ORCH_SKILL_PACK`` into the home. The template's preload skills name
+#     them; a home without them fails its first spawn 'Unknown skill(s)'.
+#
+# NEVER FATAL, same contract as ``_seed_plugin_tier``: the step's return stays
+# ``created`` | ``skipped``; every outcome here is a report token.
+#
+# D-A: this module spells no profile name and no template content. Which
+# profile is main is ``hscc-roles/main_orch.py``'s answer, inside these writers.
+
+_ROLES_SCRIPT = os.path.join("hscc-roles", "hscc.py")
+_PAYLOAD_SCRIPT = os.path.join("hscc-bootstrap", "install_payload.py")
+
+
+def _bootstrap_roles_script(env=None) -> Optional[str]:
+    """Locate ``hscc-roles/hscc.py``, or None when this tree has no writer."""
+    return _bootstrap_script(_ROLES_SCRIPT, env)
+
+
+def _bootstrap_payload_script(env=None) -> Optional[str]:
+    """Locate ``install_payload.py``, or None when this tree has no writer."""
+    return _bootstrap_script(_PAYLOAD_SCRIPT, env)
+
+
+def _roles_python() -> str:
+    """Interpreter for the hscc-roles writers: Hermes' venv when findable.
+
+    The generator prefers Hermes' native profile API and needs the runtime
+    importable; the hermes venv (same probe as ``resolve_hermes_python``) is the
+    interpreter that answers. Fallback is this process — the generator degrades
+    to its manual writer when the runtime is absent.
+    """
+    return resolve_hermes_python() or sys.executable or "python3"
+
+
+def _orch_home_is_bare(profile: str) -> bool:
+    """True when the home still NEEDS the template writer (#988 review gate).
+
+    The bare test, measured on the review round: no ``## Role:`` marker in
+    the home's SOUL.md, OR no config.yaml at all. Such a home holds nothing
+    a human put there — template away. A marked home WITH a config may carry
+    hand-written content inside ``## Role:``: the ``orch`` writer
+    regenerates the SOUL from the spec, and the reviewer measured it deleting
+    a 9-line project section from a customized orchestrator home — so the
+    exists path never templates such a home. A missing/unreadable SOUL.md
+    counts as bare (there is nothing readable left to clobber).
+    """
+    home = os.path.join(_hermes_root_home(), "profiles", profile)
+    if not os.path.isfile(os.path.join(home, "config.yaml")):
+        return True
+    try:
+        with open(os.path.join(home, "SOUL.md"), encoding="utf-8") as fh:
+            soul = fh.read()
+    except OSError:
+        return True
+    return "## Role:" not in soul
+
+
+def _apply_orch_template(name: str, registry_path, profile: str,
+                         _run=None) -> str:
+    """Render the orchestrator template + config onto ONE home via ``orch``.
+
+    Returns the step-report token: ``applied`` when the writer changed files,
+    ``already`` when the home already matched, ``skipped:<why>`` when the
+    writer could not be located, ``failed:<why>`` otherwise. Never raises.
+    """
+    try:
+        script = _bootstrap_roles_script()
+        if script is None:
+            return "skipped:no-roles-writer"
+        cmd = [_roles_python(), script, "orch", name,
+               "--hermes-home", _hermes_root_home()]
+        if registry_path:
+            cmd += ["--registry", str(registry_path)]
+        proc = _run_cmd(cmd, os.getcwd(), _run)
+        rc = getattr(proc, "returncode", None)
+        if rc != 0:
+            err = (getattr(proc, "stderr", "") or "").strip()
+            return f"failed:rc={rc}" + (f" {err[:160]}" if err else "")
+        try:
+            report = json.loads(getattr(proc, "stdout", "") or "") or {}
+        except ValueError:
+            return "failed:unparseable orch report"
+        return "applied" if report.get("changed") else "already"
+    except Exception as exc:                     # noqa: BLE001 - never fatal, by design
+        return f"failed:{type(exc).__name__}"
+
+
+def _sync_orch_skills(profile: str, _run=None) -> str:
+    """Copy the shared ORCH_SKILL_PACK into ONE home via ``orch-sync``.
+
+    Returns ``synced`` when SOUL or skills changed, ``already`` on a no-op,
+    ``skipped:<why>``/``failed:<why>`` otherwise. Never raises.
+    """
+    try:
+        script = _bootstrap_roles_script()
+        if script is None:
+            return "skipped:no-roles-writer"
+        cmd = [_roles_python(), script, "orch-sync", "--only", profile,
+               "--hermes-home", _hermes_root_home(), "--json"]
+        proc = _run_cmd(cmd, os.getcwd(), _run)
+        rc = getattr(proc, "returncode", None)
+        if rc != 0:
+            err = (getattr(proc, "stderr", "") or "").strip()
+            return f"failed:rc={rc}" + (f" {err[:160]}" if err else "")
+        try:
+            doc = json.loads(getattr(proc, "stdout", "") or "") or {}
+        except ValueError:
+            return "failed:unparseable orch-sync report"
+        reports = doc.get("profiles") or [{}]
+        first = reports[0]
+        if first.get("soul") != "unchanged" or first.get("skills_added"):
+            return "synced"
+        missing = first.get("skills_missing_source") or []
+        return f"already(no-source:{','.join(missing)})" if missing else "already"
+    except Exception as exc:                     # noqa: BLE001 - never fatal, by design
+        return f"failed:{type(exc).__name__}"
+
+
+def _fan_plugin_payload(profile: str, _run=None) -> str:
+    """Install the per-profile plugin payload into ONE home.
+
+    Returns ``installed`` when anything landed or was refreshed, ``already``
+    when the deployed tree was byte-identical to the payload (clean no-op),
+    ``drifted`` when operator files were preserved and flagged (the copy
+    succeeded; the bootstrap CLI's rc-3 signal), ``skipped:<why>``/
+    ``failed:<why>`` otherwise. Never raises.
+    """
+    try:
+        script = _bootstrap_payload_script()
+        if script is None:
+            return "skipped:no-payload-writer"
+        cmd = [sys.executable or "python3", script, "--profile", profile,
+               "--hermes-home", _hermes_root_home()]
+        proc = _run_cmd(cmd, os.getcwd(), _run)
+        rc = getattr(proc, "returncode", None)
+        if rc == 3:
+            return "drifted"
+        if rc != 0:
+            err = (getattr(proc, "stderr", "") or "").strip()
+            return f"failed:rc={rc}" + (f" {err[:160]}" if err else "")
+        try:
+            summary = json.loads(getattr(proc, "stdout", "") or "") or {}
+        except ValueError:
+            return "failed:unparseable payload report"
+        if summary.get("skipped"):
+            return "skipped:" + str(summary.get("reason", "in-place"))[:120]
+        return "installed" if summary.get("installed") else "empty"
+    except Exception as exc:                     # noqa: BLE001 - never fatal, by design
+        return f"failed:{type(exc).__name__}"
+
+
+def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
+                   orchpad_report=None, template_report=None,
+                   skills_report=None, plugins_report=None) -> str:
     """Step 6a — ensure the ``<name>-orch`` orchestrator profile exists.
 
     The chat transport is ``hermes -p <name>-orch ...``. Before this step,
@@ -550,6 +733,19 @@ def ensure_profile(name: str, _run=None, tier_report=None,
     step creates OR finds gets the pinned package, the plugin files and its own
     ``plugins.enabled`` entry (``orchpad_report`` receives the token). The
     bootstrap hook owns that logic, so this module does not duplicate it.
+
+    t_20559af9 widened the same posture to the three writers of Step
+    6a-roles — ``template_report`` (``hscc.py orch``: template SOUL +
+    config.yaml), ``plugins_report`` (``install_payload.py --profile``: the
+    per-profile payload fan) and ``skills_report`` (``hscc.py orch-sync
+    --only``: the shared orchestrator skill pack). All report tokens; none
+    can fail the step. The payload and skill-pack passes run on BOTH paths;
+    the TEMPLATE writer runs always on the create path but on the exists
+    path only while the home is genuinely bare (no ``## Role:`` SOUL marker,
+    or no config.yaml). Re-measured in review, ``orch`` regenerates the SOUL
+    from the spec and deleted a hand-written project section inside
+    ``## Role:`` from an already-marked home, so a marked home is never
+    re-templated here — it reports ``kept (marked SOUL)`` instead.
     """
     profile = _orch_profile_name(name)
     # Existence probe. A nonzero probe (unreadable environment) is NOT an
@@ -559,8 +755,9 @@ def ensure_profile(name: str, _run=None, tier_report=None,
         listed.returncode == 0 and profile in (listed.stdout or "").split()
     )
     if exists:
-        _report_tier(tier_report, _seed_plugin_tier(profile, _run))
-        _report_orchpad(orchpad_report, _ensure_orchpad(profile, _run))
+        _provision_orch_extras(name, profile, registry_path, _run,
+                               tier_report, orchpad_report, template_report,
+                               skills_report, plugins_report, exists=True)
         return "skipped"
     created = _run_cmd(["hermes", "profile", "create", profile], os.getcwd(), _run)
     if created.returncode != 0:
@@ -568,9 +765,59 @@ def ensure_profile(name: str, _run=None, tier_report=None,
             f"hermes profile create {profile} failed: "
             f"{(created.stderr or '').strip() or '(no error output)'}"
         )
-    _report_tier(tier_report, _seed_plugin_tier(profile, _run))
-    _report_orchpad(orchpad_report, _ensure_orchpad(profile, _run))
+    _provision_orch_extras(name, profile, registry_path, _run,
+                           tier_report, orchpad_report, template_report,
+                           skills_report, plugins_report)
     return "created"
+
+
+def _provision_orch_extras(name, profile, registry_path, _run,
+                           tier_report, orchpad_report, template_report,
+                           skills_report, plugins_report,
+                           exists=False) -> None:
+    """Every post-create provisioning pass. Each pass is never-fatal and
+    reports a token (the repair posture R5 established for the tier: a
+    re-run after a failed first attempt must be able to finish a
+    half-provisioned home).
+
+    The tier, orchpad, payload and skill-pack passes run on BOTH paths.
+    The TEMPLATE pass runs always on the create path, and on the exists
+    path only while the home is genuinely bare — ``exists=True`` arms the
+    gate, whose decision is taken BEFORE the tier pass because that pass
+    can itself create a config.yaml, which would otherwise mask a
+    half-provisioned home's missing config (no config.yaml means
+    re-template).
+
+    Order matters only in one place: the template must precede ``orch-sync``
+    (which refuses a SOUL without the ``## Role:`` markers the template
+    writes). Everything else is independent.
+    """
+    skip_template = (exists and template_report is not None
+                     and not _orch_home_is_bare(profile))
+    _report_tier(tier_report, _seed_plugin_tier(profile, _run))
+    if template_report is not None:
+        if skip_template:
+            _report_field(template_report, "status", "kept (marked SOUL)")
+        else:
+            _report_field(template_report, "status",
+                          _apply_orch_template(name, registry_path, profile, _run))
+    _report_orchpad(orchpad_report, _ensure_orchpad(profile, _run))
+    if plugins_report is not None:
+        _report_field(plugins_report, "status",
+                      _fan_plugin_payload(profile, _run))
+    if skills_report is not None:
+        _report_field(skills_report, "status",
+                      _sync_orch_skills(profile, _run))
+
+
+def _report_field(report, key, value) -> None:
+    """Hand one status token to an interested caller dict. Never raises."""
+    if report is None:
+        return
+    try:
+        report[key] = value
+    except Exception:                            # noqa: BLE001 - reporting only
+        pass
 
 
 def _report_tier(tier_report, status: str) -> None:
@@ -1611,14 +1858,29 @@ def create_project(
     # --- Step 5a: orchestrator profile (<name>-orch) ---
     tier: dict = {}
     orchpad: dict = {}
+    template: dict = {}
+    skills: dict = {}
+    plugins: dict = {}
     try:
-        prof = ensure_profile(name, _run=_run, tier_report=tier,
-                              orchpad_report=orchpad)
+        prof = ensure_profile(name, registry_path=registry_path, _run=_run,
+                              tier_report=tier, orchpad_report=orchpad,
+                              template_report=template,
+                              skills_report=skills,
+                              plugins_report=plugins)
         detail = f"profile {name}-orch {prof}"
         # R5: an unseeded home is not silent. The tier write is best-effort, so its
         # outcome is reported rather than allowed to fail the step.
         if tier.get("status"):
             detail += f", plugins.enabled {tier['status']}"
+        # t_20559af9: the bare-home defect. A home that got only `hermes
+        # profile create` had no Role SOUL, no config (no model api_key), no
+        # plugins and no skills — these three tokens are that repair trail.
+        if template.get("status"):
+            detail += f", template {template['status']}"
+        if plugins.get("status"):
+            detail += f", payload {plugins['status']}"
+        if skills.get("status"):
+            detail += f", skills {skills['status']}"
         # The pad is best-effort too: a missing package/plugin is a warning in
         # the step detail, never a reason to fail project creation.
         if orchpad.get("status"):
