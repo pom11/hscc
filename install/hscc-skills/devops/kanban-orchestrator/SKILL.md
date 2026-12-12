@@ -265,10 +265,14 @@ docs change should carry one line: `Changelog: add changelog.d/<task-id>.md —
 NEVER edit CHANGELOG.md (its [Unreleased] block is generated; see
 changelog.d/README.md).` This keeps the no-touch rule in front of every worker
 at authoring time, which is what prevents the old Unreleased/Fixed merge
-collisions from coming back. Likewise, every card whose handoff says "open a PR" must
-name the base: `gh pr create --base main` (or the project's integration branch) —
-workers left to choose their own base pick sibling worker branches, which strands
-the merge off main.
+collisions from coming back. Likewise, every card whose handoff says "open a PR"
+must carry the mechanical HANDOFF line, verbatim:
+`gh pr create --draft --base main` (or the project's integration branch) —
+`--draft` is a REQUIRED flag, never prose; a worker PR without it is an
+incident. And the HANDOFF closes with: the human reviewer moves the PR.
+Workers left to choose their own base pick sibling worker branches, which
+strand the merge off main, and workers left with a prose "open DRAFT" open
+ready PRs.
 
 If the task graph has dependencies, create the parent cards first, capture their returned ids, and include those ids in the child card's `parents` list during the child `kanban_create` call. Avoid creating all cards in parallel and linking them afterward; that creates a window where the dispatcher can claim a child before its inputs exist.
 
