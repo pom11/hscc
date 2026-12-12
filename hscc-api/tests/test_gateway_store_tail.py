@@ -32,6 +32,7 @@ import pytest
 import gateway_driver as gd
 from gateway_driver import (backfill_named_session, tail_named_session)
 from hermes_gap import require_hermes_state
+from db_seed import append_messages
 from session_event import get_store, reset_stores
 
 
@@ -93,7 +94,7 @@ def _seed_history(state_path: Path, session_id: str, title: str,
                           profile_name=profile)
         db.set_session_title(session_id, title)
         if messages:
-            db.append_messages_batch(session_id, messages)
+            append_messages(db, session_id, messages)
     finally:
         db.close()
 
@@ -170,7 +171,7 @@ def _append_real(state_path: Path, session_id: str, messages: list) -> None:
     """Write NEW on-disk messages as the CLI REPL does (a fresh SessionDB)."""
     db = _make_state_db(state_path)
     try:
-        db.append_messages_batch(session_id, messages)
+        append_messages(db, session_id, messages)
     finally:
         db.close()
 
@@ -288,7 +289,7 @@ def test_tail_no_session_skips_cleanly(tmp_path, monkeypatch, hs_state):
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty.db"
+    state = tmp_path / "state.db"   # 1.0.2 basename rule (was "empty.db")
     _make_state_db(state).close()
     _point_profile_db_at(monkeypatch, state)
 

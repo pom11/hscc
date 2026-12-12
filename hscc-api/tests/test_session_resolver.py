@@ -64,7 +64,24 @@ def _write_registry(tmp_path: Path, projects):
     return str(reg)
 
 
-def _make_state_db(state_path: Path):
+def _state_db(tmp_path: Path, name: str) -> Path:
+    """Return ``<tmp_path>/<name>/state.db`` — a temp store with its own home.
+
+    The 1.0.2 writable ``SessionDB`` ctor REFUSES any ``db_path`` whose basename
+    is not ``state.db`` (``hermes_state.py:213``, measured 2026-12-12: "opens a
+    profile's state.db only, not ...; open the profile folder's store with
+    persistence_assembly.open_persistence(profile_scope(home=...))"), and it
+    treats that parent directory as the profile home. So a store holding an
+    EMPTY sessions table can no longer be spelled ``empty.db`` — the emptiness
+    is in the data (no rows), never in the file name — and it gets its own dir
+    so it cannot be confused with a sibling store in the same tmp_path.
+    """
+    home = tmp_path / name
+    home.mkdir(parents=True, exist_ok=True)
+    return home / "state.db"
+
+
+def _make_state_db(state_path: Path, read_only: bool = False):
     """Return a fresh hermes_state.SessionDB against ``state_path``.
 
     Gated (t_02c98915) here rather than on each test because every real-DB case
@@ -72,10 +89,32 @@ def _make_state_db(state_path: Path):
     state.db through this helper, so a new one cannot appear ungated. The three
     tests that never touch a state.db (unknown project, no board, read failure)
     are unaffected and keep running on a thin interpreter.
+
+    ``read_only`` is a real pass-through, not decoration: the resolver reads
+    through a read-only handle, and only this helper's caller decides which of
+    the two 1.0.2 opens a case exercises.
     """
     require_hermes_state()
     from hermes_state import SessionDB
-    return SessionDB(db_path=state_path)
+    return SessionDB(db_path=state_path, read_only=read_only)
+
+
+def _assert_store_answers_no_row(state_path: Path, title: str) -> None:
+    """Pin that ``state_path`` is a REAL, readable, session-free store.
+
+    ``resolve_named_session_id`` swallows a read failure and reports an honest
+    ``None`` — the behaviour ``test_resolve_read_failure_is_no_session_not_fake``
+    covers on purpose. So an outer ``sid is None`` cannot by itself tell "no such
+    row" apart from "the store could not be read at all", and a case that only
+    checks the former goes green on a broken store. Read the SAME title through
+    the same read-only seam the resolver uses and pin that it ANSWERS ``None``
+    instead of raising: that is the "no session yet" state under test.
+    """
+    db = _make_state_db(state_path, read_only=True)
+    try:
+        assert db.resolve_session_by_title(title) is None
+    finally:
+        db.close()
 
 
 def _seed_session(state_path: Path, title: str, session_id: str,
@@ -97,10 +136,12 @@ def _point_profile_db_at(monkeypatch, state_path: Path):
     ``hermes_cli.profiles`` — the operator's tree, which tests must not touch.
     We swap it for a SessionDB bound to ``state_path`` (the same live seam the
     resolver uses; that boundary function is itself covered by the rest of the
-    suite). ``read_only=True`` is honoured by passing it through.
+    suite). ``read_only`` is passed through, so the resolver reads through a
+    read-only handle exactly as production does — never a writable one that
+    could mask a store the real read path could not open.
     """
     def _open(profile, read_only=False):
-        return _make_state_db(state_path)
+        return _make_state_db(state_path, read_only=read_only)
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db", _open)
 
 
@@ -151,12 +192,19 @@ def test_resolve_unknown_project_not_found(tmp_path):
 
 def test_resolve_no_session_honest_none(tmp_path, monkeypatch):
     """Registered project, but the named session row doesn't exist yet ->
-    honest no-session (None), never a fake id, never a crash."""
+    honest no-session (None), never a fake id, never a crash.
+
+    The store lives at ``<tmp>/profile-empty/state.db``, not ``empty-state.db``:
+    1.0.2 refuses a writable ``SessionDB`` on any other basename (see
+    :func:`_state_db`), and an honest no-session case is exactly that — a real
+    store whose sessions table happens to be empty.
+    """
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
-    state = tmp_path / "empty-state.db"
+    state = _state_db(tmp_path, "profile-empty")
     _make_state_db(state).close()   # an existing but empty sessions table
+    _assert_store_answers_no_row(state, "hscc")
     _point_profile_db_at(monkeypatch, state)
 
     profile, title, sid = resolve_named_session_id("hscc", registry_path=reg)
@@ -367,13 +415,19 @@ def test_endpoint_unknown_project_404(tmp_path, running, token):
 
 
 def test_endpoint_no_session_honest(tmp_path, running, token, monkeypatch):
-    """Known project with no session yet -> has_session false, no fake id."""
+    """Known project with no session yet -> has_session false, no fake id.
+
+    ``tmp_path`` doubles as this server's ``HSCC_DIR``, so the store goes under
+    its own ``profile-empty/`` home rather than as ``empty.db`` beside the
+    config — 1.0.2 requires that shape anyway (see :func:`_state_db`).
+    """
     _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
     _configure_registry(running, str(tmp_path / "registry.yaml"))
-    state = tmp_path / "empty.db"
+    state = _state_db(tmp_path, "profile-empty")
     _make_state_db(state).close()
+    _assert_store_answers_no_row(state, "hscc")
     _point_profile_db_at(monkeypatch, state)
 
     status, payload = _get(running, token, "/v1/projects/hscc/session")
