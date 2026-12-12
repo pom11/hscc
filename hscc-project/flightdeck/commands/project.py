@@ -16,6 +16,25 @@ Commands:
     pull/push       safe fast-forward pull / gated branch push of registered repos
     chat    [name]  open an INTERACTIVE hermes session on the project's
                     orchestrator (the permanent thread the app + WS relay use)
+
+Hermes surface (audited for the 1.0.2 storage cutover, t_c1c51563)
+    This module imports NO Hermes runtime module — not ``hermes_state``,
+    ``hermes_cli``, ``persistence*`` or raw ``sqlite3`` — and it never opens or
+    holds a ``state.db`` handle, so it has no private-attribute surface for the
+    1.0.2 fence (``hermes_state._SessionDB.__getattr__``: anything but the
+    plugin-guide verbs raises ``AttributeError("... use the storage interface
+    instead")``). Hermes is reached two ways only:
+
+      * the ``hermes`` CLI as a child process (``cmd_chat`` / ``_resume_argv``
+        argv, handed to ``tmux_chat``), and
+      * the ``_session_db`` / ``_default_db`` seams, which this module passes
+        THROUGH unopened — the handle is opened, read and closed in
+        :mod:`flightdeck.core.session_discovery` /
+        :mod:`flightdeck.core.project_lifecycle`, and any further port onto the
+        1.0.2 storage interface (``persistence_assembly``) belongs there.
+
+    Pinned by ``tests/test_project_hermes_surface.py``. A new Hermes import or
+    a db-handle attribute call here is that audit failing, not a detail.
 """
 
 from __future__ import annotations
@@ -887,8 +906,12 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     Lists the project's sessions — the permanent CLI orchestrator session AND
     the Telegram ones whose ``thread_id`` equals the project's registry
     ``topic`` — with id, title, message count, first/last activity and source,
-    newest first. Read-only: it opens every state.db through Hermes' own
-    ``SessionDB`` in read-only mode; nothing is ever written.
+    newest first. Read-only, and not this command's own open either: every
+    state.db is opened in :mod:`flightdeck.core.session_discovery` through
+    Hermes' read-only opener and closed there; nothing is ever written.
+    Post-1.0.2 that opener is the deprecated compat ``SessionDB``, which carries
+    only the plugin-guide verbs, so a count here is whatever that reader could
+    resolve — the numbers are discovery's, never recomputed here.
 
     Name & ordering: called ``sessions`` (not ``history`` / ``list``) to match
     ``hermes sessions`` — the CLI the data actually comes from — so the
