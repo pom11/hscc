@@ -1515,6 +1515,25 @@ class _FakeProfileDB:
         }
         return sid
 
+    def ensure_titled_session(self, sid, *, source, model, title,
+                              profile_name=None):
+        """ApiSessionStore surface (t_8524b2aa): create + title in one step,
+        idempotent on a held title — same contract as the real seam verb."""
+        for r in self.rows.values():
+            if r.get("title") == title:
+                return "exists", None
+        row = {
+            "id": sid, "source": source, "title": title,
+            "message_count": 0, "input_tokens": 0,
+            "compression_failure_error": None,
+            "compression_fallback_streak": 0,
+            "compression_ineffective_count": 0,
+            "model": model, "profile_name": profile_name,
+            "started_at": 0,
+        }
+        self.rows[sid] = row
+        return "created", sid
+
     def close(self):
         self.closed = True
 
