@@ -224,6 +224,26 @@ _REPO_CACHE: "collections.OrderedDict[str, object]" = collections.OrderedDict()
 _REPO_CACHE_MAX = 32
 _FAILED = object()
 
+#: Is the public storage interface the PRIMARY transcript read? **No, yet.**
+#:
+#: The port is written and works — a ``DISPLAY`` page reads through
+#: ``MessageRepository`` and renders byte-identically to the SQL page for any
+#: window it is given (measured). What is NOT settled is the INITIAL WINDOW:
+#: the fallback positions by raw row id (``MAX(id) - page``, then the WHERE
+#: clause filters), so a panel opens on the display rows that happen to survive
+#: inside a raw-id window of ``INITIAL_SESSION_ROWS``. A deduped ``DISPLAY``
+#: read has no raw-id window to take — it refuses ``after_id`` outright and
+#: pages by display-row ``offset`` — so positioning it at ``count - page``
+#: selects a DIFFERENT and much larger set. Measured on one real 1.0.2
+#: session: 600 lines through the public path against 65 through the fallback.
+#:
+#: That is a visible behaviour change on the panel this card was asked not to
+#: change, so the public read stays behind this flag until the window semantic
+#: is decided (raw-id-window parity, or an explicit decision to redefine
+#: ``INITIAL_SESSION_ROWS`` as a display-row window). Flipping it to True is a
+#: one-line change with the parity probe as its gate.
+PUBLIC_PRIMARY = False
+
 
 def _public_message_repo(path: str):
     """The ``MessageRepository`` for one ``state.db``, or None.
@@ -284,26 +304,38 @@ def _row_value(row, name: str):
     return getattr(row, name, None)
 
 
-def public_transcript_rows(repo, session_id: str, after, limit: int):
+def public_transcript_rows(repo, session_id: str, offset, limit: int):
     """One page of the display set from the public interface.
 
     ``None`` when the read is unavailable or shaped unexpectedly (→ fallback);
-    a list (possibly empty) when hermes answered. ``(after_id, limit)`` keyset
-    paging is hermes' own contract for this, and the rows come back in
-    insertion order, which is the order the panel prints.
+    a list (possibly empty) when hermes answered. ``offset`` is a count of
+    DISPLAY rows already consumed, never a row id — see
+    :meth:`SessionTail._public_rows` for why keyset paging is refused here.
     """
     try:
         from persistence.conversation.messages import TranscriptRead, TranscriptView
 
         page = repo.read_transcript(
             session_id,
-            TranscriptRead(view=TranscriptView.DISPLAY, after_id=after,
-                           limit=limit))
+            TranscriptRead(view=TranscriptView.DISPLAY,
+                           offset=offset or 0, limit=limit))
     except Exception:  # noqa: BLE001 — unreadable is the fallback's job
         return None
     if page is None:
         return []
     return list(page)
+
+
+def display_count(repo, session_id: str):
+    """How many DISPLAY rows the session has, or None if unreadable.
+
+    The public analogue of the fallback's ``SELECT MAX(id)``: one count, so
+    positioning a new tail costs a query and not a walk of the store.
+    """
+    try:
+        return int(repo.display_count(session_id))
+    except Exception:  # noqa: BLE001 — unreadable is the fallback's job
+        return None
 
 
 def _open_ro(path: str):
@@ -593,6 +625,9 @@ class SessionTail:
         self.session_id = session_id
         self.page = page
         self.cursor = None            # None = not positioned yet
+        #: DISPLAY rows consumed on the public path. An offset, NOT a row id —
+        #: a deduped display read refuses ``after_id`` (see ``_public_rows``).
+        self._offset = 0
         self.announced: set[str] = set()
         #: ``(full, short)`` per display line, both built once on read.
         self.lines: collections.deque[tuple[str, str]] = \
@@ -610,20 +645,37 @@ class SessionTail:
         reachable for this store" and the caller drops to :meth:`_poll_sqlite`
         — the same panel, the older door. ``ok=True`` with a non-None ``rows``
         means hermes answered and those rows are the whole truth for this tick.
+
+        PAGING IS OFFSET, NOT KEYSET, AND THAT IS LOAD-BEARING. The contract
+        refuses ``after_id`` on a display read — ``TranscriptRead.__post_init__``
+        raises ``ValueError("after_id is incompatible with include_compacted
+        (deduped display reads use offset paging)")`` — because ``DISPLAY``
+        dedupes to one row per logical message, so a stored row id is not a
+        monotonic display position. Getting this wrong does not fail loudly:
+        the raise lands in the ``except`` below, ``ok`` comes back False, and
+        the tail silently reads the fallback forever while every test stays
+        green. So the cursor advances by DISPLAY ROWS CONSUMED, not by row id.
         """
         repo = _public_message_repo(self.path)
         if repo is None:
             return None, False
-        if self.cursor is None:
-            # Not positioned yet: the public read has no cheap MAX(id), so
-            # take a page from the end and let the tail start there.
-            page = public_transcript_rows(repo, self.session_id, None, self.page)
-            if page is None:
-                return None, False
-            self.cursor = (_row_value(page[-1], "id") if page else 0) or 0
+        total = display_count(repo, self.session_id)
+        if total is None:
+            return None, False
+        if total == 0:
+            return [], True                         # the session has no rows yet
+        if self.cursor is None or total < self._offset:
+            # First look, or the display set SHRANK under us (a compaction, a
+            # rewind, a deletion). The fallback sees that as `hi < cursor` on
+            # stored ids; here it is the count dropping below the offset we
+            # have consumed. Restart rather than park past the end forever,
+            # where a tail adds nothing and never recovers.
+            self._offset = max(0, total - self.page)
+            self.cursor = self._offset
             self.announced.clear()
-            return page, True
-        rows = public_transcript_rows(repo, self.session_id, self.cursor,
+        if self._offset >= total:
+            return [], True                         # nothing appended since
+        rows = public_transcript_rows(repo, self.session_id, self._offset,
                                       self.page)
         if rows is None:
             return None, False
@@ -635,7 +687,11 @@ class SessionTail:
         Kept because the interpreter that ships ``hscc`` has no hermes
         packages at all, and a store predating ``persistence`` has no such
         module. Read-only ``mode=ro``, and an unreadable store is no new lines.
+
+        Sets ``_offset`` to ``None`` so a store that has only ever been read
+        this way never feeds a half-advanced offset back into a public read.
         """
+        self._offset = None
         try:
             with _open_ro(self.path) as conn:
                 # One pragma per db file, cached (see ``reasoning_columns``): a
@@ -660,21 +716,25 @@ class SessionTail:
                                      "limit": self.page}).fetchall()
         except (sqlite3.Error, OSError):
             return False                    # unreadable store = no new lines
-        return self._absorb(rows, fallback_hi=hi)
+        self.cursor = rows[-1]["id"] if rows else hi
+        return self._absorb(rows)
 
-    def _absorb(self, rows, fallback_hi=None) -> bool:
-        """Render one page into ``self.lines`` and advance the cursor."""
-        added = False
-        if rows:
-            lines = _row_lines(rows, self.announced)
-            if len(self.announced) > ANNOUNCED_MAX:
-                self.announced.clear()      # bounded; costs at most one repeat line
-            for entry in lines:
-                self.lines.append(entry)
-            added = bool(lines)
-        self.cursor = (_row_value(rows[-1], "id") if rows else fallback_hi) \
-            or self.cursor or 0
-        return added
+    def _absorb(self, rows) -> bool:
+        """Render one page into ``self.lines``. Moves no cursor.
+
+        Deliberately does not touch ``self.cursor``: the two read paths count
+        in different units — the public one in DISPLAY rows consumed, the
+        fallback in stored row ids — and letting a shared helper write the
+        cursor is how one path's unit leaks into the other's.
+        """
+        if not rows:
+            return False
+        lines = _row_lines(rows, self.announced)
+        if len(self.announced) > ANNOUNCED_MAX:
+            self.announced.clear()          # bounded; costs at most one repeat line
+        for entry in lines:
+            self.lines.append(entry)
+        return bool(lines)
 
     def poll(self) -> bool:
         """Read appended rows; True when display lines were added.
@@ -683,10 +743,15 @@ class SessionTail:
         """
         if not self.path or not self.session_id or not os.path.isfile(self.path):
             return False
-        rows, ok = self._public_rows()
-        if not ok:
-            return self._poll_sqlite()
-        return self._absorb(rows, fallback_hi=self.cursor)
+        if PUBLIC_PRIMARY:
+            rows, ok = self._public_rows()
+            if ok:
+                # Advance by DISPLAY rows CONSUMED. Never a row id: a deduped
+                # display read has no monotonic stored-id position.
+                self.cursor = (self._offset or 0) + len(rows or [])
+                self._offset = self.cursor
+                return self._absorb(rows)
+        return self._poll_sqlite()
 
     def view(self, tools_only: bool, short: bool = False) -> list[str]:
         rows = list(self.lines)
