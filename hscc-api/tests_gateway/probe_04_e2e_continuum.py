@@ -17,6 +17,19 @@ Proves, by real execution:
      live — each reported honestly, never a silent wedge / fabricated success.
 
 Run: ~/.hermes/hermes-agent/venv/bin/python probe_04_e2e_continuum.py
+
+Exit-code / environment contract (measured, t_4a881570):
+- An isolated `hermes serve --isolated` must already be listening on
+  PROBE04_PORT with HERMES_HOME == PROBE04_HOME (setup_iso_home.sh +
+  FINDINGS_gateway_protocol.md recipe); the probe itself never boots it.
+- Sessions seeded here MUST use profile_name="default": the scratch home
+  serves only its home profile, and 1.0.2 session authority refuses resume
+  of a session stored under a foreign profile (gateway run_inbound.py
+  profile_mismatch). Seeding "hscc-orch" here makes B3/B4 silently never
+  admit and B5 answer `permission_denied field=subscription detail=resume
+  required` — it is NOT a reply-window problem.
+- worker-model at :4000 is a reasoning model but measured ~5s user-admit /
+  ~10s full round-trip once resume works; the fixed 90s windows are ample.
 """
 import json, os, sys, time, tempfile, traceback
 from pathlib import Path
@@ -86,8 +99,12 @@ def _append_public(session_id, messages):
 def seed_named_session():
     db = SessionDB(db_path=STATE_DB)
     try:
+        # 1.0.2 session authority refuses resume of a session stored under a
+        # profile the serving gateway does not own (profile_mismatch ->
+        # RESUME_GONE, then prompt.submit surfaces as `resume required`).
+        # The isolated scratch gateway serves only its home profile.
         db.create_session(SID, source="cli", model="worker-model",
-                          profile_name="hscc-orch")
+                          profile_name="default")
         db.set_session_title(SID, "hscc")
     finally:
         db.close()
@@ -106,8 +123,12 @@ def read_session_messages(sid):
     finally:
         db.close()
 
-def _seed_named(title, profile="hscc-orch", sid=None):
-    """Seed a named session (titled `title`) into the scratch state.db."""
+def _seed_named(title, profile="default", sid=None):
+    """Seed a named session (titled `title`) into the scratch state.db.
+
+    `profile` MUST name a profile the isolated gateway serves (the scratch
+    home only has `default`): a foreign profile_name is refused resume by
+    1.0.2 session authority and the live checks die silently."""
     sid = sid or f"20260930_e2e_{title}"
     db = SessionDB(db_path=STATE_DB)
     try:
@@ -218,14 +239,21 @@ def main():
     # operator does (`hermes chat --continue <project>`), the same seam the
     # resolver uses — and ask the resumed session to echo what it can see, so
     # the phone message being in its context is proven by the machine-side CLI.
+    # Retrieval proof, not echo proof: ask the resumed session to reproduce
+    # the phone message VERBATIM. The asserted phrase is only obtainable
+    # from session history — it is deliberately absent from this prompt
+    # (a token in the prompt can be echoed without any retrieval: measured,
+    # t_4a881570 F5.5).
     print("\n--- B5) CLI --continue dump of the named session ---")
     os.environ["HERMES_HOME"] = str(SCRATCH_HOME)
     os.environ["HERMES_DELEGATED_CHILD_CONTEXT"] = "0"
     import subprocess, sqlite3
     hermes_bin = os.path.join(os.path.dirname(sys.executable), "hermes")
+    RETRIEVAL_PROOF = "hello from the phone over the bridge"
     cli_cmd = [hermes_bin, "chat", "--continue", "hscc", "-q",
-               ("In our conversation history there is a message tagged "
-                f"{PHONE_TAG}. Reply with exactly that tag followed by CONTINUED_OK."),
+               ("Earlier in our conversation history a message arrived from a "
+                "phone. Reply with exactly what that message said, verbatim, "
+                "and nothing else."),
                "-Q"]
     print("   cmd:", " ".join(cli_cmd))
     # Only one surface drives the turn at a time (design §2): the driver's
@@ -258,13 +286,13 @@ def main():
             p = subprocess.run(cli_cmd, capture_output=True, text=True, timeout=90,
                                env={k: v for k, v in os.environ.items()})
             last_out = (p.stdout or "") + "\n" + (p.stderr or "")
-            if PHONE_TAG in (p.stdout or ""):
+            if RETRIEVAL_PROOF in (p.stdout or ""):
                 done = True
                 print("   exit:", p.returncode, f"(attempt {attempt + 1})")
                 print("   stdout tail:\n", (p.stdout or "")[-600:])
                 print("   stderr tail:\n", (p.stderr or "")[-400:])
                 break
-            print("   no phone tag in output; retrying...")
+            print("   no verbatim phone phrase in output; retrying...")
             _t.sleep(10)
         except Exception as exc:
             print("   CLI attempt failed:", repr(exc))
@@ -272,7 +300,7 @@ def main():
     if not done:
         print("   last stdout/stderr:\n", last_out)
     check("B5 CLI --continue sees full history (phone msg in session dump)",
-          done, "phone tag present in CLI-visible session output")
+          done, "verbatim phone phrase present in CLI-visible session output")
 
     # ------------------------------------------------------------------ #
     # C) Honest error paths
@@ -309,7 +337,7 @@ def main():
     reg3 = write_registry(tmp, "wallproj", session="wallproj")
     # Seed a session for wallproj so resolution succeeds, then make the
     # opener's get_messages fail -> simulate a backfill failure while live.
-    _seed_named("wallproj", "wallproj")
+    _seed_named("wallproj", "default")
     saved_open = routes_orchestrator._open_profile_session_db
     def _broken_open(profile, read_only=False):
         db = SessionDB(db_path=STATE_DB)
