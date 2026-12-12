@@ -99,7 +99,7 @@ from the same day. Verified with
 `git merge-base --is-ancestor <sha> v1.0.2` — both are ancestors of the
 target tag. This is the upstream fix behind the symptom recorded on
 ecofire-flows card **t_cfee0613**: a cold-started profile's registered MCP
-toolset drifting from config (BC tools invisible until `/reload-mcp`). §4
+toolset drifting from config (BC tools invisible until `/reload mcp`). §4
 accepts this release only when the cold listing works without the reload.
 
 ---
@@ -462,7 +462,7 @@ deleted, so every step is an `mv` back.
    ```
    (single-shot cold start, no reload of any kind) must list the **6 BC
    tools COLD** — the six page-tool entries configured for
-   `ecofire-bc-sandbox` — **without** running `/reload-mcp`. This is the
+   `ecofire-bc-sandbox` — **without** running `/reload mcp`. This is the
    direct regression test for the §1.4 registration-drift fix. If the
    listing is short until a reload, the release does not ship.
 
