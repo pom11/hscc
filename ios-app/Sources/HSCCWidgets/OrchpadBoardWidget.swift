@@ -17,10 +17,11 @@ import WidgetKit
 // THE LAYOUT. `OrchpadReading`'s flat list draws a prefix of the wire
 // order; this surface draws GROUPS — one section per board name, rows in
 // wire order under their own header, a "+n more" tail on a truncated
-// section, and a "+N more boards" footer when whole labelled boards fall
-// outside `groupLimit` (see OrchpadBoard's honesty rules). Every number
-// printed is `OrchpadBoard`'s answer over the FULL group, never over the
-// drawn rows.
+// section, and the `OrchpadBoardSections.footer` when whole groups fall
+// outside `groupLimit` (see OrchpadBoard's honesty rules: a cut board says
+// "+N more boards", a cut no-label group says "+K more items"). Every
+// number printed is `OrchpadBoard`'s answer over the FULL group, never
+// over the drawn rows.
 //
 // NOT DRAWN (the card's own rule, the family's §7 ruling at the same
 // fields): the mockup's per-group age words ("oldest 11d", "newest
@@ -177,10 +178,11 @@ struct LargeOrchpadBoard: View {
             ForEach(sections.groups, id: \.name) { group in
                 BoardSection(group: group, clock: clock)
             }
-            // Cut boards announce themselves: the header still counts every
-            // item, so a frame drawing two of N sections stays honest only
-            // while it says so. nil footer when nothing was cut — no claim
-            // of a truncation that did not happen.
+            // A cut group announces itself, whichever group it is: the
+            // header still counts every item, so a frame drawing two of N
+            // sections stays honest only while it says so. nil footer when
+            // nothing was cut — no claim of a truncation that did not
+            // happen.
             if let footer = sections.footer {
                 Text(footer)
                     .font(NativeStyle.micro())
@@ -193,35 +195,14 @@ struct LargeOrchpadBoard: View {
         .accessibilityLabel(accessibilitySummary)
     }
 
-    /// One spoken line per drawn row, grouped by section name — the
-    /// combine-label the visual section headers say in layout. The
-    /// footer, when drawn, is spoken too: a hidden section the ear does
-    /// not hear is the same dishonesty the eye must not see.
+    /// The one spoken line is the projection's own answer, not a copy of
+    /// it: `OrchpadBoard.spokenSummary` is what the decode gate runs
+    /// against the committed fixtures, so the sentence the ear hears is
+    /// executed by a gate rather than restated as prose about this view.
     private var accessibilitySummary: String {
-        let groups = sections.groups
-        let tallies = groups.map { OrchpadBoard.groupTally($0) }.joined(separator: "; ")
-        let rows = groups.map { group in
-            "\(group.name): " + group.rows.map { row in
-                "#\(row.id) \(row.title)"
-                    + (OrchpadReading.isDone(row.status)
-                        ? " (done)"
-                        : (OrchpadBoard.dueWord(row, now: clock).map { ", due \($0.word)" } ?? ""))
-            }.joined(separator: ", ")
-                + (group.hidden > 0 ? ", +\(group.hidden) more" : "")
-        }.joined(separator: "; ")
-        var spoken = "Orchpad board. \(OrchpadBoard.headerTally(entry.items)). \(tallies). \(rows)"
-        if let footer = sections.footer { spoken += ". \(footer)" }
-        return spoken
-    }
-}
-
-extension OrchpadBoard {
-    /// The row's due word + how far off it is — the next-up surface's own
-    /// answer (`OrchpadNextUp.dueWord`), surfaced here under the board's
-    /// name so the view imports one vocabulary, never a second copy.
-    static func dueWord(_ item: OrchpadItemRow, now: Date,
-                        calendar: Calendar = .current) -> OrchpadNextUp.DueWord? {
-        OrchpadNextUp.dueWord(item, now: now, calendar: calendar)
+        OrchpadBoard.spokenSummary(items: entry.items,
+                                   sections: sections,
+                                   now: clock)
     }
 }
 
