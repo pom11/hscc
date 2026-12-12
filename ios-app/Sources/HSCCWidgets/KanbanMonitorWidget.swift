@@ -674,10 +674,12 @@ struct KanbanMonitorErrorPane: View {
 }
 
 private struct BoardsLegend: View {
+    @Environment(\.widgetStyle) private var style
+
     var body: some View {
         HStack(spacing: 8) {
             legend("running", NativeStyle.accent)
-            legend("todo", Color.secondary)
+            legend("todo", style.secondaryTextColor)
             legend("blocked", NativeStyle.warn)
         }
         .font(NativeStyle.small())
@@ -702,6 +704,7 @@ private struct StackedBoardBar: View {
     let row: KanbanBoardRow
     let maxOpen: Int
     var height: CGFloat = 8
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         GeometryReader { geometry in
@@ -711,7 +714,7 @@ private struct StackedBoardBar: View {
                 : 0
             HStack(spacing: 0) {
                 segment(row.running ?? 0, total: total, width: width, color: NativeStyle.accent)
-                segment(row.todo ?? 0, total: total, width: width, color: Color.secondary)
+                segment(row.todo ?? 0, total: total, width: width, color: style.secondaryTextColor)
                 segment(row.blocked ?? 0, total: total, width: width, color: NativeStyle.warn)
             }
             .frame(width: max(2, width), alignment: .leading)
@@ -794,6 +797,7 @@ private struct NoOpenCards: View {
 private struct WorkerSlotStrip: View {
     let running: Int
     let cap: Int?
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -801,7 +805,7 @@ private struct WorkerSlotStrip: View {
                 HStack(spacing: 3) {
                     ForEach(0..<min(cap, 24), id: \.self) { index in
                         RoundedRectangle(cornerRadius: 2)
-                            .fill(index < running ? NativeStyle.accent : Color.secondary.opacity(0.2))
+                            .fill(index < running ? NativeStyle.accent : style.secondaryTextColor.opacity(0.2))
                             .frame(height: 8)
                     }
                 }
@@ -827,6 +831,7 @@ private struct BoardScopeBody: View {
     let entry: KanbanMonitorEntry
     let row: KanbanBoardRow
     let family: WidgetFamily
+    @Environment(\.widgetStyle) private var style
 
     private var titleLimit: Int {
         switch family {
@@ -842,10 +847,10 @@ private struct BoardScopeBody: View {
             StackedBoardBar(row: row, maxOpen: max(row.openCards, 1), height: 8)
             HStack(spacing: 10) {
                 count(row.running, "run", NativeStyle.accent)
-                count(row.todo, "todo", Color.secondary)
+                count(row.todo, "todo", style.secondaryTextColor)
                 count(row.blocked, "blk", NativeStyle.warn)
                 Spacer(minLength: 0)
-                count(row.done, "done", Color.secondary)
+                count(row.done, "done", style.secondaryTextColor)
             }
             if family == .systemSmall {
                 if let first = entry.runningTitles.first {

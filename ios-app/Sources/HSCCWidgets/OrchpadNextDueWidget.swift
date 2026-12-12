@@ -179,7 +179,7 @@ struct SmallOrchpadNextDue: View {
                 Spacer(minLength: 0)
                 Text(OrchpadNextDue.relativeLabel(dayDelta: sel.dayDelta))
                     .font(NativeStyle.small())
-                    .foregroundStyle(sel.dayDelta < 0 ? NativeStyle.bad : Color.secondary)
+                    .foregroundStyle(sel.dayDelta < 0 ? NativeStyle.bad : style.secondaryTextColor)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(OrchpadNextDue.weekdayText(sel.dueDay))

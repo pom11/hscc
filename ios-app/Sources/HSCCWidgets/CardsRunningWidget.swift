@@ -434,6 +434,7 @@ struct CardsRunningRectangularView: View {
 
 struct CardsRunningSmallView: View {
     let entry: CardsRunningEntry
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         Group {
@@ -503,7 +504,10 @@ struct CardsRunningSmallView: View {
             Spacer(minLength: 4)
             Text(value)
                 .font(NativeStyle.number(13))
-                .foregroundStyle(warn ? NativeStyle.warn : Color.primary)
+                // The neutral value ink comes from the resolved style: a
+                // Color.primary VALUE follows the system scheme, not the
+                // surface's theme (WIDGET-THEME-INK, measured).
+                .foregroundStyle(warn ? NativeStyle.warn : style.primaryTextColor)
         }
     }
 }

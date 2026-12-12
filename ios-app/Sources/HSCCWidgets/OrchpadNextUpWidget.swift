@@ -246,7 +246,7 @@ private struct NextUpRow: View {
         switch row.priority {
         case 3: return NativeStyle.bad
         case 2: return NativeStyle.warn
-        default: return Color.secondary
+        default: return style.secondaryTextColor
         }
     }
 }

@@ -192,7 +192,12 @@ struct MediumOrchpadHealth: View {
                 // .secondary draws an INDISTINGUISHABLE bar on the
                 // .quaternary track (pixel-proven, the w11 ember render);
                 // a dimmed primary ink is the visible neutral in both themes.
-                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: Color.primary.opacity(0.55))
+                // Read from the resolved style, never the Color.primary
+                // constant: a Color value of it follows the system scheme,
+                // not the theme, and disappears on the dark themes
+                // (WIDGET-THEME-INK, measured delta 1-15 per 255).
+                bucketRow("P1", stats.p1, max: stats.maxBucket,
+                          tint: style.primaryTextColor.opacity(0.55))
             }
             .padding(.top, 2)
             Spacer(minLength: 0)
