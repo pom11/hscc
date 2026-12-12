@@ -1,17 +1,16 @@
 """The PR-state prohibition in every worker SOUL (t_dd1aa267, task t_3bb67ae0;
 verb scrub + mechanized --draft + identity rule from t_757de8fa).
 
-Incident trail: hscc #920 was readied, merge-queued and merged at
-01:35-01:40 by its OWN worker — a backend-engineer, an ordinary
-implementation role — whose log quoted its card's HANDOFF line as
-authorization; #923 was readied the same way at 02:01. The rule from #914
-lived only in roles/reviewer.yaml's identity text, so no other worker role
-carried it. Then 2026-12-11/12 (reviewer's 3rd warning): worker PRs
-#945/#947/#948/#950/#952 opened NOT-draft despite HANDOFFs saying 'open
-DRAFT', and a worker comment signed '(reviewer)' self-approved #947 minutes
-before a queue action merged it. Diagnosis: the prohibition's own recital of
-`gh pr ready` / `gh pr merge` / `hscc merge-queue add` handed workers the
-command vocabulary they used. Fix: scrub it.
+Incident trail (the original, provable one): hscc #920 was readied,
+merge-queued and merged at 01:35-01:40 by its OWN worker — a
+backend-engineer, an ordinary implementation role — whose log quoted its
+card's HANDOFF line as authorization; #923 was readied the same way at
+02:01. The rule from #914 lived only in roles/reviewer.yaml's identity text,
+so no other worker role carried it. The 2026-12-12 verb scrub (t_757de8fa)
+is preventive hardening with NO incident claim: a rule that recites the
+forbidden commands hands a worker the command vocabulary it must never
+hold, so the block names no command at all and these tests scan for the
+vocabulary instead.
 
 The block lives ONCE in ``generator._PR_STATE_PROHIBITION`` and is appended
 to ``generator._WORKER_OPS``, so every non-orchestrator role's SOUL carries
@@ -49,10 +48,9 @@ BLOCK_MARKERS = (
 )
 
 # The forbidden command vocabulary. NOTHING a worker role composes may carry
-# these strings — not even to forbid them. Trail: #945/#947/#948/#950/#952
-# opened NOT-draft and a worker comment signed '(reviewer)' to self-approve
-# #947 minutes before a queue action merged it (2026-12-11/12, reviewer's 3rd
-# warning). Ready/queue/merge is the human reviewer's ONLY.
+# these strings — not even to forbid them: a rule naming the commands hands
+# a worker the command vocabulary it must never hold (t_757de8fa, preventive
+# scrub — no incident claim). Ready/queue/merge is the human reviewer's ONLY.
 BANNED = (
     "gh pr ready",
     "gh pr merge",
@@ -107,7 +105,7 @@ def test_worker_souls_carry_no_forbidden_pr_vocabulary():
 def test_worker_souls_do_not_sign_the_reviewing_seat():
     """Identity rule (t_757de8fa item 3): the shipped worker text itself must
     never carry a '(reviewer)' / '(maintainer)' sig or an 'approved by' line
-    — the #947 self-approval read exactly like that."""
+    — only the human's own words carry that seat."""
     for spec in _worker_specs():
         soul = generator.compose_soul(spec, base_identity="BASE")
         for sig in FAKE_SEAT_SIGS:
@@ -153,8 +151,8 @@ def _handoff_boilerplate():
 
 def test_handoff_template_carries_the_draft_flag_and_the_seat_rule():
     """The HANDOFF template spells `gh pr create --draft` and states the
-    human reviewer moves the PR — prose 'open DRAFT' is what failed
-    #945/#947/#948/#950/#952."""
+    human reviewer moves the PR — the --draft flag is spelled mechanically,
+    never left to prose."""
     boiler = _handoff_boilerplate()
     assert "`gh pr create --draft" in boiler
     assert "REQUIRED flag, never prose" in boiler
@@ -192,6 +190,66 @@ def test_worker_ops_block_names_every_forbidden_action():
     block = generator._WORKER_OPS.format(name="coder")
     for marker in BLOCK_MARKERS:
         assert marker in block, marker
+
+
+# ── ban scope: base-branch change is banned, resolve-sense rebase is not ────
+# #966 review fixup (t_cddb30da). The forbidden-action enumeration is what a
+# worker obeys word-for-word; it once named 'rebase a PR onto another branch',
+# which reads as banning the merge-queue resolve step — a step that explicitly
+# tells a worker to `git rebase origin/main` and push its OWN card branch.
+# The enumeration bans CHANGING A PR'S BASE BRANCH and nothing rebase-shaped.
+FORBIDDEN_ENUM_HEAD = "No other PR action is yours. "
+FORBIDDEN_ENUM_TAIL = " are the human reviewer's alone."
+
+
+def _forbidden_actions(block):
+    """The exact forbidden-action enumeration, sliced out of the block."""
+    enum = block.split(FORBIDDEN_ENUM_HEAD, 1)[1]
+    return enum.split(FORBIDDEN_ENUM_TAIL, 1)[0]
+
+
+def test_forbidden_enumeration_bans_base_change_never_rebase():
+    """Pin the guard's SCOPE: 'change a PR's base branch' is in the list,
+    'rebase' is nowhere in it — a resolve card's rebase instruction must not
+    be caught by the ban."""
+    block = generator._WORKER_OPS.format(name="coder")
+    actions = _forbidden_actions(block)
+    # the ban names the base-branch change, whole and verbatim,
+    assert "change a PR's base branch" in actions
+    # and never a rebase — in any casing, in any phrasing.
+    assert "rebase" not in actions.lower(), actions
+    # the old catch-all phrasing may never come back.
+    assert "onto another branch" not in block
+
+
+def test_block_states_resolve_rebase_is_allowed():
+    """The worker-facing text says the allowed thing OUT LOUD: rebasing
+    your own card branch onto origin/main when a resolve card asks is
+    ordinary card work, not a PR-state move."""
+    block = generator._WORKER_OPS.format(name="coder")
+    assert "Rebasing your own card branch onto origin/main when a resolve " \
+           "card asks for it is not one of those and stays allowed" in block
+
+
+def test_scope_predicate_is_live_positive_control():
+    """A predicate that cannot fire is decoration: each action of the
+    block's OWN enumeration is tested as a substring detector — a
+    base-branch-change sentence must trip it, a resolve-step rebase
+    instruction must trip nothing."""
+    actions = _forbidden_actions(generator._WORKER_OPS.format(name="coder"))
+    detectors = [a.strip().removeprefix("or ").strip().lower()
+                 for a in actions.split(",")]
+
+    def trips(sentence):
+        low = sentence.lower()
+        return [d for d in detectors if d in low]
+
+    base_change = "Repoint the PR to the release line — change a PR's base " \
+                  "branch onto release."
+    assert "change a pr's base branch" in trips(base_change)
+    resolve_step = "Resolve the conflict: git rebase origin/main, then push " \
+                   "your own card branch."
+    assert trips(resolve_step) == [], trips(resolve_step)
 
 
 def test_orchestrator_blocks_do_not_carry_the_worker_prohibition():

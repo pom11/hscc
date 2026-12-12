@@ -1674,6 +1674,20 @@ def test_reviewer_soul_handoff_line_is_not_authorization():
         "how #907 merged without a human hand on it")
 
 
+def test_reviewer_identity_is_one_folded_paragraph():
+    """#966 review fixup (t_cddb30da): the identity is a folded single-
+    quoted scalar — a blank line between content lines renders as a LINE
+    BREAK in the composed SOUL, fragmenting the paragraph the reviewer
+    reads. The PR-state edit once did exactly that. Pin: with every content
+    line adjacent, the whole identity folds to ONE paragraph, so a stray
+    blank line inside the scalar fails here."""
+    identity = rolelib.load_spec(_REVIEWER_SPEC)["identity"]
+    assert "\n" not in identity.strip(), (
+        "roles/reviewer.yaml identity carries line breaks — a blank line "
+        "inside the folded scalar becomes a line break in the composed "
+        "SOUL; keep every content line adjacent")
+
+
 # -- top-level onboarding.* preservation (t_7ef65bf3 / 12:24 fleet freeze) --
 #
 # `hscc bootstrap --yes` regenerates every profile config.yaml through
