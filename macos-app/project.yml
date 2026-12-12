@@ -142,6 +142,7 @@ targets:
       - path: ../ios-app/Sources/Shared/OrchpadNextDue.swift
       # The next-up list's order + copy (t_e3ce9829), same rule.
       - path: ../ios-app/Sources/Shared/OrchpadNextUp.swift
+      - path: ../ios-app/Sources/Shared/OrchpadHealth.swift
       # "Test connection" here runs the same per-address probe as iOS: one row
       # per saved address, one overall line, one last-working update.
       - path: ../ios-app/Sources/Shared/ConnectionAddressProbe.swift
@@ -326,6 +327,7 @@ targets:
       - path: ../ios-app/Sources/Shared/OrchpadNextDue.swift
       # The next-up list's order + copy (t_e3ce9829), same rule.
       - path: ../ios-app/Sources/Shared/OrchpadNextUp.swift
+      - path: ../ios-app/Sources/Shared/OrchpadHealth.swift
       - path: ../ios-app/Sources/Shared/ClusterNodeTally.swift
       # The monitor view-model (t_61ed3f5e): the widget cards draw the CLI's
       # own host and serving cells rather than re-deriving units and rounding.
