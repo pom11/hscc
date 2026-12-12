@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#000000">
-<title>HSCC Widgets 1.4.4 — install on macOS</title>
+<title>HSCC Widgets 1.5.0 — install on macOS</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -40,7 +40,7 @@
 <body>
 <main>
   <h1>HSCC Widgets</h1>
-  <p class="version">Version 1.4.4 (build 9)</p>
+  <p class="version">Version 1.5.0 (build 10)</p>
 
   <h2>Install with Homebrew</h2>
   <pre><code>brew install --cask pom11/hscc/hscc-widgets</code></pre>
@@ -50,9 +50,9 @@
 
   <h2>What's new</h2>
   <div class="card">
-    <h1>HSCC apps 1.4.4</h1><p>Ships with hscc 2.17.3 (node pause).</p><h2>Added</h2><ul><li><strong>Paused nodes.</strong> A node taken out of the fleet with <code>hscc node pause</code> shows as *paused*, with its reason and since-time, in the iOS widgets, the lock screen, the macOS desktop widgets, the menu bar and CarPlay. It is never counted as down or idle, and its stopped engine no longer counts toward &quot;backends down&quot;.</li></ul><h2>Changed</h2><ul><li><strong>Node labels are the last octet of each node&#x27;s IP</strong> (for example <code>244</code>, <code>246</code>) instead of S1–S4, derived at runtime from the fleet, in a stable order across the widgets, menu bar and CarPlay.</li></ul>
+    <h2>Added</h2><ul><li>Five app themes, with a theme picker on iPhone and in the Mac settings. Widgets, the app and the menu-bar dropdown follow the theme you pick.</li><li>Orchpad widgets: the pad itself, pad stats, next due and next up, read from the cluster&#x27;s <code>GET /v1/orchpad</code>.</li><li>A Node widget for one Spark at a glance.</li><li>A Throughput widget, in small and medium sizes.</li><li>A large Temperatures widget with each node&#x27;s GPU line for the last hour and the hour&#x27;s peaks.</li></ul><h2>Changed</h2><ul><li>The Cluster widget is redrawn: node tiles with load-coloured usage, a 2-hour trend line, and a cleaner header.</li><li>The Boards, Needs me and Cards running widgets are restyled to match.</li><li>The menu-bar dropdown is trimmed to a short themed glance, with the actions behind a gear.</li><li>The cluster monitor shows the cached-token column and when each engine started.</li></ul><h2>Fixed</h2><ul><li>The Paper theme no longer draws dark text on a dark background in the Mac dropdown.</li><li>Needs-you chips in the Mac dropdown age from the data&#x27;s own time, not the wall clock.</li><li>The 2-hour trend line starts from the first point instead of leaving a gap.</li><li>A missing App Group now shows one clear warning instead of silently failing to share data with the widgets.</li></ul>
   </div>
-  <p><a href="https://pom11.github.io/hscc/macos/notes/1.4.4.html">Permanent link to these notes</a></p>
+  <p><a href="https://pom11.github.io/hscc/macos/notes/1.5.0.html">Permanent link to these notes</a></p>
 
   <h2>Requirements</h2>
   <ul>

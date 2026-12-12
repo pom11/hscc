@@ -6,6 +6,16 @@
     <description>HSCC Widgets releases for the in-app Sparkle 2 updater.</description>
     <language>en</language>
     <item>
+      <title>HSCC Widgets 1.5.0</title>
+      <pubDate>Sat, 12 Dec 2026 14:53:33 GMT</pubDate>
+      <description>Release notes: https://pom11.github.io/hscc/macos/notes/1.5.0.html</description>
+      <link>https://pom11.github.io/hscc/macos/notes/1.5.0.html</link>
+      <sparkle:version>10</sparkle:version>
+      <sparkle:shortVersionString>1.5.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/pom11/hscc/releases/download/apps-v1.5.0/HSCC-Widgets-1.5.0.zip" length="3615738" type="application/octet-stream" sparkle:edSignature="8/cw4+HOzCeEh6sOkXPD8E69xYTF9Hq19ojw1uibQnG7ZI1w5VIpi59nSt5VGW2/FwyJI/S0AlYqKXSIPAeYDQ==" />
+    </item>
+    <item>
       <title>HSCC Widgets 1.4.4</title>
       <pubDate>Sun, 22 Nov 2026 20:23:00 GMT</pubDate>
       <description>Release notes: https://pom11.github.io/hscc/macos/notes/1.4.4.html</description>
