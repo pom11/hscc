@@ -482,6 +482,29 @@ else
     || warn "main memori curation wiring INCOMPLETE — re-run: $PYBIN $BOOT_DIR/install_payload.py --main-only --no-backup"
 fi
 
+hdr "Install: orchpad package in Hermes environments (orchestrator REPLs)"
+# The per-profile orchpad plugin imports `orchpad`, but this script installed
+# the package only into the runtime venv below — Hermes runs its REPLs, gateway
+# and workers from $HERMES_HOME/installs/<id>/environments/<env>/venv, and
+# every one of those threw 'No module named orchpad' (measured t_3680d6ba: 7/7
+# live envs, plugin never loaded anywhere since 11-25). Hermes' loader never
+# auto-installs a plugin.yaml python_dependencies either (measured same card:
+# zero subprocess calls at discovery; "Discovery does not install
+# dependencies"), so this sweep ships the pinned ref --no-deps to every
+# managed environment AND the runtime venv (explicit target — the 2.5 lesson
+# that the installs glob does not cover hermes-agent/venv). A Hermes update
+# that rebuilds an environment is repaired by the next bootstrap; a failure
+# only warns, same posture as the memori stage above.
+if $SKIP_ORCHPAD_PACKAGE; then warn "skipped (--skip-orchpad-package: venvs are shared and real)"
+elif $DRY_RUN; then
+  plan "orchpad package: $BOOT_DIR/ensure_orchpad.py --apply --python $PYBIN (uv pip install --no-deps the pinned ref into each $HERMES_HOME/installs/*/environments/*/venv + the runtime venv missing it)"
+elif OPK_JSON=$(HERMES_HOME="$HERMES_HOME" "$PYBIN" "$BOOT_DIR/ensure_orchpad.py" \
+    --apply --hermes-home "$HERMES_HOME" --python "$PYBIN" 2>&1); then
+  ok "orchpad package present in every Hermes environment"
+else
+  warn "orchpad package install failed in some Hermes environment — orchpad plugin cannot load there: $OPK_JSON"
+fi
+
 # orchpad is the orchestrator's own pad (follow-ups/ideas/waiting-on), not a
 # worker surface: operator rule 2026-11-23 keeps cluster/control surfaces on the
 # main orchestrator and the per-project `<project>-orch` profiles. The package

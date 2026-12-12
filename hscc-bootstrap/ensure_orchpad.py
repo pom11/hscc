@@ -1,0 +1,152 @@
+"""Keep the orchpad package in every live Hermes Python environment (t_3680d6ba).
+
+The per-profile ``orchpad`` plugin imports ``orchpad`` at load time, but
+bootstrap installed the package into ONE interpreter — the runtime venv — while
+Hermes runs its REPLs, gateway and workers from the managed environments under
+``$HERMES_HOME/installs/<id>/environments/<env>/venv``. Measured with this
+card: ``No module named orchpad`` in all 7 live environments, so the plugin
+never loaded in any orchestrator REPL since 2026-11-25.
+
+The plugin manifest is not a fix. Hermes 1.0.2's loader validates
+``python_dependencies`` and never installs them — measured against a throwaway
+home (spy on subprocess.run during full discovery): zero subprocess calls, and
+the load-time warning is exact, "Discovery does not install dependencies";
+``hermes pm repair`` only rebuilds the recorded dependency graph of the
+selected generation, which contains only PM-admitted plugins, never a
+directory-copied per-profile plugin like this one. So the package ships to
+every target interpreter by this sweep, the same way ``ensure_memori_sdk.py``
+ships the memori SDK.
+
+  ensure_orchpad.py            report what is missing (JSON)
+  ensure_orchpad.py --apply    install where missing
+
+Targets are the managed environments — ``test-environment`` install roots
+(Hermes's own test runs) excluded — PLUS the runtime venv as an explicit
+target: the 2.5 lesson, re-learned by the memori doctor the day before this
+card, is that the ``installs/*/environments/*/venv`` glob does not cover
+``hermes-agent/venv``, and one card must not repeat that hole.
+
+The pin, the probe and the user-managed rules are ``install_orchpad.py``'s, by
+import, so the two orchpad installers can never drift: a missing package or a
+regular install older than the pin is installed to the pin with ``--no-deps``;
+a local/editable checkout is ``user-managed`` and never touched; a version at
+or above the pin is ``present`` and never reinstalled. Idempotent: the second
+run probes every target, installs nothing, changes nothing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+import install_orchpad  # flat sibling: the single source for the pin and probe
+
+Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+
+def _run(argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=600)  # noqa: S603
+
+
+def targets(hermes_home: Path, runtime_python: str | None = None) -> list[Path]:
+    """Every live Hermes interpreter path: each managed environment, then the runtime venv.
+
+    A managed environment is skipped when its install root carries the
+    ``test-environment`` marker (Hermes's own test runs, never the live
+    install), same rule as ``ensure_memori_sdk.environments``. The runtime venv
+    resolves through ``install_orchpad.resolve_venv_python`` — existence-only,
+    and it honours the ``HSCC_HERMES_PYTHON`` override so bootstrap can name
+    its own ``$PYBIN``; a path already covered by the glob is not repeated.
+    """
+    found = sorted(hermes_home.glob("installs/*/environments/*/venv/bin/python"))
+    out = [p for p in found if p.exists()
+           and not (p.parents[4] / "test-environment").exists()]
+    runtime = install_orchpad.resolve_venv_python(hermes_home, runtime_python)
+    if runtime:
+        seen = {p.resolve() for p in out}
+        if Path(runtime).resolve() not in seen:
+            out.append(Path(runtime))
+    return out
+
+
+def _ensure_one(python: Path, apply: bool, run: Runner,
+                uv: str | None) -> dict:
+    """One target's package verdict, mirroring install_orchpad._ensure_package.
+
+    Statuses are that function's vocabulary (``user-managed``, ``present``,
+    ``outdated``, ``missing``, ``installed``, ``failed``) so a bootstrap
+    reader sees one language across both installers. The body is a copy
+    rather than a call only because ``_ensure_package`` cannot thread the
+    test-injectable ``uv``; the pin semantics stay single-sourced through
+    install_orchpad's public helpers.
+    """
+    info = install_orchpad.installed_info(python, run)
+    before = info["version"] if info else None
+    pkg: dict = {"python": str(python), "pin": install_orchpad.PIN,
+                 "expected": install_orchpad.PIN_VERSION, "found": before}
+    if info and info["local"]:
+        pkg["status"] = "user-managed"
+        pkg["note"] = "installed from a local checkout; left as the user installed it"
+        return pkg
+    if install_orchpad.satisfies_pin(before):
+        pkg["status"] = "present"
+        if before != install_orchpad.PIN_VERSION:
+            pkg["note"] = "newer than the pin; left as installed"
+        return pkg
+    if not apply:
+        pkg["status"] = "outdated" if before else "missing"
+        return pkg
+    res = install_orchpad.install_package(python, run, uv)
+    after = install_orchpad.installed_version(python, run)
+    if res.returncode == 0 and after == install_orchpad.PIN_VERSION:
+        pkg["status"] = "installed"
+        pkg["found"] = after
+        return pkg
+    pkg["status"] = "failed"
+    pkg["error"] = ((res.stderr or res.stdout or "").strip()
+                    or f"install exited {res.returncode}")[-400:]
+    return pkg
+
+
+def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run,
+           uv: str | None = None,
+           runtime_python: str | None = None) -> dict:
+    """Report (and with ``apply``, repair) the orchpad package on every target.
+
+    ``ok`` is False only for a failed install — a report-only pass that finds
+    environments missing is a complete report, not a failure, same contract as
+    ``ensure_memori_sdk.ensure``.
+    """
+    report: dict = {"pin": install_orchpad.PIN, "environments": [], "ok": True}
+    for python in targets(hermes_home, runtime_python):
+        env = _ensure_one(python, apply, run, uv)
+        if env["status"] == "failed":
+            report["ok"] = False
+        report["environments"].append(env)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--apply", action="store_true",
+                    help="install where missing (default: report only)")
+    ap.add_argument("--hermes-home",
+                    default=os.environ.get("HERMES_HOME",
+                                           str(Path.home() / ".hermes")))
+    ap.add_argument("--python", default=os.environ.get("HSCC_HERMES_PYTHON"),
+                    help="the runtime-venv python (default: resolve under "
+                         "--hermes-home, env HSCC_HERMES_PYTHON)")
+    args = ap.parse_args(argv)
+    report = ensure(Path(args.hermes_home).expanduser(), apply=args.apply,
+                    runtime_python=args.python)
+    print(json.dumps(report))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
