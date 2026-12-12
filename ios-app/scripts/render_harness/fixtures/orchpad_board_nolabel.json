@@ -1,0 +1,29 @@
+{
+  "ok": true,
+  "boards": ["board-x", "board-y"],
+  "items": [
+    { "id": 61, "kind": "task", "description": "Sample solo-cut task alpha", "boards": ["board-x"],
+      "status": "todo", "priority": 3, "due": "2026-12-06", "tags": ["sample"],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-12-01T09:00:00+00:00", "updated": "2026-12-05T09:00:00+00:00" },
+    { "id": 62, "kind": "task", "description": "Sample solo-cut task beta", "boards": ["board-y"],
+      "status": "doing", "priority": 2, "due": "2026-12-07", "tags": ["ops"],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-12-02T09:00:00+00:00", "updated": "2026-12-05T09:00:00+00:00" },
+    { "id": 63, "kind": "note", "description": "Sample solo-cut unboarded note", "boards": [],
+      "status": "todo", "priority": null, "due": null, "tags": ["note"],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-12-03T09:00:00+00:00", "updated": "2026-12-05T09:00:00+00:00" },
+    { "id": 64, "kind": "task", "description": "Sample solo-cut unboarded task two", "boards": [],
+      "status": "review", "priority": 1, "due": "2026-12-08", "tags": [],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-12-03T09:00:00+00:00", "updated": "2026-12-05T09:00:00+00:00" },
+    { "id": 65, "kind": "task", "description": "Sample solo-cut unboarded task three", "boards": ["   "],
+      "status": "todo", "priority": null, "due": null, "tags": [],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-12-04T09:00:00+00:00", "updated": "2026-12-04T09:00:00+00:00" }
+  ],
+  "stats": { "pads": 1, "total": 5 },
+  "error": null,
+  "speak": null
+}

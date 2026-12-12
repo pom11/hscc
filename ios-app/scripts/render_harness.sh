@@ -43,7 +43,7 @@ for f in monitor.json history.json running_cards.json kanban_blocked.json alerts
          merge_queue.json mobile_summary.json orchpad.json orchpad_stats.json \
          orchpad_next_due.json orchpad_next_up.json orchpad_health.json \
          throughput_history.json \
-         temperatures_history.json orchpad_board.json; do
+         temperatures_history.json orchpad_board.json orchpad_board_nolabel.json; do
   [ -f "$FIX/$f" ] || { echo "error: fixture missing: $FIX/$f" >&2; exit 1; }
 done
 
