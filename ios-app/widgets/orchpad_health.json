@@ -1,0 +1,30 @@
+{
+  "order": 17,
+  "bundle_order": 16,
+  "kind": "widget",
+  "surface_case": "widgetOrchpadHealth",
+  "surface_raw": "widget.orchpadHealth",
+  "display_name": "Orchpad health",
+  "icon": "cross.case",
+  "widget_type": "OrchpadHealthWidget",
+  "sources": [
+    "Sources/HSCCWidgets/OrchpadHealthWidget.swift"
+  ],
+  "coverage_ios": [
+    "absent",
+    "declared-and-renders (`MediumOrchpadHealth`)",
+    "absent",
+    "absent",
+    "absent",
+    "absent"
+  ],
+  "coverage_macos": [
+    "absent",
+    "declared-and-renders (`MediumOrchpadHealth`)",
+    "absent",
+    "absent"
+  ],
+  "coverage_source": "`ios-app/Sources/HSCCWidgets/OrchpadHealthWidget.swift`",
+  "decode_hook": "checkOrchpadHealthWidget",
+  "id": "orchpad_health"
+}
