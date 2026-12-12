@@ -10,8 +10,10 @@ general messaging API.
 Everything the operator asked for is enforced in code here, not in prose:
 
 1. **Both ends must be orchestrators.** The sender is the *running* profile's
-   identity (`HERMES_PROFILE`, falling back to the profile dir in `HERMES_HOME`)
-   — a caller cannot claim to be someone else. Each end must be either a
+   identity — resolved the way 1.0.2 resolves it for the whole runtime (the
+   bound profile context first, then a launcher-pinned `HERMES_PROFILE`, then
+   the profile dir in `HERMES_HOME`; see :func:`running_profile`) — a caller
+   cannot claim to be someone else. Each end must be either a
    `*-orch` profile *or* the configured main orchestrator — the name
    `hscc-roles/main_orch.py` resolves, i.e. the same source `hscc main status`
    reads, so a renamed main is accepted without an edit here. Worker profiles
@@ -237,15 +239,59 @@ def max_per_hour(path: str | None = None) -> int:
 
 # ── Identity ────────────────────────────────────────────────────────────────
 
+def _resolver_profile_name() -> str | None:
+    """The profile hermes itself says this task runs FOR, or None when no runtime answers.
+
+    On 1.0.2 a profile-scoped context — a cron tick fired inside the gateway
+    process, a routed turn, any runtime-scope binding — points the runtime at
+    the owning profile's home through the context-local
+    ``hermes_constants.set_hermes_home_override`` and deliberately mutates NO
+    env (the comment on that setter: env is "shared by every thread in the
+    process"). ``os.environ`` therefore names the LAUNCH identity, never the
+    bound one, and an env-only read answers ``"default"`` for a named
+    orchestrator's cron REPL — the exact regression this exists for
+    (t_a42d8b7e, measured 2026-12-12 01:2x). The one resolver that sees the
+    binding is hermes' own :func:`hermes_cli.profiles.current_profile_name`:
+    bound override first, else a launcher-pinned
+    ``HERMES_PROFILE_NAME``/``HERMES_PROFILE``, else the process
+    ``HERMES_HOME`` — and it reads the env pins ONLY outside a binding, so a
+    served profile is never re-labelled with the host's identity. Reach it,
+    never re-derive it (same rule as :func:`_load_main_orch`).
+
+    Fail-soft to None like every other hermes reach here: no runtime
+    importable (a standalone host, a thin-leg interpreter) or a resolver that
+    throws means "no resolver", and the caller's env rule then decides — the
+    pre-1.0.2 posture, which is still the honest one wherever no override is
+    ever bound.
+    """
+    try:
+        from hermes_cli.profiles import current_profile_name
+    except ImportError:
+        return None
+    try:
+        name = current_profile_name()
+    except Exception:  # noqa: BLE001 — an unusable resolver is no resolver
+        return None
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return None
+
+
 def running_profile() -> str:
     """The RUNNING profile's name — the only identity a sender may claim.
 
-    hermes sets ``HERMES_PROFILE`` for a profile session and points
-    ``HERMES_HOME`` at ``<hermes-home>/profiles/<name>``; the fallback keeps the
-    answer honest when only one of the two is set. Anything else is
-    ``"default"``, which rule 1 refuses anyway. The sender is NOT an argument:
-    an orchestrator cannot sign a nudge as someone else.
+    1.0.2 resolves that identity for the whole runtime through
+    :func:`_resolver_profile_name` (context binding → launcher pin → process
+    home), so a cron REPL of a named orchestrator signs its own name here and
+    not ``"default"``. Only where no hermes runtime answers does the
+    launcher-env rule decide: ``HERMES_PROFILE``, else a
+    ``<hermes-home>/profiles/<name>`` ``HERMES_HOME``, else ``"default"`` —
+    which rule 1 refuses anyway. The sender is NOT an argument: an
+    orchestrator cannot sign a nudge as someone else.
     """
+    name = _resolver_profile_name()
+    if name:
+        return name
     name = (os.environ.get("HERMES_PROFILE") or "").strip()
     if name:
         return name

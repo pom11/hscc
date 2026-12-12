@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+import hermes_gap  # the leg's ONE hermes-capability probe owner (t_b884497b)
 import orch_message as om
 
 
@@ -159,6 +160,62 @@ def test_self_message_refused(repl):
     out = send(to="demo-orch")
     assert out["reason"] == om.REASON_SELF
     assert repl.calls == []
+
+
+# ── Rule 1, 1.0.2 posture: a BOUND profile context is the sender ────────────
+#
+# A cron tick fired inside the gateway (and any runtime-scope binding) moves
+# the runtime onto the owning profile's home via the context-local
+# hermes_constants.set_hermes_home_override and mutates NO env — so an
+# env-only sender read answered 'default' for a named orchestrator's cron
+# REPL (regression t_a42d8b7e, reviewer-measured 01:2x). These cases bind a
+# REAL context under a redirected HOME (never the operator's tree) and ask
+# what running_profile resolves; the seam test below pins the reach itself so
+# a thin interpreter still proves the preference order.
+
+def test_bound_profile_context_names_the_sender(monkeypatch, tmp_path):
+    """A bound named-profile context decides — and outranks a stale launch pin."""
+    hermes_gap.require_hermes_cli_profiles()
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    root = tmp_path / ".hermes"
+    bound = root / "profiles" / "other-orch"
+    bound.mkdir(parents=True)
+    # HOME moves the default home, so the bound dir is really a profile of
+    # this (fake) install; the fixture's HERMES_PROFILE=demo-orch stays put —
+    # it is the LAUNCH pin the binding must not be relabelled with.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    token = set_hermes_home_override(str(bound))
+    try:
+        assert om.running_profile() == "other-orch"
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_bound_default_context_stays_honest(monkeypatch, tmp_path):
+    """A context bound to the DEFAULT home resolves 'default' — never the pin."""
+    hermes_gap.require_hermes_cli_profiles()
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    token = set_hermes_home_override(str(root))
+    try:
+        assert om.running_profile() == "default"
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_running_profile_prefers_the_resolver_seam(monkeypatch):
+    """No runtime needed: the resolver's answer outranks the env, and None
+    means 'no resolver' — the launcher env then decides, as before 1.0.2."""
+    monkeypatch.setattr(om, "_resolver_profile_name", lambda: "other-orch")
+    assert om.running_profile() == "other-orch"          # fixture pin demo-orch ignored
+    monkeypatch.setattr(om, "_resolver_profile_name", lambda: None)
+    assert om.running_profile() == "demo-orch"           # env rule still decides
 
 
 # ── Rule 1b: the CONFIGURED main orchestrator is accepted at both ends ───────
