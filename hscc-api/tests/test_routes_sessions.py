@@ -75,6 +75,32 @@ class _FakeSessionDB:
         ).fetchone()
         return dict(row) if row else None
 
+    def list_root_sessions(self):
+        """In-memory mirror of the public listing the seam runs
+        (t_8524b2aa): non-archived, non-hidden, children excluded except
+        branch/reset children (the model_config markers), newest first.
+        The fake has no last-activity column, so the public
+        ``SessionOrder.LAST_ACTIVE`` reduces to started_at here; the
+        compression-tip projection has no seeded shape to exercise."""
+        rows = self._conn.execute(
+            "SELECT * FROM sessions "
+            "WHERE archived = 0 "
+            "AND (parent_session_id IS NULL "
+            "     OR COALESCE(model_config, '') LIKE '%_branched_from%' "
+            "     OR COALESCE(model_config, '') LIKE '%_reset_from%') "
+            "ORDER BY COALESCE(started_at, 0) DESC, id DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_compression_latches(self, sid):
+        """Public-door posture (t_8524b2aa): zeroes ONLY the two public
+        latch columns — 1.0.2 has no verb clearing compression_failure_error,
+        and the fake does not invent one."""
+        self._conn.execute(
+            "UPDATE sessions SET compression_fallback_streak = 0, "
+            "compression_ineffective_count = 0 WHERE id = ?", (sid,))
+        self._conn.commit()
+
     def get_session_title(self, sid):
         row = self._conn.execute(
             "SELECT title FROM sessions WHERE id = ?", (sid,)
@@ -334,10 +360,13 @@ def test_compact_keeps_session_and_clears_failure_latch(running, token, fake_pro
     assert row["id"] == sid
     assert row["title"] == "hscc"
     assert row["message_count"] == 250
-    # failure latch cleared -> native compaction re-armed
-    assert row["compression_failure_error"] is None
+    # failure latch re-armed (t_8524b2aa public-door delta): the two public
+    # latches zero; compression_failure_error TEXT has no public clear verb
+    # and survives until the compressor's own next pass replaces it.
     assert row["compression_fallback_streak"] == 0
     assert row["compression_ineffective_count"] == 0
+    assert row["compression_failure_error"] == "context exceeded"
+    assert "compression_failure_error" in payload["message"]
     # threshold was re-ensured
     assert fake_profile.ensured == ["hscc-orch"]
 

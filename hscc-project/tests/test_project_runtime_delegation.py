@@ -347,14 +347,19 @@ def test_in_process_path_unchanged_when_runtime_importable(monkeypatch, tmp_path
     class Pa:
         @staticmethod
         def open_persistence_reader(target, **kw):
-            # Mirror the real @contextmanager door: the teardown runs when
-            # the generator is closed, not on the yielded handle.
-            def gen():
+            # Mirror the real @contextmanager door EXACTLY (t_8524b2aa):
+            # the door hands back a context manager, not a bare generator —
+            # the handle enters it at open and exits it at close(), and the
+            # teardown runs on __exit__.
+            import contextlib
+
+            @contextlib.contextmanager
+            def door():
                 try:
                     yield Reader(target)
                 finally:
                     opened["closed"] = True
-            return gen()
+            return door()
 
     monkeypatch.setattr(lifecycle, "_in_process_runtime",
                         lambda: (Mod, Pa, None))

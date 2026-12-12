@@ -29,9 +29,12 @@ def _bare_store(read_only=False, holder=None, releases=None, coordination=None):
     store.read_only = read_only
     store.closed = False
     store._gen = None
-    store._db = types.SimpleNamespace(
-        coordination=coordination or types.SimpleNamespace(
-            release_turn_lease=lambda **kw: (releases or []).append(kw)))
+    if coordination is None:
+        if releases is None:
+            releases = []
+        coordination = types.SimpleNamespace(
+            release_turn_lease=lambda **kw: releases.append(kw))
+    store._db = types.SimpleNamespace(coordination=coordination)
     store._read_tui_lease_holder = lambda session_id: holder
     return store
 
@@ -44,6 +47,7 @@ def test_tui_classifier_is_the_gateways_own():
     """state_store does not re-derive holder parsing — it defers to
     gateway_driver._is_tui_turn_lease (whose full matrix is tested in
     test_gateway_driver.test_is_tui_turn_lease)."""
+    import gateway_driver  # noqa: F401 — the deferral target must import here
     assert ss._is_tui_lease_holder("pid=9:turn=t:platform=tui") is True
     assert ss._is_tui_lease_holder("pid=9:turn=t:platform=telegram") is False
     # Fail-closed on nothing: a lease we cannot classify is never released.
@@ -62,10 +66,9 @@ class _Raise(Exception):
 def _sessions_with(exc_type_name):
     exc = type(exc_type_name, (_Raise,), {})
 
-    def create_exclusive(self, session_id, *, source, model=None, title=None):
+    def create_exclusive(*args, **kwargs):
         raise exc("simulated race")
-    return types.SimpleNamespace(
-        create_exclusive=types.MethodType(create_exclusive, None))
+    return types.SimpleNamespace(create_exclusive=create_exclusive)
 
 
 @pytest.mark.parametrize("race", ["SessionExists", "TitleConflict"])
