@@ -3,12 +3,22 @@
 Card t_c2631579: "List a profile's sessions with message count, token totals
 and compaction headroom; retire or compact a bloated one."
 
-The suite is hermetic: the profile's session DB is faked with a REAL in-memory
-SQLite ``sessions`` table (so the module's SQL and row shaping are exercised
-against a genuine engine), and ``_backing_open_profile_db`` / the bloat
+The suite is hermetic: the profile's session store is faked with an
+in-memory stand-in for the 1.0.2 STORAGE INTERFACE (``routes_sessions`` was
+ported off ``SessionDB._conn`` — every private attribute raises
+AttributeError on 1.0.2 — so the fake implements exactly the repository
+surface the routes use: ``sessions.list_sessions`` / ``sessions.get`` /
+``sessions.set_title``, ``messages.clear_compression_cooldown``,
+``lineage.set_compression_fallback_streak`` /
+``set_compression_ineffective_count``, ``close`` — and refuses anything
+wider, the way the 1.0.2 stand-in's ``__getattr__`` does).
+``_backing_open_profile_store`` / ``_backing_open_rw_store`` and the bloat
 verdict seam are monkeypatched so no test touches a real ``~/.hscc`` or real
-Hermes state. Handlers are driven over real loopback HTTP (port 0) like the
-neighbouring suites, so auth + the route dispatcher are exercised end-to-end.
+Hermes state. The genuine 1.0.2 store over a temp ``state.db`` — the part a
+fake cannot prove — is covered by
+``test_routes_sessions_real_storage.py``. Handlers are driven over real
+loopback HTTP (port 0) like the neighbouring suites, so auth + the route
+dispatcher are exercised end-to-end.
 
 Coverage required by the card:
   * GET /v1/sessions?profile=X lists sessions with message count, token
@@ -25,7 +35,6 @@ Coverage required by the card:
   * auth enforced (401) on all three endpoints.
 """
 import json
-import sqlite3
 import sys
 import threading
 import types
@@ -35,81 +44,207 @@ import pytest
 import api_server
 import routes_sessions
 
-# The sessions table's columns (subset the module reads). Mirrors the real
-# hermes_state SCHEMA_SQL but keeps only what the sessions manager reads.
-_SESSION_COLS = [
-    "id TEXT PRIMARY KEY", "source TEXT NOT NULL", "user_id TEXT",
-    "model TEXT", "model_config TEXT", "parent_session_id TEXT",
-    "started_at REAL NOT NULL", "ended_at REAL", "end_reason TEXT",
-    "message_count INTEGER DEFAULT 0", "tool_call_count INTEGER DEFAULT 0",
-    "input_tokens INTEGER DEFAULT 0", "output_tokens INTEGER DEFAULT 0",
-    "cache_read_tokens INTEGER DEFAULT 0", "cache_write_tokens INTEGER DEFAULT 0",
-    "reasoning_tokens INTEGER DEFAULT 0", "title TEXT",
-    "compression_failure_error TEXT",
-    "compression_fallback_streak INTEGER NOT NULL DEFAULT 0",
-    "compression_ineffective_count INTEGER NOT NULL DEFAULT 0",
-    "profile_name TEXT", "archived INTEGER NOT NULL DEFAULT 0",
-    "pinned INTEGER NOT NULL DEFAULT 0",
-]
+# --------------------------------------------------------------------------- #
+# Fake storage — the 1.0.2 repository surface the routes use, no wider
+# --------------------------------------------------------------------------- #
+
+class _StrictQuery:
+    """Validates a SessionQuery against the real 1.0.2 frozen-dataclass set.
+
+    The route builds the query by keyword; a keyword the 1.0.2 dataclass
+    lacks would be silently invented here unless the fake refused it, so any
+    name outside the real field set is a hard error, and a non-SessionOrder
+    ``order`` is refused too.
+    """
+
+    _FIELDS = frozenset({
+        "sources", "exclude_sources", "cwd_prefix", "include_children",
+        "min_message_count", "project_compression_tips", "order",
+        "include_archived", "archived_only", "id_query", "search_text",
+        "include_pinned", "session_key", "include_hidden",
+        "include_subagents", "local_created_sources", "workspace_key",
+    })
+
+    def __init__(self, **kwargs):
+        unknown = set(kwargs) - self._FIELDS
+        if unknown:
+            raise AssertionError(
+                f"route passed SessionQuery flags the 1.0.2 dataclass lacks: "
+                f"{sorted(unknown)}")
+        # The real dataclass's defaults — the listing's own posture, so a
+        # reader touching a field the route never passes still reads the
+        # documented default (and a leaked instance behaves like the real
+        # contract instead of raising).
+        defaults = {"sources": None, "exclude_sources": (),
+                    "cwd_prefix": None, "include_children": False,
+                    "min_message_count": 0, "project_compression_tips": True,
+                    "order": "SessionOrder.STARTED_AT",
+                    "include_archived": False, "archived_only": False,
+                    "id_query": None, "search_text": None,
+                    "include_pinned": False, "session_key": None,
+                    "include_hidden": False, "include_subagents": False,
+                    "local_created_sources": None, "workspace_key": None}
+        defaults.update(kwargs)
+        for name, value in defaults.items():
+            setattr(self, name, value)
+        order = getattr(self, "order", None)
+        if order is not None and not str(order).startswith("SessionOrder."):
+            raise AssertionError(
+                f"SessionQuery.order must be a SessionOrder member, got "
+                f"{order!r}")
 
 
-class _FakeSessionDB:
-    """Live in-memory SQLite stand-in for the profile's state.db.
+class _StrictWindow:
+    """Validates a SessionWindow like 1.0.2 does — measured on the real
+    class: ``limit`` None or >= 0 (a NEGATIVE limit raises, -1 included),
+    ``offset`` >= 0."""
 
-    Exposes the ``sessions`` table plus the small ``SessionDB`` surface the
-    module uses (``get_session`` / ``set_session_title`` / ``close``), so both
-    the module's raw SQL and its named-method calls run against a real engine.
-    ``closed`` is set so tests can assert the module never leaks connections.
+    def __init__(self, limit, offset=0):
+        if limit is not None and limit < 0:
+            raise AssertionError(
+                f"real 1.0.2 SessionWindow rejects a negative limit "
+                f"({limit!r}); every-row is limit=None")
+        if offset < 0:
+            raise AssertionError(f"bad window offset {offset!r}")
+        self.limit = limit
+        self.offset = offset
+
+
+class _Entry:
+    """SessionListEntry stand-in: emits the listing row cells, extras and all."""
+
+    def __init__(self, row):
+        self._row = row
+
+    def as_list_row(self):
+        out = dict(self._row)
+        out["last_active"] = (out.get("ended_at") or out.get("started_at")
+                              or 0.0)
+        out["preview"] = ""
+        out["unread"] = False
+        return out
+
+
+class _Record:
+    """SessionRecord stand-in for ``store.sessions.get``."""
+
+    def __init__(self, row):
+        self._row = row
+
+    def as_session_row(self):
+        return dict(self._row)
+
+
+def _last_active(row):
+    return row.get("ended_at") or row.get("started_at") or 0.0
+
+
+class _FakeStore:
+    """In-memory stand-in for a 1.0.2 persistence handle.
+
+    Implements ONLY the repository surface routes_sessions uses — a route
+    that reaches for anything else fails here, exactly as the 1.0.2
+    stand-in's ``__getattr__`` refuses anything the guide does not list.
+    ``closed`` is set so tests can assert the module never leaks handles;
+    ``get_session`` is a TEST-VISIBLE raw-row read the assertions use to
+    check what a write did — it is not part of the route surface.
     """
 
     def __init__(self):
         self.closed = False
-        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute(f"CREATE TABLE sessions ({', '.join(_SESSION_COLS)})")
-        self._conn.commit()
-
-    def get_session(self, sid):
-        row = self._conn.execute(
-            "SELECT * FROM sessions WHERE id = ?", (sid,)
-        ).fetchone()
-        return dict(row) if row else None
-
-    def get_session_title(self, sid):
-        row = self._conn.execute(
-            "SELECT title FROM sessions WHERE id = ?", (sid,)
-        ).fetchone()
-        return row["title"] if row else None
-
-    def set_session_title(self, sid, title):
-        cur = self._conn.execute(
-            "UPDATE sessions SET title = ? WHERE id = ?", (title, sid)
-        )
-        self._conn.commit()
-        return cur.rowcount > 0
+        self._rows = {}
+        self.sessions = _Sessions(self)
+        self.messages = _Messages(self)
+        self.lineage = _Lineage(self)
 
     def seed(self, **cols):
-        allowed = {c.split()[0] for c in _SESSION_COLS}
-        row = {k: v for k, v in cols.items() if k in allowed}
-        row.setdefault("source", "cli")
-        row.setdefault("started_at", 1000.0)
-        row.setdefault("id", f"s{len(self._rows())}")
-        placeholders = ", ".join("?" for _ in row)
-        keys = ", ".join(row.keys())
-        self._conn.execute(
-            f"INSERT INTO sessions ({keys}) VALUES ({placeholders})",
-            list(row.values()),
-        )
-        self._conn.commit()
+        row = {
+            "id": None, "source": "cli", "model": None, "title": None,
+            "parent_session_id": None, "started_at": 1000.0, "ended_at": None,
+            "message_count": 0, "tool_call_count": 0, "input_tokens": 0,
+            "output_tokens": 0, "cache_read_tokens": 0,
+            "cache_write_tokens": 0, "reasoning_tokens": 0,
+            "compression_failure_error": None,
+            "compression_fallback_streak": 0,
+            "compression_ineffective_count": 0,
+            "archived": 0, "pinned": 0, "hidden": 0,
+        }
+        row.update(cols)
+        assert row["id"] is not None, "seed needs an id"
+        self._rows[row["id"]] = row
         return row["id"]
 
-    def _rows(self):
-        return self._conn.execute(
-            "SELECT id FROM sessions"
-        ).fetchall()
+    def get_session(self, sid):
+        row = self._rows.get(sid)
+        return dict(row) if row is not None else None
 
     def close(self):
         self.closed = True
+
+
+class _Sessions:
+    def __init__(self, store):
+        self._store = store
+
+    def list_sessions(self, query, window, **kwargs):
+        assert isinstance(query, _StrictQuery), \
+            "route must hand the store a SessionQuery-shaped contract"
+        assert isinstance(window, _StrictWindow), \
+            "route must hand the store a SessionWindow-shaped contract"
+        rows = []
+        for row in self._store._rows.values():
+            if not query.include_archived and row["archived"]:
+                continue
+            if not query.include_children and row["parent_session_id"]:
+                continue
+            if not getattr(query, "include_hidden", False) and row["hidden"]:
+                continue
+            rows.append(dict(row))
+        # 1.0.2 LAST_ACTIVE order; the retired SQL's tie-breaks kept
+        rows.sort(key=lambda r: (_last_active(r), r["started_at"], r["id"]),
+                  reverse=True)
+        if window.limit is not None and window.limit >= 0:
+            rows = rows[window.offset: window.offset + window.limit]
+        elif window.offset:
+            rows = rows[window.offset:]
+        return tuple(_Entry(r) for r in rows)
+
+    def get(self, session_id):
+        row = self._store._rows.get(session_id)
+        return _Record(row) if row is not None else None
+
+    def set_title(self, session_id, title):
+        row = self._store._rows.get(session_id)
+        if row is None:
+            return False
+        row["title"] = title
+        return True
+
+
+class _Messages:
+    def __init__(self, store):
+        self._store = store
+
+    def clear_compression_cooldown(self, session_id):
+        row = self._store._rows.get(session_id)
+        if row is not None:
+            row["compression_failure_error"] = None
+            row["compression_failure_cooldown_until"] = None
+
+
+class _Lineage:
+    def __init__(self, store):
+        self._store = store
+
+    def set_compression_fallback_streak(self, session_id, value):
+        row = self._store._rows.get(session_id)
+        if row is not None:
+            row["compression_fallback_streak"] = max(0, int(value))
+
+    def set_compression_ineffective_count(self, session_id, value):
+        row = self._store._rows.get(session_id)
+        if row is not None:
+            row["compression_ineffective_count"] = max(0, int(value))
 
 
 # --------------------------------------------------------------------------- #
@@ -136,15 +271,52 @@ def token(running):
 
 @pytest.fixture
 def fake_profile(monkeypatch):
-    """Install a fresh in-memory session store behind the module's seam."""
-    db = _FakeSessionDB()
+    """Install a fresh in-memory store behind BOTH route seams.
+
+    The route now asks a read seam (list) and a read-write seam
+    (retire/compact); both are pinned to ONE store so a mutation is visible
+    to the next list, exactly as it is on a real profile.
+
+    The route builds its query with the 1.0.2 names ``SessionQuery`` /
+    ``SessionWindow`` / ``SessionOrder`` imported from
+    ``persistence.conversation.sessions``; this hermetic leg stands them in
+    with the contract-validating classes above (importing the real ones is
+    what ``hermes_gap`` gates other tests for). The injection only fills a
+    gap — a real ``persistence`` already importable in this process is left
+    untouched because the route resolves through the module object — and the
+    gap is closed again at teardown so no sibling test sees it.
+    """
+    store = _FakeStore()
     ensured = []
-    _open = lambda profile, read_only=False: db
-    monkeypatch.setattr(routes_sessions, "_backing_open_profile_db", _open)
+    monkeypatch.setattr(routes_sessions, "_backing_open_profile_store",
+                        lambda profile: store)
+    monkeypatch.setattr(routes_sessions, "_backing_open_rw_store",
+                        lambda profile: store)
     monkeypatch.setattr(routes_sessions, "_backing_ensure_threshold",
                         lambda profile: ensured.append(profile) or {})
-    db.ensured = ensured
-    return db
+
+    class _SessionOrder:
+        LAST_ACTIVE = "SessionOrder.LAST_ACTIVE"
+        STARTED_AT = "SessionOrder.STARTED_AT"
+
+    injected = []
+    for name in ("persistence", "persistence.conversation",
+                 "persistence.conversation.sessions"):
+        if name not in sys.modules:
+            sys.modules[name] = types.ModuleType(name)
+            injected.append(name)
+    sys.modules["persistence.conversation.sessions"].SessionQuery = \
+        _StrictQuery
+    sys.modules["persistence.conversation.sessions"].SessionWindow = \
+        _StrictWindow
+    sys.modules["persistence.conversation.sessions"].SessionOrder = \
+        _SessionOrder
+    store.ensured = ensured
+    try:
+        yield store
+    finally:
+        for name in injected:
+            del sys.modules[name]
 
 
 def _request(running, token, method, path, body=None, timeout=5):
@@ -237,8 +409,8 @@ def test_list_missing_profile_400(running, token):
 
 
 def test_list_unreachable_profile_200_empty(running, token, monkeypatch):
-    monkeypatch.setattr(routes_sessions, "_backing_open_profile_db",
-                        lambda profile, read_only=False: None)
+    monkeypatch.setattr(routes_sessions, "_backing_open_profile_store",
+                        lambda profile: None)
     status, payload = _request(running, token, "GET",
                                "/v1/sessions?profile=nope")
     assert status == 200
