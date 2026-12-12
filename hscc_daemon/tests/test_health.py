@@ -1135,6 +1135,13 @@ class TestGentleRelaunchGuards:
         monkeypatch.setattr(health, "_tp_peer_nodes", lambda: set())
         monkeypatch.setattr(health, "http_check",
                             lambda url, timeout=5: {"ok": False})
+        # t_cbc4daa7: the dead-in-Up probe seam. This rig's DEFAULT is an
+        # ANSWERING API — the suppress/defer semantics this class pins are
+        # the entry-live AND API-live shape; a forgotten stub here would
+        # dial 192.0.2.2 for 5 s per tick and flip the verdict. The
+        # dead-in-Up class scripts its own refusal sequence per test.
+        monkeypatch.setattr(health, "_worker_api_probe_fn",
+                            lambda node, port: True, raising=False)
         monkeypatch.setattr(health, "_worker_container_created_ts",
                             lambda node, port: None)
         calls = []
@@ -1299,6 +1306,212 @@ class TestGentleRelaunchGuards:
         health._worker_down_streak[self.KEY] = 0
         health.check_workers()
         assert len(popens) == 2
+
+
+class TestDeadInUpProbe:
+    """t_cbc4daa7 (PR #943 review) — the 16:19 .246 shape, second trigger.
+
+    The reviewer's incident, to the minute: the container's docker status
+    stayed `Up 2 hours` while the vLLM API server INSIDE it shut down
+    (NV_ERR_NO_MEMORY, ':8003 refusing'). The Exited fast path
+    (`_job_state_is_live`) reads 'Up' as LIVE and the sweep-skip defers —
+    the unit sits dead forever. Liveness is now the unit's OWN /v1/models
+    answering: N consecutive refusals after the load grace ⇒ dead-by-probe
+    ⇒ the sanctioned stop + re-issue of THAT job (never a hand-rolled
+    docker call). Probe-sequence driven, exact call order asserted.
+    """
+
+    KEY = TestGentleRelaunchGuards.KEY
+
+    def _rig(self, tmp_hfcc_dir, monkeypatch, answers):
+        """TestGentleRelaunchGuards rig + reported-`Up` sweep + a scripted
+        probe. `answers` is the per-tick /v1/models script (True = API
+        answered). Every issued action lands in ONE `seq` list so exact
+        call ORDER is assertable, probes included."""
+        import time as _time
+        health, state_mod, logs, calls, popens = (
+            TestGentleRelaunchGuards()._setup(tmp_hfcc_dir, monkeypatch))
+        # The incident's sweep row: host answered, entry reported, state Up.
+        monkeypatch.setattr(
+            health, "_launch_guard_status_fn",
+            lambda force=False: {
+                "solo_entries": [{
+                    "workload_id": "cid_x", "host": "192.0.2.2",
+                    "status": "Up 2 hours",
+                    "meta": {"port": 8000, "recipe": "~/r/27b.yaml"},
+                }],
+            })
+        # The incident's STEADY STATE: the debounce force-recreate branch is
+        # cooldown-blocked, so every tick lands on the sweep-skip — which is
+        # exactly why 'deferred_running' was the only verdict .246 logged.
+        health._worker_last_autoheal[self.KEY] = _time.time()
+        seq = []
+        script = list(answers)
+
+        def probe(node, port):
+            seq.append("probe")
+            return script.pop(0)
+        monkeypatch.setattr(health, "_worker_api_probe_fn", probe,
+                            raising=False)
+        monkeypatch.setattr(health, "_load_worker_container_state",
+                            lambda: None)   # keep seeded grace state
+
+        def fake_run(args, **k):
+            calls.append(list(args))
+            seq.append(f"run_cmd:{args[1] if len(args) > 1 else '?'}")
+            return {"ok": True}
+        monkeypatch.setattr(health, "run_cmd", fake_run)
+
+        def fake_popen(args, **kwargs):
+            popens.append(list(args[0]) if args else [])
+            seq.append("popen")
+            return _FakeClientProc()
+        monkeypatch.setattr(health.subprocess, "Popen", fake_popen)
+        return health, state_mod, logs, calls, popens, seq
+
+    @staticmethod
+    def _stops(calls):
+        return [c for c in calls
+                if os.path.basename(c[0]) == "sparkrun" and c[1:2] == ["stop"]]
+
+    def test_api_refused_x3_stops_and_relaunches_exact_order(
+            self, tmp_hfcc_dir, monkeypatch):
+        """Acceptance (reviewer + card): entry 'Up 2 hours' + API refused
+        x3 after grace → the stop + relaunch IS attempted, in the exact
+        order probe,probe,probe,stop,popen — and nothing before the third
+        refusal."""
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [False, False, False])
+
+        health.check_workers()
+        health.check_workers()
+        assert popens == [] and self._stops(calls) == [], \
+            "N-1 refusals must not stop a unit (debounce rule)"
+        assert health._worker_api_dead_streak[self.KEY] == 2
+        health.check_workers()
+
+        assert seq == ["probe", "probe", "probe",
+                       "run_cmd:stop", "popen"], \
+            "exact call order: 3 refusals, THEN the stop, THEN the re-issue"
+        assert len(self._stops(calls)) == 1
+        stop = self._stops(calls)[0]
+        assert any("27b.yaml" in str(a) for a in stop) and "192.0.2.2" in stop, \
+            "stop is the unit's OWN recipe, span-scoped (sanctioned argv)"
+        assert len(popens) == 1
+        state = state_mod.read_state("workers") or {}
+        assert state["relaunched"] == ["w-192.0.2.2"]
+        assert not state.get("deferred_running"), \
+            "dead-by-probe must NOT be deferred as 'still running'"
+        assert health._worker_api_dead_streak.get(self.KEY) is None, \
+            "the trigger consumes its count — no back-to-back re-fire"
+        assert any("refused 3/3" in l for l in logs)
+
+    def test_api_refused_once_defers_with_counter_state(
+            self, tmp_hfcc_dir, monkeypatch):
+        """Reviewer: 'API refused x1 => defer'. No stop, no re-issue; the
+        log line carries the counter state."""
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [False])
+
+        health.check_workers()
+
+        assert seq == ["probe"]
+        assert popens == [] and self._stops(calls) == []
+        state = state_mod.read_state("workers") or {}
+        assert state["down"] == ["w-192.0.2.2"]
+        assert state["deferred_running"] == ["w-192.0.2.2"]
+        assert health._worker_api_dead_streak[self.KEY] == 1
+        assert any("refused 1/3" in l and "deferring" in l for l in logs)
+
+    def test_api_answering_skips_and_never_opens_a_streak(
+            self, tmp_hfcc_dir, monkeypatch):
+        """Reviewer: 'API ok => skip'. Two ticks of a live API — the
+        unchanged suppress path: deferred, counter never opens."""
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [True, True])
+
+        health.check_workers()
+        health.check_workers()
+
+        assert seq == ["probe", "probe"]
+        assert popens == [] and self._stops(calls) == []
+        assert self.KEY not in health._worker_api_dead_streak
+        state = state_mod.read_state("workers") or {}
+        assert state["deferred_running"] == ["w-192.0.2.2"]
+
+    def test_flapping_below_N_issues_nothing(self, tmp_hfcc_dir, monkeypatch):
+        """Refused, ANSWERED (resets), refused, refused — the count never
+        reaches N=3, nothing is issued across four ticks."""
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [False, True, False, False])
+
+        for _ in range(4):
+            health.check_workers()
+            assert popens == [] and self._stops(calls) == []
+
+        assert seq == ["probe"] * 4
+        assert health._worker_api_dead_streak[self.KEY] == 2, \
+            "the answering tick reset the count — 1+1, not 4"
+
+    def test_within_relaunch_grace_never_probes(self, tmp_hfcc_dir,
+                                                monkeypatch):
+        """Card 'within grace -> nothing': a relaunch THIS path issued
+        minutes ago (load-grace stamp) continues before the probe site —
+        a still-loading unit never opens a dead-in-Up count."""
+        import time as _time
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [])
+        health._worker_relaunch_at[self.KEY] = _time.time()
+
+        health.check_workers()
+
+        assert seq == [], "grace gates BEFORE the probe — nothing asked"
+        assert popens == [] and self._stops(calls) == []
+        assert self.KEY not in health._worker_api_dead_streak
+        state = state_mod.read_state("workers") or {}
+        assert not state.get("deferred_running"), \
+            "a graced tick is silent-down, not a deferral verdict"
+
+    def test_within_load_grace_young_never_probes(self, tmp_hfcc_dir,
+                                                  monkeypatch):
+        """Card 'within grace -> nothing', second gate: a container younger
+        than WORKER_AUTOHEAL_LOAD_GRACE that has never served is LOADING —
+        the shared-grace continue lands before the probe site too."""
+        import time as _time
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [])
+        health._worker_container_state[self.KEY] = {
+            "created_ts": _time.time() - 60, "has_served": False}
+
+        health.check_workers()
+
+        assert seq == []
+        assert popens == [] and self._stops(calls) == []
+        assert self.KEY not in health._worker_api_dead_streak
+        assert any("still loading, NOT relaunching" in l for l in logs)
+
+    def test_exited_fast_path_never_probes(self, tmp_hfcc_dir, monkeypatch):
+        """Card 'Exited fast path unchanged': a confirmed-dead ENTRY STATE
+        relaunches immediately through the existing fast path — the API
+        probe is never asked (no N to wait out on a proven-dead job)."""
+        health, state_mod, logs, calls, popens, seq = self._rig(
+            tmp_hfcc_dir, monkeypatch, [])
+        monkeypatch.setattr(
+            health, "_launch_guard_status_fn",
+            lambda force=False: {
+                "solo_entries": [{
+                    "workload_id": "cid_x", "host": "192.0.2.2",
+                    "status": "Exited (1) 5 minutes ago",
+                    "meta": {"port": 8000, "recipe": "~/r/27b.yaml"},
+                }],
+            })
+
+        health.check_workers()
+
+        assert seq == ["run_cmd:stop", "popen"], \
+            "fast path: no probe, stop then re-issue, unchanged"
+        state = state_mod.read_state("workers") or {}
+        assert state["relaunched"] == ["w-192.0.2.2"]
 
 
 class TestSweepReportsUnitRunning:
