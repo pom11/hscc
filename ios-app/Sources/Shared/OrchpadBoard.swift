@@ -30,14 +30,21 @@ import Foundation
 //     "N done / M" with M = the group's row count, the mockup's shape;
 //     the due count is the family's parseable-due rule
 //     (`OrchpadStats.dueDate`), so no malformed date is ever counted.
-//   * A cut BOARD is announced: when the LABELLED groups exceed
-//     `groupLimit`, the surface prints the "+N more boards" footer, with
-//     N = the labelled boards left off screen — the header counts every
-//     item, so the frame must say when whole sections do not show. The
-//     no-label group is never counted into N: it has no board name, and a
-//     footer calling it "a board" would claim a board the wire never
-//     named. The word stays "boards" at any count — the reviewer's copy,
-//     the family's one static string, never re-inflected.
+//   * A cut group is ALWAYS announced, whichever group it is, because the
+//     header counts every item and a silently dropped section is a frame
+//     that lies about the pad. Two nouns, because the two cuts are two
+//     facts:
+//       * a cut LABELLED board prints "+N more boards", N = the labelled
+//         boards left off screen;
+//       * a cut NO-LABEL group prints "+K more items", K = its item count.
+//         It is never counted into N — it has no board name, and a footer
+//         calling it "a board" would claim a board the wire never named.
+//         Nor is it dropped: those rows are pad items and the header
+//         already counts them, so "items" is the only true word left.
+//     When BOTH fall outside the budget the footer carries both clauses,
+//     boards first (the mockup's bigger claim first), joined by " · ".
+//     Each word stays static at any count — the reviewer's copy, the
+//     family's one string per clause, never re-inflected.
 //   * NOT DRAWN (the card's own rule, the family's §7 ruling at the same
 //     fields): the mockup's age words ("oldest 11d", "+5 more steps")
 //     need `created`/`updated` and the subtask ids, which the stored row
@@ -66,21 +73,29 @@ struct OrchpadBoardGroup: Equatable, Sendable {
     var hidden: Int { total - rows.count }
 }
 
-/// The grouped projection's whole answer: the sections to draw, plus how
-/// many LABELLED boards the display budget hid. Carrying the hidden count
-/// out of the projection is what lets the surface announce the truncation
-/// instead of dropping sections silently (the honesty rule above).
+/// The grouped projection's whole answer: the sections to draw, plus what
+/// the display budget hid. Carrying the hidden counts out of the
+/// projection is what lets the surface announce the truncation instead of
+/// dropping sections silently (the honesty rule above).
 struct OrchpadBoardSections: Equatable, Sendable {
     /// Drawn sections, first-seen order, never more than `groupLimit`.
     let groups: [OrchpadBoardGroup]
     /// Labelled boards beyond `groupLimit` — the ones NOT drawn. The
     /// no-label group is never counted here: it is not a board name.
     let hiddenBoards: Int
+    /// Items in the no-label group when THAT is the group cut — 0 when the
+    /// group is drawn or the pad has no such group. The header counts
+    /// these rows, so they get a word even though no board name is
+    /// available: "items" is the only noun the wire supports.
+    let hiddenItems: Int
 
-    /// The footer line when boards are cut, nil when they are not —
-    /// "0 more boards" would claim a truncation that did not happen.
+    /// The footer line when anything is cut, nil when nothing is —
+    /// "+0 more boards" would claim a truncation that did not happen.
     var footer: String? {
-        hiddenBoards > 0 ? "+\(hiddenBoards) more boards" : nil
+        var clauses: [String] = []
+        if hiddenBoards > 0 { clauses.append("+\(hiddenBoards) more boards") }
+        if hiddenItems > 0 { clauses.append("+\(hiddenItems) more items") }
+        return clauses.isEmpty ? nil : clauses.joined(separator: " · ")
     }
 }
 
@@ -113,8 +128,8 @@ enum OrchpadBoard {
     /// The one grouped projection: sections in first-seen order, rows in
     /// wire order, tallies over the full groups, display limits applied.
     /// Every count is of the FULL group, computed before any truncation.
-    /// The result carries `hiddenBoards` so the surface can print the
-    /// "+N more boards" footer instead of cutting sections silently.
+    /// The result carries both hidden counts so the surface can print the
+    /// footer instead of cutting sections silently.
     static func sections(_ items: [OrchpadItemRow],
                          calendar: Calendar = .current) -> OrchpadBoardSections {
         var orderedKeys: [String?] = []
@@ -138,11 +153,18 @@ enum OrchpadBoard {
                 done: done,
                 due: due)
         }
+        let cut = orderedKeys.dropFirst(groupLimit)
         // Only LABELLED keys count as hidden boards — the no-label group
-        // has no name to announce, so it is never a "board" here.
-        let hiddenBoards = orderedKeys.dropFirst(groupLimit)
-            .filter { $0 != nil }.count
-        return OrchpadBoardSections(groups: Array(drawn), hiddenBoards: hiddenBoards)
+        // has no name to announce as a board. It is still counted, as
+        // ITEMS, on the next line: dropping it silently is the defect the
+        // reviewer caught (the header tallies those very rows).
+        let hiddenBoards = cut.filter { $0 != nil }.count
+        // Keys are unique, so at most one nil key can sit in `cut`; its
+        // member list is that whole group, and its size is the K.
+        let hiddenItems = cut.contains { $0 == nil } ? (members[nil]?.count ?? 0) : 0
+        return OrchpadBoardSections(groups: Array(drawn),
+                                    hiddenBoards: hiddenBoards,
+                                    hiddenItems: hiddenItems)
     }
 
     /// The section header's right-hand tally — the mockup's "0/9 done · 1 due"
@@ -163,5 +185,41 @@ enum OrchpadBoard {
         guard !items.isEmpty else { return "\(items.count) items" }
         let percent = Int((Double(done) * 100 / Double(items.count)).rounded())
         return "\(items.count) items · \(percent)% done"
+    }
+
+    /// The row's due word + how far off it is — the next-up surface's own
+    /// answer (`OrchpadNextUp.dueWord`), surfaced here under the board's
+    /// name so the view and this projection import one vocabulary, never a
+    /// second copy. Lives with the projection so the spoken summary below
+    /// — which needs the SAME words the rows draw — is runnable.
+    static func dueWord(_ item: OrchpadItemRow, now: Date,
+                        calendar: Calendar = .current) -> OrchpadNextUp.DueWord? {
+        OrchpadNextUp.dueWord(item, now: now, calendar: calendar)
+    }
+
+    /// The one spoken line for the whole surface: the header tally, one
+    /// spoken tally per section, one per drawn row, and the FOOTER when
+    /// anything is cut. The view's `accessibilityLabel` is exactly this
+    /// string, so the gate that runs this function speaks what the ear
+    /// hears — a hidden section the ear does not hear is the same
+    /// dishonesty the eye must not see.
+    static func spokenSummary(items: [OrchpadItemRow],
+                              sections: OrchpadBoardSections,
+                              now: Date,
+                              calendar: Calendar = .current) -> String {
+        let tallies = sections.groups.map { groupTally($0) }.joined(separator: "; ")
+        let rows = sections.groups.map { group in
+            "\(group.name): " + group.rows.map { row in
+                "#\(row.id) \(row.title)"
+                    + (OrchpadReading.isDone(row.status)
+                        ? " (done)"
+                        : (dueWord(row, now: now, calendar: calendar)
+                            .map { ", due \($0.word)" } ?? ""))
+            }.joined(separator: ", ")
+                + (group.hidden > 0 ? ", +\(group.hidden) more" : "")
+        }.joined(separator: "; ")
+        var spoken = "Orchpad board. \(headerTally(items)). \(tallies). \(rows)"
+        if let footer = sections.footer { spoken += ". \(footer)" }
+        return spoken
     }
 }
