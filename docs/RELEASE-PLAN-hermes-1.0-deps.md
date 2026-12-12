@@ -504,3 +504,158 @@ depend on physically being true at runtime; #933 is its hardened
 verification. Do not open the window with any of the six still un-merged
 unless the reviewer consciously chooses to cut over without one — the
 acceptance items above assume all six.
+
+---
+
+## 7. Post-mortem — the 2026-12-11 cutover (executed, measured)
+
+Everything in §1–§6 above was written pre-window and is superseded where
+this section disagrees with it. The cutover ran the evening of 2026-12-11:
+target 1.0.2 + the carrier commit `c1abcb28c1`; the old venv now sits at
+`venv.aside-hermes-1.0.2-20261211-2259`; the §2.4-step-5 root-config
+backups are `config.yaml.bak-20261211-2259` (pre, `_config_version: 52`)
+and `config.yaml.bak-20261211-2341` (mid, ladder already at 57). Five
+findings, each as what happened / what the plan said / the rule for the
+next window.
+
+### 7(a) The planned extras left 39 old-freeze packages uninstalled
+
+**What happened.** `uv sync --frozen` with §2.4's full extra list synced
+the 1.0.2 lock, but 39 packages present in the old freeze were absent from
+the result — including `pyyaml`, the memori stack, `orchpad`, and the
+Teams/voice deps. All of them had lived in the old venv outside the lock;
+a sync can never re-add what the lock does not name.
+
+**What the plan said.** §2.4 step 4 was directionally right — "diff
+step 1's freeze against the new venv and reinstall" — but it named only
+two hand-picked install lines and left the 39-package diff to manual
+eyeball. A diff is a deterministic operation, not a judgment call, and
+the gate stayed silent: the §2.4-step-7 import smoke passed while
+packages that boot-time code imports were simply missing.
+
+**Rule.** The restore list must be GENERATED, never curated:
+old-freeze minus new-freeze at the EXACT pinned versions from the freeze,
+installed `--no-deps` (so uv never re-resolves and drifts a pin), minus
+`hscc-cli` — which is served by the Homebrew Cellar venv, not this one
+(§2.4 step 4). Then re-run the diff as the acceptance gate: it must
+report **0 missing**. Measured counts behind the 39: the old freeze has
+**154** packages and the planned-extras sync left **118** — 115 shared,
+39 old-only, 3 new-only. Re-running that diff against the live
+post-restore venv (2026-12-12, 156 entries) reports 0 missing apart
+from the deliberately-excluded `hscc-cli`, the 7 deliberate pin
+differences (`edge-tts`, `faiss-cpu`, `grpcio`, `oauthlib`,
+`opentelemetry-api`, `protobuf`, `tornado` — the
+bootstrap/`ensure_memori_sdk` `--no-deps` pins), and the same 3
+new-only (`anthropic`, `docstring-parser`, `python-telegram-bot`).
+Import smokes are a floor, not a gate.
+
+### 7(b) First-boot default-plugin install ran over ALL 59 profiles, twice, and the gateway spent ~10 min in post-boot work before serving
+
+**What happened.** The first `hermes config check` after the switch ran
+1.0.2's default-plugin install across all 59 profile configs (the
+`google` model-provider plus `qqbot`, `weixin` and
+`hermes-mobile-app-connector` platforms enabled in each) and took the
+ladder 52→57. The gateway boot then re-ran the same install pass — the
+two config backups above bracket the two touches. After bootstrap, the
+gateway ran `source_completion --finish-update` for roughly 10 minutes
+before it served at all, plus chromium and cua-driver downloads.
+
+**What the plan said.** §2.4 step 5 assumed ONE migration pass, root
+`config.yaml` only, backed up and diffed around a single boot; it knew
+the 52→56 ladder and its known steps. §2.7 judged acceptance immediately
+after bootstrap. Nothing budgeted two plugin-install passes, a ~10-min
+post-boot completion phase, or browser/driver downloads.
+
+**Rule.** Budget first boot as a fixed ~15-min block between
+`launchctl bootstrap` and any acceptance judgment — §4 item 1 run inside
+that window fails "not serving yet" and is not a rollback trigger. Run
+the first non-interactive command (`config check`) as part of §2.4 step 5
+and diff the ROOT config **and all profile configs** — a diff that only
+covered the root config would have missed the 59-profile plugin-enable
+wall. 1.0.2 extends the ladder to 57, not 56 as §2.4 step 5 stated.
+
+### 7(c) Old REPLs cannot `/exit` cleanly after the checkout switch — capture session ids BEFORE exiting
+
+**What happened.** With the checkout moved to 1.0.2 under a REPL still
+running 0.23-era code in memory (§4 item 2's chain note), `/exit` died on
+`ImportError: usage_warm_until` from `hermes_cli.gateway_connection` —
+the exit path performs a fresh import against the new tree. Because the
+crash happens before the goodbye line, **no resume id is printed**.
+
+**What the plan said.** §4 item 2 correctly required a REPL restart but
+gave no resume procedure, implicitly assuming a clean `/exit` prints an
+id.
+
+**Rule.** Capture each REPL's session id BEFORE exiting anything:
+`hermes -p <profile> sessions list` (run against the new tree, so run it
+after §2.2 and read the id the pane's session carries). Restart with
+resume on that id. An operator pane that exits with an ImportError and no
+printed id loses nothing — the session is still in the store — but only
+the list command proves which id it was.
+
+### 7(d) The default board rejects card creation — acceptance items 3+ must name a real board
+
+**What happened.** `~/.hermes/kanban.db` (the `default` board) carries the
+legacy schema `tasks.session_id TEXT NOT NULL` (verified tonight via
+`.schema tasks`), and `kanban create --board default` has no way to
+supply a session — the insert fails outright.
+
+**What the plan said.** §4 item 3 says "an idle board" and leaves the
+choice open.
+
+**Rule.** Acceptance and smoke cards name a REAL board explicitly (one
+the dispatcher actively polls), and the §4 checklist pins which. A card-
+create failing on the default board is indistinguishable from a genuine
+§4-item-3 dispatch regression — on acceptance night that ambiguity costs
+a false rollback decision.
+
+### 7(e) The launchd service definition is stale — and regeneration was measured, deliberately declined
+
+**What happened.** `hermes gateway status` now reports the launchd service
+definition stale: `~/Library/LaunchAgents/ai.hermes.gateway.plist`
+(dated 2026-12-03) was not regenerated at cutover — by design, §2.7
+bootstraps the existing plist.
+
+**What the plan said.** Nothing. §2.7 re-bootstraps the existing plist
+and never mentions regeneration or staleness.
+
+**Measured — what regeneration WOULD change.** Running 1.0.2's
+`generate_launchd_plist()` (read-only; repro at the end of this section)
+and diffing against the live plist:
+
+| Field | live (HSCC-owned) | 1.0.2 regenerated |
+|---|---|---|
+| Label | `ai.hermes.gateway` — measured live: `launchctl print gui/<uid>/ai.hermes.gateway` resolves it, running | `ai.hermes.gateway` — the SAME label, measured 2026-12-12 through the repro below: `get_launchd_label()` appends a suffix only when `HERMES_HOME` is a profile home (`-<profile>`) or some other non-root home (a short path hash). The live gateway's home is the bare-name root, so a regeneration here does NOT rename the job |
+| ProgramArguments | `venv/bin/python -m hermes_cli.main gateway run --replace` (runtime venv, direct) | `/usr/bin/osascript -l JavaScript` wrapper exec'ing `~/.hermes/hermes-agent/.hermes/bin/hermes … gateway run --external-supervisor` |
+| WorkingDirectory | `~/.hermes/hermes-agent` | the profile home |
+| EnvironmentVariables | `HERMES_HOME=~/.hermes`, `VIRTUAL_ENV`, the HSCC block: `HSCC_MAX_IN_PROGRESS=10`, `HSCC_MAX_IN_PROGRESS_PER_PROFILE=3`, and the two memori-augment vars (model name scrubbed here per the repo's name guard; URL `http://127.0.0.1:4000/v1/chat/completions`) | `PATH`/`HERMES_HOME`/`HERMES_SUPERVISED_CHILD` only — **the entire HSCC env block is dropped** |
+
+**Decision (reviewer, 2026-12-11): do NOT run `hermes gateway start` /
+regenerate the plist.** Dispatch caps and memori augmentation resolve
+those env vars at gateway boot; losing the block silently degrades fleet
+dispatch and memory augmentation with the gateway still looking healthy.
+This closes the "OPEN DECISION" the cutover card left: the follow-up
+belongs to bootstrap, not to this plan — either re-assert the HSCC env
+block (and the runtime-venv `ProgramArguments`) after ANY Hermes-side
+plist regeneration, or HSCC owns the plist outright and silences the
+stale warning.
+
+**Safe order if a regeneration is ever forced** — plan §3 rollback
+correctness binds the sequence: it restores the OLD runtime only by
+`mv`-ing the old venv aside path back, so rollback viability depends on
+that path existing AND on the launchd jobs still pointing at the
+runtime-venv interpreter. Therefore: (1) regenerate only inside a window
+where §3 is executable (old venv aside path present); (2) immediately
+re-inject the HSCC env block and the runtime-venv `ProgramArguments`;
+(3) verify label identity BEFORE re-bootstrap — a renamed
+(profile-scoped) label orphans the old job, so `launchctl print` must be
+checked against the label §2.1/§2.7 expect.
+
+**Repro (read-only):** in `~/.hermes/hermes-agent`, run a script
+containing `from hermes_cli.gateway_launchd import
+generate_launchd_plist; print(generate_launchd_plist())` under
+`venv/bin/python` and diff its output against
+`~/Library/LaunchAgents/ai.hermes.gateway.plist`. Note the generated
+plist is profile-scoped — it reflects whichever profile the command runs
+under, which is itself part of why a blind regeneration is unsafe here:
+the live root-gateway plist has no profile scope.
