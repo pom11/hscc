@@ -74,6 +74,26 @@ MEMORI_PROBE = "import memori.embeddings"
 Runner = Callable[[list], object]
 
 
+def _default_home() -> Path:
+    """The Hermes home — HERMES_HOME, else ``~/.hermes``. ONE derivation."""
+    return Path(os.path.expanduser(
+        os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")))
+
+
+def _resolve_runtime_root(hermes_root=None, home=None) -> Path:
+    """THE runtime root — ``<hermes home>/hermes-agent``.
+
+    The single resolution point for every row that aims at the runtime
+    checkout/venv (reviewer fixup on this PR: ``check_memori_envs`` once
+    derived its own root via ``home.parent`` and false-failed the live
+    fleet on a healthy runtime). No second home-derivation anywhere.
+    """
+    if hermes_root is not None:
+        return Path(hermes_root)
+    return (Path(home) if home is not None else _default_home()) \
+        / "hermes-agent"
+
+
 def _run(argv: list) -> "subprocess.CompletedProcess":
     return subprocess.run(argv, capture_output=True, text=True, timeout=60)  # noqa: S603
 
@@ -135,7 +155,7 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                         "CompletedProcess stub; the suite must never git-read "
                         "the operator's runtime checkout")
     run = _runner or _run
-    root = hermes_root or Path.home() / ".hermes" / "hermes-agent"
+    root = _resolve_runtime_root(hermes_root)
     here = Path(__file__).resolve().parent
     rv_path = Path(runtime_versions) if runtime_versions else here / RUNTIME_VERSIONS_FILE
     pdir = Path(patches_dir) if patches_dir else here.parent / "patches" / "hermes"
@@ -230,10 +250,8 @@ def check_memori_envs(hermes_home=None, *, hermes_root=None,
                         "the suite must never import-probe the operator's "
                         "interpreters")
     run = _runner or _run
-    home = Path(hermes_home) if hermes_home else Path(
-        os.path.expanduser(os.environ.get("HERMES_HOME") or "~/.hermes"))
-    root = Path(hermes_root) if hermes_root else home.parent / "hermes-agent" \
-        if home.name == ".hermes" else home
+    home = Path(hermes_home) if hermes_home else _default_home()
+    root = _resolve_runtime_root(hermes_root, home)
 
     envs = (_glob(home) if _glob is not None else _managed_env_pythons(home))
     runtime_py = root / "venv" / "bin" / "python"

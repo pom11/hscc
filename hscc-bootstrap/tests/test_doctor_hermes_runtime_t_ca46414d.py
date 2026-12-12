@@ -196,6 +196,29 @@ def test_memori_envs_refuses_uninjected_under_pytest():
     assert res["ok"] is False and "refused" in res["detail"]
 
 
+def test_memori_envs_default_root_is_home_dot_hermes_agent(tmp_path):
+    """Reviewer fixup: the default root resolution (NO hermes_root= seam —
+    exactly the shape the live doctor run takes) must land on
+    ``<home>/hermes-agent``, NOT ``home.parent``. The pre-fix
+    ``home.parent / 'hermes-agent'`` aimed the probe one level too high
+    (``~/hermes-agent``) and false-failed a healthy fleet with 'runtime
+    venv missing'. RED before the shared-helper fix: the runtime probe
+    path does not exist and the row fails on a green tree."""
+    home, runtime = _memori_tree(tmp_path)
+    seen = []
+
+    def spy(argv):
+        seen.append(argv[0])
+        return _Res(0)
+
+    # hermes_home injected (the suite gate), hermes_root NOT — the root must
+    # resolve to <home>/hermes-agent via the SAME helper check_runtime_pin
+    # aims with.
+    res = dhr.check_memori_envs(str(home), _runner=spy)
+    assert res["ok"] is True, res
+    assert str(runtime) in seen, seen
+
+
 # ---------------------------------------------------------------------------
 # 3. gateway plist HSCC env block
 # ---------------------------------------------------------------------------
