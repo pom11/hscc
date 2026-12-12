@@ -420,6 +420,7 @@ private struct MergeQueueEmptyView: View {
 private struct PipelineTrack: View {
     let progress: Int
     var showLabels = false
+    @Environment(\.widgetStyle) private var style
 
     var body: some View {
         HStack(alignment: .top, spacing: 4) {
@@ -445,7 +446,7 @@ private struct PipelineTrack: View {
     private func color(_ index: Int) -> Color {
         if index < progress { return NativeStyle.ok }
         if index == progress { return NativeStyle.accent }
-        return Color.secondary.opacity(0.2)
+        return style.secondaryTextColor.opacity(0.2)
     }
 }
 

@@ -203,7 +203,11 @@ struct SmallOrchpadStats: View {
                 // .secondary draws a MISMATCHED-INVISIBLE bar on the
                 // .quaternary track (measured ember render); a dimmed ink is
                 // the visible neutral that stays neutral in light and dark.
-                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: Color.primary.opacity(0.55))
+                // The dim reads from the style, NEVER a system-scheme Color
+                // value — a Color.constant of primary/secondary follows the
+                // phone, not the theme (WIDGET-THEME-INK, measured P1 delta
+                // 1 on graphite before this line changed).
+                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: style.secondaryTextColor.opacity(0.55))
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
@@ -216,9 +220,9 @@ struct SmallOrchpadStats: View {
                 Text("\(stats.tagged)")
                     .foregroundStyle(.secondary)
                 Image(systemName: "alarm")
-                    .foregroundStyle(stats.overdue > 0 ? NativeStyle.bad : Color.secondary)
+                    .foregroundStyle(stats.overdue > 0 ? NativeStyle.bad : style.secondaryTextColor)
                 Text("\(stats.overdue)")
-                    .foregroundStyle(stats.overdue > 0 ? NativeStyle.bad : Color.secondary)
+                    .foregroundStyle(stats.overdue > 0 ? NativeStyle.bad : style.secondaryTextColor)
                 Spacer(minLength: 0)
             }
             .font(NativeStyle.small())

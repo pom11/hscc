@@ -191,8 +191,11 @@ struct MediumOrchpadHealth: View {
                 bucketRow("P2", stats.p2, max: stats.maxBucket, tint: NativeStyle.warn)
                 // .secondary draws an INDISTINGUISHABLE bar on the
                 // .quaternary track (pixel-proven, the w11 ember render);
-                // a dimmed primary ink is the visible neutral in both themes.
-                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: Color.primary.opacity(0.55))
+                // a dimmed ink is the visible neutral in both themes — read
+                // from the style, NEVER a system-scheme Color value, which
+                // follows the phone and not the theme (WIDGET-THEME-INK:
+                // measured P1 delta 1 on graphite before this line changed).
+                bucketRow("P1", stats.p1, max: stats.maxBucket, tint: style.secondaryTextColor.opacity(0.55))
             }
             .padding(.top, 2)
             Spacer(minLength: 0)
