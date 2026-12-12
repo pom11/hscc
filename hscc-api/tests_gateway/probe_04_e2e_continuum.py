@@ -70,20 +70,33 @@ SEED_TS = 1759200000
 PHONE_TAG = "E2EPHONE_7f3a9c2e"
 SID = "20260930_e2e_named_hscc"
 
+def _append_public(session_id, messages):
+    """Append rows through the 1.0.2 public write verb.
+
+    ``SessionDB.append_messages_batch`` was retired by 1.0.2 (not one of the
+    carried guide methods); the batch append lives on the store handle from
+    ``persistence_assembly.open_persistence``. Same seam PR #949 applied to
+    the leg's seeders (t_2fbb1a42)."""
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.messages import NewMessage
+    with open_persistence(profile_scope(home=STATE_DB.parent)) as store:
+        store.messages.append_batch(
+            session_id, [NewMessage.from_live(m) for m in messages])
+
 def seed_named_session():
     db = SessionDB(db_path=STATE_DB)
     try:
         db.create_session(SID, source="cli", model="worker-model",
                           profile_name="hscc-orch")
         db.set_session_title(SID, "hscc")
-        db.append_messages_batch(SID, [
-            {"role": "user", "content": "first phone-originated continuity seed",
-             "timestamp": SEED_TS},
-            {"role": "assistant", "content": "first reply from the seed",
-             "timestamp": SEED_TS + 50},
-        ])
     finally:
         db.close()
+    _append_public(SID, [
+        {"role": "user", "content": "first phone-originated continuity seed",
+         "timestamp": SEED_TS},
+        {"role": "assistant", "content": "first reply from the seed",
+         "timestamp": SEED_TS + 50},
+    ])
 
 def read_session_messages(sid):
     """Return the message list for sid from the real scratch state.db."""
@@ -101,14 +114,14 @@ def _seed_named(title, profile="hscc-orch", sid=None):
         db.create_session(sid, source="cli", model="worker-model",
                           profile_name=profile)
         db.set_session_title(sid, title)
-        db.append_messages_batch(sid, [
-            {"role": "user", "content": f"[{title}] seed user",
-             "timestamp": SEED_TS},
-            {"role": "assistant", "content": f"[{title}] seed assistant",
-             "timestamp": SEED_TS + 50},
-        ])
     finally:
         db.close()
+    _append_public(sid, [
+        {"role": "user", "content": f"[{title}] seed user",
+         "timestamp": SEED_TS},
+        {"role": "assistant", "content": f"[{title}] seed assistant",
+         "timestamp": SEED_TS + 50},
+    ])
     return sid
 
 def main():
