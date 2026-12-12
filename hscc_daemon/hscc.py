@@ -2012,8 +2012,10 @@ _ORCH_GROUP_ENTRIES = [
      "Inject a message into the profile's running Hermes REPL pane (tmux "
      "bracketed paste; exactly one pane for the profile or refuse). Flags: "
      "[--mode auto|plain|queue|steer] [--dry-run] [--pane <target>] [--json]. "
-     "--dry-run resolves the pane and reports target/busy/verb, sending "
-     "nothing. Four things answer to \"orch\" and only one is this verb: "
+     "--dry-run resolves the pane and reports target/busy/state/verb, sending "
+     "nothing. Refuses a pane whose Hermes program state is a blocked dialog "
+     "(approval/question/auth). Four things answer to \"orch\" and only one "
+     "is this verb: "
      "`orch_message` is the agent tool that queues a signed nudge between "
      "orchestrators, `/orch-restart` restarts the orchestrator vLLM, and "
      "`POST /v1/orchestrator/chat` runs one chat turn by job id."),

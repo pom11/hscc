@@ -1,0 +1,71 @@
+➜  scratch ~/bin/hermes chat
+✓ Shared metrics off. Change it any time with `hermes setup telemetry`.
+
+██╗  ██╗███████╗██████╗ ███╗   ███╗███████╗███████╗       █████╗  ██████╗ ███████╗███╗   ██╗████████╗
+██║  ██║██╔════╝██╔══██╗████╗ ████║██╔════╝██╔════╝      ██╔══██╗██╔════╝ ██╔════╝████╗  ██║╚══██╔══╝
+███████║█████╗  ██████╔╝██╔████╔██║█████╗  ███████╗█████╗███████║██║  ███╗█████╗  ██╔██╗ ██║   ██║
+██╔══██║██╔══╝  ██╔══██╗██║╚██╔╝██║██╔══╝  ╚════██║╚════╝██╔══██║██║   ██║██╔══╝  ██║╚██╗██║   ██║
+██║  ██║███████╗██║  ██║██║ ╚═╝ ██║███████╗███████║      ██║  ██║╚██████╔╝███████╗██║ ╚████║   ██║
+╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚═╝     ╚═╝╚══════╝╚══════╝      ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝  ╚═══╝   ╚═╝
+
+╭────────────── Hermes Agent v1.0.2+7.gc1abcb2.dirty (2026.9.24) · stable · local cafebabe0000 ──────────────╮
+│                                                      Available Tools                                       │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⡀⠀⣀⣀⠀⢀⣀⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      browser-use: browser_exec                             │
+│  ⠀⠀⠀⠀⠀⠀⢀⣠⣴⣾⣿⣿⣇⠸⣿⣿⠇⣸⣿⣿⣷⣦⣄⡀⠀⠀⠀⠀⠀⠀                      clarify: clarify                                      │
+│  ⠀⢀⣠⣴⣶⠿⠋⣩⡿⣿⡿⠻⣿⡇⢠⡄⢸⣿⠟⢿⣿⢿⣍⠙⠿⣶⣦⣄⡀⠀                      code_execution: execute_code                          │
+│  ⠀⠀⠉⠉⠁⠶⠟⠋⠀⠉⠀⢀⣈⣁⡈⢁⣈⣁⡀⠀⠉⠀⠙⠻⠶⠈⠉⠉⠀⠀                      connections: manage_connections                       │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣴⣿⡿⠛⢁⡈⠛⢿⣿⣦⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      delegation: delegate_task                             │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠿⣿⣦⣤⣈⠁⢠⣴⣿⠿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      file: patch, read_file, search_files, write_file      │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠉⠻⢿⣿⣦⡉⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      image_gen: image_generate                             │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠘⢷⣦⣈⠛⠃⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      kanban: kanban_attach, kanban_attach_url, ...         │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢠⣴⠦⠈⠙⠿⣦⡄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      (and 7 more toolsets...)                              │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠸⣿⣤⡈⠁⢤⣿⠇⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                                                                            │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠉⠛⠷⠄⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      Available Skills                                      │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⢀⣀⠑⢶⣄⡀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      apple: apple-notes, apple-reminders, findmy, +2 more  │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⣿⠁⢰⡆⠈⡿⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      autonomous-ai-agents: +3 more     │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠳⠈⣡⠞⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      creative: architecture-diagram, ascii-art, +14 more   │
+│  ⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠈⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀                      data-science: jupyter-live-kernel                     │
+│                                                      devops: al-symbolreference-census, +24 more           │
+│  probe-model · Nous Research                        email: email-inbox-triage, himalaya                   │
+│  ~/.hermes/profiles/probe/ca…  general: al-18x-json-runtime-surface, +76 more        │
+│  Session: 00000000                                   github: github-auth, github-code-review, +3 more      │
+│                                                      media: gif-search, heartmula, songsee,                │
+│                                                      youtube-content                                       │
+│                                                      mlops: audiocraft-audio-generation, +6 more           │
+│                                                      note-taking: obsidian                                 │
+│                                                      productivity: airtable, box, +17 more                 │
+│                                                      research: arxiv, blogwatcher, +5 more                 │
+│                                                      smart-home: openhue                                   │
+│                                                      social-media: xurl                                    │
+│                                                      software-development: codebase-inspection, +12 more   │
+│                                                      web: blocked-page-recovery                            │
+│                                                                                                            │
+│                                                      Profile: probe                             │
+│                                                      34 tools · 190 skills · /help for commands            │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+Welcome to Hermes Agent! Type your message or /help for commands.
+✦ Tip: Before a gateway session reset, Hermes auto-flushes important facts to memory in the background.
+
+
+⚙️  /new
+🟡 /new cancelled. Conversation unchanged.
+
+⚙️  /new
+🟡 /new cancelled. Conversation unchanged.
+
+
+────────────────────────────────────────
+❯ Use the clarify tool to ask me exactly one yes/no question: 'should I stop?'. Wait for my answer; do not answer it yourself.
+────────────────────────────────────────
+── ⠋ (´･_･`) brainstorming... · 2s ───────────────────────────── Use the clarify tool to ask me exactly one… ─
+☤ ❯ type to redirect this turn · Tab queues it for after
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☤ probe-model · ctx -- · [░░░░░░░░░░] -- · 4m · ⏱ 1s              enter interrupt · tab queue · ctrl+c stop 
+
+
+
+
+
+
+

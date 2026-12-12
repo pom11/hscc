@@ -1099,12 +1099,18 @@ def cmd_orch_inject(argv=None, repl=None):
 
     Result dict (machine path — ``--json`` dumps it raw): the receipt from
     ``inject()`` — ``pane``, ``target``, ``profile``, ``busy``, ``mode``,
-    ``verb``, ``interrupts`` (and ``sent_text`` on a real send, ``text``/
-    ``chars`` on a dry run) — plus, on a dry run, the human target ``line``
-    (``format_plan``) proving nothing was sent.
+    ``verb``, ``interrupts``, ``program_state`` (Hermes 1.0.2 program state;
+    None on every host today — see ``repl_inject``'s PROGRAM STATE section),
+    ``refuse``/``refuse_reason`` (the block-awareness gate: a
+    blocked-on-approval/question/auth pane refuses delivery) — plus, on a
+    real send, ``sent_text``, or on a dry run ``text``/``chars`` and the
+    human target ``line`` (``format_plan``, which renders the state and a
+    refusal).
 
     Refusals raise (``repl_inject.InjectError`` for no/ambiguous pane, empty
-    text or unknown mode; ``ValueError`` for bad argv), which main() renders as
+    text, unknown mode, or a BLOCKED pane — kind ``blocked``, the 2026-12-04
+    gate: the pane shows a dialog waiting for keystrokes;
+    ``ValueError`` for bad argv), which main() renders as
     its error path (JSON dump with ``--json``, themed panel otherwise; exit 1).
 
     ``repl=`` injects a stub module for tests; ``argv`` defaults to the real
@@ -1128,7 +1134,8 @@ def cmd_orch_inject(argv=None, repl=None):
     ap.add_argument("--pane", default=None,
                     help="optional tmux pane id/target to pin the target to")
     ap.add_argument("--dry-run", dest="dry_run", action="store_true",
-                    help="resolve + report the plan (target, busy, verb); send nothing")
+                    help="resolve + report the plan (target, busy, program "
+                         "state, verb); send nothing")
     ap.add_argument("--json", dest="as_json", action="store_true",
                     help=argparse.SUPPRESS)  # rendering is main()'s; accept, ignore
     ns = ap.parse_args(argv if argv is not None else sys.argv[2:])
