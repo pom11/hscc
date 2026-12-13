@@ -68,9 +68,20 @@ for a in "$@"; do case "$a" in
   --skip-cli) SKIP_CLI=true ;;
   --skip-node-recovery) SKIP_NODE_RECOVERY=true ;;
   --skip-orchpad-package) SKIP_ORCHPAD_PACKAGE=true ;;
-  --help|-h) echo "Usage: hscc-bootstrap [--yes] [--dry-run] [--force] [--no-backup] [--skip-skills|--skip-roles|--skip-daemon|--skip-patches|--skip-cli|--skip-node-recovery|--skip-orchpad-package]"; echo "  --dry-run: print every planned write (skills, role profiles, main orchestrator board, ~/.hscc state + serving.json, plugins payload, node hardware watchdog, daemon, CLI shim) and perform NONE."; echo "  --skip-node-recovery: do not touch ANY fleet node (panic-to-reboot sysctls, hardware watchdog; the isolated-install tests use it; the fleet apply is an operator/orchestrator action)."; echo "  --skip-orchpad-package: never pip-install orchpad into the Hermes venv (shared, real); the plugin step still runs from an orchpad already there. The isolated-install tests use it."; exit 0 ;;
+  --help|-h) echo "Usage: hscc-bootstrap [--yes] [--dry-run] [--force] [--no-backup] [--skip-skills|--skip-roles|--skip-daemon|--skip-patches|--skip-cli|--skip-node-recovery|--skip-orchpad-package]"; echo "  --dry-run: print every planned write (skills, role profiles, main orchestrator board, ~/.hscc state + serving.json, plugins payload, node hardware watchdog, daemon, CLI shim) and perform NONE."; echo "  --skip-node-recovery: do not touch ANY fleet node (panic-to-reboot sysctls, hardware watchdog; the isolated-install tests use it; the fleet apply is an operator/orchestrator action)."; echo "  --skip-orchpad-package: never pip-install orchpad into the Hermes venv (shared, real); the plugin step still runs from an orchpad already there. Exports HSCC_ORCHPAD_NO_PACKAGE=1 for the whole run so in-process stages refuse venv writes too. The isolated-install tests use it."; exit 0 ;;
   *) echo "Unknown option: $a" >&2; exit 1 ;;
 esac; done
+
+# Run-level no-package marker (t_30054776): #997's queue gate proved the CLI
+# flag alone does NOT reach the pip-install that leaked — the
+# `hscc.py orch-all` stage below provisions orchestrators IN PROCESS
+# (orchestrators.ensure_orchestrator -> _ensure_orchpad ->
+# install_orchpad.ensure_profile), and that path never saw the flag, so it
+# pip-installed the new PIN into the shared venv mid-test. Exporting the
+# decision to the whole run is the one seam every current and future
+# in-process child inherits; install_orchpad.py refuses to pip-install while
+# it is set and the target venv resolves outside this run's HERMES_HOME.
+if $SKIP_ORCHPAD_PACKAGE; then export HSCC_ORCHPAD_NO_PACKAGE=1; fi
 
 say()  { echo "  $1"; }
 ok()   { echo "  ✓ $1"; }
