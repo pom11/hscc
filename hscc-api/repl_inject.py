@@ -21,10 +21,14 @@ Mechanism (identical to the proven tool):
     a wrong injection target is worse than no injection (the operator's rule:
     never inject a REPL you did not pick).
   * modes: ``plain`` (no verb prefix), ``queue`` (``/queue add ``), ``steer``
-    (``/steer ``) and ``auto`` = ``queue`` while busy else ``plain``. The
-    busy prompt shows ``msg=interrupt``, i.e. a plain message sent during a
-    running turn INTERRUPTS it; ``auto`` therefore queues so a running goal is
-    never cut off mid-work. Legacy ``interrupt`` == ``plain``.
+    (``/steer ``) and ``auto`` = ``queue`` while busy else ``plain``. A
+    running prompt means a plain message sent during a running turn
+    INTERRUPTS it; ``auto`` therefore queues so a running goal is
+    never cut off mid-work. Legacy ``interrupt`` == ``plain``. WHICH prompt
+    means busy is a table, not a string — :data:`BUSY_MARKS` (the legacy
+    ``msg=interrupt`` AND 1.0.2's ``cli.modern`` busy placeholder/footer
+    renders AND the command-running hint; t_402507aa measured the old
+    single-marker read calling a live mid-turn pane IDLE).
   * planning: :func:`plan` / :func:`plan_pane` answer "which pane, busy or
     idle, which verb" and touch nothing — the dry-run path (and the
     ``hscc orch inject --dry-run`` verb built on it) renders that, never a
