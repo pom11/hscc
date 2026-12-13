@@ -120,7 +120,8 @@ RETIREMENT_SCAN_MAX = 262_144
 #: reclaimed, decomposed, comment, heartbeat, unknown future kinds) stays
 #: invisible to the waker.
 KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out",
-         "spawn_failed", "review_requested", "block_loop_detected")
+         "spawn_failed", "review_requested", "block_loop_detected",
+         "queue_landed")
 
 #: Human label per kind in the nudge line. ``blocked`` is special-cased in
 #: ``describe`` (it carries the block reason).
@@ -132,6 +133,8 @@ LABEL = {
     "spawn_failed": "spawn failed",
     "review_requested": "review requested",
     "block_loop_detected": "block loop",
+    # Special-cased in ``describe`` (it carries the PR number + merge SHA).
+    "queue_landed": "queue landed",
 }
 
 DEFAULT_BOARD = "default"
@@ -540,6 +543,23 @@ def describe(ev):
         except (ValueError, AttributeError):
             reason = ""
         label = f"BLOCKED: {reason[:REASON_MAX]}" if reason else "BLOCKED"
+    elif kind == "queue_landed":
+        # The PR number and short SHA are the actionable facts of a landing;
+        # the card title stays as the generic suffix. Written by
+        # merge_queue._emit_landing_wake; a malformed payload degrades to
+        # the plain LABEL rather than swallowing the wake.
+        try:
+            p = json.loads(payload or "{}")
+        except (ValueError, AttributeError):
+            p = {}
+        bits = []
+        if p.get("pr"):
+            bits.append(f"PR #{p['pr']}")
+        sha = str(p.get("sha") or "")
+        if sha:
+            bits.append(f"@{sha[:8]}")
+        if bits:
+            label = f"{label} {' '.join(bits)}"
     return f"{task} {label} — {(title or '')[:TITLE_MAX]}"
 
 

@@ -4690,7 +4690,91 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
     _finish(None, project, state_path, None, "merged", entry,
             sha=merged_sha, pushed_sha=head_sha, log=log)
     log(f"merge-queue {project}: merged PR #{pr} as {merged_sha}", "INFO")
+    _emit_landing_wake(project, cfg, entry, merged_sha, log=log)
     return {"pr": pr, "result": "merged", "sha": merged_sha}
+
+
+#: Event kind a queue landing appends to the project's board so the
+#: orchestrator is woken. Woken by ``hscc_daemon/orch_waker.py`` only — it is
+#: deliberately OUTSIDE ``GATEWAY_WAKE_KINDS``: a gateway ``notify+wake``
+#: subscription must never second-drive a pane-backed orchestrator for this
+#: event (2026-11-23 posture, enforced by the doctor ``orch-wake-subs`` row).
+LANDING_EVENT_KIND = "queue_landed"
+
+
+def _emit_landing_wake(project, cfg, entry, merged_sha, *, kanban_db=None,
+                       log=None):
+    """Append a ``queue_landed`` board event for a PR the queue just merged.
+
+    WHY (t_afcf8501): the orchestrator's only wake surface is the
+    ``task_events`` scan in ``orch_waker`` — its whole delivery stack
+    (debounce, backoff, pane-expectation gate, the cross-emitter wake-claim
+    dedupe, and the single hermes-inject driver onto the board's LIVE orch
+    pane) hangs off those rows. A queue landing is a GitHub-side mutation
+    that writes only the queue's own JSON ledger, so it never produced a
+    board row and the waker stayed silent. Measured 2026-12-12/13: every
+    queue landing needed a human message before the orchestrator re-checked
+    gates; stuck gates waited silently. Appending this row makes a landing
+    wake the orchestrator through the SAME single driver a card completion
+    uses — no second inject path, no new delivery mechanism.
+
+    HERMES SURFACE: no Hermes version publishes an append-event verb
+    (``_append_event`` is private — same finding kanban_blocked's
+    ``_record_recovery`` documents), so this is that module's sanctioned
+    exception: a direct insert into the ``task_events`` table that
+    ``hermes kanban tail`` reads, opened through the sanctioned write door
+    ``board_pin.open_board(mode="write")`` and committed by hand
+    (``connect_closing`` does not auto-commit).
+
+    FAIL-SAFE: a landing is a SUCCESS of the queue's work; a wake that
+    cannot be written (no board configured, board unregistered, card gone,
+    board offline) logs and never changes the merge result. A landing with
+    no resolvable card cannot wake a board at all — ``task_events.task_id``
+    is NOT NULL — and says so loudly.
+    """
+    log = log or (lambda *a, **k: None)
+    board = str((cfg or {}).get("board") or "")
+    pr = int(entry.get("pr") or 0)
+    if not board or not pr:
+        return
+    card = entry.get("card") or _card_from_branch(entry.get("branch"))
+    if not card:
+        log(f"merge-queue {project}: landing wake skipped — PR #{pr} has no "
+            "card on the entry and no wt/<card> branch to derive one from",
+            "WARN")
+        return
+    try:
+        from . import autodown, board_pin
+        kb = kanban_db or autodown._load_kanban_db_or_default()
+        if kb is None:
+            return
+        boards, multi = autodown._enum_board_names(kb, registered_only=True)
+        if board not in [b if b else "default" for b in boards]:
+            log(f"merge-queue {project}: landing wake skipped — board "
+                f"'{board}' is not registered", "WARN")
+            return
+        with board_pin.open_board(kb, board, multi=multi,
+                                  mode="write") as conn:
+            if conn.execute("SELECT 1 FROM tasks WHERE id = ?",
+                            (str(card),)).fetchone() is None:
+                log(f"merge-queue {project}: landing wake skipped — card "
+                    f"'{card}' is not on board '{board}'", "WARN")
+                return
+            conn.execute(
+                "INSERT INTO task_events (task_id, kind, payload, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (str(card), LANDING_EVENT_KIND,
+                 json.dumps({"pr": pr, "sha": merged_sha,
+                             "project": project,
+                             "via": "hscc merge-queue"}),
+                 int(time.time())))
+            conn.commit()
+        log(f"merge-queue {project}: landing wake queued on board "
+            f"'{board}' for {card} (PR #{pr})", "INFO")
+    except Exception as exc:  # noqa: BLE001 — a wake failure never undoes a merge
+        log(f"merge-queue {project}: landing wake for PR #{pr} failed: "
+            f"{type(exc).__name__}: {exc}", "WARN")
+
 
 
 def _resume_ci_pending(project, cfg, entry, *, state_path, git_runner=None,
