@@ -459,6 +459,25 @@ def ensure(hermes_home, venv_python, *, apply: bool, main: Optional[str] = None,
     profiles = orchestrator_profiles(home, main)
     installer_run = installer_run or run
 
+    # The CLI default is None; _ensure_package would spawn str(None) == "None".
+    # Resolve here, like ensure_profile does, so the documented bare
+    # ``install_orchpad.py --apply`` entry point works with no --python.
+    venv_python = resolve_venv_python(home, venv_python)
+    if venv_python is None:
+        why = ("no Hermes venv python found under "
+               f"{home / 'hermes-agent' / 'venv' / 'bin'} "
+               "(pass --python or set HSCC_HERMES_PYTHON)")
+        report = {"ok": False,
+                  "package": {"pin": PIN, "expected": PIN_VERSION,
+                              "status": "failed", "error": why},
+                  "main": main,
+                  "profiles": [{"profile": name,
+                                "path": str(home / "profiles" / name
+                                            / "plugins" / PLUGIN_NAME),
+                                "status": "unknown"} for name in profiles]}
+        report["action"] = "failed"
+        return report
+
     package, usable, changed = _ensure_package(venv_python, apply, run,
                                                install=install_package,
                                                hermes_home=str(home))
