@@ -972,7 +972,19 @@ def plan_pane(pane: dict, mode: str = "auto", busy_fn=None,
             state = None
     refuse = program_state_blocks(state)
     busy_fn = busy_fn or is_busy
-    busy = bool(busy_fn(pane["pane"]))
+    if refuse:
+        # The refusal is ALREADY decided by the pane's state, so a busy read
+        # that fails may not replace it. t_402507aa made a blind capture raise
+        # instead of answering idle, and without this the reason a caller of a
+        # dialog pane gets would be the blindness, not the dialog — i.e. the
+        # 12-04 gate would be reported as a capture problem. Busy only picks
+        # the verb here, and no verb is going anywhere.
+        try:
+            busy = bool(busy_fn(pane["pane"]))
+        except Exception:
+            busy = False
+    else:
+        busy = bool(busy_fn(pane["pane"]))
     eff = resolve_mode(mode, busy)
     plan = {"pane": pane["pane"], "target": pane["target"],
             "profile": pane["profile"], "busy": busy, "mode": eff,

@@ -241,6 +241,34 @@ def test_unreadable_refusal_carries_to_a_real_send_too(surface):
                 ("send-keys", "load-buffer", "paste-buffer")]
 
 
+def test_a_dialog_keeps_its_reason_when_the_busy_read_is_blind(surface):
+    """A refusal the pane's DIALOG owns is never re-labelled as blindness.
+
+    The interaction this card introduced: a blocked pane used to answer
+    whatever the busy read said, and the blind read now raises. The 12-04
+    gate's reason is the thing a caller must get — a dialog waiting is a
+    different fact from a capture that saw nothing — so the state gate wins
+    the ordering, and the read failure cannot pre-empt it.
+    """
+    surface("")                          # blind capture
+    with pytest.raises(InjectError) as ei:
+        repl_inject.inject("probe-orch", "hi",
+                           state_fn=lambda pid, tgt: "blocked-on-question")
+    assert ei.value.kind == "blocked"
+    assert "dialog" in ei.value.message
+
+
+def test_dry_run_of_a_blocked_blind_pane_previews_the_dialog(surface):
+    """Same ordering on the preview: the refusal is the verdict shown."""
+    surface("")
+    r = repl_inject.inject("probe-orch", "hi", dry_run=True,
+                           state_fn=lambda pid, tgt: "blocked-on-approval")
+    assert r["refuse"] is True
+    assert r["program_state"] == "blocked-on-approval"
+    line = repl_inject.format_plan(r)
+    assert "REFUSED" in line and "[state: blocked-on-approval]" in line
+
+
 # --------------------------------------------------------------------------- #
 # 3. NO UNBOUNDED CALL
 # --------------------------------------------------------------------------- #
