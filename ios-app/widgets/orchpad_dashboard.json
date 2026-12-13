@@ -22,7 +22,7 @@
     "absent",
     "absent",
     "absent",
-    "absent"
+    "declared-and-renders (`XLDashboard`)"
   ],
   "coverage_source": "`ios-app/Sources/HSCCWidgets/OrchpadDashboardWidget.swift`",
   "decode_hook": "checkOrchpadDashboardWidget",

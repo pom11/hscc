@@ -63,6 +63,17 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      "$IOS/Sources/HSCCWidgets/MergeQueueWidget.swift" \
      "$IOS/Sources/HSCCWidgets/OrchpadWidget.swift" \
      "$IOS/Sources/HSCCWidgets/OrchpadStatsWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/NodeWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/NodeReading.swift" \
+     "$IOS/Sources/HSCCWidgets/OrchpadNextDueWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/OrchpadNextUpWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/OrchpadHealthWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/OrchpadBoardWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/OrchpadDashboardWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/ThroughputWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/ThroughputReading.swift" \
+     "$IOS/Sources/HSCCWidgets/TemperaturesWidget.swift" \
+     "$IOS/Sources/HSCCWidgets/TemperaturesReading.swift" \
      "$IOS/Sources/Shared/ClusterMonitorViewModel.swift" \
      "$IOS/Sources/Shared/ClusterMonitorTables.swift" \
      "$IOS/Sources/Shared/ClusterNodeTally.swift" \
@@ -72,6 +83,11 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      "$IOS/Sources/Shared/MergeQueueReading.swift" \
      "$IOS/Sources/Shared/OrchpadReading.swift" \
      "$IOS/Sources/Shared/OrchpadStats.swift" \
+     "$IOS/Sources/Shared/OrchpadNextDue.swift" \
+     "$IOS/Sources/Shared/OrchpadNextUp.swift" \
+     "$IOS/Sources/Shared/OrchpadHealth.swift" \
+     "$IOS/Sources/Shared/OrchpadBoard.swift" \
+     "$IOS/Sources/Shared/OrchpadDashboard.swift" \
      "$IOS/Sources/Shared/CardsRunningProjection.swift" \
      "$IOS/Sources/Shared/ClusterGraphReading.swift" \
      "$IOS/Sources/HSCCWidgets/GraphWidgetViews.swift" \
@@ -111,5 +127,5 @@ if [ -s "$TMP/compile.err" ]; then
 fi
 
 mkdir -p "$OUT/macos" || { echo "error: cannot create $OUT/macos" >&2; exit 1; }
-"$TMP/render_harness" "$FIX" "$OUT"
+"$TMP/render_harness" "$FIX" "$OUT" "$PWD/$IOS/widgets"
 exit $?
