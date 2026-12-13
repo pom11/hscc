@@ -42,6 +42,8 @@ case "$FIX" in /*) ;; *) FIX="$PWD/$FIX" ;; esac
 for f in monitor.json history.json running_cards.json kanban_blocked.json alerts.json \
          merge_queue.json mobile_summary.json orchpad.json orchpad_stats.json \
          orchpad_next_due.json orchpad_next_up.json orchpad_health.json \
+         orchpad_next_due.json orchpad_next_up.json \
+         orchpad_dashboard.json \
          throughput_history.json \
          temperatures_history.json orchpad_board.json orchpad_board_nolabel.json; do
   [ -f "$FIX/$f" ] || { echo "error: fixture missing: $FIX/$f" >&2; exit 1; }
@@ -71,6 +73,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/HSCCWidgets/OrchpadNextUpWidget.swift \
      Sources/HSCCWidgets/OrchpadHealthWidget.swift \
      Sources/HSCCWidgets/OrchpadBoardWidget.swift \
+     Sources/HSCCWidgets/OrchpadDashboardWidget.swift \
      Sources/HSCCWidgets/ThroughputWidget.swift \
      Sources/HSCCWidgets/ThroughputReading.swift \
      Sources/HSCCWidgets/TemperaturesWidget.swift \
@@ -88,6 +91,7 @@ if ! xcrun --sdk "$SDK" swiftc -o "$TMP/render_harness" \
      Sources/Shared/OrchpadNextUp.swift \
      Sources/Shared/OrchpadHealth.swift \
      Sources/Shared/OrchpadBoard.swift \
+     Sources/Shared/OrchpadDashboard.swift \
      Sources/Shared/CardsRunningProjection.swift \
      Sources/Shared/SharedModels.swift \
      Sources/Shared/SharedStore.swift \

@@ -200,6 +200,7 @@ struct Fixtures {
     let throughput: ClusterHistoryResponse
     let orchpadNextUp: OrchpadLite
     let orchpadHealth: OrchpadLite
+    let orchpadDashboard: OrchpadLite
     let temperatures: ClusterHistoryResponse
     let orchpadBoard: OrchpadLite
     let orchpadBoardNoLabel: OrchpadLite
@@ -236,6 +237,7 @@ struct Fixtures {
                                "throughput_history.json"),
             orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"),
             orchpadHealth: decode(OrchpadLite.self, "orchpad_health.json"),
+            orchpadDashboard: decode(OrchpadLite.self, "orchpad_dashboard.json"),
             temperatures: decode(ClusterHistoryResponse.self,
                                  "temperatures_history.json"),
             orchpadBoard: decode(OrchpadLite.self, "orchpad_board.json"),
@@ -321,6 +323,7 @@ struct HarnessEntries {
     let throughput: ThroughputEntry
     let orchpadNextUp: OrchpadEntry
     let orchpadHealth: OrchpadEntry
+    let orchpadDashboard: OrchpadEntry
     let temperatures: TemperaturesEntry
     let orchpadBoard: OrchpadEntry
     let orchpadBoardNoLabel: OrchpadEntry
@@ -424,6 +427,17 @@ struct HarnessEntries {
                                      failure: nil, partialReason: nil,
                                      ageMinutes: nil, refreshMinutes: 30,
                                      paused: false, now: now)
+        // The dashboard surface renders from an 8-item fixture of the SAME
+        // wire: two envelope boards with membership overlap, one unlisted
+        // board label, a malformed due, done/doing/review statuses — the
+        // shipped OrchpadDashboard/OrchpadStats/OrchpadNextUp projections
+        // themselves decide every printed count. No surface numbers are
+        // harness literals.
+        orchpadDashboard = OrchpadEntry(date: now, configured: true,
+                                        feed: OrchpadFeed.from(f.orchpadDashboard),
+                                        failure: nil, partialReason: nil,
+                                        ageMinutes: nil, refreshMinutes: 30,
+                                        paused: false, now: now)
         // The Temperatures surface projects through the SAME
         // TemperaturesReading.project the shipped provider runs — its own
         // 1 h host fixture (4 nodes, peaks served), so the L frames show
@@ -474,7 +488,8 @@ struct HarnessEntries {
          ("orchpad-next-up", orchpadNextUp.staleState),
          ("orchpad-health", orchpadHealth.staleState),
          ("orchpad-board", orchpadBoard.staleState),
-         ("orchpad-board-items-cut", orchpadBoardNoLabel.staleState)]
+         ("orchpad-board-items-cut", orchpadBoardNoLabel.staleState),
+         ("orchpad-dashboard", orchpadDashboard.staleState)]
     }
 }
 
@@ -672,6 +687,16 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
             "l": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
             "xl": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
+        ]),
+        // systemExtraLarge is the ONLY shipped dashboard family (#886 rule
+        // again — and the macos arm's 768x382 xl slug is the mockup frame
+        // this surface is drawn for): the other slugs render the same XL
+        // body the widget's own defensive arm answers with.
+        ("orchpad-dashboard", [
+            "s": AnyView(XLDashboard(entry: e.orchpadDashboard)),
+            "m": AnyView(XLDashboard(entry: e.orchpadDashboard)),
+            "l": AnyView(XLDashboard(entry: e.orchpadDashboard)),
+            "xl": AnyView(XLDashboard(entry: e.orchpadDashboard)),
         ]),
     ]
 }
