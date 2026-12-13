@@ -22,6 +22,7 @@ extension WidgetSurfaceKind {
         case .widgetOrchpadNextUp: return "Orchpad next up"
         case .widgetTemperatures: return "Temperatures"
         case .widgetOrchpadHealth: return "Orchpad health"
+        case .widgetOrchpadBoard: return "Orchpad board"
         }
     }
 
@@ -42,6 +43,7 @@ extension WidgetSurfaceKind {
         case .widgetOrchpadNextUp: return "list.bullet.rectangle"
         case .widgetTemperatures: return "thermometer.medium"
         case .widgetOrchpadHealth: return "cross.case"
+        case .widgetOrchpadBoard: return "square.grid.2x2"
         }
     }
 }

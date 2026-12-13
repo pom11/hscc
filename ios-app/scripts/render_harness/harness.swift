@@ -201,6 +201,8 @@ struct Fixtures {
     let orchpadNextUp: OrchpadLite
     let orchpadHealth: OrchpadLite
     let temperatures: ClusterHistoryResponse
+    let orchpadBoard: OrchpadLite
+    let orchpadBoardNoLabel: OrchpadLite
 
     static func load(from dir: String) -> Fixtures {
         func data(_ name: String) -> Data {
@@ -235,7 +237,10 @@ struct Fixtures {
             orchpadNextUp: decode(OrchpadLite.self, "orchpad_next_up.json"),
             orchpadHealth: decode(OrchpadLite.self, "orchpad_health.json"),
             temperatures: decode(ClusterHistoryResponse.self,
-                                 "temperatures_history.json"))
+                                 "temperatures_history.json"),
+            orchpadBoard: decode(OrchpadLite.self, "orchpad_board.json"),
+            orchpadBoardNoLabel: decode(OrchpadLite.self,
+                                        "orchpad_board_nolabel.json"))
     }
 }
 
@@ -317,6 +322,8 @@ struct HarnessEntries {
     let orchpadNextUp: OrchpadEntry
     let orchpadHealth: OrchpadEntry
     let temperatures: TemperaturesEntry
+    let orchpadBoard: OrchpadEntry
+    let orchpadBoardNoLabel: OrchpadEntry
 
     init(_ f: Fixtures, now: Date) {
         cluster = ClusterEntry(date: now,
@@ -426,6 +433,28 @@ struct HarnessEntries {
                                             history: f.temperatures),
                                          failure: nil, refreshMinutes: 30,
                                          paused: false, now: now)
+        // The Board surface renders from a 9-item fixture of the SAME wire:
+        // THREE board labels first-seen in wire order (two drawn, the third
+        // cut by groupLimit) AND a no-label row the same budget excludes,
+        // so the shipped footer prints BOTH of its clauses — "+1 more
+        // boards · +1 more items" — and a truncated group, so the shipped
+        // OrchpadBoard projection itself decides the sections, tallies and
+        // the "+n more" tails. No surface numbers are harness literals.
+        orchpadBoard = OrchpadEntry(date: now, configured: true,
+                                    feed: OrchpadFeed.from(f.orchpadBoard),
+                                    failure: nil, partialReason: nil,
+                                    ageMinutes: nil, refreshMinutes: 30,
+                                    paused: false, now: now)
+        // Its sibling frame: the cut group is the NO-LABEL one and nothing
+        // else (two labelled boards drawn, three unlabelled rows cut, one of
+        // them carrying only whitespace), so the footer's ONLY clause is
+        // "+3 more items" — the frame that used to print no footer at all
+        // while the header counted those three rows.
+        orchpadBoardNoLabel = OrchpadEntry(date: now, configured: true,
+                                           feed: OrchpadFeed.from(f.orchpadBoardNoLabel),
+                                           failure: nil, partialReason: nil,
+                                           ageMinutes: nil, refreshMinutes: 30,
+                                           paused: false, now: now)
     }
 
     /// Each kind's OWN staleness verdict, asked of the shipped entry — the
@@ -443,7 +472,9 @@ struct HarnessEntries {
          ("node", node.staleState),
          ("orchpad-next-due", orchpadNextDue.staleState),
          ("orchpad-next-up", orchpadNextUp.staleState),
-         ("orchpad-health", orchpadHealth.staleState)]
+         ("orchpad-health", orchpadHealth.staleState),
+         ("orchpad-board", orchpadBoard.staleState),
+         ("orchpad-board-items-cut", orchpadBoardNoLabel.staleState)]
     }
 }
 
@@ -621,6 +652,26 @@ func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: Any
             "m": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
             "l": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
             "xl": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
+        ]),
+        // systemLarge is the ONLY shipped board family (#886 rule again):
+        // the other slugs render the same large body the widget's own
+        // defensive arm answers with, so the size axis proves the ONE
+        // layout it ships.
+        ("orchpad-board", [
+            "s": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+            "m": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+            "l": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+            "xl": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+        ]),
+        // The same view over the fixture whose ONLY cut group is the
+        // no-label one: the shipped footer's one clause is "+K more items",
+        // the sentence this surface used to omit entirely. A separate frame
+        // because a group's noun is a data condition, not a size.
+        ("orchpad-board-items-cut", [
+            "s": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
+            "m": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
+            "l": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
+            "xl": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
         ]),
     ]
 }

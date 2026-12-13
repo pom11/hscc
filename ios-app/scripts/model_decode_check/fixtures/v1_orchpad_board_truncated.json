@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "boards": ["board-a", "board-b", "board-c"],
+  "items": [
+    { "id": 301, "kind": "task", "description": "Sample truncation task alpha", "boards": ["board-a"],
+      "status": "todo", "priority": 3, "due": "2026-01-11", "tags": ["sample"],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-01-02T09:00:00+00:00", "updated": "2026-01-02T09:00:00+00:00" },
+    { "id": 302, "kind": "task", "description": "Sample truncation task beta", "boards": ["board-b"],
+      "status": "doing", "priority": 2, "due": null, "tags": [],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-01-02T09:00:00+00:00", "updated": "2026-01-02T09:00:00+00:00" },
+    { "id": 303, "kind": "task", "description": "Sample truncation task gamma", "boards": ["board-c"],
+      "status": "todo", "priority": null, "due": null, "tags": [],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-01-03T09:00:00+00:00", "updated": "2026-01-03T09:00:00+00:00" },
+    { "id": 304, "kind": "task", "description": "Sample truncation task delta", "boards": ["board-a"],
+      "status": "done", "priority": 1, "due": null, "tags": [],
+      "parent": null, "subtasks": [], "has_notes": false, "has_url": false, "notes": null,
+      "created": "2026-01-01T09:00:00+00:00", "updated": "2026-01-05T09:00:00+00:00" }
+  ],
+  "stats": { "pads": 1, "total": 4 },
+  "error": null,
+  "speak": null
+}

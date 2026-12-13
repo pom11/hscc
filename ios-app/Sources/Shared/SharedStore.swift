@@ -658,7 +658,7 @@ extension WidgetSurfaceKind {
         case .widgetCluster, .widgetCardsRunning, .widgetKanbanMonitor,
              .widgetNode, .widgetNeedsMe, .widgetMergeQueue, .widgetOrchpad,
              .widgetOrchpadStats, .widgetOrchpadNextDue, .widgetOrchpadNextUp,
-             .widgetOrchpadHealth, .widgetThroughput, .widgetTemperatures:
+             .widgetOrchpadHealth, .widgetOrchpadBoard, .widgetThroughput, .widgetTemperatures:
             return false
         case .liveActivityClusterHealth: return true
         }
@@ -685,6 +685,7 @@ extension WidgetSurfaceKind {
         // monitor route the widget reads, so the choice is never a dead
         // control: the provider's NodeReading.project filters by exactly it.
         case .widgetNode: return [.node]
+        case .widgetOrchpadBoard: return []
         case .widgetCluster, .widgetCardsRunning, .widgetNeedsMe,
              .widgetMergeQueue, .widgetOrchpad, .widgetOrchpadStats,
              .widgetOrchpadNextDue, .widgetOrchpadNextUp,
@@ -777,6 +778,12 @@ extension WidgetSurfaceKind {
         // empty a counted claim into an uncounted one, and no cell is
         // optional decoration.
         case .widgetOrchpadHealth: return []
+        // The same ruling for the board surface: every printed piece of a
+        // section (name, tally, rows, due words) is the pad's own answer
+        // grouped, and the tallies count the SAME items the rows draw —
+        // toggling any off would empty a counted claim into an uncounted
+        // one.
+        case .widgetOrchpadBoard: return []
         // The throughput tile is one read drawn together — the hero rate, its
         // 1 h line, and (medium) the queue rows from the SAME answer — and
         // neither size view reads `showSections` at all, so a toggle here

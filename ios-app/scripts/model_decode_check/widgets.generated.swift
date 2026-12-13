@@ -14,4 +14,5 @@ func checkWidgetDecodeFixtures(_ c: DecodeCheck) {
     checkOrchpadNextUpWidget(c)
     checkTemperaturesWidget(c)
     checkOrchpadHealthWidget(c)
+    checkOrchpadBoardWidget(c)
 }
