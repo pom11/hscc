@@ -31,8 +31,10 @@ Signal sources (chosen, deliberately)
 4. **Orchestrator alive/busy state** comes from the tmux pane, through the one
    pane matcher the repo already uses (:mod:`repl_inject`, shared with
    ``~/bin/hermes-inject`` and ``orch_waker``): exactly one ``hermes -p X chat``
-   pane means alive, ``msg=interrupt`` in its prompt means a turn is running,
-   and a bare prompt means idle. Log mtime is NOT a heartbeat — housekeeping
+   pane means alive, a busy prompt means a turn is running
+   (``repl_inject.BUSY_MARKS`` owns the vocabulary — do NOT re-derive it from
+   one string here, t_402507aa), and a bare prompt means idle.
+   Log mtime is NOT a heartbeat — housekeeping
    lines freshen it without a call, and a hung stream writes nothing at all.
    An idle orchestrator at its prompt is never starved, however old its last
    call; a live pane that is busy in a turn with no completion for N seconds is
@@ -281,10 +283,13 @@ def _pane_states():
     """``profile -> {pane_alive, pane_busy}`` from the repo's one pane matcher.
 
     Uses ``repl_inject`` exactly as ``orch_waker`` does (never raw tmux here):
-    exactly one ``hermes -p X chat`` pane is alive, and ``msg=interrupt`` in its
-    prompt means a turn is running (idle otherwise). A pane list failure is
-    UNKNOWN, not "dead": the check must not turn its own blindness into a
-    suppression.
+    exactly one ``hermes -p X chat`` pane is alive, and a busy prompt
+    (:func:`repl_inject.busy_from_screen`, whose whole vocabulary is
+    ``repl_inject.BUSY_MARKS``) means a turn is running, idle otherwise. A
+    pane list failure is UNKNOWN, not "dead": the check must not turn its own
+    blindness into a suppression — and since t_402507aa that rule has a second
+    case, because an unreadable capture now RAISES instead of answering idle,
+    so blindness lands here as UNKNOWN like any other failed read.
     """
     try:
         from . import orch_waker

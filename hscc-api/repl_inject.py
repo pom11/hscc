@@ -21,10 +21,14 @@ Mechanism (identical to the proven tool):
     a wrong injection target is worse than no injection (the operator's rule:
     never inject a REPL you did not pick).
   * modes: ``plain`` (no verb prefix), ``queue`` (``/queue add ``), ``steer``
-    (``/steer ``) and ``auto`` = ``queue`` while busy else ``plain``. The
-    busy prompt shows ``msg=interrupt``, i.e. a plain message sent during a
-    running turn INTERRUPTS it; ``auto`` therefore queues so a running goal is
-    never cut off mid-work. Legacy ``interrupt`` == ``plain``.
+    (``/steer ``) and ``auto`` = ``queue`` while busy else ``plain``. A
+    running prompt means a plain message sent during a running turn
+    INTERRUPTS it; ``auto`` therefore queues so a running goal is
+    never cut off mid-work. Legacy ``interrupt`` == ``plain``. WHICH prompt
+    means busy is a table, not a string — :data:`BUSY_MARKS` (the legacy
+    ``msg=interrupt`` AND 1.0.2's ``cli.modern`` busy placeholder/footer
+    renders AND the command-running hint; t_402507aa measured the old
+    single-marker read calling a live mid-turn pane IDLE).
   * planning: :func:`plan` / :func:`plan_pane` answer "which pane, busy or
     idle, which verb" and touch nothing — the dry-run path (and the
     ``hscc orch inject --dry-run`` verb built on it) renders that, never a
@@ -81,6 +85,44 @@ import uuid
 
 BUSY_MARK = "msg=interrupt"          # shown in the prompt line while a turn runs
 REPLY_BOX = "☤ Hermes"               # header of the assistant's reply box
+
+#: EVERY prompt string that means "a turn or a slash command is RUNNING", the
+#: one busy vocabulary :func:`busy_from_screen` reads. ``BUSY_MARK`` is only
+#: the OLD (``cli.tui.placeholder_busy``) render and 1.0.2's default
+#: ``cli.modern`` layout does not print it at all — measured on this repo's
+#: own real-pane capture ``tests/fixtures/repl_inject_panels/busy_midturn.txt``
+#: (a live REPL, mid-turn, 2026-12-12): the string ``msg=interrupt`` appears
+#: NOWHERE in it, so the marker-only read called that pane IDLE and a
+#: ``--dry-run`` printed ``(idle) -> plain`` for a pane whose next plain
+#: message would have interrupted (t_402507aa — the reviewer's
+#: "``inject --dry-run`` goes IDLE during compaction"). Each entry below is a
+#: Hermes locale string (``locales/en.yaml``), not an invention, and each is
+#: ABSENT from the idle capture ``idle_clean.txt``:
+#:   modern busy placeholder (``cli.modern.placeholder_busy_{steer,
+#:   interrupt,queue}``), e.g. 'type to redirect this turn · Tab queues it
+#:   for after' — the row directly above the input line while a turn runs;
+#:   modern footer hint cluster (``cli.modern.hint_*``),
+#:   'enter interrupt · tab queue · ctrl+c stop' — busy-only: the idle
+#:   footer carries the model/ctx row and no hint cluster;
+#:   command-running hint (``cli.stream.hint_command_running``),
+#:   '⠋ command in progress · …' — what a SLASH COMMAND renders while it
+#:   runs, and the render a manual ``/compress`` leaves on the pane
+#:   (``cli_session_mixin`` wraps the compaction in
+#:   ``_busy_command(t('cli.session.compress_busy'))``), which is the exact
+#:   state the card reported.
+#: Locale caveat, stated rather than hidden: these are the EN strings, same
+#: as :data:`SCREEN_MARKERS` and the pre-existing ``BUSY_MARK``, so a
+#: non-English ``locales/*.yaml`` is already outside this vocabulary and
+#: stays there (it reads idle, as it does today).
+BUSY_MARKS = (
+    BUSY_MARK,                        # legacy cli.tui.placeholder_busy
+    "type to steer",                  # modern placeholder_busy_steer
+    "type to redirect",               # modern placeholder_busy_interrupt
+    "type to queue",                  # modern placeholder_busy_queue
+    "enter interrupt",                # modern footer: hint_interrupt
+    "tab queue",                      # modern footer: hint_queue
+    "command in progress",            # cli.stream.hint_command_running
+)
 
 # Modes (operator naming contract, same as ~/bin/hermes-inject):
 #   plain   -> no verb prefix (the reference tool's `interrupt`; a plain
@@ -435,6 +477,19 @@ def _exec_tmux(argv, input_text: str | None = None, timeout: float | None = None
     return p.stdout
 
 
+#: Budget for ONE tmux/ps call. The dry-run and delivery path had NO timeout
+#: at all on these calls (only :data:`SOCKET_PROBE_TIMEOUT_S` bounded the
+#: probe), so an unresponsive tmux server — the client blocks on the
+#: server's lock, and a pane mid-redraw is exactly when an inject is
+#: attempted — left ``hscc orch inject --dry-run`` sitting there printing
+#: nothing: the "hangs" half of the reported defect, where the caller's only
+#: signal is that the process never returns (t_402507aa). Bounded, the same
+#: call refuses with a NAMED reason instead. Generous because a real capture
+#: is sub-millisecond: 15s is ~4 orders of magnitude of slack, so this
+#: fires only on a server that is genuinely not answering.
+TMUX_CALL_TIMEOUT_S = 15.0
+
+
 def run_tmux(*args: str, input_text: str | None = None) -> str:
     """Run tmux with argv; return stdout. Raise InjectError on non-zero rc.
 
@@ -445,22 +500,32 @@ def run_tmux(*args: str, input_text: str | None = None) -> str:
     Every argv is prefixed with :func:`tmux_socket_args`, so ONE resolution
     decides the server for a whole call sequence: discovery and the
     ``send-keys`` that follows it can never land on two different servers.
+
+    Bounded by :data:`TMUX_CALL_TIMEOUT_S` — a wedged server is a named
+    ``tmux`` refusal, never a silent block.
     """
     return _exec_tmux([TMUX_BIN, *tmux_socket_args(), *args],
-                      input_text=input_text)
+                      input_text=input_text, timeout=TMUX_CALL_TIMEOUT_S)
 
 
 def run_ps(tty: str) -> str:
     """Commands running on ``tty`` (one per line), via ps.
 
-    Same pytest guard as :func:`run_tmux`.
+    Same pytest guard as :func::func:`run_tmux`, and the same bound: a `ps`
+    that never answers is a named ``tmux`` refusal (the module's one
+    transport-failure kind), not a hung inject.
     """
     if _under_pytest() and run_ps is _ORIG_RUN_PS:
         raise InjectError(
             "tmux", "real ps execution is disabled under pytest "
                     "(hermeticity guard) — stub repl_inject.run_ps")
-    return subprocess.run(["ps", "-t", tty.replace("/dev/", ""), "-o", "command="],
-                          capture_output=True, text=True).stdout
+    try:
+        return subprocess.run(["ps", "-t", tty.replace("/dev/", ""), "-o", "command="],
+                              capture_output=True, text=True,
+                              timeout=TMUX_CALL_TIMEOUT_S).stdout
+    except subprocess.TimeoutExpired:
+        raise InjectError("tmux",
+                          f"ps -t {tty} timed out after {TMUX_CALL_TIMEOUT_S}s")
 
 
 # Captured after definition: identity check for the hermeticity guards above.
@@ -804,11 +869,28 @@ def screen(pane: str, lines: int = 60) -> str:
 
 
 def busy_from_screen(text: str) -> bool:
-    """True when the last non-empty lines of a captured screen carry the
+    """True when the last non-empty lines of a captured screen carry a
     busy prompt marker. One rule, shared by :func:`is_busy` and
-    :func:`plan_pane` so the two can never disagree about what busy means."""
+    :func:`plan_pane` so the two can never disagree about what busy means.
+
+    A screen with NOTHING on it is not an idle pane, it is a read that did
+    not see a screen, and it REFUSES (kind ``unreadable``) instead of
+    answering idle. That fail-open was the same defect in a second shape:
+    an ``idle`` verdict is what the caller acts on — ``auto`` resolves idle
+    to ``plain``, i.e. the one mode that interrupts a running turn — so
+    blindness may never be rendered as a verdict (t_402507aa). A caller that
+    wants blindness to be survivable catches it (as
+    ``hscc_daemon.stream_silence`` already does, where a failed read is
+    already UNKNOWN).
+    """
     tail = [l for l in text.splitlines() if l.strip()]
-    return any(BUSY_MARK in l for l in tail[-4:])
+    if not tail:
+        raise InjectError(
+            "unreadable",
+            "capture-pane returned nothing — cannot tell busy from idle; "
+            "not reporting idle (an idle verdict is what turns an auto "
+            "inject into an interrupting plain send)")
+    return any(mark in l for l in tail[-4:] for mark in BUSY_MARKS)
 
 
 def is_busy(pane: str) -> bool:
@@ -890,7 +972,19 @@ def plan_pane(pane: dict, mode: str = "auto", busy_fn=None,
             state = None
     refuse = program_state_blocks(state)
     busy_fn = busy_fn or is_busy
-    busy = bool(busy_fn(pane["pane"]))
+    if refuse:
+        # The refusal is ALREADY decided by the pane's state, so a busy read
+        # that fails may not replace it. t_402507aa made a blind capture raise
+        # instead of answering idle, and without this the reason a caller of a
+        # dialog pane gets would be the blindness, not the dialog — i.e. the
+        # 12-04 gate would be reported as a capture problem. Busy only picks
+        # the verb here, and no verb is going anywhere.
+        try:
+            busy = bool(busy_fn(pane["pane"]))
+        except Exception:
+            busy = False
+    else:
+        busy = bool(busy_fn(pane["pane"]))
     eff = resolve_mode(mode, busy)
     plan = {"pane": pane["pane"], "target": pane["target"],
             "profile": pane["profile"], "busy": busy, "mode": eff,

@@ -78,16 +78,30 @@ if target not in live:
     sys.stderr.write("no server running on %s\n" % target)
     sys.exit(1)
 
-if os.environ.get("FAKE_TMUX_HANG") == target:
-    time.sleep(float(os.environ.get("FAKE_TMUX_HANG_S", "30")))
-
 verbs = [a for a in argv[i:] if not a.startswith("-") and not a.startswith("#{")]
 verb = verbs[0] if verbs else ""
+
+# UNSET = hang EVERY verb on that socket (the shape the probe-timeout case
+# needs: that server is wedged, not one verb of it). Set = hang that one verb,
+# which is how a caller-side budget gets tested against a real blocker.
+_hang_verb = os.environ.get("FAKE_TMUX_HANG_VERB")
+if os.environ.get("FAKE_TMUX_HANG") == target and (
+        _hang_verb is None or _hang_verb == verb):
+    time.sleep(float(os.environ.get("FAKE_TMUX_HANG_S", "30")))
 
 if verb == "list-sessions":
     sys.stdout.write("0: 1 windows (created fake)\n")
 elif verb == "list-panes":
     sys.stdout.write(os.environ.get("FAKE_TMUX_PANES", ""))
+elif verb == "capture-pane":
+    # A REAL pane always has something on it, and since t_402507aa an EMPTY
+    # capture is no longer read as idle — it is an `unreadable` REFUSAL. So
+    # the fake renders the idle bottom of a 1.0.2 REPL (a prompt row, no busy
+    # marker), which is what these socket tests always assumed. The subject of
+    # this file is which SOCKET an argv aimed at, never the busy verdict, so
+    # the screen stays a one-line prop — the busy read itself is pinned by
+    # test_repl_inject_busy_render_t_402507aa.py against REAL captures.
+    sys.stdout.write(os.environ.get("FAKE_TMUX_SCREEN", "general ❯ \n"))
 elif verb == "display-message":
     if os.environ.get("FAKE_TMUX_BUSY") == "1":
         sys.stdout.write("* (prompt)\n")
@@ -420,6 +434,31 @@ def test_probe_timeout_is_not_fatal(sandbox, monkeypatch):
 
     assert repl_inject.tmux_server_socket() is None
     assert repl_inject.hermes_panes() == []
+
+
+def test_a_wedged_server_stops_a_busy_read_by_name(sandbox, monkeypatch):
+    """The "hangs" half of t_402507aa, against a binary that really blocks.
+
+    The probe already had a budget (:data:`SOCKET_PROBE_TIMEOUT_S`); the
+    inject path itself had NONE, so a server that answers the probe and then
+    stops answering — a pane mid-redraw is exactly when an inject gets
+    attempted — left `hscc orch inject --dry-run` sitting there printing
+    nothing. Here the fake sleeps 30s on `capture-pane` only; the call must
+    come back as a NAMED refusal in a fraction of that, not as a verdict and
+    not as a block. (Wall time is asserted as the absence of 30s: this case
+    finishing at all inside the suite's patience IS the measurement.)
+    """
+    hung = sandbox.server("private")
+    sandbox.live(hung)
+    monkeypatch.setenv("FAKE_TMUX_HANG", hung)
+    monkeypatch.setenv("FAKE_TMUX_HANG_VERB", "capture-pane")
+    monkeypatch.setenv("FAKE_TMUX_HANG_S", "30")
+    monkeypatch.setattr(repl_inject, "TMUX_CALL_TIMEOUT_S", 0.5)
+
+    with pytest.raises(InjectError) as ei:
+        repl_inject.is_busy("%1")
+    assert ei.value.kind == "tmux"
+    assert "timed out" in ei.value.message
 
 
 def test_missing_binary_is_inject_error_not_crash(sandbox, monkeypatch):
