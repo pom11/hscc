@@ -47,5 +47,5 @@ different widgets never share a row here.
 | Temperatures | not offered | not offered | declared-and-renders (`LargeTemperatures`) | not offered | `ios-app/Sources/HSCCWidgets/TemperaturesWidget.swift` |
 | Orchpad health | absent | declared-and-renders (`MediumOrchpadHealth`) | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadHealthWidget.swift` |
 | Orchpad board | absent | absent | declared-and-renders (`LargeOrchpadBoard`) | absent | `ios-app/Sources/HSCCWidgets/OrchpadBoardWidget.swift` |
-| Orchpad dashboard | absent | absent | absent | absent | `ios-app/Sources/HSCCWidgets/OrchpadDashboardWidget.swift` |
+| Orchpad dashboard | absent | absent | absent | declared-and-renders (`XLDashboard`) | `ios-app/Sources/HSCCWidgets/OrchpadDashboardWidget.swift` |
 <!-- END macOS WIDGET ROWS -->
