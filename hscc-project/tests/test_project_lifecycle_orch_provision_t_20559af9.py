@@ -424,11 +424,15 @@ def test_second_run_is_quiet(sandbox, e2e_env, registry_for):
 # ── 4. #988 review HIGH: exists path templates ONLY genuinely bare homes ─────
 # Measured by the reviewer: a bare `hscc.py orch <p>` run on an ALREADY-
 # TEMPLATED home regenerates the SOUL from the spec and DELETED a hand-
-# written project section inside `## Role:`. The exists path must therefore
-# gate the template writer on the bare test: no `## Role:` marker, OR no
-# config.yaml. A marked home reports `kept (marked SOUL)` and is never
-# touched. The payload pass and orch-sync stay on both paths (orch-sync
-# preserves the role body — reviewer-measured `soul=unchanged`).
+# written project section inside `## Role:`. The exists-path gate is
+# MARKER-FIRST (t_a5c4b3e1 tightened the first, disjunctive version):
+# "bare" == the SOUL carries no `## Role:` marker (or is unreadable). A
+# marked home is never re-templated, config.yaml present or not — it
+# reports `lifecycle._ORCH_KEEP_TOKEN`, or the distinct
+# `_ORCH_KEEP_NO_CONFIG_TOKEN` when config.yaml is missing (config
+# provisioning stays separate and additive). The payload pass and
+# orch-sync stay on both paths (orch-sync preserves the role body —
+# reviewer-measured `soul=unchanged`).
 
 MARKED_SOUL = ("# SOUL\n\n## Role: pickolo-orch\n\nrole body\n\n"
                "## Operational\n\nops body\n")
@@ -457,16 +461,50 @@ def test_exists_path_marked_home_is_never_retemplated(sandbox):
     assert (home / "SOUL.md").read_text(encoding="utf-8") == MARKED_SOUL
 
 
-def test_exists_path_home_without_config_still_templates(sandbox):
-    """The reviewer's bare test is a DISJUNCTION: config.yaml missing =>
-    half-provisioned => template pass runs even though the SOUL is marked."""
-    _seed_orch_home(sandbox, "pickolo-orch", MARKED_SOUL, with_config=False)
+def test_exists_path_marked_home_without_config_is_never_templated(sandbox):
+    """t_a5c4b3e1 (the #988 approval nit): MARKER-FIRST. The first bare test
+    counted a missing config.yaml as bare EVEN ON A MARKED HOME, so a
+    re-run regenerated that home's hand-written role body. The marker now
+    decides: zero `orch` writer calls, the distinct keep token names the
+    half-provisioned config, and nothing here fabricates config content —
+    config provisioning for a marked home stays separate and additive."""
+    home = _seed_orch_home(sandbox, "pickolo-orch", MARKED_SOUL,
+                           with_config=False)
+    runner = Runner(exists=["pickolo-orch"])
+    t = {}
+    assert lifecycle.ensure_profile("pickolo", _run=runner,
+                                    template_report=t) == "skipped"
+    assert runner.orch_calls == [], runner.calls
+    assert t["status"] == lifecycle._ORCH_KEEP_NO_CONFIG_TOKEN, t
+    assert (home / "SOUL.md").read_text(encoding="utf-8") == MARKED_SOUL
+    assert not (home / "config.yaml").exists(), \
+        "the kept path must not answer a missing config with template bytes"
+
+
+def test_exists_path_bare_home_without_config_still_repairs(sandbox):
+    """The old disjunct survives as a repair for GENUINELY bare homes: a
+    crashed create run leaves a generic SOUL AND no config — the template
+    pass still runs for it (nothing hand-written can be clobbered)."""
+    _seed_orch_home(sandbox, "pickolo-orch", BARE_SOUL, with_config=False)
     runner = Runner(exists=["pickolo-orch"])
     t = {}
     assert lifecycle.ensure_profile("pickolo", _run=runner,
                                     template_report=t) == "skipped"
     assert len(runner.orch_calls) == 1
     assert not t["status"].startswith("kept"), t
+
+
+def test_gate_holds_even_without_a_template_report(sandbox):
+    """The protection of a marked home is not a reporting feature. The
+    pre-fix gate short-circuited when the caller passed no
+    ``template_report`` and ran the writer anyway; the marker-first gate
+    is evaluated on EVERY exists run — zero writer calls, SOUL untouched,
+    report or no report."""
+    home = _seed_orch_home(sandbox, "pickolo-orch", MARKED_SOUL)
+    runner = Runner(exists=["pickolo-orch"])
+    assert lifecycle.ensure_profile("pickolo", _run=runner) == "skipped"
+    assert runner.orch_calls == [], runner.calls
+    assert (home / "SOUL.md").read_text(encoding="utf-8") == MARKED_SOUL
 
 
 def test_exists_path_bare_soul_still_repairs(sandbox):
@@ -540,3 +578,44 @@ def test_customized_marked_soul_survives_exists_path_byte_identical(
         "exists path changed a customized marked SOUL — the template gate "
         f"failed; {len(before)} -> {len(after)} bytes")
     assert custom.encode("utf-8") in after
+
+
+@hermes_runtime
+def test_marked_home_without_config_survives_exists_path_byte_identical(
+        sandbox, e2e_env, registry_for):
+    """THE #988-nit pin, real writers. Provision a home the normal way, then
+    DELETE its config.yaml — the reviewer's half-provisioned marked home.
+    The old disjunctive bare test called this "bare" and let the `orch`
+    writer regenerate the marked SOUL. Marker-first: the SOUL must come
+    out BYTE-IDENTICAL, the distinct keep token must say why, and config
+    is handled additively — this path never answers a missing config with
+    the SOUL writer, so the template's model block must not appear."""
+    name, profile = "pickolo", "pickolo-orch"
+    home = sandbox["root"] / "profiles" / profile
+    _seed_shared_skills(sandbox["root"])
+    runner = RealWritersRunner(e2e_env)
+    lifecycle.ensure_profile(name, registry_path=registry_for(name),
+                             _run=runner, template_report={},
+                             skills_report={}, plugins_report={})
+
+    soul_path = home / "SOUL.md"
+    before = soul_path.read_bytes()
+    (home / "config.yaml").unlink()
+
+    t2 = {}
+    assert lifecycle.ensure_profile(name, registry_path=registry_for(name),
+                                    _run=runner, template_report=t2,
+                                    skills_report={},
+                                    plugins_report={}) == "skipped"
+    assert t2["status"] == lifecycle._ORCH_KEEP_NO_CONFIG_TOKEN, t2
+    after = soul_path.read_bytes()
+    assert after == before, (
+        "exists path re-templated a marked home whose config went missing "
+        f"— {len(before)} -> {len(after)} bytes")
+    config = home / "config.yaml"
+    if config.exists():
+        # Additive at most: a tier/orchpad pass may have written its own
+        # keys back — the TEMPLATE writer's payload must not be among
+        # them (its project model block is what `orch --apply` writes).
+        assert "api_key" not in config.read_text(encoding="utf-8"), (
+            "the template model block appeared without the template pass")

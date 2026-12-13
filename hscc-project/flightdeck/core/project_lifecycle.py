@@ -589,27 +589,36 @@ def _roles_python() -> str:
     return resolve_hermes_python() or sys.executable or "python3"
 
 
-def _orch_home_is_bare(profile: str) -> bool:
-    """True when the home still NEEDS the template writer (#988 review gate).
+_ORCH_KEEP_TOKEN = "kept (marked SOUL)"
+_ORCH_KEEP_NO_CONFIG_TOKEN = _ORCH_KEEP_TOKEN[:-1] + "; config missing)"
 
-    The bare test, measured on the review round: no ``## Role:`` marker in
-    the home's SOUL.md, OR no config.yaml at all. Such a home holds nothing
-    a human put there — template away. A marked home WITH a config may carry
-    hand-written content inside ``## Role:``: the ``orch`` writer
-    regenerates the SOUL from the spec, and the reviewer measured it deleting
-    a 9-line project section from a customized orchestrator home — so the
-    exists path never templates such a home. A missing/unreadable SOUL.md
-    counts as bare (there is nothing readable left to clobber).
+
+def _orch_template_gate(profile: str) -> str:
+    """Marker-first exists-path gate decision (t_a5c4b3e1, the #988 nit).
+
+    Returns ``"bare"`` when the template writer MAY run, otherwise the
+    report token explaining the skip. MARKER-FIRST: a SOUL carrying the
+    ``## Role:`` marker is a home someone provisioned — the ``orch``
+    writer regenerates it from the spec, so it never runs here,
+    regardless of config.yaml. The old bare test treated a missing
+    config.yaml as bare even on a marked home, and the reviewer's
+    measurement named the consequence: a marked home whose config went
+    missing would have its hand-written role body regenerated.
+    Config provisioning for such a home is a separate, additive
+    question — never answered by the SOUL writer. A missing/unreadable
+    SOUL.md counts as bare (there is nothing readable left to clobber).
     """
     home = os.path.join(_hermes_root_home(), "profiles", profile)
-    if not os.path.isfile(os.path.join(home, "config.yaml")):
-        return True
     try:
         with open(os.path.join(home, "SOUL.md"), encoding="utf-8") as fh:
             soul = fh.read()
     except OSError:
-        return True
-    return "## Role:" not in soul
+        return "bare"
+    if "## Role:" not in soul:
+        return "bare"
+    if not os.path.isfile(os.path.join(home, "config.yaml")):
+        return _ORCH_KEEP_NO_CONFIG_TOKEN
+    return _ORCH_KEEP_TOKEN
 
 
 def _apply_orch_template(name: str, registry_path, profile: str,
@@ -741,11 +750,16 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
     --only``: the shared orchestrator skill pack). All report tokens; none
     can fail the step. The payload and skill-pack passes run on BOTH paths;
     the TEMPLATE writer runs always on the create path but on the exists
-    path only while the home is genuinely bare (no ``## Role:`` SOUL marker,
-    or no config.yaml). Re-measured in review, ``orch`` regenerates the SOUL
-    from the spec and deleted a hand-written project section inside
-    ``## Role:`` from an already-marked home, so a marked home is never
-    re-templated here — it reports ``kept (marked SOUL)`` instead.
+    path only while the home is genuinely bare — MARKER-FIRST, so "bare"
+    means the SOUL carries no ``## Role:`` marker (a missing/unreadable
+    SOUL.md counts as bare). A marked home is NEVER re-templated here,
+    config.yaml present or not: re-measured in review, ``orch``
+    regenerates the SOUL from the spec and deleted a hand-written project
+    section inside ``## Role:`` from an already-marked home. A marked
+    home reports ``kept (marked SOUL)``, or a distinct keep-token when
+    its config.yaml is missing — the missing config of a marked home is
+    a separate, additive provisioning question, never an excuse to run
+    the SOUL writer.
     """
     profile = _orch_profile_name(name)
     # Existence probe. A nonzero probe (unreadable environment) is NOT an
@@ -782,25 +796,28 @@ def _provision_orch_extras(name, profile, registry_path, _run,
 
     The tier, orchpad, payload and skill-pack passes run on BOTH paths.
     The TEMPLATE pass runs always on the create path, and on the exists
-    path only while the home is genuinely bare — ``exists=True`` arms the
-    gate, whose decision is taken BEFORE the tier pass because that pass
-    can itself create a config.yaml, which would otherwise mask a
-    half-provisioned home's missing config (no config.yaml means
-    re-template).
+    path ONLY when ``_orch_template_gate`` answers ``bare`` — marker-
+    first, so a SOUL with the ``## Role:`` marker is never re-templated
+    there, config.yaml present or not (a marked home with a MISSING
+    config reports ``kept (marked SOUL; config missing)`` and the config
+    question stays separate and additive). The gate reads only
+    SOUL.md, so its position relative to the tier pass no longer
+    matters; it is evaluated BEFORE the tier pass regardless of whether
+    this caller passed a ``template_report`` — the protection of a
+    marked home is not a reporting feature.
 
     Order matters only in one place: the template must precede ``orch-sync``
     (which refuses a SOUL without the ``## Role:`` markers the template
     writes). Everything else is independent.
     """
-    skip_template = (exists and template_report is not None
-                     and not _orch_home_is_bare(profile))
+    template_status = _orch_template_gate(profile) if exists else None
     _report_tier(tier_report, _seed_plugin_tier(profile, _run))
     if template_report is not None:
-        if skip_template:
-            _report_field(template_report, "status", "kept (marked SOUL)")
-        else:
+        if template_status in (None, "bare"):
             _report_field(template_report, "status",
                           _apply_orch_template(name, registry_path, profile, _run))
+        else:
+            _report_field(template_report, "status", template_status)
     _report_orchpad(orchpad_report, _ensure_orchpad(profile, _run))
     if plugins_report is not None:
         _report_field(plugins_report, "status",
