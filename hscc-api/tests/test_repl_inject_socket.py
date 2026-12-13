@@ -88,6 +88,15 @@ if verb == "list-sessions":
     sys.stdout.write("0: 1 windows (created fake)\n")
 elif verb == "list-panes":
     sys.stdout.write(os.environ.get("FAKE_TMUX_PANES", ""))
+elif verb == "capture-pane":
+    # A REAL pane always has something on it, and since t_402507aa an EMPTY
+    # capture is no longer read as idle — it is an `unreadable` REFUSAL. So
+    # the fake renders the idle bottom of a 1.0.2 REPL (a prompt row, no busy
+    # marker), which is what these socket tests always assumed. The subject of
+    # this file is which SOCKET an argv aimed at, never the busy verdict, so
+    # the screen stays a one-line prop — the busy read itself is pinned by
+    # test_repl_inject_busy_render_t_402507aa.py against REAL captures.
+    sys.stdout.write(os.environ.get("FAKE_TMUX_SCREEN", "general ❯ \n"))
 elif verb == "display-message":
     if os.environ.get("FAKE_TMUX_BUSY") == "1":
         sys.stdout.write("* (prompt)\n")
