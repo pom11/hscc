@@ -761,8 +761,10 @@ def ensure_orchestrator(
     ``## Role:`` of a customized home. Callers that must preserve a
     customized SOUL gate this entry on a genuinely bare home — flightdeck's
     Step 6a exists path runs the template writer only while the SOUL lacks
-    the ``## Role:`` marker or config.yaml is missing (see
-    ``project_lifecycle._orch_home_is_bare``). Built on the existing
+    the ``## Role:`` marker, MARKER-FIRST: a marked home is never
+    re-templated regardless of config.yaml, whose provisioning stays a
+    separate, additive question (see
+    ``project_lifecycle._orch_template_gate``). Built on the existing
     ``hscc-roles`` ``generator.generate_profile`` machinery — the same path
     that mints the shipped role profiles. Returns the resolved identity dict
     (see :func:`resolve_orchestrator`) with a ``changed`` flag and a
