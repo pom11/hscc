@@ -394,6 +394,7 @@ def _ensure_package(venv_python, apply: bool, run: Runner,
     if refused:
         package["status"] = "denied"
         package["note"] = refused
+        package["error"] = refused   # surfaced by ensure_profile's token
         return package, False, False
     res = install_package(venv_python, run)
     after = installed_version(venv_python, run)

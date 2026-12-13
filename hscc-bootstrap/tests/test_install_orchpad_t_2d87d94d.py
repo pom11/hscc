@@ -558,3 +558,119 @@ def test_satisfies_pin_compares_versions_not_strings():
     assert not io.satisfies_pin("0.1.9")
     assert not io.satisfies_pin(None)
     assert not io.satisfies_pin("")
+
+
+# --- t_30054776: the isolated run may only install into a venv it owns -------
+# #997's queue gate leaked an orchpad install into the LIVE venv through the
+# `hscc.py orch-all` stage: ensure_orchestrator -> _ensure_orchpad ->
+# ensure_profile(apply=True) carries no --no-package seam, and the isolated
+# test's hermes-agent symlink turns the sandbox-spelled venv path into the
+# live one. These cases are offline mirrors of that exact call shape: tmp
+# paths + injected runners, no real interpreter, no network.
+
+
+def _leak_shape_home(tmp_path):
+    """home/hermes-agent SYMLINKED to a tree outside home — the #997 geometry."""
+    live = tmp_path / "fake-live"
+    (live / "hermes-agent" / "venv" / "bin").mkdir(parents=True)
+    (live / "hermes-agent" / "venv" / "bin" / "python3").write_text("")
+    home = tmp_path / "home" / ".hermes"
+    home.mkdir(parents=True)
+    (home / "hermes-agent").symlink_to(live / "hermes-agent")
+    _profile(home, "general")
+    _config(home, "general", {"plugins": {"enabled": []}})
+    return home
+
+
+def test_orch_all_leak_shape_pip_installs_nothing_under_the_marker(
+        tmp_path, monkeypatch):
+    """RED on the pre-fix code: that call shape WAS the leak."""
+    home = _leak_shape_home(tmp_path)
+    monkeypatch.setenv(io.NO_PACKAGE_ENV, "1")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    venv = UserVenv(version=None)  # the pin-bump moment: live venv is behind
+    calls = []
+    status = io.ensure_profile(str(home), "general", None, apply=True,
+                               main="general", run=venv,
+                               installer_run=_plugin_runner(calls))
+    assert "refused" in status, f"leak-shape call pip-installed anyway: {status}"
+    assert "HSCC_ORCHPAD_NO_PACKAGE" in status, status  # names the knob
+    assert "fake-live" in status, f"reason must name the escape: {status}"
+    assert _pip_calls(venv) == [], "uv pip ran — that is the #997 mutation"
+    assert calls == [], "the plugin installer ran against a denied package"
+
+
+def test_marker_honours_home_scoped_install(tmp_path, monkeypatch):
+    """A fresh home that OWNS its venv still installs under the marker.
+
+    The marker refuses escapes, not installs: an isolated run into a tree
+    that is genuinely under its own HERMES_HOME is the reason the flag is
+    spelled as a marker rather than a global ban.
+    """
+    home = tmp_path / ".hermes"
+    venv_py = home / "hermes-agent" / "venv" / "bin" / "python3"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("")
+    _profile(home, "general")
+    _config(home, "general", {"plugins": {"enabled": []}})
+    monkeypatch.setenv(io.NO_PACKAGE_ENV, "1")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    venv = UserVenv(version=None)
+    status = io.ensure_profile(str(home), "general", None, apply=True,
+                               main="general", run=venv,
+                               installer_run=_plugin_runner([]))
+    assert status == "enabled", status
+    assert len(_pip_calls(venv)) == 1
+
+
+def test_marker_refuses_an_ambient_hermes_python_outside_the_home(
+        tmp_path, monkeypatch):
+    """HSCC_HERMES_PYTHON is the resolver's explicit override — an ambient
+    value naming a foreign venv is the same escape class, refused the same."""
+    home = tmp_path / ".hermes"
+    (home / "hermes-agent" / "venv" / "bin").mkdir(parents=True)
+    _profile(home, "general")
+    monkeypatch.setenv(io.NO_PACKAGE_ENV, "1")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HSCC_HERMES_PYTHON", "/somewhere/else/venv/bin/python3")
+    venv = UserVenv(version=None)
+    status = io.ensure_profile(str(home), "general", None, apply=True,
+                               main="general", run=venv,
+                               installer_run=_plugin_runner([]))
+    assert "refused" in status, f"ambient override installed anyway: {status}"
+    assert _pip_calls(venv) == []
+
+
+def test_without_the_marker_nothing_is_refused(tmp_path, monkeypatch):
+    """A real bootstrap (no marker) keeps installing exactly as before —
+    the refusal is scoped to declared isolated runs, not to production."""
+    home = _leak_shape_home(tmp_path)
+    monkeypatch.delenv(io.NO_PACKAGE_ENV, raising=False)
+    venv = UserVenv(version=None)
+    status = io.ensure_profile(str(home), "general", None, apply=True,
+                               main="general", run=venv,
+                               installer_run=_plugin_runner([]))
+    assert status == "enabled", status
+    assert len(_pip_calls(venv)) == 1
+
+
+def test_package_install_refused_answers_on_the_resolved_path(tmp_path, monkeypatch):
+    # No marker -> never refuses, whatever the path.
+    monkeypatch.delenv(io.NO_PACKAGE_ENV, raising=False)
+    assert io.package_install_refused("/etc/shadow", str(tmp_path)) is None
+    # Marker + no target: fail closed.
+    monkeypatch.setenv(io.NO_PACKAGE_ENV, "1")
+    reason = io.package_install_refused(None, str(tmp_path))
+    assert reason and io.NO_PACKAGE_ENV in reason
+    # A symlinked sandbox spelling whose RESOLVED target escapes: refused
+    # (string-prefix containment would have called that path internal).
+    home = _leak_shape_home(tmp_path)
+    sandbox_spelling = home / "hermes-agent" / "venv" / "bin" / "python3"
+    reason = io.package_install_refused(str(sandbox_spelling), str(home))
+    assert reason and "fake-live" in reason and "outside" in reason
+    # The same home WITHOUT the symlink: allowed (None).
+    own = tmp_path / "own" / ".hermes"
+    (own / "hermes-agent" / "venv" / "bin").mkdir(parents=True)
+    own_py = own / "hermes-agent" / "venv" / "bin" / "python3"
+    own_py.write_text("")
+    assert io.package_install_refused(str(own_py), str(own)) is None
