@@ -1,10 +1,21 @@
 #!/bin/bash
-# render_harness.sh — batch-render every shipped iOS-tree widget surface,
-# every size and every theme to <OUT>/ios/<theme>/<widget>-<size>.png.
+# render_harness.sh — batch-render every shipped widget surface of this
+# tree, BOTH platforms, every shipped size and every theme:
+#   <OUT>/ios/<theme>/<widget>-<size>.png    (3 sizes: 158 / 338x158 / 338x354)
+#   <OUT>/macos/<theme>/<widget>-<size>.png  (4 sizes: 170 / 364x170 /
+#                                             364x382 / 768x382)
+# Which (kind, size) slots are SHIPPED is read at runtime from the registry
+# manifests (widgets/*.json coverage arrays) — a slot the kind does not
+# ship prints an n/a line and gets NO frame. Before this fix the script
+# rendered only the ios arm, so the macos geometry (including the XL-only
+# orchpad dashboard's one real 768x382 frame) was never drawn by the gate,
+# and the unshipped ios slugs of the single-family kinds drew clipped
+# defensive bodies that counted as passes (t_fd6323de).
 #
 # The scaled-up sibling of render_probe_check.sh: the probe measured THAT a
-# swiftc-built CLI can raster a themed widget; this harness draws ALL of
-# them, deterministically, from the committed generic fixtures
+# swiftc-built CLI can raster a themed widget; this harness draws ALL
+# shipped frames of both arms, deterministically, from the committed generic
+# fixtures
 # (node-a..node-d, "Sample task", board-1..3 — never the operator's real
 # numbers, and never zeros). No simulator, no install, no network.
 #
@@ -109,6 +120,15 @@ if [ -s "$TMP/compile.err" ]; then
   exit 1
 fi
 
-mkdir -p "$OUT/ios" || { echo "error: cannot create $OUT/ios" >&2; exit 1; }
-"$TMP/render_harness" ios "$FIX" "$OUT"
-exit $?
+WIDGETS="$PWD/widgets"
+mkdir -p "$OUT/ios" "$OUT/macos" || { echo "error: cannot create $OUT/{ios,macos}" >&2; exit 1; }
+# Both platform arms, one process each (one clock pin per process, derived
+# from the same fixtures — the two arms disagree about geometry, never
+# about time). rc is collected, not short-circuited: a run must show BOTH
+# verdicts, not stop at the first.
+rc=0
+for P in ios macos; do
+  echo "== render harness: platform $P"
+  "$TMP/render_harness" "$P" "$FIX" "$OUT" "$WIDGETS" || rc=1
+done
+exit $rc

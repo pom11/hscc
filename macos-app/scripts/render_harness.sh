@@ -111,5 +111,5 @@ if [ -s "$TMP/compile.err" ]; then
 fi
 
 mkdir -p "$OUT/macos" || { echo "error: cannot create $OUT/macos" >&2; exit 1; }
-"$TMP/render_harness" "$FIX" "$OUT"
+"$TMP/render_harness" "$FIX" "$OUT" "$PWD/$IOS/widgets"
 exit $?

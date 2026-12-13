@@ -52,6 +52,60 @@ func renderSizes() -> [String: [SizeSpec]] {
 }
 
 // ---------------------------------------------------------------------------
+// The support axis: which (kind, size) slots SHIP a layout, read at runtime
+// from the registry manifests — the same coverage_* arrays that generate the
+// WIDGET_COVERAGE.md tables (ios-app/widgets/<id>.json, source of truth per
+// scripts/widget_registry.py).
+//
+// The anti-mirror rule binds a support table as much as a view: a map
+// transcribed into this file would be a second claim about families, free to
+// drift from each widget's own `supportedFamilies`. The harness is a CLI that
+// already reads a data dir (the fixtures) at runtime; the manifests are a
+// second data dir, read the same way.
+//
+// Column layout (widget_registry.py IOS_FAMILIES / MACOS_FAMILIES):
+//   ios   6 cells — systemSmall, systemMedium, systemLarge,
+//                   accessoryInline, accessoryCircular, accessoryRectangular
+//   macos 4 cells — systemSmall, systemMedium, systemLarge, systemExtraLarge
+// A slug is drawn iff its cell starts with "declared-and-renders"; every
+// other cell ("absent", "not offered ...") prints an n/a line and gets NO
+// frame. A clipped defensive body is not proof of anything (t_fd6323de:
+// the ios s/m/l slugs of the XL-only dashboard drew a clipped XL body and
+// still printed 0 failed).
+// ---------------------------------------------------------------------------
+
+let COVERAGE_WIDTH: [String: Int] = ["ios": 6, "macos": 4]
+let SLUG_COLUMN: [String: Int] = ["s": 0, "m": 1, "l": 2, "xl": 3]
+
+/// The shipped slugs of one kind on one platform, plus the raw cell text per
+/// slug (so an n/a line quotes the manifest, not a paraphrase). nil + a
+/// printed FAIL when the manifest cannot be consulted — never a guess.
+func shippedSlugs(widgetsDir: String, manifestId: String, platform: String)
+    -> (slugs: Set<String>, cells: [String: String])? {
+    let path = "\(widgetsDir)/\(manifestId).json"
+    guard let data = FileManager.default.contents(atPath: path) else {
+        print("FAIL: no manifest at \(path) — cannot decide what \(manifestId) ships")
+        return nil
+    }
+    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let cells = obj["coverage_\(platform)"] as? [String] else {
+        print("FAIL: \(path) has no string array coverage_\(platform) — cannot decide what \(manifestId) ships")
+        return nil
+    }
+    guard cells.count == COVERAGE_WIDTH[platform] else {
+        print("FAIL: \(path): coverage_\(platform) has \(cells.count) cells, want \(COVERAGE_WIDTH[platform] ?? -1) — widget_registry.py --check must be green before a render run")
+        return nil
+    }
+    var slugs: Set<String> = []
+    var bySlug: [String: String] = [:]
+    for (slug, col) in SLUG_COLUMN where col < cells.count {
+        bySlug[slug] = cells[col]
+        if cells[col].hasPrefix("declared-and-renders") { slugs.insert(slug) }
+    }
+    return (slugs, bySlug)
+}
+
+// ---------------------------------------------------------------------------
 // Theme axis: AppTheme tokens -> WidgetStyle (SharedStore), + font design.
 // ---------------------------------------------------------------------------
 
@@ -559,143 +613,105 @@ func assertPinnedClock(_ entries: HarnessEntries) -> Bool {
 // ---------------------------------------------------------------------------
 
 @MainActor
-func widgetVariants(_ e: HarnessEntries) -> [(name: String, bySlug: [String: AnyView])] {
+func widgetVariants(_ e: HarnessEntries) -> [(name: String, manifest: String,
+                                              bySlug: [String: AnyView])] {
     let c = e.cluster
     let cr = e.cardsRunning
     let k = e.kanban
     let n = e.needsMe
     let m = e.mergeQueue
     let o = e.orchpad
+    // One arm per slug the manifest declares declared-and-renders (the
+    // union across both platforms — XL exists only on the macos geometry).
+    // An arm for an UNshipped slug used to render the defensive body the
+    // widget would answer an unaskable family with, so every size "proved"
+    // something: the XL-only dashboard drew a clipped XL body at 3 bogus
+    // ios sizes and still counted 0 failed (t_fd6323de). The registry
+    // decides which slots draw; this table only names the shipped view.
     return [
-        ("cluster", [
+        ("cluster", "cluster_widget", [
             "s": AnyView(SmallClusterWidget(entry: c)),
             "m": AnyView(MediumClusterWidget(entry: c)),
             "l": AnyView(LargeClusterWidget(entry: c)),
             "xl": AnyView(ExtraLargeClusterWidget(entry: c)),
         ]),
-        ("cards-running", [
+        // XL reuses the Large body exactly as the shipped
+        // `case .systemLarge, .systemExtraLarge:` does — a shipped arm, so
+        // it stays (the macos xl cell names it).
+        ("cards-running", "cards_running", [
             "s": AnyView(CardsRunningSmallView(entry: cr)),
             "m": AnyView(CardsRunningMediumView(entry: cr)),
             "l": AnyView(CardsRunningLargeView(entry: cr)),
             "xl": AnyView(CardsRunningLargeView(entry: cr)),
         ]),
-        ("kanban-monitor", [
+        ("kanban-monitor", "kanban_monitor", [
             "s": AnyView(SmallKanbanMonitor(entry: k)),
             "m": AnyView(MediumKanbanMonitor(entry: k)),
             "l": AnyView(LargeKanbanMonitor(entry: k)),
             "xl": AnyView(LargeKanbanMonitor(entry: k)),
         ]),
-        ("needs-me", [
+        ("needs-me", "needs_me", [
             "s": AnyView(SmallNeedsMe(entry: n)),
             "m": AnyView(MediumNeedsMe(entry: n)),
             "l": AnyView(LargeNeedsMe(entry: n)),
-            "xl": AnyView(LargeNeedsMe(entry: n)),
         ]),
-        ("merge-queue", [
+        ("merge-queue", "merge_queue", [
             "s": AnyView(SmallMergeQueue(entry: m)),
             "m": AnyView(MediumMergeQueue(entry: m)),
             "l": AnyView(LargeMergeQueue(entry: m)),
-            "xl": AnyView(LargeMergeQueue(entry: m)),
         ]),
-        ("orchpad", [
+        ("orchpad", "orchpad", [
             "s": AnyView(SmallOrchpad(entry: o)),
             "m": AnyView(MediumOrchpad(entry: o)),
             "l": AnyView(LargeOrchpad(entry: o)),
-            "xl": AnyView(LargeOrchpad(entry: o)),
         ]),
-        // systemSmall is the ONLY shipped stats family (#886 rule): the other
-        // slugs render the same small body the widget's own defensive arm
-        // answers with, so the size axis proves the ONE layout it ships.
-        ("orchpad-stats", [
+        // systemSmall is the ONLY shipped stats family — so only the s
+        // arm exists.
+        ("orchpad-stats", "orchpad_stats", [
             "s": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
-            "m": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
-            "l": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
-            "xl": AnyView(SmallOrchpadStats(entry: e.orchpadStats)),
         ]),
         // systemSmall + systemMedium are the shipped Throughput families.
-        // The l/xl slugs render the small body the widget's own `default:`
-        // arm answers with (#886 rule) — honest, because that arm is what
-        // would answer any other ask.
-        ("throughput", [
+        ("throughput", "throughput", [
             "s": AnyView(SmallThroughput(entry: e.throughput)),
             "m": AnyView(MediumThroughput(entry: e.throughput)),
-            "l": AnyView(SmallThroughput(entry: e.throughput)),
-            "xl": AnyView(SmallThroughput(entry: e.throughput)),
         ]),
-        // systemLarge is the ONLY shipped Temperatures family; every slug
-        // renders the one body the widget's own dispatch answers with
-        // (#886 rule), so the size axis proves the ONE layout it ships.
-        ("temperatures", [
-            "s": AnyView(LargeTemperatures(entry: e.temperatures)),
-            "m": AnyView(LargeTemperatures(entry: e.temperatures)),
+        // systemLarge is the ONLY shipped Temperatures family.
+        ("temperatures", "temperatures", [
             "l": AnyView(LargeTemperatures(entry: e.temperatures)),
-            "xl": AnyView(LargeTemperatures(entry: e.temperatures)),
         ]),
-        // systemSmall is the ONLY shipped Node family. The other slugs render
-        // the same small body the widget's own `default:` arm renders —
-        // honest, because that arm is what would answer any other ask.
-        ("node", [
+        // systemSmall is the ONLY shipped Node family.
+        ("node", "node_widget", [
             "s": AnyView(NodeSmallView(entry: e.node)),
-            "m": AnyView(NodeSmallView(entry: e.node)),
-            "l": AnyView(NodeSmallView(entry: e.node)),
-            "xl": AnyView(NodeSmallView(entry: e.node)),
         ]),
-        // systemSmall is the ONLY shipped next-due family (#886 rule): the
-        // other slugs render the same small body the widget's own defensive
-        // arm answers with, so the size axis proves the ONE layout it ships.
-        ("orchpad-next-due", [
+        // systemSmall is the ONLY shipped next-due family.
+        ("orchpad-next-due", "orchpad_next_due", [
             "s": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
-            "m": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
-            "l": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
-            "xl": AnyView(SmallOrchpadNextDue(entry: e.orchpadNextDue)),
         ]),
-        // systemMedium is the ONLY shipped next-up family (#886 rule again):
-        // the other slugs render the same medium body the widget's own
-        // defensive arm answers with, so the size axis proves the ONE
-        // layout it ships.
-        ("orchpad-next-up", [
-            "s": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
+        // systemMedium is the ONLY shipped next-up family.
+        ("orchpad-next-up", "orchpad_next_up", [
             "m": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
-            "l": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
-            "xl": AnyView(MediumOrchpadNextUp(entry: e.orchpadNextUp)),
         ]),
-        // systemMedium is the only shipped family: every slug arm renders
-        // the one body, so the size axis proves the ONE layout it ships
-        // (the #886 rule).
-        ("orchpad-health", [
-            "s": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
+        // systemMedium is the ONLY shipped health family.
+        ("orchpad-health", "orchpad_health", [
             "m": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
-            "l": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
-            "xl": AnyView(MediumOrchpadHealth(entry: e.orchpadHealth)),
         ]),
-        // systemLarge is the ONLY shipped board family (#886 rule again):
-        // the other slugs render the same large body the widget's own
-        // defensive arm answers with, so the size axis proves the ONE
-        // layout it ships.
-        ("orchpad-board", [
-            "s": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
-            "m": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
+        // systemLarge is the ONLY shipped board family.
+        ("orchpad-board", "orchpad_board", [
             "l": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
-            "xl": AnyView(LargeOrchpadBoard(entry: e.orchpadBoard)),
         ]),
         // The same view over the fixture whose ONLY cut group is the
         // no-label one: the shipped footer's one clause is "+K more items",
         // the sentence this surface used to omit entirely. A separate frame
-        // because a group's noun is a data condition, not a size.
-        ("orchpad-board-items-cut", [
-            "s": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
-            "m": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
+        // because a group's noun is a data condition, not a size. Support
+        // rides its subject widget's manifest — it IS the board view.
+        ("orchpad-board-items-cut", "orchpad_board", [
             "l": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
-            "xl": AnyView(LargeOrchpadBoard(entry: e.orchpadBoardNoLabel)),
         ]),
-        // systemExtraLarge is the ONLY shipped dashboard family (#886 rule
-        // again — and the macos arm's 768x382 xl slug is the mockup frame
-        // this surface is drawn for): the other slugs render the same XL
-        // body the widget's own defensive arm answers with.
-        ("orchpad-dashboard", [
-            "s": AnyView(XLDashboard(entry: e.orchpadDashboard)),
-            "m": AnyView(XLDashboard(entry: e.orchpadDashboard)),
-            "l": AnyView(XLDashboard(entry: e.orchpadDashboard)),
+        // systemExtraLarge is the ONLY shipped dashboard family — so on the
+        // 3-size ios arm this kind draws ZERO frames (every slot n/a), and
+        // the macos xl 768x382 slug is its only real frame, the mockup
+        // frame this surface is drawn for (t_fd6323de).
+        ("orchpad-dashboard", "orchpad_dashboard", [
             "xl": AnyView(XLDashboard(entry: e.orchpadDashboard)),
         ]),
     ]
@@ -764,19 +780,60 @@ func clusterHeaderNotClipped(rasterPath: String, scale: CGFloat, style: WidgetSt
 }
 
 @MainActor
-func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
-                   now: Date) -> Int32 {
+func renderWidgets(platform: String, fixturesDir: String, widgetsDir: String,
+                   outRoot: String, now: Date) -> Int32 {
+    guard let sizes = renderSizes()[platform] else {
+        print("FAIL: unknown platform '\(platform)' — renderSizes names the arms, got none")
+        return 1
+    }
     let f = Fixtures.load(from: fixturesDir)
     let entries = HarnessEntries(f, now: now)
     // Before a single frame: the batch is stale-free BY ASSERTION, not by the
     // eye of whoever inspects the PNGs.
     guard assertPinnedClock(entries) else { return 1 }
     let kinds = widgetVariants(entries)
-    let sizes = renderSizes()[platform] ?? []
 
     let themesDir = "\(outRoot)/\(platform)"
     try? FileManager.default.createDirectory(atPath: themesDir,
                                              withIntermediateDirectories: true)
+
+    // The support pass runs BEFORE any frame is written and is a hard
+    // verdict, not a filter: a kind whose manifest cannot be read fails the
+    // batch, because "we could not decide what it ships" and "it ships
+    // nothing" must never share an output.
+    var support: [String: Set<String>] = [:]
+    var supportCells: [String: [String: String]] = [:]
+    var manifestBad = 0
+    for (name, manifest, _) in kinds {
+        guard let s = shippedSlugs(widgetsDir: widgetsDir, manifestId: manifest,
+                                   platform: platform) else {
+            manifestBad += 1
+            continue
+        }
+        support[name] = s.slugs
+        supportCells[name] = s.cells
+    }
+    if manifestBad > 0 {
+        print("RENDER HARNESS WIDGETS FAILED — \(manifestBad) kind(s) had an unreadable manifest, nothing rendered")
+        return 1
+    }
+    // n/a slots are LISTED, one line each, quoting the registry cell.
+    // The reviewer of a 0-failed run must be able to see what the run did
+    // NOT draw and why, from the run's own stdout (t_fd6323de).
+    var skipped = 0
+    var shippedSlots = 0
+    for (name, _, _) in kinds {
+        for spec in sizes {
+            if support[name]?.contains(spec.slug) == true {
+                shippedSlots += 1
+            } else {
+                skipped += 1
+                let cell = supportCells[name]?[spec.slug] ?? "no coverage cell"
+                print("n/a: \(name)-\(spec.slug) — \(cell) — no frame drawn")
+            }
+        }
+    }
+    print("support: \(shippedSlots) of \(shippedSlots + skipped) \(platform) kind x size slots ship a layout (\(skipped) n/a)")
 
     var written = 0
     var failures = 0
@@ -786,10 +843,11 @@ func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
         try? FileManager.default.createDirectory(atPath: themeDir,
                                                  withIntermediateDirectories: true)
         for spec in sizes {
-            for (name, bySlug) in kinds {
+            for (name, _, bySlug) in kinds {
+                guard support[name]?.contains(spec.slug) == true else { continue }
                 guard let view = bySlug[spec.slug] else {
                     failures += 1
-                    print("FAIL: \(name) has no variant for size \(spec.slug)")
+                    print("FAIL: \(name)-\(spec.slug): the registry declares it shipped but this harness names no view for the slug")
                     continue
                 }
                 let themed = themedSurface(view, theme, style)
@@ -801,9 +859,8 @@ func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
                     written += 1
                     // The w17 clip proof (t_77c710c6), asked only where a
                     // header is drawn: cluster renders one at every size,
-                    // Temperatures only in its data body — the s/m slugs of
-                    // this systemLarge-only surface answer with the gate
-                    // pane, and a gate pane has no brand chip by design.
+                    // Temperatures only in its data body — which after the
+                    // support pass is the ONLY temperatures slug there is.
                     if name == "cluster"
                         || (name == "temperatures" && spec.slug == "l"),
                        let clip = clusterHeaderNotClipped(
@@ -819,13 +876,13 @@ func renderWidgets(platform: String, fixturesDir: String, outRoot: String,
             }
         }
     }
-    print("widgets: \(written) written, \(failures) failed — "
-          + "\(kinds.count) kinds x \(sizes.count) sizes x \(AppTheme.allCases.count) themes")
+    print("widgets: \(written) written, \(failures) failed, \(skipped) slots n/a — "
+          + "\(shippedSlots) shipped slots x \(AppTheme.allCases.count) themes")
     if failures > 0 {
         print("RENDER HARNESS WIDGETS FAILED")
         return 1
     }
-    let want = kinds.count * sizes.count * AppTheme.allCases.count
+    let want = shippedSlots * AppTheme.allCases.count
     if written != want {
         print("RENDER HARNESS WIDGETS FAILED — \(written) written, expected \(want)")
         return 1
