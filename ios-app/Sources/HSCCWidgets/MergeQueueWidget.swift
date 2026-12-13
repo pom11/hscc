@@ -324,9 +324,7 @@ private struct MergeQueueGateView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Merge queue")
-                .font(NativeStyle.label())
-                .foregroundStyle(.secondary)
+            NativeHeader(title: "Merge Queue")
             Spacer(minLength: 0)
             Text(entry.shortGateLabel)
                 .font(NativeStyle.hero(24))
@@ -350,6 +348,7 @@ private struct MergeQueueFailureView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            NativeHeader(title: "Merge Queue")
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(NativeStyle.bad)
@@ -377,9 +376,7 @@ private struct MergeQueueOffView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Merge queue")
-                .font(NativeStyle.label())
-                .foregroundStyle(.secondary)
+            NativeHeader(title: "Merge Queue")
             Text("Merge queue off for \(entry.offProject ?? "project")")
                 .font(NativeStyle.hero(detailed ? 26 : 20))
                 .foregroundStyle(.primary)
@@ -401,6 +398,7 @@ private struct MergeQueueEmptyView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            NativeHeader(title: "Merge Queue")
             Text("Nothing queued")
                 .font(NativeStyle.hero(24))
                 .foregroundStyle(.secondary)
@@ -426,14 +424,9 @@ private struct PipelineTrack: View {
         HStack(alignment: .top, spacing: 4) {
             ForEach(Array(MergeQueueReading.stageLabels.enumerated()), id: \.offset) { index, label in
                 VStack(alignment: .leading, spacing: 3) {
-                    Capsule()
-                        .fill(color(index))
-                        .frame(height: 6)
+                    segment(index)
                     if showLabels {
-                        Text(label)
-                            .font(NativeStyle.small())
-                            .foregroundStyle(index == progress ? .primary : .secondary)
-                            .lineLimit(1)
+                        caption(label, active: index == progress)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -443,10 +436,34 @@ private struct PipelineTrack: View {
         .accessibilityLabel("stage \(progress) of 4")
     }
 
-    private func color(_ index: Int) -> Color {
-        if index < progress { return NativeStyle.ok }
-        if index == progress { return NativeStyle.accent }
-        return style.secondaryTextColor.opacity(0.2)
+    // Past stage green, current stage accent, waiting stage a track fill —
+    // the resolved style's secondary ink at 0.2, which is what the theme-ink
+    // fix (#989) landed for this line. A literal Color.secondary VALUE
+    // follows the system scheme, never the theme — 1b refuses it.
+    @ViewBuilder private func segment(_ index: Int) -> some View {
+        if index < progress {
+            Capsule().fill(NativeStyle.ok).frame(height: 6)
+        } else if index == progress {
+            Capsule().fill(NativeStyle.accent).frame(height: 6)
+        } else {
+            Capsule().fill(style.secondaryTextColor.opacity(0.2)).frame(height: 6)
+        }
+    }
+
+    // One explicit shape style per branch: a `? .primary : .secondary`
+    // ternary is an ambiguity the theme-ink audit chased, not a guarantee.
+    @ViewBuilder private func caption(_ label: String, active: Bool) -> some View {
+        if active {
+            Text(label)
+                .font(NativeStyle.small())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+        } else {
+            Text(label)
+                .font(NativeStyle.small())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
     }
 }
 
@@ -555,16 +572,10 @@ struct SmallMergeQueue: View {
                 MergeQueueOffView(entry: entry)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Merge queue")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        Text(head.project)
-                            .font(NativeStyle.small())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    // No right slot at systemSmall: chip + caption + project
+                    // ellipsize BOTH at 158pt (pixel-proven). The caption is
+                    // the brand — it stays whole; the project rides M and L.
+                    NativeHeader(title: "Merge Queue")
                     Text(head.prLabel)
                         .font(NativeStyle.number(22, weight: .bold))
                         .foregroundStyle(.primary)
@@ -604,14 +615,7 @@ struct MediumMergeQueue: View {
                 MergeQueueOffView(entry: entry)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Merge queue · \(head.project)")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                        AsOfStamp(date: entry.dataAt)
-                    }
+                    NativeHeader(title: "Merge Queue", right: head.project)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(head.prLabel)
                             .font(NativeStyle.number(22, weight: .bold))
@@ -634,6 +638,12 @@ struct MediumMergeQueue: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    // The data's clock rides BELOW the status line, as in
+                    // Large — the NativeHeader re-style (#990 review) moved
+                    // the project into the header's right slot, which used to
+                    // carry this stamp; a row joining it to the status line
+                    // clips at 338pt, a 1-line footer row is train-legal.
+                    AsOfStamp(date: entry.dataAt)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .stale(entry.staleState)
@@ -657,13 +667,7 @@ struct LargeMergeQueue: View {
                 MergeQueueOffView(entry: entry, detailed: true)
             } else if let head = entry.head {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Merge queue · \(head.project)")
-                            .font(NativeStyle.label())
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                        AsOfStamp(date: entry.dataAt)
-                    }
+                    NativeHeader(title: "Merge Queue", right: head.project)
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(head.prLabel)
                             .font(NativeStyle.number(22, weight: .bold))
@@ -695,10 +699,7 @@ struct LargeMergeQueue: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Spacer(minLength: 0)
-                                Text(MergeQueueReading.stageName(row.state))
-                                    .font(NativeStyle.small())
-                                    .foregroundStyle(row.isInFlight ? NativeStyle.accent : .secondary)
-                                    .lineLimit(1)
+                                stageText(row)
                             }
                         }
                     }
@@ -722,6 +723,25 @@ struct LargeMergeQueue: View {
             } else {
                 MergeQueueEmptyView(entry: entry)
             }
+        }
+    }
+
+    // One explicit shape style per branch. `? NativeStyle.accent : .secondary`
+    // would coerce BOTH sides to Color — the Color.secondary VALUE is the
+    // WIDGET-THEME-INK defect (system scheme, not theme; near-black on the
+    // dark themes), and widget_style_check.sh 1b refuses it on this train.
+    @ViewBuilder private func stageText(_ row: MergeQueueRow) -> some View {
+        let name = MergeQueueReading.stageName(row.state)
+        if row.isInFlight {
+            Text(name)
+                .font(NativeStyle.small())
+                .foregroundStyle(NativeStyle.accent)
+                .lineLimit(1)
+        } else {
+            Text(name)
+                .font(NativeStyle.small())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
     }
 }
