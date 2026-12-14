@@ -13,6 +13,7 @@ test reaches the network, the operator's ``~/.hermes`` or the fleet.
 
 import json
 import subprocess
+import sys
 
 import yaml
 
@@ -674,3 +675,131 @@ def test_package_install_refused_answers_on_the_resolved_path(tmp_path, monkeypa
     own_py = own / "hermes-agent" / "venv" / "bin" / "python3"
     own_py.write_text("")
     assert io.package_install_refused(str(own_py), str(own)) is None
+
+
+# --- the bare CLI resolves its own venv python (t_2b4143ec) -----------------
+# main() passed args.python (default None) straight into ensure(), which handed
+# it to _ensure_package -> installed_info -> run([str(None), "-I", ...]):
+# FileNotFoundError: No such file or directory: 'None'. The documented entry
+# point ``install_orchpad.py --apply`` with no --python died on every run.
+
+
+def _bare_cli_home(tmp_path):
+    """Home + orchestrator profiles, no HSCC env left live (the worker env
+    exports HERMES_HOME/HSCC_HERMES_PYTHON at the real root)."""
+    home = tmp_path / ".hermes"
+    _profile(home, "general")
+    _profile(home, "demo-orch")
+    return home
+
+
+def test_bare_ensure_without_a_venv_reports_instead_of_spawning_None(
+        tmp_path, monkeypatch):
+    home = _bare_cli_home(tmp_path)
+    monkeypatch.delenv("HSCC_HERMES_PYTHON", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+
+    report = io.ensure(home, None, apply=True, main="general")  # used to raise
+
+    assert report["ok"] is False
+    assert report["action"] == "failed"
+    assert report["package"]["status"] == "failed"
+    assert "no Hermes venv python" in report["package"]["error"]
+    assert "HSCC_HERMES_PYTHON" in report["package"]["error"]
+    # Nothing was probed or installed: every profile stays unknown.
+    assert [e["status"] for e in report["profiles"]] == ["unknown", "unknown"]
+
+
+def test_bare_report_mode_without_a_venv_names_the_fix(tmp_path, monkeypatch,
+                                                       capsys):
+    home = _bare_cli_home(tmp_path)
+    monkeypatch.delenv("HSCC_HERMES_PYTHON", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+
+    rc = io.main(["--hermes-home", str(home), "--main-name", "general"])
+
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 1  # unresolvable venv: nothing this command can say, or do
+    assert report["ok"] is False
+    assert "no Hermes venv python" in report["package"]["error"]
+
+
+#: A stand-in for the Hermes venv python, as an executable script. It answers
+#: the version probe with the pin, and plays ``orchpad-hermes`` (which
+#: installer_cmd runs as ``<python> -m orchpad.hermes_plugin.cli``) by writing
+#: the plugin files. Written in Python, not sh: the quoting of a sh heredoc
+#: inside a Python string is a bug-farm, and a real venv python is a real
+#: python. The shebang is the pytest interpreter, which exists by definition.
+_VENV_STUB = '''#!@@PYTHON@@
+import json, pathlib, sys
+argv = sys.argv[1:]
+if argv and argv[0] == "-I":
+    print("@@PIN@@")
+    raise SystemExit(0)
+if "--hermes-home" not in argv or "--profile" not in argv:
+    print("unexpected argv: " + " ".join(argv), file=sys.stderr)
+    raise SystemExit(70)
+home = pathlib.Path(argv[argv.index("--hermes-home") + 1])
+target = (home / "profiles" / argv[argv.index("--profile") + 1]
+          / "plugins" / "orchpad")
+target.mkdir(parents=True, exist_ok=True)
+written = []
+for name in ("plugin.yaml", "__init__.py", "tools.py"):
+    dest = target / name
+    if not dest.exists():
+        dest.write_text("payload\\n", encoding="utf-8")
+        written.append(name)
+print(json.dumps({"written": written}))
+'''
+
+
+def _venv_stub(venv_bin):
+    """Install the fake venv python into *venv_bin*; return its path."""
+    venv_bin.mkdir(parents=True)
+    stub = venv_bin / "python3"
+    stub.write_text(
+        _VENV_STUB.replace("@@PYTHON@@", sys.executable)
+        .replace("@@PIN@@", io.PIN_VERSION), encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+def test_bare_cli_resolves_the_venv_under_the_home(tmp_path, monkeypatch,
+                                                   capsys):
+    """The documented entry point, end to end.
+
+    This is the ONLY test here that really spawns: the bug WAS a real spawn
+    (`subprocess.run([str(None), "-I", ...])` -> FileNotFoundError: 'None'),
+    so an injected runner could not have caught it. Everything it touches is
+    still under tmp_path — no venv, no network, no operator home.
+    """
+    home = _bare_cli_home(tmp_path)
+    _venv_stub(home / "hermes-agent" / "venv" / "bin")
+    monkeypatch.delenv("HSCC_HERMES_PYTHON", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("MAIN_ORCH_NAME", raising=False)
+
+    rc = io.main(["--apply", "--hermes-home", str(home), "--main-name",
+                  "general"])
+
+    report = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 0, report
+    assert report["ok"] is True
+    assert report["package"]["status"] == "present"
+    assert report["package"]["found"] == io.PIN_VERSION
+    # The installer ran against the RESOLVED interpreter — both homes have
+    # plugin files on disk and name orchpad in their own plugins.enabled.
+    assert [e["status"] for e in report["profiles"]] == ["installed",
+                                                         "installed"]
+    for name in ("general", "demo-orch"):
+        assert io.plugin_present(home / "profiles" / name), name
+        assert io.plugin_enabled(home / "profiles" / name), name
+
+    # Second run: nothing left to write, so nothing claims to have changed.
+    rc = io.main(["--apply", "--hermes-home", str(home), "--main-name",
+                  "general"])
+    second = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 0, second
+    assert second["action"] == "verified"
+    assert [e["status"] for e in second["profiles"]] == ["verified",
+                                                         "verified"]
