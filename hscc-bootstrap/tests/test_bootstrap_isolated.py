@@ -70,7 +70,13 @@ Skipped steps and why:
                          bootstrap's orchpad stage failed on every profile. The
                          plugin step still runs (from an orchpad already in the
                          venv) and only writes into the sandbox profiles; the test
-                         below asserts the live venv's orchpad files are untouched.
+                         below asserts the live venv's files are untouched (the
+                         whole-venv guard, t_30054776). Since t_30054776 the flag
+                         ALSO exports HSCC_ORCHPAD_NO_PACKAGE=1 for the whole run,
+                         so in-process stages — the `hscc.py orch-all`
+                         ensure_profile path that leaked #997's pin bump into the
+                         live venv — refuse any pip-install whose target resolves
+                         outside this run's HERMES_HOME.
 Those five are the only steps that intentionally write outside the home.
 """
 
@@ -282,6 +288,47 @@ def _live_orchpad_files(sandbox) -> dict:
     return found
 
 
+def _live_venv_files(sandbox) -> dict:
+    """(mtime_ns, size, md5) of EVERY file in the live venv's bin/ and of every
+    dist-info RECORD — the whole outside-write guard surface.
+
+    t_30054776: the #997 gate's leak wrote ``bin/op`` too, which the
+    orchpad-only glob above never looked at, and any other stage could write
+    any other file. Snapshot the two trees a pip-install or shim rewrite can
+    land in (bin scripts + package RECORDs; a RECORD lists every package file,
+    so content changes anywhere in a package change its RECORD). mtime_ns +
+    size join the md5 so a same-content re-install (identical RECORD bytes, new
+    mtime) reddens too. This is a snapshot of the RESOLVED venv — in the
+    merge-queue gate, where the sandbox symlink points at the machine's only
+    venv, that IS the live machine, and that is precisely when the guard has
+    to bite.
+    """
+    venv = (sandbox["hermes"] / "hermes-agent" / "venv").resolve()
+    found = {}
+    paths = list(sorted((venv / "bin").glob("*")))
+    paths += sorted(venv.glob("lib/python*/site-packages/*.dist-info/RECORD"))
+    for path in paths:
+        if not path.is_file():
+            continue
+        st = path.stat()
+        found[str(path)] = (st.st_mtime_ns, st.st_size, _md5(path))
+    return found
+
+
+def _assert_no_outside_writes(before, after) -> None:
+    """Fail naming EVERY changed entry between two _live_venv_files snapshots."""
+    new = sorted(set(after) - set(before))
+    gone = sorted(set(before) - set(after))
+    changed = sorted(k for k in set(before) & set(after) if before[k] != after[k])
+    if new or gone or changed:
+        detail = "\n".join(
+            [f"  + {p}" for p in new] + [f"  - {p}" for p in gone]
+            + [f"  ~ {p}" for p in changed])
+        pytest.fail(
+            "the isolated install wrote OUTSIDE the tmp home (t_30054776):\n"
+            + detail)
+
+
 def test_every_shared_write_step_is_skipped():
     """The orchpad package step joined the list after it leaked into the live venv."""
     assert "--skip-orchpad-package" in SKIP_ARGS
@@ -323,6 +370,39 @@ def test_installer_completes_and_is_self_contained(sandbox):
         "the isolated install modified LIVE state"
     assert _live_orchpad_files(sandbox) == live_orchpad, \
         "the isolated install wrote orchpad into the LIVE Hermes venv"
+
+
+@needs_runtime
+def test_installer_writes_stay_inside_the_tmp_home(sandbox):
+    """GUARD (t_30054776): zero changes outside the tmp home, whole venv scope.
+
+    #997's queue gate ran this file green-then-red while the run had already
+    installed orchpad 0.3.0 into the machine's real venv — the per-file guard
+    above only watches orchpad-named files, and the leak also touched
+    ``bin/op``. This case snapshots EVERY ``bin/`` file and every
+    ``.dist-info/RECORD`` of the RESOLVED venv (in the merge-queue gate that
+    resolves to the machine's only venv — the guard is meaningful exactly
+    where the sandbox and the live tree are the same files) and fails naming
+    every new, deleted or changed entry. Runs its own installer so the
+    verdict does not ride on another case's run order.
+    """
+    before = _live_venv_files(sandbox)
+    r = _run(sandbox)
+    assert r.returncode == 0, (r.stdout + r.stderr)[-2000:]
+    _assert_no_outside_writes(before, _live_venv_files(sandbox))
+
+
+def test_the_skip_flag_exports_the_run_level_marker():
+    """The flag must reach IN-PROCESS stages too (t_30054776).
+
+    --skip-orchpad-package once guarded only bootstrap's own two stages; the
+    leak ran through ``hscc.py orch-all`` -> ensure_profile, which never saw
+    the flag. The fix is the run-level export; pin the exact line so a
+    well-meaning refactor that drops it reddens here, offline, without
+    waiting for the next pin bump to poison a live venv.
+    """
+    text = BOOTSTRAP.read_text(encoding="utf-8")
+    assert "if $SKIP_ORCHPAD_PACKAGE; then export HSCC_ORCHPAD_NO_PACKAGE=1; fi" in text
 
 
 @needs_runtime

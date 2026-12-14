@@ -86,6 +86,60 @@ PLUGIN_FILES = ("plugin.yaml", "__init__.py", "tools.py")
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
+#: Run-level marker exported by ``bootstrap.sh --skip-orchpad-package``
+#: (t_30054776). #997's queue gate leaked an orchpad install into the LIVE
+#: venv through a path the CLI flag never reached: the
+#: ``hscc.py orch-all`` stage provisions orchestrators in-process
+#: (orchestrators.ensure_orchestrator -> _ensure_orchpad ->
+#: ``ensure_profile(apply=True)``), whose ``_ensure_package`` call carries no
+#: ``--no-package`` seam. With a pin bump live, that install fired mid-test.
+NO_PACKAGE_ENV = "HSCC_ORCHPAD_NO_PACKAGE"
+
+
+def _truthy(value: Optional[str]) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes")
+
+
+def package_install_refused(venv_python: Optional[str],
+                            hermes_home: Optional[str] = None) -> Optional[str]:
+    """Why a pip-install into *venv_python* must be REFUSED right now; None = allowed.
+
+    While ``HSCC_ORCHPAD_NO_PACKAGE`` is set (an isolated/declared run), the
+    install target may only be a venv that RESOLVES INSIDE this run's Hermes
+    root (``hermes_root`` of ``HERMES_HOME``). Everything else is refused:
+
+    * the isolated-install tests symlink the SHARED ``hermes-agent`` tree, so
+      a sandbox-spelled venv path resolves to the LIVE venv — the #997 gate
+      wrote orchpad 0.3.0 + sandbox-shebang launchers into the real venv from
+      exactly such a symlinked spelling. Compare resolved to resolved: a
+      string prefix of a symlinked path proves nothing.
+    * ``HSCC_HERMES_PYTHON`` (the resolver's documented explicit override)
+      pointing at a venv outside the run's home is the same class — an
+      ambient value steering a write out of the sandbox.
+
+    Fail-closed on the marker's own terms: marker set + no resolved target,
+    or resolution that cannot be proven inside the home, is a refusal. With
+    no marker this returns None — a real bootstrap installs as before.
+    """
+    if not _truthy(os.environ.get(NO_PACKAGE_ENV)):
+        return None
+    home = (hermes_home or os.environ.get("HERMES_HOME")
+            or str(Path.home() / ".hermes"))
+    allowed = hermes_root(home).resolve()
+    if not venv_python:
+        return (f"{NO_PACKAGE_ENV} is set and no venv python is resolved — "
+                f"nothing may be pip-installed without a proven home target")
+    try:
+        target = Path(venv_python).resolve()
+    except OSError:  # unresolvable path: cannot prove containment
+        return f"{NO_PACKAGE_ENV} is set and {venv_python} cannot be resolved"
+    if target == allowed or allowed in target.parents:
+        return None
+    return (f"refused ({NO_PACKAGE_ENV}): {venv_python} resolves to {target}, "
+            f"outside this run's Hermes root {allowed} — an isolated run must "
+            "not write the shared/live venv")
+
+
 def _run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=600,
                           **kwargs)  # noqa: S603
@@ -304,7 +358,8 @@ def orchestrator_profiles(hermes_home, main: str) -> List[str]:
 
 
 def _ensure_package(venv_python, apply: bool, run: Runner,
-                    install: bool = True):
+                    install: bool = True,
+                    hermes_home: Optional[str] = None):
     """Ensure the pinned package once; return (report, usable, changed).
 
     Shared by the multi-profile fan-out and the single-profile repair path so
@@ -312,6 +367,10 @@ def _ensure_package(venv_python, apply: bool, run: Runner,
     everywhere. A user's own install is never replaced (module docstring):
     ``user-managed`` for a local/editable checkout, ``present`` at or above
     the pin. *install* False (``--no-package``) reports and never installs.
+    While ``HSCC_ORCHPAD_NO_PACKAGE`` is set, an install target resolving
+    outside this run's Hermes root is REFUSED before pip runs — the
+    ``ensure_profile`` repair path behind the #997 leak has no ``install``
+    knob of its own, so this is the seam (``package_install_refused``).
     """
     info = installed_info(venv_python, run)
     before = info["version"] if info else None
@@ -330,6 +389,12 @@ def _ensure_package(venv_python, apply: bool, run: Runner,
         package["status"] = "outdated" if before else "missing"
         if apply and not install:
             package["note"] = "package install skipped (--no-package)"
+        return package, False, False
+    refused = package_install_refused(venv_python, hermes_home)
+    if refused:
+        package["status"] = "denied"
+        package["note"] = refused
+        package["error"] = refused   # surfaced by ensure_profile's token
         return package, False, False
     res = install_package(venv_python, run)
     after = installed_version(venv_python, run)
@@ -395,7 +460,8 @@ def ensure(hermes_home, venv_python, *, apply: bool, main: Optional[str] = None,
     installer_run = installer_run or run
 
     package, usable, changed = _ensure_package(venv_python, apply, run,
-                                               install=install_package)
+                                               install=install_package,
+                                               hermes_home=str(home))
     ok = package["status"] != "failed"
     skipped = apply and not usable and not install_package
 
@@ -468,7 +534,8 @@ def ensure_profile(hermes_home, profile: str, venv_python=None, *,
                     "(set HSCC_HERMES_PYTHON)")
         run = run or _run
         installer_run = installer_run or run
-        package, usable, changed = _ensure_package(venv, True, run)
+        package, usable, changed = _ensure_package(venv, True, run,
+                                                   hermes_home=str(home))
         if not usable:
             why = package.get("error") or package["status"]
             return f"failed: package {why}"[:400]
