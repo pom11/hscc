@@ -1018,16 +1018,21 @@ def _main():
                "error": "cannot import the Hermes runtime: %s: %s"
                         % (type(e).__name__, e)})
         return 0
-    if op in ("board_exists", "create_board"):
+    if op in ("board_exists", "create_board", "remove_board"):
         # Board access needs NO profile. board_exists is Hermes' own FS
         # check; create_board touches the board DB (init_db -> the kanban
         # store), so BOTH run here: Hermes' own kanban_db stays authoritative
-        # on both sides of the seam.
+        # on both sides of the seam. remove_board (W2-5 purge) is Hermes'
+        # retire verb — archive semantics, tombstone included — never a
+        # hand-rolled rmtree here.
         try:
             from hermes_cli import kanban_db as _kb
             if op == "board_exists":
                 _emit({"ok": True,
                        "result": bool(_kb.board_exists(args["slug"]))})
+            elif op == "remove_board":
+                _emit({"ok": True, "result": _kb.remove_board(
+                    args["slug"], archive=bool(args.get("archive", True)))})
             else:
                 _kb.create_board(args["slug"])  # mkdir -p semantics
                 _emit({"ok": True, "result": True})
@@ -1267,6 +1272,161 @@ class RemoteRuntimeError(RuntimeError):
         super().__init__(message)
         self.code = code
 
+
+# --------------------------------------------------------------------------- #
+# purge — the retirement path (W2-5, t_cfd0d762)
+# --------------------------------------------------------------------------- #
+# `project remove --apply` was always registry-only, which left EVERY other
+# artifact `new` created behind: the board stayed enumerable and wakeable (the
+# waker's `<board>-orch` convention survives when the profile is deleted, but a
+# LEFT-BEHIND board with a live profile is exactly the orphan the W2 e2e
+# measured). `purge_project` retires them all, in the order below, and the
+# REGISTRY ENTRY GOES LAST: a crash mid-way leaves a still-registered project
+# whose missing parts are repairable with `project repair`, never an orphan
+# board with no owner to fix it. Each step is idempotent — a failed purge is
+# re-runnable once the reported cause is fixed.
+
+def _board_present(slug, _kanban):
+    """Does the board exist? Same two-posture read as :func:`ensure_board`
+    (injected provider, else the remote runtime op). A FAILED LOOK reports
+    "unknown", never a guessed yes/no (the e2a3251 honesty rule)."""
+    if _kanban is not None:
+        return "yes" if _resolve_kanban(_kanban).board_exists(slug) else "no"
+    try:
+        return "yes" if _remote_runtime_op("board_exists", {"slug": slug}) else "no"
+    except Exception:  # noqa: BLE001 — a failed look is "unknown", not a crash
+        return "unknown"
+
+
+def _remove_board(slug, _kanban):
+    """Hermes' OWN retire verb — ``kanban_db.remove_board(slug)`` ARCHIVES the
+    board dir to ``boards/_archived/<slug>-<ts>/`` (recoverable) and reverts
+    the current-board pointer. Never re-implemented here."""
+    res = (_resolve_kanban(_kanban).remove_board(slug) if _kanban is not None
+           else _remote_runtime_op("remove_board", {"slug": slug}))
+    if isinstance(res, dict):
+        return res.get("action") or "removed"
+    return "removed"
+
+
+def _drop_waker_entry(board, waker_path):
+    """Drop the board's ``orch_map`` entry. The ONLY reason flightdeck touches
+    the daemon's config at all: a stale entry would outlive the profile and
+    silently mis-route wakes. Lazily imported — a missing daemon reports
+    "unavailable", it never crashes the purge (the review.py/message.py
+    pattern)."""
+    try:
+        from hscc_daemon import orch_waker
+    except ImportError:
+        return "unavailable"
+    return orch_waker.drop_orch_map_entry(board, path=waker_path)
+
+
+def _drop_queue_entry(project, queue_path):
+    """Drop the project's merge-queue state entry (same lazy-peer-import
+    posture as :func:`_drop_waker_entry`)."""
+    try:
+        from hscc_daemon import merge_queue
+    except ImportError:
+        return "unavailable"
+    return ("dropped" if merge_queue.drop_project_state(project, path=queue_path)
+            else "nothing")
+
+
+def purge_project(name, *, board=None, registry_path=None, _run=None,
+                  _kanban=None, waker_path=None, queue_path=None,
+                  dry_run=False):
+    """Retire every artifact of ``name`` except the repo (survives by design).
+
+    Fixed step order, each reported as ``{"step", "status", "note"}``:
+    board -> orch profile -> waker map -> queue entry -> registry entry LAST.
+    ``dry_run`` enumerates presence only — it runs no mutation and writes no
+    file. Statuses: ``present``/``absent``/``unknown`` (dry run) and
+    ``archived``/``deleted``/``removed``/``gone``/``dropped``/``nothing``/
+    ``unavailable``/``failed: <cause>`` (apply).
+    """
+    board = board or name
+    profile = _orch_profile_name(name)
+    steps = []
+
+    def _record(step, fn):
+        try:
+            return {"step": step, "status": fn(), "note": ""}
+        except Exception as exc:  # noqa: BLE001 — a step failure is reported
+            return {"step": step, "status": "failed", "note": f"{type(exc).__name__}: {exc}"}
+
+    if dry_run:
+        try:
+            profile_present = (profile in _run_cmd(
+                ["hermes", "profile", "list"], os.getcwd(), _run).stdout.split())
+        except Exception:  # noqa: BLE001 — a failed LOOK is a safe "unknown"
+            profile_present = None
+        board_state = _board_present(board, _kanban)
+        steps.append({"step": "board", "status": board_state, "note": ""})
+        steps.append({"step": "orch profile",
+                      "status": ("present" if profile_present else
+                                 ("absent" if profile_present is not None
+                                  else "unknown")), "note": ""})
+        steps.append({"step": "waker map", "status": "unchecked", "note":
+                      "checked at apply; a stale entry is dropped if present"})
+        steps.append({"step": "queue entry", "status": "unchecked", "note":
+                      "checked at apply; dropped if present"})
+        steps.append({"step": "registry entry", "status": "present",
+                      "note": "removed LAST"})
+        return steps
+
+    if _board_present(board, _kanban) == "no":
+        steps.append({"step": "board", "status": "absent", "note": "nothing to archive"})
+    else:
+        steps.append(_record("board", lambda: _remove_board(board, _kanban)))
+
+    def _profile():
+        listed = _run_cmd(["hermes", "profile", "list"], os.getcwd(), _run)
+        if listed.returncode != 0:
+            raise LifecycleError("`hermes profile list` failed; refusing to "
+                                 "guess whether the profile exists")
+        if profile not in (listed.stdout or "").split():
+            return "absent"
+        if not delete_profile(name, _run=_run):
+            raise LifecycleError(
+                f"`hermes profile delete {profile} --yes` reported failure — "
+                "left in place; fix and re-run the purge")
+        return "deleted"
+    steps.append(_record("orch profile", _profile))
+
+    steps.append(_record("waker map", lambda: _drop_waker_entry(board, waker_path)))
+    steps.append(_record("queue entry", lambda: _drop_queue_entry(name, queue_path)))
+
+    # Registry LAST — and ONLY if nothing failed. That is the whole point of
+    # the ordering: the registry entry is what makes a half-retired project
+    # FINDABLE and repairable (`project repair`, or a re-run of this purge
+    # once the reported cause is fixed). Dropping it after a failed step would
+    # recreate exactly the W2-5 orphan this verb exists to remove — an
+    # unregistered project whose profile/board still live.
+    blocked = [s["step"] for s in steps if s["status"] == "failed"]
+    if blocked:
+        steps.append({"step": "registry entry", "status": "skipped", "note":
+                      f"not removed — {', '.join(blocked)} failed; fix the "
+                      "cause and re-run (every step is idempotent)"})
+        return steps
+
+    # `remove_project` raises ProjectNotFoundError, so the lookup is inlined:
+    # absence IS the idempotent success — an earlier crashed run already
+    # removed it.
+    def _registry():
+        try:
+            registry.get_project(name, path=registry_path)
+        except registry.ProjectNotFoundError:
+            return "gone"
+        registry.remove_project(name, path=registry_path)
+        return "removed"
+    steps.append(_record("registry entry", _registry))
+    return steps
+
+
+# --------------------------------------------------------------------------- #
+# Remote ops under the hermes venv interpreter
+# --------------------------------------------------------------------------- #
 
 def _remote_default_run(cmd, cwd) -> subprocess.CompletedProcess:
     """Production runner for remote ops: same shape as ``_default_run`` plus a
