@@ -393,14 +393,19 @@ def test_the_identity_verdict_never_leaks_between_profiles_of_one_board(tmp_path
     hsc = main_orch_doc(tmp_path, MAIN)
 
     # retired name first, live name second: the live one must NOT inherit.
+    # fresh_grace_s=0 is load-bearing (FIX W2-4): these fixture profiles are
+    # freshly created dirs, so without the grace OFF the live lane would
+    # correctly DEFER (fresh-orch-grace) — a different verdict than the one
+    # this cache-leak pin is about.
     repl = FakeRepl(panes=busy_server())
-    check = ow.make_paneless_checker(profiles_dir=pdir, repl=repl, hscc_dir=hsc)
+    check = ow.make_paneless_checker(profiles_dir=pdir, repl=repl,
+                                     hscc_dir=hsc, fresh_grace_s=0)
     assert check(BOARD, TARGET) == ow.REASON_LEGACY_IDENTITY
     assert check(BOARD, "grid-orch") is None
 
     # live name first, retired name second: the retired one keeps its verdict.
     check2 = ow.make_paneless_checker(profiles_dir=pdir, repl=FakeRepl(
-        panes=busy_server()), hscc_dir=hsc)
+        panes=busy_server()), hscc_dir=hsc, fresh_grace_s=0)
     assert check2(BOARD, "grid-orch") is None
     assert check2(BOARD, TARGET) == ow.REASON_LEGACY_IDENTITY
 
@@ -410,21 +415,29 @@ def test_the_identity_verdict_never_leaks_between_profiles_of_one_board(tmp_path
 
 # ── the vocabulary: the card's "no generic catch-all reason" rule ───────────
 
-def test_the_skip_vocabulary_is_only_the_two_named_reasons():
-    """A skip must always name WHICH record said no pane is expected.
+def test_the_skip_vocabulary_is_only_the_three_named_reasons():
+    """A skip must always name WHY no pane can answer right now.
 
     A future generic ``"paneless"``/``"no-pane"`` catch-all is the shape that
     makes a muted lane indistinguishable from a broken verdict, so the function
-    that decides is pinned to return nothing but the two resolver-owned names
-    (or None). Behaviourally the two constants are already pinned by t_7b2d3dba;
-    this pins the *vocabulary*, which no behaviour test can see.
+    that decides is pinned to return nothing but the named reasons
+    (or None). Behaviourally the retirement pair is already pinned by
+    t_7b2d3dba; this pins the *vocabulary*, which no behaviour test can see.
+
+    FIX W2-4 (t_fa5c6ab5) admits exactly ONE new name, and it is
+    structurally different: ``REASON_FRESH_GRACE`` is TRANSIENT (tick DEFERS
+    on it, keeping the batch) where the two retirement names are PERMANENT
+    (tick drains). It stays in the pin — a fourth GENERIC name is still what
+    this catches.
     """
     src = inspect.getsource(ow.paneless_reason)
     returned = [line.split("return", 1)[1].strip()
                 for line in src.splitlines()
                 if line.strip().startswith("return")]
     assert set(returned) == {"None", "REASON_RETIRED_PROFILE",
-                             "REASON_LEGACY_IDENTITY"}, returned
-    # and both names come from the module, not from a local literal
+                             "REASON_LEGACY_IDENTITY",
+                             "REASON_FRESH_GRACE"}, returned
+    # and every name comes from the module, not from a local literal
     assert ow.REASON_RETIRED_PROFILE == "retired-orch-profile"
     assert ow.REASON_LEGACY_IDENTITY == "legacy-cluster-identity"
+    assert ow.REASON_FRESH_GRACE == "fresh-orch-grace"
