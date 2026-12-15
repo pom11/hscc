@@ -485,6 +485,65 @@ def test_partial_failure_records_successes_and_reports_retry(tmp_path, capsys):
     assert len(registry.load_registry(reg)) == 1
 
 
+# --------------------------------------------------------------------------- #
+# W2-2: provider-unavailable is a REPORTED board-step failure, never a traceback
+# --------------------------------------------------------------------------- #
+
+def _force_w2_provider_state(monkeypatch, tmp_path):
+    """Recreate the W2 isolated-home state: an in-process-capable runtime,
+    but no Hermes agent source tree at HERMES_AGENT_PATH.
+
+    ``_in_process_runtime`` is patched to report success so ``ensure_board``
+    takes the in-process branch deterministically (on a test host that cannot
+    import hermes_cli it would otherwise delegate to the hermes venv instead);
+    HERMES_AGENT_PATH points at a missing dir so the REAL
+    ``kanban._load_kanban_db`` raises the REAL KanbanError with the actionable
+    "Set HERMES_AGENT_PATH if it lives elsewhere." wording.
+    """
+    monkeypatch.setattr(project_lifecycle, "_in_process_runtime",
+                        lambda: (object(), object(), None))
+    monkeypatch.setenv("HERMES_AGENT_PATH", str(tmp_path / "no-hermes-agent"))
+
+
+def test_ensure_board_reports_unavailable_provider_not_raises(monkeypatch, tmp_path):
+    """The exact W2 escape site: `_resolve_kanban` -> KanbanError must be
+    converted to LifecycleError by ensure_board, message included, so
+    create_project collects it as a step failure."""
+    _force_w2_provider_state(monkeypatch, tmp_path)
+    with pytest.raises(project_lifecycle.LifecycleError) as ei:
+        project_lifecycle.ensure_board("alpha")
+    assert "HERMES_AGENT_PATH" in str(ei.value)
+
+
+def test_provider_unavailable_reports_board_step_not_traceback(tmp_path,
+                                                               monkeypatch,
+                                                               capsys):
+    """W2-2 regression: `project new --apply` with no Hermes source at
+    HERMES_AGENT_PATH exits 1 with a FAILED board row naming the fix — it must
+    not abort with a KanbanError traceback."""
+    reg = _reg(tmp_path)
+    repo = str(tmp_path / "w2")
+    run = FakeRun()
+    sdb = _db_session("w2")
+    _force_w2_provider_state(monkeypatch, tmp_path)
+
+    rc = project_cmd.cmd_new(_ns(
+        name="w2", repo=repo, registry=reg, run=run, client=FakeTG(),
+        session_db=sdb, apply=True,
+    ))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "FAIL" in out and "board" in out
+    assert "HERMES_AGENT_PATH" in out       # actionable KanbanError wording kept
+    assert "partial failure" in out
+    assert "retry command:" in out
+
+    # Repo + roadmap succeeded and are recorded; the board is not (failed).
+    p = _assert_has(reg, "w2")
+    assert p.repo == repo
+    assert p.board is None
+
+
 def test_failed_repo_step_writes_no_registry(tmp_path, capsys):
     """The one guard: with no repo there is nothing valid to record."""
     reg = _reg(tmp_path)
