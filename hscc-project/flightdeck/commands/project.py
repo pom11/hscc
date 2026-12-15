@@ -154,7 +154,22 @@ def cmd_new(args: argparse.Namespace) -> int:
     # merge_queue.default_reason -> "no gates"). Name the enable command
     # instead of writing a state entry, so the operator sees the exact next
     # step (FIX W2-3) without an enabled-but-useless ledger override.
+    #
+    # OPERATOR CHECKLIST (FIX W2-2/W2-4, t_3f1d6772 e2e). Everything above is
+    # what THIS command did; these are the steps only the operator can take.
+    # The measured W2 run ended the panel at "created." — nothing named the
+    # pane or the fleet-check watch, and a never-paned fresh <name>-orch is
+    # exactly how the orchpad no-pane wake-retry loop was BORN (t_a5970748).
+    # The waker now also holds such a board in a bounded first-run grace
+    # (REASON_FRESH_GRACE), but grace is a backstop, not a delivery: the
+    # wake lands only once a pane exists.
     lines.append("next steps:")
+    lines.append(f"  pane: open a tmux pane for {esc(name)}-orch in your layout,")
+    lines.append(f"        e.g. run `hscc project chat {esc(name)}` there — until a")
+    lines.append(f"        pane runs {esc(name)}-orch, the orch waker has no target")
+    lines.append("        to deliver to (deferred wakes accumulate meanwhile).")
+    lines.append(f"  fleet-check: add '{esc(name)}' to the fleet-check cron's board")
+    lines.append("        list if this board should be watched (external cron).")
     lines.append("  hscc merge-queue status          # shows the queue reason for every project")
     lines.append(f"  hscc merge-queue enable {esc(name)}")
     make_console().print(panel("project new", "\n".join(lines)))
