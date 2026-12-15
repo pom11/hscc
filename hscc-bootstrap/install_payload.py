@@ -4,8 +4,13 @@ The repo is the source of truth; bootstrap installs a copy into
 ``~/.hermes/plugins/`` so the git checkout and the runtime dir stay separate
 (edit in the repo, run bootstrap, runtime updates — a real user install).
 
-Backup-then-overwrite: an existing runtime ``<dir>`` is moved aside to a
-sibling ``plugins-backups/<dir>.bak-<ts>`` (never inside the scanned
+Fixed point first (t_76bb199c): a deployed entry already byte-identical to
+the payload (two-way compare over the shipped set, caches/pyc excluded) is
+SKIPPED — no backup dir, no overwrite, no mtime touch — so re-runs converge
+instead of moving the whole deployed tree into a fresh timestamped backup on
+every pass. Backup-then-overwrite then applies only to entries that actually
+differ: an existing runtime ``<dir>`` is moved aside to a sibling
+``plugins-backups/<dir>.bak-<ts>`` (never inside the scanned
 plugins_dir) before the fresh copy lands. Build artifacts and tests are
 not shipped to the runtime dir.
 
@@ -157,6 +162,50 @@ def _iter_shipped_files(root):
             yield rel.as_posix()
 
 
+def _deployed_matches_payload(src, dst):
+    """True when ``dst`` already holds exactly the shipped content of ``src``.
+
+    The fixed-point test for the copy (t_76bb199c): a deployed entry that is
+    content-for-content the payload needs NO copy pass at all. Skipping it is
+    what lets bootstrap re-runs converge — before this check the pass moved
+    the whole deployed tree into a fresh timestamped plugins-backups entry on
+    EVERY re-run, churn measured at ~13k files/pass across the per-profile
+    fan-out (W1 isolated-home measurement, 4 runs).
+
+    Two-way compare over the SHIPPED set only — the exact ``_ignore`` rules
+    (no caches/tests/git dirs, no ``.pyc``), so the comparison and the copy
+    can never disagree about what "covered by the payload" means:
+
+    * every shipped payload file exists at ``dst`` with identical bytes;
+    * ``dst`` ships no shipped-set file the payload lacks — an operator-added
+      (non-excluded) file IS a real difference and goes down the
+      backup-and-drift path, never a silent skip.
+
+    Deployed byte-compile byproducts (``__pycache__``/``*.pyc``, which Hermes
+    regenerates on every import of the deployed tree) are neither compared
+    nor removed here: they never ship, so they must never force a re-copy.
+    An unreadable file on either side fails CLOSED (returns False): the
+    backup path then decides, exactly as an unverifiable file is treated as
+    drifted by ``_detect_entry_drift``.
+    """
+    if not (dst.exists() or dst.is_symlink()):
+        return False
+    if src.is_dir():
+        if not dst.is_dir() or dst.is_symlink():
+            return False
+        src_files = {rel: _sha_file(src / rel)
+                     for rel in _iter_shipped_files(src)}
+        dst_files = {rel: _sha_file(dst / rel)
+                     for rel in _iter_shipped_files(dst)}
+        return (None not in src_files.values()
+                and None not in dst_files.values()
+                and src_files == dst_files)
+    if dst.is_file() and not dst.is_symlink():
+        digest = _sha_file(src)
+        return digest is not None and digest == _sha_file(dst)
+    return False
+
+
 def _detect_entry_drift(src, dst):
     """Posix paths (relative to ``dst``) the copy would silently destroy.
 
@@ -227,7 +276,9 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
     Entries listed in ``PAYLOAD_EXTRA_DESTS`` are ALSO copied to extra
     plugins_dir-relative destinations (a staging path that Hermes' plugin
     scanner cannot discover needs a second copy at a scannable location — see
-    the PAYLOAD_EXTRA_DESTS comment). Returns a summary dict. If ``repo_root``
+    the PAYLOAD_EXTRA_DESTS comment). Returns a summary dict — installed/
+    backed_up/missing/unchanged/drifted/retired; ``unchanged`` lists entries
+    skipped as byte-identical (the t_76bb199c fixed point). If ``repo_root``
     and ``plugins_dir`` resolve to the same directory (the old in-place layout,
     or a clone into the runtime dir), the copy is skipped — there is nothing to
     install.
@@ -251,7 +302,8 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         return {
             "skipped": True,
             "reason": "repo_root == plugins_dir (in-place layout); nothing to copy",
-            "installed": [], "backed_up": [], "missing": [], "drifted": [],
+            "installed": [], "backed_up": [], "missing": [], "unchanged": [],
+            "drifted": [],
             "retired": [], "drift_detected": False,
         }
 
@@ -261,11 +313,24 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
     # Sweep stale .bak-* entries out of the scanned plugins_dir (best effort).
     _sweep_old_backups(plugins_dir, _backups_dir(plugins_dir))
 
-    installed, backed_up, missing, drifted = [], [], [], []
+    installed, backed_up, missing, drifted, unchanged = [], [], [], [], []
 
     def _copy_into(src, dst, label):
         """One backup-then-overwrite copy (dir or file) into ``dst``."""
         if dst.exists() or dst.is_symlink():
+            # Fixed point FIRST (t_76bb199c): a deployed entry whose shipped
+            # content already equals the payload needs nothing — no backup
+            # dir, no rmtree, no re-copy, no mtime touch. Before this check
+            # the move-and-rewrite ran UNCONDITIONALLY, so every bootstrap
+            # re-run wrote a fresh timestamped plugins-backups tree per
+            # entry per profile home (~13k files/pass, W1) and bootstrap
+            # never converged. force=True does NOT bypass this: force means
+            # "the payload overwrites DRIFTED files without the ceremony",
+            # not "rewrite files that are already identical" — skipping
+            # destroys strictly less than force-overwriting would.
+            if _deployed_matches_payload(src, dst):
+                unchanged.append(label)
+                return
             # Detect operator drift BEFORE the tree moves — after the move the
             # deployed files are no longer at dst. force=True is the operator's
             # opt-in to skip detection and let the payload overwrite silently.
@@ -349,6 +414,10 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         "installed": installed,
         "backed_up": backed_up,
         "missing": missing,
+        # t_76bb199c: payload entries found at the destination already
+        # byte-identical (shipped-set rules). No backup, no write, no mtime
+        # touch — the fixed-point evidence two re-runs match on.
+        "unchanged": unchanged,
         # GAP-E-1: every deployed file that differed from the payload and was
         # therefore preserved (or destroyed) by this install. Empty list =
         # nothing was silently overwritten.
@@ -694,13 +763,15 @@ def install_main_payload(
     if plugins_dir.name != "plugins":
         return {"skipped": True, "profile": main, "plugins_dir": str(plugins_dir),
                 "reason": "not a root layout — cannot derive a profiles sibling",
-                "installed": [], "backed_up": [], "missing": [], "drifted": [],
+                "installed": [], "backed_up": [], "missing": [], "unchanged": [],
+                "drifted": [],
                 "retired": [], "drift_detected": False}
     pdir = plugins_dir.parent / "profiles" / main / "plugins"
     if not pdir.parent.is_dir():
         return {"skipped": True, "profile": main, "plugins_dir": str(pdir),
                 "reason": f"main profile home {pdir.parent} does not exist yet",
-                "installed": [], "backed_up": [], "missing": [], "drifted": [],
+                "installed": [], "backed_up": [], "missing": [], "unchanged": [],
+                "drifted": [],
                 "retired": [], "drift_detected": False}
     created = not pdir.is_dir()
     summary = install_payload(repo_root, pdir, payload,
