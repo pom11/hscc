@@ -205,6 +205,23 @@ def main() -> int:
               all(pre), {"list_boards": pre[0], "board_enumeration": pre[1],
                          "kanban_db": pre[2]})
 
+    # A freshly-created project's repo has ROADMAP.md uncommitted (measured,
+    # run4), and the purge repo-guard refuses any dirty repo BEFORE touching
+    # anything — by design. An operator retiring a weeks-old project commits
+    # their work first; do the same here so the guard is not the only thing
+    # the e2e measures. (Gap card material: a brand-new project is
+    # un-purgeable until someone commits that ROADMAP.)
+    def git(*a):
+        return subprocess.run(["git", "-C", str(repo), *a], env=dict(os.environ),
+                              capture_output=True, text=True, timeout=120)
+
+    git("add", "-A")
+    committed = git("commit", "-m", "w2probe: operator commit before retirement")
+    rep.check("sandbox repo committed (purge repo-guard needs a clean tree)",
+              committed.returncode == 0,
+              {"git_commit_rc": committed.returncode,
+               "stderr": (committed.stderr or "")[-120:] or None})
+
     # ---- retire ------------------------------------------------------------
     rc_rm = dispatch(["remove", NAME, "--purge", "--apply"])
     rep.check("project remove --purge --apply -> rc 0", rc_rm == 0, rc_rm)
