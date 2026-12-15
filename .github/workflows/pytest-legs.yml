@@ -424,10 +424,24 @@ jobs:
             echo "::error::leg selection did not complete — nothing trustworthy ran"
             exit 1
           fi
-          if [ "${LEG_RESULT}" != "success" ]; then
-            # leg_verdict.sh already turned an advisory test failure green; this
-            # is reached only for an enforced red or a harness failure.
-            echo "::error::at least one selected leg is red or could not run"
-            exit 1
-          fi
-          echo "all selected legs green"
+          case "${LEG_RESULT}" in
+            success)
+              echo "all selected legs green"
+              ;;
+            cancelled | abandoned)
+              # The 2026-12-15 class: a leg job cancelled at ~15 min with ZERO
+              # steps and no runner name (pool lease reclaim), or a timeout
+              # expiry. No test ever ran — name the kill 'cancelled/timeout' so
+              # queue handoffs and humans triage it as capacity, never as a
+              # defect (t_6a93c5ac). Still a failed gate — it just says what
+              # actually happened.
+              echo "::error::a leg job was cancelled/timeout (matrix result ${LEG_RESULT}) — no step reported; a capacity kill, not a test failure — re-run the leg"
+              exit 1
+              ;;
+            *)
+              # leg_verdict.sh already turned an advisory test failure green; this
+              # is reached only for an enforced red or a harness failure.
+              echo "::error::at least one selected leg is red or could not run"
+              exit 1
+              ;;
+          esac

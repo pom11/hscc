@@ -84,6 +84,42 @@ def test_the_runner_rejecting_the_selection_is_red_even_in_advisory(tmp_path):
     assert "::error::" in proc.stdout
 
 
+def test_a_timeout_kill_is_named_timeout_not_a_test_failure(tmp_path):
+    # GitHub's timeout expiry (and a manual cancel) SIGTERMs the step;
+    # run_tests.sh re-raises it as 128+15=143 with the log cut mid-leg.
+    proc = _verdict(tmp_path, 143, "━━━ hscc_daemon ━━━\n")
+    assert proc.returncode == 143, "fail-closed: a kill never exits zero"
+    assert "leg: timeout" in proc.stdout
+    assert "not a test failure" in proc.stdout
+
+
+def test_a_force_kill_is_named_cancelled_not_a_test_failure(tmp_path):
+    # 137 = SIGKILL, the force-kill that follows a cancel past the grace
+    # (or an OOM kill). Same duty as the timeout shape: name the kill.
+    proc = _verdict(tmp_path, 137, "")
+    assert proc.returncode == 137
+    assert "leg: cancelled" in proc.stdout
+    assert "not a test failure" in proc.stdout
+    assert "leg: timeout" not in proc.stdout
+
+
+def test_the_kill_inputs_and_a_genuine_fail_are_three_distinct_verdicts(tmp_path):
+    # t_6a93c5ac gate: cancelled + timeout + genuine-fail must read as three
+    # different verdicts — a capacity kill must never share a name with a test
+    # failure, and neither may two kill shapes blur into one indistinguishable
+    # 'red'. Enforced posture is used so all three are non-zero exit.
+    timeout = _verdict(tmp_path, 143, "no summary\n")
+    cancelled = _verdict(tmp_path, 137, "no summary\n")
+    genuine = _verdict(tmp_path, 1, SUMMARY.format(code=1), ENFORCE="true")
+    assert len({timeout.stdout, cancelled.stdout, genuine.stdout}) == 3, (
+        "the three inputs collapsed onto fewer than three verdicts"
+    )
+    assert "leg: timeout" in timeout.stdout
+    assert "leg: cancelled" in cancelled.stdout
+    assert "leg: timeout" not in genuine.stdout
+    assert "leg: cancelled" not in genuine.stdout
+
+
 def test_advisory_does_not_swallow_a_nonzero_rc_without_a_summary(tmp_path):
     # Belt and braces on the fail-closed direction: rc != 0 can never exit 0
     # unless the log positively identifies it as a plain pytest-1 failure.

@@ -12,10 +12,19 @@
 # CONTRACT:
 #   rc 0                          -> green
 #   rc 64                         -> red (run_tests.sh rejected the selection)
+#   rc 143 (SIGTERM)              -> "timeout" — the runner killed the leg
+#   rc 137/130 (SIGKILL/SIGINT)   -> "cancelled" — force-kill after a cancel, or a
+#                                    killed process group; nothing was concluded
 #   "pytest exit N" with N != 1   -> red (the harness, not a test, is broken)
 #   rc 1, a real test failure    -> advisory: warning + green; enforced: red
 #   HSCC_TESTS_ENFORCE=true/1/yes -> enforced (case-insensitive, never fail-open)
 #   FORCED_ENFORCE=true           -> enforced for this run (workflow_dispatch)
+#
+# WHY the signal codes are named apart from "red" (t_6a93c5ac): a capacity kill —
+# a timeout expiry, a cancel, or a reclaimed runner lease — must never read as a
+# test failure. The 2026-12-15 sightings were jobs cancelled at ~15 min with
+# ZERO steps and no runner name (the pool reclaimed the lease); when the kill
+# instead lands mid-leg, run_tests.sh propagates it as one of these codes.
 set -uo pipefail
 
 rc="${1:?usage: leg_verdict.sh <run_tests.sh exit code> <log file>}"
@@ -34,6 +43,20 @@ fi
 if [ "$rc" -eq 64 ]; then
   echo "::error::scripts/run_tests.sh rejected the leg selection (exit 64) — nothing ran"
   exit 64
+fi
+
+# A signal death tested nothing — name the kill instead of the generic red, so a
+# capacity event is triaged as capacity. 143 is the SIGTERM GitHub delivers on a
+# timeout expiry AND on a manual cancel (run_tests.sh re-raises it as 128+15);
+# 137 is the force-kill that follows a cancel past the grace, or an OOM kill.
+# Fail-closed either way: the exit code is the code the runner reported.
+if [ "$rc" -eq 143 ]; then
+  echo "::error::leg: timeout — the runner SIGTERM-killed run_tests.sh mid-leg (exit 143); nothing was concluded — a capacity kill, not a test failure"
+  exit 143
+fi
+if [ "$rc" -eq 137 ] || [ "$rc" -eq 130 ]; then
+  echo "::error::leg: cancelled — run_tests.sh died on a fatal signal (exit ${rc}); nothing was concluded — a capacity kill, not a test failure"
+  exit "$rc"
 fi
 
 # A run that died before the summary did not fail a test; it failed to finish.
