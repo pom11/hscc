@@ -374,6 +374,109 @@ def test_cli_reports_each_step_and_exits_zero(tmp_path, capsys, monkeypatch):
         assert label in out
 
 
+# --------------------------------------------------------------------------- #
+# the t_47f0668d transient: a delete that exits non-zero HAVING removed
+# --------------------------------------------------------------------------- #
+
+_SETTLEMENT = ("Profile 'zeta-orch' was deleted, but its session/routing "
+               "identity settlement is still pending — run: hermes profile "
+               "purge-identity zeta-orch")
+
+
+class RemovedButFailedRun(FakeRun):
+    """hermes' typed partial success: the removal COMPLETES (the name drops
+    out of the list, exactly as FakeRun.delete does it) yet the child exits
+    1 — the run5 shape, where the OLD code read the rc alone and reported a
+    leftover that no longer existed."""
+
+    def __call__(self, cmd, cwd):
+        if cmd[:3] == ["hermes", "profile", "delete"]:
+            target = cmd[3]
+            self.deleted_profiles.append(target)
+            self.profiles.discard(target)
+            return subprocess.CompletedProcess(cmd, 1, "", _SETTLEMENT)
+        return super().__call__(cmd, cwd)
+
+
+def _purge_steps(reg, run, monkeypatch):
+    monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
+                        lambda board, path: "dropped")
+    monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
+                        lambda name, path: "dropped")
+    return project_lifecycle.purge_project(
+        "zeta", board="zeta", registry_path=reg, _run=run,
+        _kanban=FakeKB(["zeta"]))
+
+
+def test_completed_but_reported_delete_finishes_the_step(tmp_path, monkeypatch):
+    """rc 1 + the name gone from the SAME list seam that gated the delete =
+    retired. The step passes, but hermes' report travels in the note —
+    never silently swallowed."""
+    reg, _ = _seed(tmp_path)
+    run = RemovedButFailedRun(profiles=["zeta-orch"])
+    steps = _purge_steps(reg, run, monkeypatch)
+    prof = next(s for s in steps if s["step"] == "orch profile")
+    assert prof["status"] == "deleted"
+    assert "reported failure" in prof["note"]
+    assert "purge-identity" in prof["note"]      # hermes' retry travels too
+    # the purge is COMPLETE, not half-done: registry removed, nothing failed
+    assert steps[-1] == {"step": "registry entry", "status": "removed",
+                         "note": ""}
+    assert not [s for s in steps if s["status"] == "failed"]
+    assert registry.load_registry(path=reg) == []
+
+
+def test_still_listed_after_failed_delete_stays_a_failure(tmp_path,
+                                                          monkeypatch):
+    """The fail-closed half: rc 1 AND the name still reported (live or as a
+    `delete incomplete` recovery line) = a real leftover — the step fails
+    and now carries hermes' cause, which the old bool contract discarded."""
+    reg, _ = _seed(tmp_path)
+
+    class DeadRun(FakeRun):
+        def __call__(self, cmd, cwd):
+            if cmd[:3] == ["hermes", "profile", "delete"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "hermes: busy")
+            return super().__call__(cmd, cwd)
+
+    steps = _purge_steps(reg, DeadRun(profiles=["zeta-orch"]), monkeypatch)
+    prof = next(s for s in steps if s["step"] == "orch profile")
+    assert prof["status"] == "failed"
+    assert "hermes profile delete zeta-orch --yes" in prof["note"]
+    assert "hermes: busy" in prof["note"]        # the cause is no longer lost
+    assert steps[-1]["status"] == "skipped"
+    assert registry.get_project("zeta", path=reg).name == "zeta"
+
+
+def test_failed_delete_with_unverifiable_liveness_stays_a_failure(tmp_path,
+                                                                  monkeypatch):
+    """rc 1 AND the verifying list also fails: a failed LOOK is never a
+    data fact — the step fails, registry untouched."""
+    reg, _ = _seed(tmp_path)
+
+    class VerifyBlindRun(FakeRun):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.deletes = 0
+
+        def __call__(self, cmd, cwd):
+            if cmd[:3] == ["hermes", "profile", "delete"]:
+                self.deletes += 1
+                return subprocess.CompletedProcess(cmd, 1, "", "hermes: busy")
+            if cmd[:3] == ["hermes", "profile", "list"] and self.deletes:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "hermes: listing unreadable")
+            return super().__call__(cmd, cwd)
+
+    steps = _purge_steps(reg, VerifyBlindRun(profiles=["zeta-orch"]),
+                         monkeypatch)
+    prof = next(s for s in steps if s["step"] == "orch profile")
+    assert prof["status"] == "failed"
+    assert "profile list" in prof["note"]
+    assert steps[-1]["status"] == "skipped"
+    assert registry.get_project("zeta", path=reg).name == "zeta"
+
+
 def test_cli_exits_one_when_a_step_failed(tmp_path, capsys, monkeypatch):
     reg, _ = _seed(tmp_path)
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
