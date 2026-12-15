@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -284,3 +285,82 @@ def test_card_body_loader_failure_is_loud(tmp_path, monkeypatch):
         lambda p: False if "dep_bump_guard.py" in str(p) else real_isfile(p))
     body = w._card_body(_pr_named(7, "bump sparkrun"))
     assert "GUARD UNAVAILABLE" in body
+
+
+# ── self-locating import in the CRON execution context (t_e9ad0ee4) ────────
+# The live cron job runs ~/.hermes/scripts/hscc-dep-watcher.py, a shim that
+# runpy's THIS script under the gateway interpreter with sys.path[0] = the
+# scripts dir ONLY — no repo root, no worker env. ensure_cards'
+# `from hscc_daemon import board_pin` is deliberately NOT optional (skipping
+# it is the silent card misdirection t_b014c2b8 exists to prevent), and it
+# died 3 consecutive 08:00 passes with:
+#     ModuleNotFoundError: No module named 'hscc_daemon'
+# The guard replays that context with a non-vacuity pin: hscc_daemon must be
+# UNRESOLVABLE before the script's own sys.path insert runs, or this test
+# would also pass against the broken script.
+
+_CRON_PROBE = '''
+import os, runpy, sys, importlib.util
+
+TARGET = __TARGET__
+
+# Non-vacuity: sys.path here is cron-equivalent (probe dir + stdlib +
+# site-packages). If hscc_daemon already resolved, the probe proves nothing.
+if importlib.util.find_spec("hscc_daemon") is not None:
+    print("GUARD-VACUOUS")
+    sys.exit(3)
+
+# Mirror the shim: the TARGET's dir onto sys.path, then run the script
+# (NOT as __main__: no gh calls, no card writes).
+sys.path.insert(0, os.path.dirname(TARGET))
+sys.argv[0] = TARGET
+g = runpy.run_path(TARGET, run_name="dep_probe_cron")
+
+
+class KB:
+    """Minimal hermes_cli.kanban_db stand-in, injected via ensure_cards'
+    _kb seam; enough for board_pin.open_board's no-conflict path."""
+
+    def connect_closing(self, *, board=None):
+        kb = self
+
+        class _Ctx:
+            def __enter__(self_):
+                return kb
+
+            def __exit__(self_, *a):
+                return False
+        return _Ctx()
+
+    def execute(self, *a):
+        pass
+
+    def commit(self):
+        pass
+
+
+created = g["ensure_cards"]([], _kb=KB())
+print("GUARD-OK", created)
+'''
+
+
+def test_cron_context_script_imports_hscc_daemon(tmp_path):
+    """ensure_cards()'s board_pin import must succeed in the cron shim
+    context: this interpreter, cwd=/, sys.path WITHOUT the repo root."""
+    target = os.path.abspath(w.__file__)
+    probe = tmp_path / "probe_cron_context.py"
+    probe.write_text(_CRON_PROBE.replace("__TARGET__", repr(target)))
+    # The cron context has no worker pins; keep the child honest by removing
+    # any this shell happens to carry (board pin/fence vars, PYTHONPATH).
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("HERMES_KANBAN_DB", "HERMES_KANBAN_TASK",
+                        "HERMES_DELEGATED_CHILD_CONTEXT", "PYTHONPATH")}
+    proc = subprocess.run(
+        [sys.executable, str(probe)],
+        cwd="/", env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert "GUARD-VACUOUS" not in proc.stdout, (
+        "hscc_daemon was importable BEFORE the script ran — this guard "
+        f"proves nothing on this host: {proc.stdout}")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "GUARD-OK" in proc.stdout
