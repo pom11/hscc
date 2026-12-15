@@ -24,7 +24,7 @@
 	     the profile DOES carry — unlike the container above. -->
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(HSCC_KEYCHAIN_GROUP)</string>
+		<string>$(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios</string>
 	</array>
 </dict>
 </plist>

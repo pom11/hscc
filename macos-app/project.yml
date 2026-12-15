@@ -80,10 +80,16 @@ settings:
     # groups are a different entitlement family, and the Team Direct profiles
     # DO authorize `<team>.*` keychain groups — so 1.5.1's saved cluster
     # tokens really are in that group on operator Macs. Renaming it with the
-    # container would strand every stored token behind a fresh prompt. The
-    # prefix is spelled as `$(AppIdentifierPrefix)` because this name is only
-    # ever read by codesign (entitlements), never by Swift.
-    HSCC_KEYCHAIN_GROUP: $(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios
+    # container would strand every stored token behind a fresh prompt.
+    #
+    # There is deliberately NO build setting for it: `$(AppIdentifierPrefix)`
+    # is resolved by the code-signing entitlements pass, and whether it
+    # survives one more hop of indirection through a setting is NOT something
+    # the shipped configuration may gamble on — so it stays inline in
+    # `Sources/*.entitlements`, exactly where 1.5.1 proved it resolves.
+    # HSCC_APP_GROUP, by contrast, must be a setting because Info.plist reads
+    # it (`xcodebuild -showBuildSettings` measured the nested expansion:
+    # DEVELOPMENT_TEAM=ABC123XYZ9 -> HSCC_APP_GROUP = ABC123XYZ9.com.hscc.mac).
     # The 1.5.1 container name, kept as a plist key so the Swift migration
     # (SharedStore.migrateLegacyFacts) can find an older build's data WITHOUT
     # naming any group literal in source — the same one-place rule as
@@ -262,7 +268,7 @@ targets:
         com.apple.security.application-groups:
           - $(HSCC_APP_GROUP)
         keychain-access-groups:
-          - $(HSCC_KEYCHAIN_GROUP)
+          - $(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios
     dependencies:
       # The desktop widgets ship inside the app bundle; WidgetKit discovers
       # them from the embedded extension.
@@ -422,7 +428,7 @@ targets:
         com.apple.security.application-groups:
           - $(HSCC_APP_GROUP)
         keychain-access-groups:
-          - $(HSCC_KEYCHAIN_GROUP)
+          - $(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios
     info:
       path: Sources/HSCCMacWidgets/Info.plist
       properties:

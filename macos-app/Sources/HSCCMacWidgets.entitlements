@@ -15,9 +15,11 @@
 	<array>
 		<string>$(HSCC_APP_GROUP)</string>
 	</array>
+	<!-- Unchanged from 1.5.1 on purpose: the stored tokens live under this
+	     access group and the profile authorizes `<team>.*` keychain groups. -->
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(HSCC_KEYCHAIN_GROUP)</string>
+		<string>$(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios</string>
 	</array>
 </dict>
 </plist>
