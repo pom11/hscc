@@ -1413,6 +1413,219 @@ def _proxy_completion_healthy(probe):
     return True, f"completion through :{PROXY_PORT} answered HTTP {status}"
 
 
+# ── TCC proxy blackout (t_15be1560, 4th sighting of the class) ──────────────
+#
+# WHY this names ONE macOS condition instead of widening the red bucket:
+# four outages (the morning one, 11-10, 11-18, and the post-2.21.0 bootstrap
+# one) all ran with every health surface green or generically red, because
+# the fault is not a dead proxy — it is a LIVE proxy that macOS will not let
+# DIAL. macOS "Local Network" TCC revocation (an OS update or a re-signed
+# binary re-attributes the grant) makes connect() to LAN backends fail with
+# `OSError: [Errno 65] No route to host`, which litellm answers as a 500
+# "Connection error" per call. The proxy answers :4000 the whole time —
+# /v1/models is served from its own memory, so the catalogue never blinks —
+# while every chat 500s. A generic red survived three of those outages
+# unnamed, and an unnamed fault gets restarted-by-reboot forever; a NAMED
+# one gets its permission re-granted. This section exists so the alarm text
+# carries the diagnosis.
+#
+# THE GRANT-KEEPING RULE: relaunch must come from the daemon's own
+# (com.hermes.hscc_daemon LaunchAgent) process context — a child of the
+# daemon inherits the LaunchAgent's TCC attribution, which is the durable,
+# granted identity. A relaunch of a RECORDED argv is a different story: the
+# record is seeded from whatever launched the proxy last (install_proxy
+# records the bare `sparkrun` an interactive shell used), so replaying it is
+# how a foreign-context proxy is reborn TCC-blind — the 'TCC-blind orphan'
+# class, alive on the port and refused every route. Under a TCC verdict the
+# detached replay is therefore bypassed, even for a dead port.
+PROXY_TCC_ALARM = "proxy lost Local Network permission (TCC)"
+#: Literal strings litellm writes when macOS denies the proxy's LAN dials.
+#: Exact substrings, case-sensitive — log lines carry `OSError: [Errno 65]
+#: No route to host` verbatim.
+PROXY_TCC_LOG_SIGNATURES = ("[Errno 65]", "No route to host")
+#: How recently litellm.log must have been WRITTEN for a signature to count
+#: as a live condition. The log grows with every failed call, so a proxy
+#: under an active blackout re-stamps it constantly; a signature in a log
+#: untouched for > this window is a resolved incident and must not alarm.
+PROXY_TCC_LOG_WINDOW_S = float(os.environ.get("HSCC_PROXY_TCC_LOG_WINDOW_S",
+                                              "600"))
+#: Ceiling on how much of the live log a tick reads. The scan is a substring
+#: check over the TAIL — the outage is currently happening or it is not.
+PROXY_TCC_TAIL_BYTES = int(os.environ.get("HSCC_PROXY_TCC_TAIL_BYTES",
+                                          str(256 * 1024)))
+#: Budget for the post-relaunch completion verification. A cold
+#: litellm-through-uvx bind measures 40-60 s on this fleet
+#: (PROXY_REPLAY_BIND_WAIT_S precedent), and the first completion also rides
+#: a vLLM route — 120 s is the same generous envelope, and it only elapses
+#: on a relaunch this check itself just issued.
+PROXY_TCC_VERIFY_WAIT_S = float(os.environ.get("HSCC_PROXY_TCC_VERIFY_WAIT_S",
+                                               "120"))
+PROXY_TCC_VERIFY_POLL_S = 2.0
+
+
+def _proxy_tcc_log_scan(text, signatures=PROXY_TCC_LOG_SIGNATURES):
+    """First signature present in *text*, or ``""``. Pure; never raises."""
+    for sig in signatures:
+        if sig in (text or ""):
+            return sig
+    return ""
+
+
+def _proxy_tcc_log_tail(max_bytes=None, log_path=None, now=None):
+    """``(tail_text, mtime_age_s|None, path)`` for the live gateway log.
+
+    Reads at most the last ``max_bytes`` of ``proxy_log_archive``'s resolved
+    path — the one place hscc already knows where litellm.log lives (and its
+    ``SRC_OVERRIDE`` test seam). Never raises: an unreadable log comes back
+    ``("", None, path)``, which reads as "no signature", never as health —
+    the completion probe stays the primary detector.
+    """
+    tail_bytes = PROXY_TCC_TAIL_BYTES if max_bytes is None else int(max_bytes)
+    path = log_path
+    if path is None:
+        try:
+            from . import proxy_log_archive
+            path = proxy_log_archive.proxy_log_path()
+        except Exception:
+            return "", None, ""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > tail_bytes:
+                fh.seek(size - tail_bytes)
+            data = fh.read()
+        age = max(0.0, (time.time() if now is None else now)
+                  - os.path.getmtime(path))
+    except OSError:
+        return "", None, path
+    return data.decode("utf-8", "replace"), age, path
+
+
+def _proxy_tcc_verdict(completion_failed, backends_all_healthy, log_sig):
+    """``(tcc, detail)`` — the classifier; decides, does not read anything.
+
+    Two shapes, either sufficient:
+      * ``log_sig`` — a live litellm.log signature (the caller has already
+        applied the freshness window; an empty string means no live sig);
+      * ``completion_failed`` AND ``backends_all_healthy is True`` — the
+        TCC-shape read from the probes: a completion through :4000 died on
+        the connection while EVERY fleet backend answered /health 200.
+        "Reachable but denied" — the backends are fine, the vLLM hosts are
+        fine, only the proxy's dials are refused.
+
+    ``backends_all_healthy`` is deliberately tri-state: ``None`` means the
+    /health sweep never ran or was partial, which is NO evidence — reading
+    "unknown" as "all 200" would name TCC on a tick that never asked.
+    """
+    if log_sig:
+        return True, (f"{PROXY_TCC_ALARM} — litellm.log carries "
+                      f"{log_sig!r} to backend hosts")
+    if completion_failed and backends_all_healthy is True:
+        return True, (f"{PROXY_TCC_ALARM} — completion through :{PROXY_PORT} "
+                      "failed on the connection while every backend "
+                      "/health answered 200 (reachable-but-denied)")
+    return False, ""
+
+
+def _proxy_tcc_detect(completion_failed, backends_all_healthy,
+                      window_s=None, tail_fn=None):
+    """One tick's TCC read: the log scan (fresh-windowed) + the classifier.
+
+    Cheap by design — a bounded tail read of a local file, only ever called
+    on an already-unhealthy tick. Never raises (the tail is caught at its
+    source); an absent/rotating log simply yields no signature and the
+    probe-shape half still decides.
+    """
+    tail, age, _path = (tail_fn or _proxy_tcc_log_tail)()
+    sig = _proxy_tcc_log_scan(tail)
+    if sig:
+        window = (PROXY_TCC_LOG_WINDOW_S if window_s is None
+                  else float(window_s))
+        # age None = the file vanished between size and stat (log rotation
+        # mid-read): a signature we cannot date is a signature we cannot
+        # call live. The classifier's probe-shape half still stands.
+        if age is None or age > window:
+            sig = ""
+    return _proxy_tcc_verdict(completion_failed, backends_all_healthy, sig)
+
+
+def _proxy_tcc_stamp():
+    """Throttle stamp for the NAMED TCC alarm (survives a daemon restart)."""
+    try:
+        from .state import read_state
+        data = read_state("proxy") or {}
+        return data.get("tcc_alerted_at") if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _proxy_tcc_alert(detail):
+    """Raise the NAMED alarm — desktop notify + events.jsonl row, throttled.
+
+    Fires on DETECTION, not at the relaunch streak: the stall alert is
+    gated behind ``PROXY_RELAUNCH_MAX_CONSECUTIVE`` attempts and cooldown
+    suppression, which is right for "the repair loop is failing" and wrong
+    for "we finally know the diagnosis" — the diagnosis must surface the
+    tick it is made, or this class keeps dying unnamed like the three
+    before it. Throttle lives in the stream state, the stall alert's shape.
+    """
+    since = _seconds_since_stamp(_proxy_tcc_stamp())
+    if since is not None and since < PROXY_STALL_NOTIFY_COOLDOWN_S:
+        return False, None
+    msg = (f"{PROXY_TCC_ALARM}. {detail}. A relaunch from a foreign context "
+           f"(shell, replayed argv) will NOT restore the grant — re-grant "
+           f"Local Network access to the owning app in System Settings > "
+           f"Privacy & Security > Local Network; the daemon relaunches the "
+           f"proxy from its own LaunchAgent context.")
+    send_macos_notification(f"HSCC: {PROXY_TCC_ALARM}", msg, priority="high")
+    emit_event("proxy.tcc.blackout", {
+        "port": PROXY_PORT, "detail": detail[:400],
+    }, severity="error")
+    return True, now_iso()
+
+
+def _proxy_tcc_verify_recovery(model=None, expected_aliases=None, wait_s=None,
+                               sleep_fn=None, time_fn=None, probe_fn=None):
+    """After a TCC relaunch, ONLY a real completion through the proxy is green.
+
+    Card rule 3(b)/4(c) applied to the repair itself: a port that came back
+    up proves nothing — a TCC-blind orphan binds :4000 just as happily. This
+    re-runs the through-proxy completion probe (the SAME one the health
+    verdict uses) until it passes or the bounded window closes. A
+    ``skipped`` probe is never a pass: 'could not ask' is not 'answered'.
+    Returns ``{"ok": bool, "detail": str}``; never raises.
+    """
+    wait = (PROXY_TCC_VERIFY_WAIT_S if wait_s is None else max(0.0, float(wait_s)))
+    clock = time_fn or time.time
+    sleep = sleep_fn or time.sleep
+    probe = probe_fn or _proxy_completion_probe
+    if model is None:
+        models = []
+        try:
+            cat = _proxy_models_probe(
+                f"http://localhost:{PROXY_PORT}/v1/models", timeout=5)
+            models = cat.get("models") or []
+        except Exception:
+            pass
+        expected = expected_aliases if expected_aliases is not None \
+            else _proxy_expected_aliases()
+        model = _proxy_completion_model(expected, models)
+    detail = "no completion evidence collected"
+    deadline = clock() + wait
+    while True:
+        try:
+            p = probe(model=model, timeout=PROXY_COMPLETION_PROBE_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 — a raising probe is a fail, not a crash
+            return {"ok": False,
+                    "detail": f"completion probe raised {type(exc).__name__}"}
+        ok, detail = _proxy_completion_healthy(p)
+        if ok and not p.get("skipped"):
+            return {"ok": True, "detail": detail}
+        if clock() >= deadline:
+            return {"ok": False, "detail": detail}
+        sleep(PROXY_TCC_VERIFY_POLL_S)
+
+
 # ── per-unit alias coverage (t_be4b94ca operator addendum, 2026-10-22) ──────
 #
 # WHY this lives at UNIT granularity when the proxy check above exists: the
@@ -3707,6 +3920,10 @@ def check_proxy(pause_directory=None):
     # the alias check above cannot see that, because /v1/models lists ids and
     # never reveals api_base. Ask the running proxy what it actually routes to.
     backend_drift = False
+    # Tri-state evidence for the TCC classifier (t_15be1560): True only when
+    # the /health sweep RAN and every fleet backend answered — None (never
+    # asked, e.g. the catalogue already failed) is no evidence, not a "yes".
+    backends_all_healthy = None
     # Set only when the drift is MISSING-only (t_f4ee3ce6) — the re-attach shape
     # that sparkrun can apply itself. Stays False whenever the drift was
     # skipped, unverified, or names a dead backend in the router.
@@ -3728,6 +3945,8 @@ def check_proxy(pause_directory=None):
             # verdict (with load grace + debounce) stays with check_workers.
             healthy_units, fleet_hp = _fleet_unit_backends(
                 serving_data, probe=lambda u, timeout=5: http_check(u, timeout=2))
+            backends_all_healthy = bool(fleet_hp) and fleet_hp.issubset(
+                healthy_units)
             # EXPECTED-ABSENT (t_90958eb8): a node the operator parked has its
             # units stopped ON PURPOSE, and the running router still carries the
             # endpoint they used to answer. That is not drift. Asking the overlay
@@ -3792,6 +4011,23 @@ def check_proxy(pause_directory=None):
         if not completion_ok:
             healthy, reason = False, completion_detail
 
+    # TCC BLACKOUT CLASSIFICATION (t_15be1560). Runs only once the tick is
+    # already unhealthy: it does not create a fault, it NAMES one. Either
+    # signature fires — a fresh Errno-65 line in the live litellm.log, or a
+    # completion that died on the connection while every backend /health
+    # answered 200 (the reachable-but-denied shape: the daemon can still
+    # reach the LAN, only the proxy's dials are refused by macOS). The
+    # diagnosis is PREPENDED to the reason so the verdict line, the state
+    # row and every downstream alert carry the condition by name — three
+    # outages of this class died generically red.
+    tcc, tcc_detail = False, ""
+    if not healthy:
+        tcc, tcc_detail = _proxy_tcc_detect(
+            completion_failed=not completion_ok,
+            backends_all_healthy=backends_all_healthy)
+        if tcc:
+            reason = f"{tcc_detail} — was: {reason}"
+
     # VERDICT LINE (t_e26aaa56) — the moment the check's own verdict is FINAL
     # (after the backend-drift flip above and after the through-proxy completion
     # flip, which is what turned the 2026-11-22 fast-500 outage invisible), and
@@ -3814,6 +4050,16 @@ def check_proxy(pause_directory=None):
         return True
 
     log(f"Worker proxy unhealthy on :{PROXY_PORT} ({reason})")
+    # THE NAMED ALARM (t_15be1560): fires on DETECTION — not at the relaunch
+    # streak — because the whole class survived three outages by being
+    # diagnosable only after the fact. An intentional-autodown window stays
+    # alert-free (same rule as the stall alert): the daemon is not the
+    # operator's alarm channel for a fleet that is down by design.
+    tcc_alerted_at = None
+    if tcc and not _intentional_window():
+        alerted_tcc, tcc_alerted_at = _proxy_tcc_alert(tcc_detail)
+        if alerted_tcc:
+            log(f"proxy TCC alarm raised: {tcc_detail}", "ERROR")
     # Durable cooldown (PR #22 review): a persistently-missing alias must not
     # hammer `sparkrun proxy start` — every attempt runs a full SSH endpoint
     # discovery sweep and spams WARN once per check tick even when it is a
@@ -3823,6 +4069,12 @@ def check_proxy(pause_directory=None):
     # The stamp lives in the proxy stream state file, NOT in memory, so a
     # daemon restart cannot reset it.
     restart = _proxy_needs_restart(probe)
+    if tcc:
+        # A TCC-denied proxy is RUNNING (it answers :4000 from its own
+        # memory), so a plain `proxy start` would only refuse — the restart
+        # flag is what actually re-establishes the process, and it is
+        # issued from this daemon's own (granted, launchd-owned) context.
+        restart = True
     since = _proxy_relaunch_cooldown_state()
     # The window the LAST attempt asked for: 300 s normally, 60 s when that
     # attempt left the port with no listener (t_90958eb8 — see
@@ -4005,7 +4257,7 @@ def check_proxy(pause_directory=None):
                 # same tick raises the stall alarm.
                 escalated = (prev_streak + 1) >= PROXY_RELAUNCH_MAX_CONSECUTIVE
                 try:
-                    if liveness_dead_reason and recorded_argv:
+                    if liveness_dead_reason and recorded_argv and not tcc:
                         # DETACHED REPLAY OF THE RECORDED ORIGINAL ARGV
                         # (t_e2f9a9ad). The report is written to the durable
                         # state file BEFORE the spawn, so a watchdog that loses
@@ -4199,6 +4451,15 @@ def check_proxy(pause_directory=None):
                             f"{' (--restart: running proxy serves nothing)' if restart else ''}"
                             f" (attempt {prev_streak + 1} of "
                             f"{PROXY_RELAUNCH_MAX_CONSECUTIVE} before stall alarm)", "WARN")
+                        if tcc:
+                            # Name the path chosen, every TCC tick: this
+                            # command is issued BY THIS DAEMON (the
+                            # com.hermes.hscc_daemon LaunchAgent's child =
+                            # the grant-keeping context), not a replay of a
+                            # foreign-provenance argv (t_15be1560).
+                            log("proxy TCC blackout: relaunching from the "
+                                "daemon's own LaunchAgent context "
+                                "(grant-keeping path)", "WARN")
                         # A start is a launch, and a launch truncates
                         # litellm.log — also when the proxy is already DOWN,
                         # where the outgoing log is the only record of why
@@ -4217,6 +4478,32 @@ def check_proxy(pause_directory=None):
                             # must not overwrite the last good record.
                             record_proxy_launch_argv(start_argv)
                         message = "relaunched" if r.get("ok") else "relaunch failed"
+                        if tcc and r.get("ok"):
+                            # PORT-UP IS NOT RECOVERY (card 3(b)/4(c)).
+                            # A TCC-blind orphan binds :4000 exactly as
+                            # happily as a granted proxy — the ONLY green
+                            # evidence allowed after a TCC relaunch is a
+                            # real completion through it. rc-0 is not
+                            # success here either: the start command
+                            # succeeding over a still-denied process is
+                            # precisely tonight's failed shape.
+                            ver = _proxy_tcc_verify_recovery(
+                                model=_proxy_completion_model(
+                                    expected, probe.get("models")),
+                                expected_aliases=expected)
+                            r["tcc_verified"] = ver["ok"]
+                            if ver["ok"]:
+                                message = ("relaunched — verified by a real "
+                                           f"completion: {ver['detail']}")
+                            else:
+                                r = {**r, "ok": False, "output": (
+                                    f"relaunch command exited 0 but a real "
+                                    f"completion through :{PROXY_PORT} still "
+                                    f"fails: {ver['detail']} — "
+                                    f"{PROXY_TCC_ALARM} not confirmed "
+                                    "cleared")}
+                                message = ("relaunch issued, completion still "
+                                           "failing — recovery NOT declared")
                 finally:
                     heal_lease.release("proxy-relaunch")
     ok = bool(r.get("ok"))
@@ -4324,6 +4611,19 @@ def check_proxy(pause_directory=None):
                   "completion_ok": completion_ok,
                   "completion": completion_detail,
                   "message": message}
+    if tcc:
+        # The named condition on the durable row (t_15be1560): a reader of
+        # ~/.hscc/state/proxy.json — the CLI, the verify row, an audit —
+        # sees WHICH fault this is without re-deriving anything. The
+        # healthy branch rewrites the row fresh, so a recovered proxy
+        # clears it. The alert throttle rides the same row (same
+        # never-push-the-window-out carry rule as the stall stamp).
+        proxy_data["tcc_blackout"] = True
+        proxy_data["tcc_detail"] = tcc_detail
+        if not tcc_alerted_at:
+            tcc_alerted_at = _proxy_tcc_stamp()
+    if tcc_alerted_at:
+        proxy_data["tcc_alerted_at"] = tcc_alerted_at
     if not ok and not suppressed and not deferred and not paused_skip \
             and not inflight_observed:
         proxy_data["relaunch_error"] = (r.get("output") or r.get("stderr") or "")[:400]
