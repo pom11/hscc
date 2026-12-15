@@ -304,17 +304,34 @@ def ensure_board(slug: str, _kanban=None) -> str:
 # Step 4 — ROADMAP.md
 # --------------------------------------------------------------------------- #
 
-def ensure_roadmap(repo: str, _run=None) -> str:
-    """Step 4 — seed ROADMAP.md at the repo root if it does not exist.
+def ensure_roadmap(repo: str, _run=None) -> dict:
+    """Step 4 — seed ROADMAP.md, committing it only in a product-created repo.
 
-    Idempotent: an existing ROADMAP.md is left untouched (never overwritten —
-    the operator's edits are the source of truth once seeded). Returns
-    ``created`` | ``exists``. Raises :class:`LifecycleError` on an unwritable
-    repo directory.
+    Idempotent: an existing ROADMAP.md is left untouched (never overwritten,
+    never committed by us — the operator's edits are the source of truth once
+    seeded). Raises :class:`LifecycleError` on an unwritable repo directory.
+
+    The commit gate (t_ab19aec5): a repo freshly ``git init``-ed by step 1 of
+    this same flow has NO commits, so a ROADMAP.md seeded here is the only
+    worktree entry the operator never chose. Leaving it untracked was a trap:
+    `project remove --purge` refuses any repo with uncommitted changes
+    (W2-5), so a brand-new project could never be retired without a human
+    committing a file the product itself wrote. So when — and only when —
+    we just created the file AND the repo still has no commits at all, we
+    commit exactly that one path (pathspec commit, so anything a pre-init
+    ``git add -A`` may have staged is never swept in).
+
+    A repo that already has commits is the operator's history, not ours: the
+    file is written but left uncommitted and the report says so. A failed
+    commit is likewise reported, never raised — the seed itself succeeded.
+
+    Returns ``{"status": "created" | "exists",
+               "commit": "committed" | "deferred" | "failed: <detail>"}``;
+    ``commit`` is None when the file already existed.
     """
     path = Path(repo) / "ROADMAP.md"
     if path.exists():
-        return "exists"
+        return {"status": "exists", "commit": None}
     try:
         path.write_text(
             ROADMAP_TEMPLATE.format(name=Path(repo).name),
@@ -322,7 +339,21 @@ def ensure_roadmap(repo: str, _run=None) -> str:
         )
     except OSError as exc:
         raise LifecycleError(f"could not write ROADMAP.md in {repo!r}: {exc}") from exc
-    return "created"
+
+    # Only a repo with NO commits at all is product-created at this point.
+    if _head_has_commit(repo, _run):
+        return {"status": "created", "commit": "deferred"}
+    add = _run_cmd(["git", "add", "--", "ROADMAP.md"], repo, _run)
+    if add.returncode != 0:
+        return {"status": "created",
+                "commit": f"failed: git add: {(add.stderr or '').strip()}"}
+    commit = _run_cmd(
+        ["git", "commit", "-m", "Add ROADMAP.md", "--", "ROADMAP.md"], repo, _run
+    )
+    if commit.returncode != 0:
+        return {"status": "created",
+                "commit": f"failed: git commit: {(commit.stderr or '').strip()}"}
+    return {"status": "created", "commit": "committed"}
 
 
 # --------------------------------------------------------------------------- #
@@ -1867,9 +1898,18 @@ def create_project(
     roadmap_val: str | None = None
     if include_roadmap:
         try:
-            ensure_roadmap(repo, _run=_run)
+            seeded = ensure_roadmap(repo, _run=_run)
             roadmap_val = "ROADMAP.md"
-            results.append({"id": "roadmap", "status": "ok", "detail": "ROADMAP.md"})
+            detail = "ROADMAP.md"
+            commit = seeded.get("commit")
+            if commit == "committed":
+                detail += " (committed)"
+            elif commit == "deferred":
+                detail += (" — uncommitted: the repo already has its own "
+                           "commits; seed left for you to commit")
+            elif commit:  # "failed: <detail>" — reported, never swallowed
+                detail = f"ROADMAP.md (seeded; commit {commit})"
+            results.append({"id": "roadmap", "status": "ok", "detail": detail})
         except LifecycleError as exc:
             failed = True
             results.append(
