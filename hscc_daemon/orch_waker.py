@@ -2083,6 +2083,48 @@ def load_config(path=None) -> dict:
     return cfg
 
 
+def drop_orch_map_entry(board, path=None) -> str:
+    """Drop ``board`` from the waker's ``orch_map`` (the W2-5 purge step).
+
+    ``project remove --purge`` calls this so a retired project cannot leave a
+    routing entry behind: a stale ``orch_map`` entry outranks the
+    ``<board>-orch`` convention in :func:`resolve_orch`, so a NEW board that
+    reuses the slug would silently wake the retired project's profile.
+
+    Same write discipline as :func:`set_enabled` — the ONLY writers of this
+    file are this function, ``set_enabled``, and the operator's own editor:
+    a missing file or an absent entry is ``"nothing"`` and NEVER creates or
+    rewrites the file (the purge must not stamp a config that was not there);
+    a non-object document raises (the caller reports the failed step).
+    Returns ``"dropped"`` | ``"nothing"``.
+    """
+    file = config_path(path)
+    if not os.path.exists(file):
+        return "nothing"
+    with open(file) as f:
+        raw = f.read()
+    if not raw.strip():
+        return "nothing"
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{file} is not a JSON object — refusing to rewrite it")
+    orch_map = doc.get("orch_map")
+    if not isinstance(orch_map, dict) or board not in orch_map:
+        return "nothing"
+    orch_map = dict(orch_map)
+    orch_map.pop(board)
+    doc["orch_map"] = orch_map
+    parent = os.path.dirname(file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, file)
+    return "dropped"
+
+
 def set_enabled(enabled: bool, path=None) -> dict:
     """Flip ``enabled`` in the waker's config file. Returns the new block.
 
