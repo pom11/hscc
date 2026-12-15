@@ -419,7 +419,8 @@ def _enum_board_names(kanban_db, registered_only: bool = False):
 DEFAULT_BOARD_NAME = "default"
 
 
-def board_db_paths(kanban_db=None, *, include_archived: bool = False) -> dict:
+def board_db_paths(kanban_db=None, *, include_archived: bool = False,
+                   quiet: bool = False) -> dict:
     """``{slug: kanban.db path}`` for every board — the PATH view of the seam.
 
     GAP-C-1 (audit C). ``_enum_board_names`` is the SINGLE enumeration, and
@@ -466,7 +467,7 @@ def board_db_paths(kanban_db=None, *, include_archived: bool = False) -> dict:
     :func:`_enum_board_names`: the caller decides how to fail.
     """
     if kanban_db is None:
-        kanban_db = _load_kanban_db_or_default()
+        kanban_db = _load_kanban_db_or_default(quiet=quiet)
     if kanban_db is None:
         return {}
     if hasattr(kanban_db, "list_boards"):
@@ -826,17 +827,25 @@ def kanban_blocking_board():
     return _KANBAN_WORK["blocking"]
 
 
-def _note_kanban_unavailable(reason):
+def _note_kanban_unavailable(reason, quiet=False):
     """Record that the kanban interlock is unevaluable and log it ONCE.
 
     Updates the module-level ``_KANBAN_LOAD`` so ``hscc autodown status`` can
-    show the truth, and emits a single WARN log line (not one per daemon tick)
-    via ``daemon_ops.log``. Does not raise — the caller still fails safe (the
-    interlock stays active).
+    show the truth, and emits a single WARN log line (not one per daemon
+    tick) via ``daemon_ops.log``. Does not raise — the caller still fails
+    safe (the interlock stays active).
+
+    ``quiet=True`` still RECORDS the state (the memo is the fact; the log
+    line is one consumer's presentation of it) but skips the log write —
+    for pure read-only observers like ``hscc verify``'s waker row, which
+    renders the verdict itself and must not write ``~/.hscc/daemon.log`` as
+    a side effect of LOOKING (t_cc7b6023's sealed-home pin: verify rows
+    never write the home; a WARN-on-look from a shared read would let every
+    future observer re-open that hole per consumer).
     """
     _KANBAN_LOAD["ok"] = False
     _KANBAN_LOAD["reason"] = reason
-    if not _KANBAN_LOAD["warned"]:
+    if not _KANBAN_LOAD["warned"] and not quiet:
         _KANBAN_LOAD["warned"] = True
         try:
             log(f"Autodown kanban interlock unevaluable: {reason}", "WARN")
@@ -844,7 +853,7 @@ def _note_kanban_unavailable(reason):
             pass  # logging must never break the fail-safe
 
 
-def _load_kanban_db_or_default():
+def _load_kanban_db_or_default(quiet=False):
     """Import Hermes' ``hermes_cli.kanban_db`` lazily, or None on failure.
 
     Kept in its own function so ``_has_active_work`` (and this module) never
@@ -876,7 +885,8 @@ def _load_kanban_db_or_default():
     if not os.path.isdir(hermes_path):
         _note_kanban_unavailable(
             f"Hermes agent source not found at {hermes_path!r} — cannot import "
-            f"hermes_cli.kanban_db. Set HERMES_AGENT_PATH if it lives elsewhere.")
+            f"hermes_cli.kanban_db. Set HERMES_AGENT_PATH if it lives elsewhere.",
+            quiet=quiet)
         return None
     try:
         with hermes_import.agent_tree_on_path(hermes_path):
@@ -895,7 +905,8 @@ def _load_kanban_db_or_default():
                 kanban_db_connect = None
     except Exception as e:
         _note_kanban_unavailable(
-            f"could not import hermes_cli.kanban_db from {hermes_path!r}: {e}")
+            f"could not import hermes_cli.kanban_db from {hermes_path!r}: {e}",
+            quiet=quiet)
         return None
     if kanban_db_connect is not None:
         for _n in ("connect", "connect_closing"):

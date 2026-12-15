@@ -2886,6 +2886,465 @@ def check_dispatcher_self_heal(recover_state_file=None, now=None):
     return {"name": "dispatcher_self_heal", "ok": True, "detail": detail}
 
 
+# ---------------------------------------------------------------------------
+# W4 — the four blind spots of 2026-12-15 (t_8da156b4)
+# ---------------------------------------------------------------------------
+# Measured on 2026-12-15: ``hscc verify`` printed ALL GREEN while (a) an
+# orch-waker board pointed at a profile with NO pane and failed ~2,200 wakes
+# on an endless 30 s retry, (b) the proxy watchdog's replay streak sat at its
+# cap with :4000 refusing connections, and (c) drift-heal recreated one
+# still-loading unit (.247) every 10 minutes — 6 recreates/hour, forever.
+# None of those three conditions had a row. "verify green" was NOT proof of
+# correct wiring, and the fix for a silent failure is never a louder log —
+# it is a check that fails when the condition is present. Each row below
+# keeps the established three-state vocabulary (True / False / None =
+# UNVERIFIED, never green), never raises, and takes its ambient reads as
+# injectable seams so tests drive fakes, never the operator's tmux,
+# ~/.hscc or git history.
+# ---------------------------------------------------------------------------
+
+
+def _waker_board_activity(db_path, now, recent_window_s):
+    """``{"open": int, "recent": int}`` for one board DB, or raises.
+
+    ``open`` is the EXACT non-terminal predicate autodown._probe_active uses
+    (the set "that blocks autodown" — one active-card definition, never a
+    second one that drifts). ``recent`` counts task_events inside the window:
+    a card that just moved to ``done``/``archived`` still owes the
+    orchestrator a wake, so a board whose only activity is fresh events is
+    NOT exempt from having a live pane.
+    """
+    import sqlite3 as _sqlite3
+    uri = Path(db_path).absolute().as_uri() + "?mode=ro"
+    conn = _sqlite3.connect(uri, uri=True, timeout=2.0)
+    try:
+        open_row = conn.execute(
+            "SELECT COUNT(*) FROM tasks "
+            "WHERE status IS NULL "
+            "   OR status NOT IN ('done', 'archived', 'blocked')").fetchone()
+        try:
+            recent_row = conn.execute(
+                "SELECT COUNT(*) FROM task_events WHERE created_at >= ?",
+                (now - recent_window_s,)).fetchone()
+        except _sqlite3.Error:
+            recent_row = (0,)   # board predates the events table
+    finally:
+        conn.close()
+    return {"open": int(open_row[0] if open_row else 0),
+            "recent": int(recent_row[0] if recent_row else 0)}
+
+
+def check_waker_panes(boards_fn=None, activity_fn=None, resolve_fn=None,
+                      pane_fn=None, config_fn=None, paused_fn=None,
+                      exempt_fn=None, now=None, recent_window_s=None):
+    """Fail-closed: every board with open or recently-moved cards must have a
+    LIVE pane for its resolved waker target — and a missing pane NAMES the board.
+
+    The 2026-12-15 miss: board ``orchpad`` resolved to ``orchpad-orch``, which
+    had no pane; the waker failed ~2,200 deliveries on an endless 30 s retry
+    and NO verify row noticed. The waker's own paneless-skip is deliberately
+    fail-OPEN (a transient tmux hiccup must not silence a board) — that is
+    correct for the waker and wrong for a health check: this row is the
+    fail-CLOSED observer beside it.
+
+    Verdict per board that is not paused/skip_boards and has ``open`` cards or
+    ``recent`` events:
+      * target unresolvable (no orch_map entry, no existing ``<board>-orch``
+        profile)              -> FAIL, names the board (nothing can ever
+        reach it: this is the waker being structurally inert);
+      * 0 live panes for the target, and the target is neither a RETIRED
+        profile nor the legacy cluster identity (the waker's own two skip
+        exemptions — a lane with no REPL *expected* is not a fault)
+                              -> FAIL, names the board AND the target;
+      * >= 1 live pane        -> pass.
+
+    Blindness is UNVERIFIED (``ok=None``), never a silent pass and never a
+    false red: enumeration unreachable, a board DB unreadable, or pane
+    discovery raising (the ambiguous two-servers refusal included) each name
+    what could not be asserted. A host where NO board needs a wake is green —
+    a fresh install has no orchestrator traffic yet.
+
+    Seams (all default to the waker's OWN wiring — board enumeration,
+    resolve_orch with the operator's ``orch_map``, one
+    ``repl_inject.hermes_panes()`` sweep, the paneless exemption — so this
+    check can never drift from the waker it observes):
+    ``boards_fn``, ``activity_fn``, ``resolve_fn``, ``pane_fn``,
+    ``config_fn``, ``paused_fn``, ``exempt_fn``, ``now``, ``recent_window_s``.
+    """
+    import time as _time
+    from . import orch_waker
+
+    if now is None:
+        now = _time.time()
+    if recent_window_s is None:
+        recent_window_s = float(os.environ.get("HSCC_WAKE_RECENT_S", "86400"))
+
+    if boards_fn is None:
+        # Quiet view of the SAME single enumeration the waker uses
+        # (autodown.board_db_paths — hermes owns board discovery). quiet=True
+        # because this row is a pure observer: a failed LOOK must not append
+        # to ~/.hscc/daemon.log (t_cc7b6023's pin: `hscc verify --json`
+        # writes nothing into the home). The state memo is still recorded,
+        # so the UNVERIFIED detail can name the real reason. The waker's
+        # own board_enumeration keeps the WARN — a daemon whose boards went
+        # unenumerable IS a tick-worthy event; a CLI observer asking "is it?"
+        # is not.
+        from . import autodown
+        paths = autodown.board_db_paths(quiet=True)
+        state = autodown.kanban_check_state()
+        if not paths and (state is None or state.get("ok") is False):
+            return {"name": "waker_panes", "ok": None,
+                    "detail": "unverified: board enumeration unreachable — "
+                              "cannot assert pane coverage for any board"
+                              + (f" ({state.get('reason')})" if state else "")}
+        boards = {str(slug): db for slug, db in paths.items()
+                  if db and os.path.exists(os.path.expanduser(db))}
+    else:
+        boards = boards_fn()
+
+    cfg = (config_fn or orch_waker.load_config)()
+    skip = set(cfg.get("skip_boards") or ()) | set(
+        (paused_fn or orch_waker.read_paused)())
+    orch_map = cfg.get("orch_map") or {}
+
+    def _default_resolve(board):
+        return (resolve_fn or orch_waker.resolve_orch)(
+            board, orch_map=orch_map)
+
+    # One pane sweep for the whole table (same budget discipline as
+    # make_paneless_checker: discovery is per-pass, never per-board).
+    panes, blind = None, None
+    def _panes():
+        nonlocal panes, blind
+        if panes is not None or blind is not None:
+            return panes, blind
+        try:
+            plist = (pane_fn or _waker_hermes_panes)() or []
+        except Exception as exc:  # noqa: BLE001 — unknown, never "zero panes"
+            blind = f"pane discovery failed: {type(exc).__name__}: {exc}"
+            return None, blind
+        counts = {}
+        for p in plist:
+            prof = str((p or {}).get("profile") or "")
+            counts[prof] = counts.get(prof, 0) + 1
+        panes = counts
+        return panes, None
+
+    issues, unverified, skipped, checked, excused = [], [], 0, 0, 0
+    for board in sorted(boards):
+        if board in skip:
+            skipped += 1
+            continue
+        try:
+            act = (activity_fn or _waker_board_activity)(
+                boards[board], now, recent_window_s)
+        except Exception as exc:  # noqa: BLE001 — blindness, not a verdict
+            unverified.append(f"{board}: board DB unreadable ({exc})")
+            continue
+        if not act.get("open") and not act.get("recent"):
+            continue
+        checked += 1
+        target = _default_resolve(board)
+        if not target:
+            issues.append(f"{board}: {act['open']} open / {act['recent']} "
+                          "recent card event(s) but NO resolvable orch "
+                          "target (no orch_map entry, no existing "
+                          f"'{board}-orch' profile) — the waker can never "
+                          "reach this board")
+            continue
+        counts, blind_now = _panes()
+        if blind_now:
+            return {"name": "waker_panes", "ok": None,
+                    "detail": f"unverified: {blind_now} — cannot prove or "
+                              "disprove a live pane for any board"}
+        if counts.get(str(target), 0):
+            continue
+        if exempt_fn is None:
+            exempt = orch_waker.paneless_reason(
+                0,
+                retired=orch_waker.profile_is_retired(target),
+                legacy_identity=orch_waker.legacy_cluster_identity(
+                    target, board))
+        else:
+            exempt = exempt_fn(board, target)
+        if exempt:
+            excused += 1
+            continue
+        issues.append(f"{board}: {act['open']} open / {act['recent']} recent "
+                      f"card event(s) but target '{target}' has 0 live panes")
+
+    if issues:
+        return {"name": "waker_panes", "ok": False,
+                "detail": f"{len(issues)} board(s) need a waker pane with no "
+                          "live target pane: " + "; ".join(issues),
+                "next_step": "open the orchestrator pane for each named "
+                             "target (tmux layout) or map/skip the board: "
+                             "hscc orch waker config"}
+    if unverified:
+        return {"name": "waker_panes", "ok": None,
+                "detail": "unverified: " + "; ".join(unverified)}
+    note = f"{checked} board(s) needing a wake all have a live pane"
+    if excused:
+        note += f" ({excused} exempt: retired/legacy identity)"
+    if skipped:
+        note += f" ({skipped} paused/skipped)"
+    return {"name": "waker_panes", "ok": True, "detail": note}
+
+
+def _waker_hermes_panes():
+    """Live pane list via the waker's OWN repl loader (None module raises —
+    "discovery unavailable" is blindness, not "zero panes", and the caller
+    renders it UNVERIFIED)."""
+    from . import orch_waker
+    module = orch_waker.load_repl_inject()
+    if module is None:
+        raise RuntimeError("repl_inject not importable")
+    return module.hermes_panes()
+
+
+def check_proxy_watchdog(state_read_fn=None, bind_probe=None, cap=None):
+    """The proxy watchdog's OWN health: replay streak not at cap, :4000 bound.
+
+    ``check_proxy`` asks the serving question ("does /v1/models answer?").
+    This row asks the supervision question: is the REPAIR machinery still
+    trying, and is the port even listening? The 2026-12-15 miss: the replay
+    verified the port inside a 20 s window while a cold proxy needs ~60 s to
+    bind, every replay "failed", the durable streak climbed to
+    ``PROXY_RELAUNCH_MAX_CONSECUTIVE`` (96) and the watchdog STOPPED
+    replaying — a dead :4000 with a supervisor that had given up, and no row
+    named it.
+
+    Two facts, either one red:
+      * ``relaunch_streak >= PROXY_RELAUNCH_MAX_CONSECUTIVE`` — the watchdog
+        is at its give-up cap (reading the daemon's own proxy stream row,
+        the same key ``_proxy_relaunch_streak`` writes — one definition);
+      * nothing is listening on :4000 — a plain TCP connect to the port
+        (injectable; a bound-but-not-yet-serving proxy passes THIS row and
+        still fails ``check_proxy`` honestly).
+
+    During an intentional autodown window or a confirmed deliberate
+    ``cluster down`` the proxy is down BY DESIGN and both facts are expected
+    — the row reports the excuse by name, exactly like ``check_proxy``
+    (same two helpers, judged in the same order, so wording cannot drift).
+    A missing proxy stream row is UNVERIFIED: a daemon that has never run
+    has no streak to report, and "never supervised" is not "supervised and
+    healthy".
+    """
+    window_verdict = _intentional_window_verdict()
+    if window_verdict:
+        return {"name": "proxy_watchdog", "ok": True,
+                "detail": f"{_intentional_window_label(window_verdict)}: "
+                          "watchdog replaying nothing is expected"}
+    stay_down = _stay_down_probe_verdict(("proxy",))
+    if stay_down:
+        return {"name": "proxy_watchdog", "ok": True,
+                "detail": f"{stay_down}: watchdog replaying nothing is "
+                          "expected"}
+
+    if cap is None:
+        cap = (_health.PROXY_RELAUNCH_MAX_CONSECUTIVE
+               if _health is not None else 96)
+
+    reader = state_read_fn
+    if reader is None:
+        from . import state as _state
+        reader = _state.read_state
+    try:
+        data = reader("proxy")
+    except Exception as exc:  # noqa: BLE001 — cannot read is not "healthy"
+        return {"name": "proxy_watchdog", "ok": None,
+                "detail": f"unverified: proxy stream row unreadable ({exc})"}
+    if not isinstance(data, dict) or "relaunch_streak" not in data:
+        return {"name": "proxy_watchdog", "ok": None,
+                "detail": "unverified: no proxy stream row with a "
+                          "relaunch_streak — the daemon's proxy supervisor "
+                          "has never reported here"}
+
+    try:
+        streak = int(data.get("relaunch_streak") or 0)
+    except (TypeError, ValueError):
+        streak = cap          # garbage streak reads as AT the cap, never 0
+    issues = []
+    if streak >= cap:
+        err = str(data.get("last_error") or "").strip()
+        issues.append(f"replay streak {streak} at cap {cap} — the watchdog "
+                      "has STOPPED replaying"
+                      + (f" (last error: {err[:120]})" if err else ""))
+
+    if bind_probe is None:
+        port = (_health.PROXY_PORT if _health is not None else 4000)
+        def bind_probe():
+            import socket
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=2):
+                    return True
+            except OSError:
+                return False
+    try:
+        bound = bool(bind_probe())
+    except Exception as exc:  # noqa: BLE001
+        return {"name": "proxy_watchdog", "ok": None,
+                "detail": f"unverified: :4000 bind probe failed ({exc})"}
+    if not bound:
+        issues.append("nothing listening on :4000")
+
+    if issues:
+        return {"name": "proxy_watchdog", "ok": False,
+                "detail": "; ".join(issues),
+                "next_step": "check the replay log "
+                             "(~/.hscc/logs/proxy-replay.log) and the proxy "
+                             "stream row ~/.hscc/state/proxy.json"}
+    return {"name": "proxy_watchdog", "ok": True,
+            "detail": f"watchdog healthy: replay streak {streak}/{cap}, "
+                      ":4000 bound"}
+
+
+#: Recreate actions per node per hour above which "self-healing" is really a
+#: loop. Measured bound for the 2026-12-15 .247 loop: 6/hour (one unit
+#: recreated every 10 min while still loading, for hours). The per-path
+#: cooldowns floor legitimate pacing at 6/hour per PATH (10 min default) —
+#: a 10-min cooldown knob was itself on the incident list, which is exactly
+#: the "sane bound" judgement this row owns. 3/hour sits above a
+#: one-time-repair-plus-retry pattern and far below a loop; it is an
+#: operator-editable knob, not a hidden constant.
+DRIFT_HEAL_HOURLY_BOUND = int(
+    os.environ.get("HSCC_DRIFT_HEAL_HOURLY_BOUND", "3"))
+
+
+def check_drift_heal_loop(snapshot_fn=None, now=None, bound=None):
+    """Drift-heal is not looping: heal actions per node per hour <= bound.
+
+    The F5 breaker counts strikes in a 15-minute window — tuned for the
+    2026-10-14 incident's ~60 s storm, where a node was attacked dozens of
+    times in 35 minutes. A unit recreated every 10 minutes is 1.5 strikes per
+    breaker window: invisible to the breaker by design, yet 6/hour around the
+    clock — the 2026-12-15 .247 loop, where a still-loading unit was stopped
+    and recreated every cooldown tick for 8 hours. Slow loops are the class
+    the 15-minute breaker structurally cannot see, and "verify" printed
+    green through all of it.
+
+    Reads the SAME durable strike ledger the breaker uses
+    (``heal_breaker.snapshot`` — one ledger, never a second bookkeeping
+    file), at a 1-hour window. Any node above ``bound`` actions/hour fails,
+    by name. The ledger is per-node and counts EVERY heal action (worker
+    auto-heal and proxy-drift repair alike) — that superset is deliberate:
+    whichever path is looping, the node is being attacked, and a check that
+    only watched drift-repair would re-open the hole for the other path.
+
+    ``bound`` defaults to :data:`DRIFT_HEAL_HOURLY_BOUND`; a missing ledger
+    is "no heal actions recorded" (green — the loop would have to strike to
+    be counted); an unreadable snapshot is UNVERIFIED, never green.
+    """
+    from . import heal_breaker
+
+    if bound is None:
+        bound = DRIFT_HEAL_HOURLY_BOUND
+    window_s = 3600.0
+    try:
+        snap = (snapshot_fn or heal_breaker.snapshot)(
+            now=now, window=window_s)
+    except Exception as exc:  # noqa: BLE001
+        return {"name": "drift_heal_loop", "ok": None,
+                "detail": f"unverified: heal ledger unreadable ({exc})"}
+    nodes = (snap or {}).get("nodes") or []
+    offenders = [n for n in nodes
+                 if isinstance(n.get("strikes"), int) and n["strikes"] > bound]
+    if offenders:
+        named = ", ".join(f"{n['node']}: {n['strikes']}/h" for n in offenders)
+        return {"name": "drift_heal_loop", "ok": False,
+                "detail": f"heal loop: {named} — above the bound of "
+                          f"{bound}/h. A repair path is re-striking on a "
+                          f"cadence, not repairing.",
+                "next_step": "hscc heal-status; find the repeating actor in "
+                             "~/.hscc/daemon.log for the named node"}
+    total = sum(int(n.get("strikes") or 0) for n in nodes)
+    if total:
+        detail = (f"no node above {bound} heal actions/hour "
+                  f"({total} in the last hour across {len(nodes)} "
+                  "node(s) recorded)")
+    else:
+        detail = (f"no heal actions recorded in the last hour — no loop "
+                  f"(bound {bound}/h)")
+    return {"name": "drift_heal_loop", "ok": True, "detail": detail}
+
+
+def _git_rev_list_count(repo, rev_range, run=None, timeout=20):
+    """``(count, error)`` for ``git rev-list --count <rev_range>`` in ``repo``."""
+    runner = run or (lambda argv, timeout: _capture(argv, timeout=timeout))
+    rc, out = runner(["git", "-C", repo, "rev-list", "--count", rev_range],
+                     timeout)
+    if rc != 0:
+        return None, _first_line(out)
+    try:
+        return int(out.strip().splitlines()[0]), None
+    except (ValueError, IndexError):
+        return None, f"unparseable rev-list output: {out[:80]!r}"
+
+
+def check_unreleased_commits(repo_root=None, installed_version=None,
+                             git_run=None):
+    """WARN (never fail): how many merged-but-UNRELEASED commits origin/main
+    carries beyond the installed release.
+
+    2026-12-15 measured 16: fixes merged to main (queue_landed wakes #994,
+    inject busy-marks #996, the bootstrap guards #998/#999) while the
+    installed release was 2.20.0 and the whole fleet — orchestrators
+    included — ran without them. Nothing in verify said so; the drift rows
+    compare deployed-vs-RELEASED and repo-vs-deployed, never
+    installed-vs-trunk, so a correct-by-both-comparisons install could still
+    be silently missing the fixes the team had already merged.
+
+    WARN by design: trunk being ahead of a release is NORMAL, not a fault —
+    a FAIL here would train the operator to ignore the table. The row just
+    makes the number visible, with the range named so it is checkable.
+
+    Two reads, both injectable and both pure-local: the installed version is
+    the RELEASED payload's own VERSION file (:func:`_released_payload_root`
+    — the same source ``deployed_vs_released`` trusts), and the count is
+    ``git rev-list --count v<installed>..origin/main`` in the repo tree. It
+    NEVER fetches: the count is against the last-fetched ``origin/main``,
+    and a missing tag / missing ref / non-repo install reports UNVERIFIED
+    naming what was missing, never a fabricated zero.
+    """
+    if repo_root is None:
+        repo_root = _repo_root()
+    if installed_version is None:
+        released = _released_payload_root()
+        if released is None:
+            return {"name": "unreleased_commits", "ok": None,
+                    "detail": "unverified: no released payload found — the "
+                              "installed version is unknown",
+                    "next_step": "install the release, or set "
+                                 "$HSCC_RELEASED_PAYLOAD"}
+        installed_version = _released_payload_version(released)
+        if installed_version == "?":
+            return {"name": "unreleased_commits", "ok": None,
+                    "detail": "unverified: released payload has no VERSION "
+                              "file — the installed version is unknown"}
+
+    tag = f"v{installed_version}"
+    if not os.path.isdir(os.path.join(repo_root, ".git")):
+        return {"name": "unreleased_commits", "ok": None,
+                "detail": f"unverified: {repo_root} is not a git checkout — "
+                          "cannot compare against origin/main"}
+    count, err = _git_rev_list_count(repo_root, f"{tag}..origin/main",
+                                     run=git_run)
+    if err:
+        return {"name": "unreleased_commits", "ok": None,
+                "detail": f"unverified: git {tag}..origin/main failed: {err} "
+                          "(is the release tag fetched? is origin/main "
+                          "stale?)"}
+    if count == 0:
+        return {"name": "unreleased_commits", "ok": True,
+                "detail": f"installed {installed_version} == origin/main "
+                          "(no merged-but-unreleased commits)"}
+    return {"name": "unreleased_commits", "ok": True,
+            "detail": f"WARN: {count} merged-but-unreleased commit(s) on "
+                      f"origin/main beyond installed {installed_version} "
+                      f"({tag}..origin/main) — fixes are merged but not "
+                      "running until the next release/deploy"}
+
+
 def run_all(**overrides):
     """Run all checks, returning aggregated results.
 
@@ -2922,6 +3381,14 @@ def run_all(**overrides):
         # (armed / fired / cooling / gave-up) — read-only off
         # ~/.hscc/dispatcher_recover.json.
         check_dispatcher_self_heal,
+        # W4 (t_8da156b4, 2026-12-15 blind spots): the four rows that were
+        # GREEN-less while the proxy watchdog sat at its replay cap, .247
+        # looped recreates every 10 min, an orch board had no pane, and the
+        # installed release lagged 16 merged commits.
+        check_waker_panes,
+        check_proxy_watchdog,
+        check_drift_heal_loop,
+        check_unreleased_commits,
     ]
 
     results = []
