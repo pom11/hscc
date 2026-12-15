@@ -11,6 +11,431 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.21.0] - 2026-12-15
+
+### Added
+iOS widget: new "Orchpad board" surface (systemLarge). The configured pad
+grouped by board — first-seen board sections, wire-order rows, tallies
+over the FULL group, a "+n more" tail on a truncated section. Read-only
+over the same `GET /v1/orchpad` wire; nothing no projection serves is
+drawn.
+New `Orchpad health` Home Screen widget (systemMedium): the configured
+pad's health as a two-band board — a 2x2 stat grid (`open`, `done`,
+`notes`, `due`, all counts over the projected rows) above the P3/P2/P1
+open-bucket bar rows (the w11 bucket rule and the same
+`OrchpadStats.project` tallies, one denominator across the three bars).
+Same single `GET /v1/orchpad` read, the same projected rows and the same
+gate/offline/clear panes as the other four orchpad surfaces; every count
+is derived by `OrchpadHealth`/`OrchpadStats` and executed by
+`model_decode_check`. The mockup's 15-day added/done histogram,
+`Oldest open` and `Stalled >7d` lines are not drawn: they need
+`created`/`updated`, which the stored rows deliberately drop (§7), so no
+such number exists at render time — no number no projection serves.
+- ios(widgets): new kind `widget.orchpadDashboard` — the w16 "Pad
+  dashboard", shipped systemExtraLarge-only. Three columns over the one
+  `/v1/orchpad` read: the w11 `OrchpadStats` tallies, a board roster
+  counted by MEMBERSHIP (the new `OrchpadDashboard` projection over the
+  envelope's own `boards` list), and the w13 `OrchpadNextUp` ranking.
+  Nothing the wire has no field for is drawn — no activity chart, no
+  per-item focus detail, no note bodies, no age words. Registry and gate
+  wiring end to end: manifest, the generated surface/list registries,
+  decode fixture + assertions, and a render-harness arm that draws the
+  surface under the `xl` slug — the macos arm's 768x382 frame is the
+  mockup frame this surface is drawn for. The surface ships zero
+  `Color.primary`/`Color.secondary` VALUE sites, so it is clean under
+  gate 1b unchanged.
+- **`hscc verify` gains four rows for the 2026-12-15 blind spots** —
+  today the table printed ALL GREEN while an orch-waker board pointed at
+  a profile with NO pane (~2,200 failed wakes, endless 30 s retry), the
+  proxy watchdog sat at its 96-replay cap with :4000 refusing
+  connections, drift-heal recreated one still-loading unit (.247) every
+  10 minutes, and the installed 2.20.0 lagged `origin/main` by 16
+  merged commits.
+  - `waker_panes` — every board with open cards or card events inside
+    the window (24 h default, `HSCC_WAKE_RECENT_S`) must have a live
+    pane for its resolved waker target. Missing pane or unresolvable
+    target FAILS and NAMES the board (fail-closed, the fail-open
+    waker's observer). The waker's own two exemptions — retired
+    profile, legacy cluster identity — are reported, not failed;
+    blindness (unreachable enumeration, unreadable board DB, a raising
+    pane sweep) is UNVERIFIED, never a silent pass.
+  - `proxy_watchdog` — supervision health, distinct from `proxy`'s
+    serving probe: the daemon's own `relaunch_streak` below
+    `PROXY_RELAUNCH_MAX_CONSECUTIVE` AND a TCP connect to :4000
+    answering. Streak-at-cap or an unbound port FAILS, naming both.
+    Intentional-autodown and deliberate-down windows excuse, named.
+  - `drift_heal_loop` — the F5 strike ledger read at a 1-HOUR window
+    (the 15-minute breaker cannot see a 10-min cadence loop: 1.5
+    strikes per breaker window against its cap of 6). More than
+    `HSCC_DRIFT_HEAL_HOURLY_BOUND` (default 3) heal actions per node
+    per hour FAILS, naming the node and rate.
+  - `unreleased_commits` — WARN, never a FAIL: the count from
+    `git rev-list --count v<installed>..origin/main`, where
+    `<installed>` is the released payload's own VERSION. Trunk ahead of
+    a release is normal; invisibility is not. Never fetches — the
+    count reads the last-fetched refs, and a missing tag or ref is
+    UNVERIFIED, never a fabricated zero.
+  All four are registered in `run_all` (roster `EXPECTED_RUN_ALL_ROWS`
+  extended) and hermetic-stubbed in the run_all fixtures; 28 new pins
+  prove each row red on a synthetic gap and green on healthy.
+
+### Changed
+- ios(widgets): the MergeQueue families (re-style 5/5, chain finale) now
+  speak the chain's structural language. All three head panes and the
+  four Home Screen state panes replace their hand-drawn `Text("Merge
+  queue")` labels with the shared `NativeHeader` (H mark + uppercase
+  caption, NativeStyleKit), and the project name moves into the header's
+  right slot. At systemSmall the right slot is dropped entirely — chip +
+  caption + project pixel-proven to ellipsize BOTH strings at 158pt — so
+  the caption stays whole and the project identity rides the Medium and
+  Large headers. Ink follows the theme, not the system scheme: the
+  PipelineTrack waiting-stage fill left its `Color.secondary` VALUE for
+  the theme-resolved `secondaryText` at 0.2 (the #989 decision surfaced
+  during the rebase), and the caption and Large-row stage-label
+  ternaries that coerced both branches to `Color` values became explicit
+  per-branch shape styles. The Medium footer carries its `AsOfStamp`
+  again as the last line — the header move had silently orphaned it. The
+  accessory families were checked and left byte-consistent with the
+  shipped CardsRunning idiom.
+- **Bootstrap now pins orchpad to `v0.3.0`.** The pin in
+  `hscc-bootstrap/install_orchpad.py` moved `v0.2.0` -> `v0.3.0` so
+  orchestrator profiles pick up the orchpad 0.3.0 plugin-tools fix (upstream
+  PR #10, merged `4644124`, tagged with release 0.3.0): `register()` now
+  serves `{"description", "parameters": <json schema>}` — the shape Hermes
+  actually reads — instead of a bare schema under no key, so the
+  `orchpad_update` tool finally ships its **15-verb enum** to the model, and
+  an unknown verb is refused by name with the full allowed list. Before
+  this, every orchpad tool went out parameter-less: callers reached for
+  CLI-shaped guesses (`done`, `complete`, `set_status`) and each guess came
+  back as an unknown-action refusal that named no legal verbs.
+
+### Fixed
+- **`project new --apply` provisioned `<name>-orch` as an empty shell.**
+  Step 6a ran only `hermes profile create` + the tier/orchpad passes, so
+  the new orchestrator home carried the bare 667-byte Hermes SOUL (no
+  `## Role:`/`## Operational` sections), no `config.yaml` at all (no
+  toolsets, no model `api_key` — `hermes -p <name>-orch` died 'No
+  inference provider configured'), no per-profile plugin payload (the
+  REPL warned 'Memory provider memori_byodb is configured but not
+  installed' while its own config named it), and no shared skill pack.
+  A bootstrap pass after the fact could not repair it: `orch-sync`
+  refuses SOULs without the markers such a home never got. Three
+  never-fatal, idempotent, reported writer passes join the R5 tier +
+  orchpad posture: `hscc-roles orch <name>`
+  (template SOUL + config — measured to repair an existing bare home,
+  which is why no bespoke repair path was added),
+  `install_payload.py --profile <p>` (new single-profile door: the
+  exact per-profile payload bootstrap fans, same drift guard), and
+  `hscc.py orch-sync --only <p>` (ORCH_SKILL_PACK).
+- **The documented bare `install_orchpad.py --apply` entry point crashed
+  when run without `--python` and without `HSCC_HERMES_PYTHON`.** It died
+  with `FileNotFoundError: [Errno 2] No such file or directory: 'None'`:
+  `main()` passed `args.python` (default `None`) straight into the
+  fan-out `ensure()`, which handed it to `_ensure_package` →
+  `installed_info` → `subprocess.run([str(None), ...])`. The
+  single-profile `ensure_profile` path already resolved via
+  `resolve_venv_python`; `ensure()` now resolves the same way BEFORE
+  probing, and a home with no resolvable Hermes venv is reported per the
+  resolver's documented contract (`package.status=failed` naming
+  `--python` / `HSCC_HERMES_PYTHON`, every profile `status=unknown`,
+  `action=failed`) instead of spawning a program named "None".
+  Regression tests: the no-venv report shape, the CLI exit code, and the
+  bare CLI end to end against a stub venv python — a real spawn,
+  including the idempotent second run — because an injected runner could
+  not have caught a real-spawn bug. All three fail red on the pre-fix
+  code with the card's exact traceback.
+- **The isolated-install test no longer mutates the live machine.**
+  #997's first queue gate ran `hscc-bootstrap/tests/test_bootstrap_isolated.py`
+  while the live venv held orchpad 0.2.0 and the just-merged pin said 0.3.0 —
+  and the run *installed* 0.3.0 into the real `~/.hermes/hermes-agent/venv`
+  with sandbox-shebang console scripts, breaking the live `orchpad`,
+  `orchpad-hermes` and `op` launchers (shebangs hand-repaired by the
+  reviewer). The leak ran through a path `--skip-orchpad-package` never
+  guarded: the `Install: per-project orchestrators` stage provisions
+  orchestrators in-process (`hscc.py orch-all` ->
+  `orchestrators.ensure_orchestrator` -> `_ensure_orchpad` ->
+  `install_orchpad.ensure_profile(apply=True)`), whose `_ensure_package` call
+  carries no `--no-package` seam — and the sandbox's `hermes-agent` symlink
+  made that "sandbox" venv path resolve to the live one. Latent while
+  pin == installed, it fires on **every pin bump**, from inside the
+  merge-queue gate.
+- Two seams close it: `bootstrap.sh --skip-orchpad-package` now exports
+  `HSCC_ORCHPAD_NO_PACKAGE=1` for the whole run (every in-process child
+  inherits the decision), and `install_orchpad.package_install_refused`
+  refuses, at the `_ensure_package` choke point, any install whose
+  **resolved** target is not under the run's Hermes root —
+  resolved-vs-resolved, because a string prefix of a symlinked spelling
+  proves nothing. The isolated run is left able to install into a home it
+  genuinely owns (marker off = production unchanged; marker on but target
+  inside home = installs).
+- `test_bootstrap_isolated.py` gains a whole-venv outside-write guard:
+  `test_installer_writes_stay_inside_the_tmp_home` snapshots every
+  `venv/bin/*` file and every `.dist-info/RECORD` of the *resolved* venv
+  (mtime_ns + size + md5) across a real installer run and fails naming every
+  new/deleted/changed entry — the previous orchpad-named-only watch missed
+  `bin/op`.
+- **The detached proxy replay now waits as long as the proxy actually takes
+  to start.** The dead-:4000 replay path polled
+  `PROXY_REPAIR_VERIFY_WAIT_S` (20 s) for the port to bind, but
+  `sparkrun proxy start` — fleet endpoint discovery, then a
+  `uv tool uvx litellm` cold start — measures **40-60 s** on this fleet.
+  Every replay therefore logged `FAILED` while the proxy was still
+  legitimately coming up, fed the durable `relaunch_streak` to its cap
+  (96 attempts logged in the reviewed window), and left :4000 dead behind
+  only a stall alarm. The replay gets its own
+  `PROXY_REPLAY_BIND_WAIT_S` (default 120 s — a ~2x envelope over the
+  measured start, bounded poll, `time_fn` clock seam): a replay whose
+  proxy binds at any point before the deadline resolves **success** with
+  no streak increment, and only a deadline-exceeded replay is a failure.
+  The in-flight no-second-spawn window (t_e2f9a9ad) follows the same
+  deadline instead of expiring at the 60 s down-cooldown, so a
+  still-starting replay child can no longer be re-spawned and re-struck
+  mid-boot.
+- **`sparkrun proxy stop` is no longer believed on its own word.** The
+  reviewed incident: the CLI printed `Proxy stopped` and left BOTH
+  recorded litellm PIDs alive with :4000 answering nothing — every later
+  start then refused with sparkrun's `already running` verdict, because
+  sparkrun's liveness test consults those same alive PIDs. The
+  `_proxy_repair_orphan` stop leg is now `_proxy_stop_and_verify`: the
+  recorded set (sparkrun's tracked PID + the :4000 listener ONLY when
+  proven its litellm descendant — snapshot taken at stop time) must
+  MEASURE gone, the port is re-read, and a lying stop escalates
+  **TERM -> KILL on exactly the recorded PIDs** — never a broad pkill,
+  never a pattern sweep, never a PID outside the snapshot. Survivors of
+  the escalation are surfaced (`still_alive`, `ok=False`), a foreign port
+  owner is reported, not touched (it stays the cmdline-vetted reap's
+  domain), and the repair's end-state verification still owns the
+  verdict.
+* `hscc orch inject --dry-run` no longer reports a busy pane as IDLE. The busy
+  read knew one string, `msg=interrupt`, and 1.0.2's default `cli.modern`
+  layout does not print it — measured against this repo's own real-pane
+  capture `busy_midturn.txt` (a live REPL mid-turn), where the string appears
+  nowhere, so the dry-run printed `(idle) -> plain` for the one combination
+  that cuts off a running turn. `repl_inject.BUSY_MARKS` is now the whole
+  busy vocabulary (the modern busy placeholder and footer hint, the
+  command-running hint a manual `/compress` renders, plus the legacy mark);
+  the 4-non-empty-line scope is unchanged, and the real captures decide both
+  directions in `hscc-api/tests/test_repl_inject_busy_render_t_402507aa.py`.
+* A `capture-pane` that returns nothing is now an `unreadable` REFUSAL with a
+  reason instead of an `idle` verdict, so a read that saw no screen can no
+  longer be the thing that interrupts a turn; the daemon's two readers
+  (`stream_silence`, `main_cli`) already map a failed read to UNKNOWN and
+  keep it there.
+* Every tmux/ps call on the inject path is bounded by
+  `repl_inject.TMUX_CALL_TIMEOUT_S` (15s). They had no time bound at all —
+  only the socket probe did — so a wedged server left the verb sitting there
+  printing nothing, the "hangs" half of the same report; it is now a named
+  `tmux` refusal, pinned against a fake binary that really blocks.
+* proxy drift repair (`_repair_drifted_backends`) now honours the F1
+  load grace — a backend whose container is younger than
+  `HSCC_WORKER_AUTOHEAL_LOAD_GRACE` and has never served is still
+  loading, and the shared `_unit_is_still_loading` predicate skips it
+  with a logged reason instead of force-recreating it mid-load.
+  Measured live: one still-loading worker was recreated 44 times at
+  ~10-min cadence over 8 h and never got to come up.
+* drift repair gained a per-unit never-served cap
+  (`HSCC_DRIFT_REPAIR_MAX_NEVER_SERVED`, default 3) — the unit-keyed
+  companion of the F5 breaker, which is node-keyed with a 900 s window
+  and is arithmetically blind to a >= cooldown loop (44 recreates rode
+  zero breaker trips). Past the cap the stream refuses and alerts the
+  operator once; a unit answering /health re-arms it.
+- **A renamed lane kept its dead identity in every regenerated SOUL.**
+  `compose_soul` emits exactly one `## Role: ` heading, named after the role
+  (#924), so the generator owns that namespace — but
+  `_carry_operator_sections` classified an existing `## Role: <other-name>`
+  heading as operator content whenever no new generated heading matched it,
+  and the idempotent carry re-appended it forever. The devops and
+  api-contract-engineer SOULs picked up two identities after the 2.20.0
+  bootstrap exactly this way (pre-#924 `## Role: devops-engineer`-era
+  headings riding alongside the new one). Such stale headings are now
+  DROPPED, never carried; a genuine operator section still carries after
+  generated content. Tests: the devops regression reproduced (stale heading
+  and its identity body gone), byte-identical idempotence for both cases,
+  and a census over `roles/*.yaml` — a fresh compose yields exactly one
+  `## Role: ` heading per spec, and every cross-spec rename simulated
+  through the carry converges to exactly one, named for the new spec.
+Every widget element that drew from a `Color.primary` / `Color.secondary`
+VALUE (as opposed to the `.primary`/`.secondary` ShapeStyles, which follow
+the app theme) followed the phone's system scheme instead: a dark theme on
+a light-mode device drew them surface-on-surface. The P1 bucket row of
+Orchpad stats / Orchpad health measured a luminance delta of 1-17 on
+graphite/ember/midnight/phosphor (invisible) vs 137 on paper on the render
+harness. All twelve value sites — the two P1 bucket tints, the overdue
+pair on Orchpad stats, the Next-due relative label, the Next-up neutral
+box ink, the Cards-running stat values, the Merge-queue future pipeline
+stages and the Boards todo/done neutrals — now read the resolved
+`WidgetStyle.primaryTextColor` / `secondaryText` the rest of each surface
+already uses, and `systemTinted(for:)` keeps them correct under accented
+and vibrant rendering. `widget_style_check.sh` refuses any
+`Color.primary`/`Color.secondary` value anywhere under
+`Sources/HSCCWidgets` (comments excluded), so a new widget cannot regress
+a row to a system-scheme ink.
+- orch-waker: a board whose delivery target has a CONFIRMED zero-pane sweep and has already failed fail_threshold consecutive attempts is now PARKED — one alarm, the batch advances, and the 30 s retry metronome never re-arms (the 2,203-attempt/0-success orchpad storm). A parked board's future batches drain without an attempt or a wake claim; the park releases only on positive evidence — a seen pane, or an orch_map remap changing the resolved owner. Terminal gate + trigger land with 13 offline pins incl. a mutation-proven no-retry pin (t_a5970748).
+- **A marked orchestrator SOUL with a missing `config.yaml` was still
+  re-templated** (reviewer follow-up nit on #988, measured). The Step 6a
+  exists-path bare test was a disjunction — no `## Role:` marker OR no
+  `config.yaml` — so a home whose SOUL carried the marker but whose
+  config went missing counted as "bare", and the template writer
+  regenerated its hand-written role body. The gate is MARKER-FIRST now:
+  only a SOUL without the marker (or unreadable) is bare; a marked home
+  is never re-templated, config present or not, and a marked home whose
+  config is missing records its own keep-token instead. Config
+  provisioning for a marked home stays a separate, additive question,
+  never answered by the SOUL writer. The gate is also evaluated even
+  when a caller passes no `template_report` — protecting a marked home
+  is not a reporting feature.
+- **A merge-queue landing now wakes the orchestrator** (t_afcf8501). The
+  queue's own squash-merge wrote only its JSON ledger, so no
+  `task_events` row existed, the orch-waker scan stayed silent, and every
+  landing needed a human message before gate re-checks ran (measured
+  2026-12-12/13). A landing now appends a `queue_landed` event to the
+  project board's card through the sanctioned board write door, and the
+  waker's scan/describe surface learned the new kind — delivery rides the
+  SAME single hermes-inject driver onto the board's live orch pane as a
+  card completion, never a second driver (the gateway wake-claim dedupe
+  deliberately does not cover this kind: no Hermes notifier emits it, and
+  a gateway notify+wake subscription may not second-drive a pane-backed
+  orchestrator, 2026-11-23 posture).
+macOS: the app and its desktop widget extension now share a TEAM-PREFIXED App
+Group (`<TeamID>.com.hscc.mac`) instead of the iOS-style `group.com.hscc.ios`
+name. In apps 1.5.1 both macOS targets were entitled to that iOS-style name
+while the embedded Mac Team Direct provisioning profiles authorized no
+application-groups at all, so the container was denied: every desktop widget
+printed "Set up in HSCC" while the menu-bar app — which falls back to its own
+`.standard` defaults — looked healthy. iOS is untouched; its `group.…` name is
+authorized by its own profiles.
+
+Also in this change: the release path now refuses to ship an app-group
+entitlement that is neither authorized by the embedded profile nor covered by
+the team prefix; the menu-bar app imports an older build's facts into the new
+group on first launch; and the App-Group-unavailable warning is derived from
+the fallback that actually fires and rendered in macOS Settings, where 1.5.1
+had no such row.
+- **`project new` on an EXISTING project wiped customized
+  orchestrator SOULs** (reviewer HIGH on #988, measured on a scratch
+  home). The Step 6a exists path ran the template writer
+  (`hscc-roles orch <name>`) unconditionally, and that writer
+  regenerates the SOUL from the spec — it deleted a hand-written
+  9-line project section from inside `## Role:` of an already-
+  templated `<name>-orch` home. The template pass now runs on the
+  exists path only while the home is genuinely bare: no `## Role:`
+  SOUL marker, or no `config.yaml`. A marked home is never
+  re-templated there and reports `kept (marked SOUL)`; the tier,
+  orchpad, payload-fan and skill-pack passes keep the repair posture
+  and run on both paths. `ensure_orchestrator`'s docstring now says
+  honestly that re-running it is not content-preserving for the SOUL.
+- **`ios-app/scripts/render_harness.sh` — the batch render harness draws
+  BOTH platform arms now, and an unshipped (kind, size) slot is a visible
+  n/a, never a frame.** Before this the gate rendered only the ios arm:
+  the macos geometry (170 / 364x170 / 364x382 / 768x382) was never drawn,
+  and the single-family kinds answered the unaskable sizes with clipped
+  defensive bodies that counted as passes — the XL-only orchpad dashboard
+  drew a clipped XL body at all three ios sizes while its only REAL
+  frame, the 768x382 macos xl, sat undrawn. `renderWidgets` now decides
+  support per (kind, slug) at runtime from the registry manifests
+  (`widgets/*.json` coverage arrays — the same cells that generate
+  WIDGET_COVERAGE.md): only a declared-and-renders cell draws, every
+  other cell prints `n/a: <kind>-<slug> — <cell> — no frame drawn`, and
+  an unreadable or short manifest fails the batch before any PNG.
+  `widgetVariants` names each kind's manifest id and keeps only shipped
+  arms.
+- **`ios-app/widgets/orchpad_dashboard.json` — the macOS systemExtraLarge
+  cell said `absent`; it is a shipped layout.**
+  `OrchpadDashboardWidget.swift` declares
+  `.supportedFamilies([.systemExtraLarge])` and its dispatch names
+  `XLDashboard` for that case, so by the audit's own definition the cell
+  is declared-and-renders — the mislabeled cell is exactly why a
+  manifest-gated harness would skip the dashboard's one real frame.
+  Generated coverage table regenerated.
+- **`macos-app/scripts/render_harness.sh` — the macOS twin's swiftc
+  source union was stale (red on main, 90 errors).** Sixteen ios-tree
+  sources (Node / Throughput / Temperatures / Orchpad
+  NextDue-NextUp-Health-Board-Dashboard) had been added to the ios arm
+  only as the widgets landed; the shared harness body referenced their
+  types, so the twin — the second entry point to that body — could not
+  compile at all. Added in ios-arm order.
+
+### Verified
+- `hscc-bootstrap/tests/test_install_payload.py`: 3 new cases (52 -> 55),
+  full file green. `hscc-project/tests/`: 7 new
+  `test_project_lifecycle_orch_provision_t_20559af9.py` cases incl. the
+  card's scratch-`--hermes-home` end-to-end (real writers, hermes CLI
+  faked, orchpad pip answered): Role/Operational markers, toolsets +
+  model `api_key`, plugins dir == `DEFAULT_PAYLOAD` set, `orch-sync
+  --dry-run` unchanged/0-skills, second run byte-quiet. 38 passed with
+  the 31 pre-existing lifecycle cases.
+- **Pre-fix reproduction (hermetic):** a fabricated two-tree sandbox
+  (`home/.hermes/hermes-agent` symlinked to a stand-in "live" tree holding a
+  real fresh venv) driven with the exact pre-fix call
+  `ensure_profile(apply=True)` — the one `orchestrators._ensure_orchpad`
+  makes — produced 4 new files in the stand-in live tree
+  (`bin/orchpad`, `bin/orchpad-hermes`, `bin/op`,
+  `orchpad-0.3.0.dist-info/RECORD`) with a baked venv shebang. The real
+  `~/.hermes` was never used as a target. Post-fix, the same drive under the
+  exported marker: status `failed: package denied`, **0** writes outside the
+  tmp home.
+- The five new offline pins in
+  `test_install_orchpad_t_2d87d94d.py` are mutation-proven: reverting the
+  one refusal call reddens the leak-shape and ambient-override cases
+  (2 FAILED), green restored.
+- Both defects reproduce offline/hermetic in
+  `hscc_daemon/tests/test_proxy_replay_bind_wait_stop_verify_t_352abf50.py`
+  (12 tests): a fake start that binds at t+50 s reddens under the old 20 s
+  window and resolves verified/success under the default; a never-binder
+  fails ONLY at the 120 s deadline (bounded, asserted); an alive replay
+  child 70 s after issue stays in-flight (pre-fix: released, re-spawned);
+  a fake lying stop leaves the two recorded PIDs live and gets
+  TERM-then-KILL on exactly `{wrapper, child}` in that order, then
+  reports the port free; a PID outside the recorded set is never
+  signalled; a survivor of both signals surfaces `ok=False`.
+- Controls: an honest stop signals nothing; a dead replay child releases
+  the in-flight guard immediately; a foreign listener stays out of the
+  recorded snapshot (hollow record → empty set, nothing signalled).
+- The five repair-driving reference suites
+  (`test_proxy_reattach_no_stop`, `test_proxy_pause_drift`,
+  `test_proxy_repair_pid_identity`, `test_proxy_log_archive`,
+  `test_health`) gained a per-file autouse seam so the new stop-leg
+  never `os.kill`s a rig's fake PID; no production path was relaxed.
+* Reproduced before touching code: `busy_from_screen` over the four
+  real-pane fixtures read `False` on all four, including the mid-turn one,
+  and `resolve_mode("auto", False)` is `plain`.
+* 16 new cases (15 in `test_repl_inject_busy_render_t_402507aa.py`, plus one
+  in `test_repl_inject_socket.py`) pin the busy/idle verdicts, the dry-run
+  receipt (busy + `queue` + no
+  `send-keys`/`load-buffer`/`paste-buffer`), the unreadable refusal at both
+  the dry-run and the send surface, the per-argv timeout on every tmux exec,
+  a 30s-blocking fake tmux returning in a bounded call, and the ordering of
+  the two refusals (see below).
+* Full-leg evidence: the first `hscc-api` leg run found a real interaction
+  this fix introduced — a blind capture raising out of the busy read
+  pre-empted the 12-04 dialog gate, so a pane visibly waiting on
+  'Allow once' refused with 'capture-pane returned nothing'.
+  `plan_pane` now guards the busy read only when the state gate already
+  refuses, and two cases pin that ordering.
+* reproduction pin (offline, fake clock/registry): eight ticks at
+  exactly the 600 s cooldown on a loading unit loop 8 recreates on the
+  pre-fix logic (mutation-probed) and terminate at 3 with one alert on
+  the fix; control test proves a genuinely dead unit still heals.
+- Pin-shape guard stays green off the constants:
+  `hscc-bootstrap/tests/test_install_orchpad_t_2d87d94d.py` asserts
+  `PIN.endswith("@v" + PIN_VERSION)` and no branch names in the pin — the
+  whole orchpad installer suite derives expected versions from
+  `PIN_VERSION`, so no test edit was needed for the bump. `v0.3.0`
+  verified to exist upstream (`git ls-remote --tags` on the orchpad repo
+  resolves `refs/tags/v0.3.0` at `a49555f`, the 0.3.0 release commit)
+  before the pin moved.
+- **Both arms exercised in one harness run, and the dashboard frame is
+  real.** One run of `ios-app/scripts/render_harness.sh`:
+  `support: 28 of 48 ios kind x size slots ship a layout (20 n/a)` +
+  `140 written, 0 failed`, then `support: 32 of 64 macos ... (32 n/a)` +
+  `160 written, 0 failed`; 52 n/a lines total, each quoting its registry
+  cell. `macos/<theme>/orchpad-dashboard-xl.png` = 1536x764 device px
+  (the 768x382 frame at scale 2), vision-checked: complete
+  header/three-column/footer, nothing clipped. Non-vacuity: a widgets
+  dir with one manifest removed fails both arms naming the two
+  board-kind consumers, writing ZERO PNGs. The macOS twin passes end to
+  end (`widgets: 160 written, 0 failed` + `popover: 5 written, 0
+  failed`).
 ## [2.20.0] - 2026-12-12
 
 ### Added
