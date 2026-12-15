@@ -56,8 +56,8 @@ settings:
     # it survives every regenerate. A team picked in the Xcode UI is lost on the
     # next `xcodegen generate`.
     DEVELOPMENT_TEAM: ${HSCC_DEVELOPMENT_TEAM}
-    MARKETING_VERSION: "1.5.1"
-    CURRENT_PROJECT_VERSION: "11"
+    MARKETING_VERSION: "1.5.2"
+    CURRENT_PROJECT_VERSION: "12"
     SWIFT_VERSION: "5.9"
     SWIFT_EMIT_LOC_STRINGS: YES
     # One prefix moves the bundle ids and both group names together, as in the
