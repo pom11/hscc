@@ -5387,6 +5387,61 @@ def test_hold_and_unhold_are_cli_verbs_that_record_and_release_the_reason(
     assert "merge-queue unhold <project> <pr>" in helptext, helptext
 
 
+def test_add_refuses_a_project_whose_queue_is_disabled(
+        tmp_path, monkeypatch, capsys):
+    """A queueing verb on a dead FIFO makes a permanent orphan — refuse it.
+
+    Measured 2026-12-11 (W3, C3): PR pom11/orchpad#9 was `add`ed six
+    seconds before a hand-merge on a project whose queue was
+    `disabled (no gates)` — no tick can reach a disabled project's FIFO,
+    so the entry sat as a stuck `queued=1` for four days. The two fixes
+    (registry gates / explicit enable) are named by the refusal, and the
+    enable path then accepts the add — the guard blocks the mistake,
+    never the intent.
+    """
+    from hscc_daemon import merge_queue_cli
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], enabled=None)
+    home = tmp_path / "hscc-home"
+    monkeypatch.setenv("HSCC_HOME", str(home))
+    monkeypatch.setenv("FLIGHTDECK_REGISTRY", registry)
+
+    assert merge_queue_cli.cmd_merge_queue(["add", "alpha", "9"]) == 1
+    refuse = capsys.readouterr()
+    msg = refuse.out + refuse.err
+    assert "disabled" in msg and "no gates" in msg, msg
+    assert "merge-queue enable alpha" in msg, "the refusal must name the fix"
+    assert "alpha" not in mq.load_state(mq.state_file()).get("projects", {})
+
+    # The named fix works: after the explicit enable, the add lands.
+    assert merge_queue_cli.cmd_merge_queue(["enable", "alpha"]) == 0
+    capsys.readouterr()
+    assert merge_queue_cli.cmd_merge_queue(["add", "alpha", "9"]) == 0
+    assert "queued PR #9" in capsys.readouterr().out
+    ps = mq.load_state(mq.state_file())["projects"]["alpha"]
+    assert [e["pr"] for e in ps["queue"]] == [9], ps
+
+
+def test_add_refuses_a_name_with_no_registry_entry(tmp_path, monkeypatch,
+                                                   capsys):
+    """`add` onto an unregistered name used to write a queue nothing owns.
+
+    Same class as the disabled refusal: the name has no config, so it can
+    never be enabled, so any entry is unreachable by construction.
+    """
+    from hscc_daemon import merge_queue_cli
+    home = tmp_path / "hscc-home"
+    monkeypatch.setenv("HSCC_HOME", str(home))
+    registry = tmp_path / "registry.yaml"
+    registry.write_text("projects: []\n")
+    monkeypatch.setenv("FLIGHTDECK_REGISTRY", str(registry))
+
+    assert merge_queue_cli.cmd_merge_queue(["add", "beta", "1"]) == 1
+    refuse = capsys.readouterr()
+    assert "registry" in refuse.out + refuse.err, refuse
+    assert "beta" not in mq.load_state(mq.state_file()).get("projects", {})
+
+
 def test_the_read_surfaces_show_a_hold_with_its_reason_and_never_write(
         tmp_path, monkeypatch, capsys):
     """A hold is not folklore in a PR comment — and rendering it is read-only.

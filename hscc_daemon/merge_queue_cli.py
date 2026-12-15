@@ -61,7 +61,9 @@ Usage: hscc merge-queue <subcommand> [args]
                               Queue entries (optionally just one project).
   hscc merge-queue add <project> <pr> [--card <id>] [--assignee <name>]
                               Enqueue a PR (idempotent by PR number). --card
-                              gives the resolve handback its target.
+                              gives the resolve handback its target. Refused
+                              for an unregistered name or a disabled queue:
+                              nothing would ever drain the entry.
   hscc merge-queue remove <project> <pr> [--json]
                               Drop a PR from the queue / in-flight claim. That
                               is a PULL, not a hold: the next empty tick
@@ -96,7 +98,9 @@ SUBCOMMAND_HELP = {
             "Queue entries, oldest first (FIFO).",
     "add": "hscc merge-queue add <project> <pr> [--card <id>] "
            "[--assignee <name>] [--json]\n\n"
-           "Enqueue a PR. Idempotent by PR number.",
+           "Enqueue a PR. Idempotent by PR number. Refused for an\n"
+           "unregistered name or a disabled queue — nothing could ever\n"
+           "drain the entry; fix the gates or `merge-queue enable` first.",
     "remove": "hscc merge-queue remove <project> <pr> [--json]\n\n"
               "Drop a PR from the queue (and any in-flight claim). A pull, not\n"
               "a hold: auto-enqueue may put the PR straight back. Use `hold`.",
@@ -309,6 +313,28 @@ def cmd_merge_queue(argv):
             return _error(
                 f"PR #{pr} is held for {project}; run "
                 f"`hscc merge-queue unhold {project} {pr}` first", json_mode)
+        cfg = mq.project_config(project)
+        if cfg is None:
+            # An unregistered name has no config, so it can never be
+            # enabled: any entry written here is unreachable by
+            # construction (same orphan class as the refusal below).
+            return _error(
+                f"no registry entry for {project}: an unregistered name has "
+                "no queue to join — register the project first", json_mode)
+        ps = mq._project_state(mq.load_state(), project)
+        if not mq.effective_enabled(cfg, ps):
+            # Only an enabled project's FIFO is ever reached by a tick, so
+            # an entry queued here could never drain and no non-null
+            # verdict would ever touch it — the orchpad #9 orphan of
+            # 2026-12-11 (`queued=1` for 4 days on `disabled (no gates)`).
+            why = (cfg.get("default_reason")
+                   if mq.enabled_source(cfg, ps) == "default"
+                   else "explicitly disabled")
+            return _error(
+                f"queue for {project} is disabled ({why}); nothing could "
+                "ever drain it. Declare merge_queue.gates in the registry "
+                f"or run `hscc merge-queue enable {project}`, then re-add; "
+                "a hand-merged PR needs no queue entry", json_mode)
         card = _flag(rest, "--card")
         assignee = _flag(rest, "--assignee")
         mq.add_to_queue(project, pr, card=card, assignee=assignee)
