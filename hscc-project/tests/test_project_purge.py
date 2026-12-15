@@ -44,6 +44,19 @@ class FakeKB:
                 "new_path": f"boards/_archived/{slug}-1"}
 
 
+class RecordingKB(FakeKB):
+    """FakeKB + a record of every remove_board call (verb AND kwargs), so a
+    test can prove hermes' archive default is what we ask for."""
+
+    def __init__(self, boards=()):
+        super().__init__(boards)
+        self.calls = []
+
+    def remove_board(self, slug, *, archive=True):
+        self.calls.append((slug, archive))
+        return super().remove_board(slug, archive=archive)
+
+
 def _seed(tmp_path):
     """A registered project with a board, a live orch profile and a repo.
 
@@ -287,15 +300,6 @@ def test_purge_uses_hermes_archive_not_a_delete(tmp_path, monkeypatch):
     own verb is the one called (no rmtree of ours anywhere)."""
     reg, _ = _seed(tmp_path)
 
-    class RecordingKB(FakeKB):
-        def __init__(self, boards=()):
-            super().__init__(boards)
-            self.calls = []
-
-        def remove_board(self, slug, *, archive=True):
-            self.calls.append((slug, archive))
-            return super().remove_board(slug, archive=archive)
-
     kb = RecordingKB(["zeta"])
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
                         lambda board, path: "nothing")
@@ -304,6 +308,55 @@ def test_purge_uses_hermes_archive_not_a_delete(tmp_path, monkeypatch):
     steps = project_lifecycle.purge_project(
         "zeta", board="zeta", registry_path=reg, _run=FakeRun(), _kanban=kb)
     assert kb.calls == [("zeta", True)]         # hermes' default: archive
+    assert steps[0]["status"] == "archived"
+
+
+def test_a_tombstone_board_is_not_archived_twice(tmp_path, monkeypatch):
+    """MEASURED live (throwaway hermes home, real venv python): hermes'
+    `remove_board(archive=True)` MOVES the board but LEAVES an `archived`
+    tombstone board.json at the slug (hermes #43243, anti-resurrection), so
+    `board_exists()` stays TRUE after a purge. A re-run that trusted
+    board_exists would archive the tombstone itself into
+    ``boards/_archived/`` — junk on every retry. The re-run must read the
+    metadata and report `nothing`."""
+    reg, _ = _seed(tmp_path)
+
+    class TombstoneKB(RecordingKB):
+        def read_board_metadata(self, slug):
+            return {"slug": slug, "archived": True}
+
+    kb = TombstoneKB(["zeta"])          # board_exists is True — a tombstone
+    monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
+                        lambda board, path: "nothing")
+    monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
+                        lambda name, path: "nothing")
+    steps = project_lifecycle.purge_project(
+        "zeta", board="zeta", registry_path=reg, _run=FakeRun(), _kanban=kb)
+    assert kb.calls == []                        # never re-archived
+    assert steps[0]["status"] == "nothing"
+    assert "tombstone" in steps[0]["note"]
+    # and the purge still completed its job
+    assert steps[-1]["status"] == "removed"
+
+
+def test_a_live_board_is_still_archived_next_to_a_metadata_reader(
+        tmp_path, monkeypatch):
+    """The positive control for the case above: a reader that says NOT
+    archived must not suppress the archive."""
+    reg, _ = _seed(tmp_path)
+
+    class LiveKB(RecordingKB):
+        def read_board_metadata(self, slug):
+            return {"slug": slug, "archived": False}
+
+    kb = LiveKB(["zeta"])
+    monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
+                        lambda board, path: "nothing")
+    monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
+                        lambda name, path: "nothing")
+    steps = project_lifecycle.purge_project(
+        "zeta", board="zeta", registry_path=reg, _run=FakeRun(), _kanban=kb)
+    assert kb.calls == [("zeta", True)]
     assert steps[0]["status"] == "archived"
 
 

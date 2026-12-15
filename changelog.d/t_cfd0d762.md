@@ -21,3 +21,13 @@ registered, and therefore repairable by `project repair` or a re-run. The
 repo and the Telegram topic still survive by stated design. New daemon
 primitives: `orch_waker.drop_orch_map_entry` and
 `merge_queue.drop_project_state`.
+
+Measured live against a throwaway hermes home (real hermes venv, through the
+same remote-runtime seam the shipped CLI uses): hermes' archive LEAVES AN
+`archived` tombstone `board.json` at the slug on purpose (anti-resurrection),
+so `board_exists()` stays true after a purge and a re-run keyed on it would
+archive the tombstone into `boards/_archived/` on every retry. The board step
+therefore reads `board_state` (exists + archived) and reports a retired board
+as `nothing`. What a purge actually retires is WAKEABILITY — the slug drops
+out of `list_boards(include_archived=False)`, which is the seam the
+orch-waker enumerates through — not the presence of a directory.
