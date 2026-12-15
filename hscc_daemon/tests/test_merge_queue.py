@@ -164,7 +164,7 @@ class FakeGh:
 
     def __init__(self, heads, *, views=None, required_checks=None,
                  rollup=None, update_results=None, closed=None,
-                 commit_authors=None):
+                 commit_authors=None, head_check_runs=None):
         self.heads = heads          # pr -> {headRefName, headRefOid}
         self.views = {pr: list(seq) for pr, seq in (views or {}).items()}
         self.required_checks = required_checks
@@ -175,6 +175,14 @@ class FakeGh:
         # listed answers with NO commits, which the gate reads as lenient —
         # every pre-existing test therefore merges exactly as before.
         self.commit_authors = dict(commit_authors or {})
+        # The per-sha check-runs answer for the current-head confirmation
+        # read (t_2de75d30). None — the default — answers UNREADABLE:
+        # a failed confirmation never flips a genuine FAILED off
+        # (fail-closed), so every pre-existing red test keeps its old
+        # verdict. A list answers 200 with exactly those runs, so a test
+        # can hold the current head green/queued/cancelled while the
+        # PR-wide rollup still reports a FAILED.
+        self.head_check_runs = head_check_runs
         self.calls = []
         self.merged = []
         self.merge_calls = []
@@ -253,6 +261,19 @@ class FakeGh:
             body = {"contexts": list(self.required_checks), "checks": []}
             return SimpleNamespace(returncode=0, stdout=json.dumps(body),
                                    stderr="")
+        if argv[:2] == ["gh", "api"] and str(argv[2]).endswith("/check-runs"):
+            # The current-head confirmation read (t_2de75d30): asked only
+            # before a rollup red is acted on. Default answer is
+            # UNREADABLE so pre-existing red tests keep their verdicts.
+            if self.head_check_runs is None:
+                return SimpleNamespace(returncode=1, stdout="",
+                                       stderr="gh: could not read")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"total_count":
+                                   len(self.head_check_runs),
+                                   "check_runs": self.head_check_runs}),
+                stderr="")
         if (argv[:2] == ["gh", "api"] and "/pulls/" in str(argv[2])
                 and str(argv[2]).endswith("/commits")):
             pr = int(str(argv[2]).split("/pulls/")[1].split("/")[0])
@@ -4327,14 +4348,20 @@ def test_prs_outside_the_wait_list_are_never_touched(tmp_path):
 
 
 def test_which_wait_listed_pr_is_eligible_for_a_base_refresh():
-    """Red and cancelled qualify; everything else is left strictly alone."""
+    """Only a (current-head) RED qualifies; cancelled re-waits, nothing else
+    is touched (t_2de75d30 flipped the old cancelled-qualifies pin: its own
+    test is the #1017 race's seed — a refresh triggered BY a cancelled run,
+    cancelling the next one, and the card handed back 60 s later)."""
     def info(rollup, **over):
         return {"state": "OPEN", "isDraft": False,
                 "statusCheckRollup": rollup, **over}
 
     assert mq._red_on_stale_base({"pr": 1}, info(_RED_CHECK))
-    # A cancelled run will never answer: waiting on it is the 18 h trap.
-    assert mq._red_on_stale_base({"pr": 1}, info(_CANCELLED_CHECK))
+    # A cancelled run no longer triggers a refresh: the successor a
+    # cancel-in-progress push schedules IS the answer that will arrive, so
+    # waiting on the current head is bounded and correct — refreshing on a
+    # cancelled row is the loop that pushed the PR back at itself.
+    assert not mq._red_on_stale_base({"pr": 1}, info(_CANCELLED_CHECK))
     assert not mq._red_on_stale_base({"pr": 1}, info(_GREEN_CHECK))
     assert not mq._red_on_stale_base({"pr": 1}, info(_PENDING_CHECK))
     assert not mq._red_on_stale_base({"pr": 1}, info([]))
@@ -4637,6 +4664,244 @@ def test_a_red_check_on_the_refreshed_base_hands_the_card_back_once(tmp_path):
     assert [e["pr"] for e in ps["queue"]] == [9] and ps["waiting"] == []
 
 
+def test_a_superseded_red_hands_nothing_back_and_waits_on_the_current_head(
+        tmp_path):
+    """The #1017 race pinned: a FAILED row left from a superseded commit,
+    with the successor run on the CURRENT head still queued, is not author-
+    actionable. No refresh, no hand-back, no comment — the entry records
+    `waiting-on-current-head` and re-checks next tick.
+    """
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    cfg = mq.project_config("alpha", registry_path=registry)
+    gh = FakeGh({9: {"headRefName": pair["branch"],
+                     "headRefOid": pair["head"]}},
+                rollup=_named_red("unit"),
+                head_check_runs=[{"name": "pytest-legs", "status": "QUEUED",
+                                  "conclusion": None}])
+    state = _state(tmp_path)
+    _park(state_path=state, project="alpha",
+          entries=[_waiting_entry(9, pair["branch"])])
+    handed = []
+
+    def drain():
+        return mq._drain_waiting("alpha", cfg, state_path=state,
+                                 gh_runner=gh, git_runner=subprocess.run,
+                                 handback=_handback_recorder(handed))
+
+    drain()
+    assert gh.updates == [], "a superseded red must not trigger a refresh"
+    assert handed == [] and gh.comments == []
+    rows = [r for r in mq.view(state_path=state,
+                               registry_path=registry)["rows"]
+            if r.get("pr") == 9]
+    assert rows[0]["waiting_reason"] == "waiting-on-current-head", rows
+
+    # Fail-closed preserved: the moment the successor answers FAILED on
+    # THIS head, the normal ladder resumes — refresh first (it has not
+    # been tried on a newer base since), hand-back after that.
+    gh.head_check_runs = [{"name": "pytest-legs", "status": "COMPLETED",
+                           "conclusion": "FAILURE"}]
+    drain()
+    assert gh.updates == [9] and handed == []
+    drain()
+    assert len(handed) == 1, handed
+
+
+def test_a_cancelled_only_rollup_re_waits_with_zero_writes(tmp_path):
+    """Cancelled-only needs NO confirmation read and acts on NOTHING: the
+    pure grading fix answers before any gh call beyond the probe."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    cfg = mq.project_config("alpha", registry_path=registry)
+    gh = FakeGh({9: {"headRefName": pair["branch"],
+                     "headRefOid": pair["head"]}},
+                rollup=_CANCELLED_CHECK)
+    state = _state(tmp_path)
+    _park(state_path=state, project="alpha",
+          entries=[_waiting_entry(9, pair["branch"])])
+    handed = []
+
+    mq._drain_waiting("alpha", cfg, state_path=state, gh_runner=gh,
+                      git_runner=subprocess.run,
+                      handback=_handback_recorder(handed))
+
+    assert gh.updates == [] and handed == [] and gh.comments == []
+    assert not any("/check-runs" in str(c) for c in gh.calls), gh.calls
+    rows = [r for r in mq.view(state_path=state,
+                               registry_path=registry)["rows"]
+            if r.get("pr") == 9]
+    assert rows[0]["waiting_reason"] == "waiting-on-current-head", rows
+
+
+def test_a_cancelled_run_on_the_pushed_head_holds_the_claim(tmp_path):
+    """Same shape, claim path: a cancelled run never reaches the red-ci
+    branch at all — the ci-pending budget owns it from here."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    gh = FakeGh({24: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={24: [{"statusCheckRollup": _CANCELLED_CHECK}]})
+    state = _state(tmp_path)
+    doc = mq.load_state(state)
+    ps = mq._project_state(doc, "alpha")
+    ps["in_flight"] = {
+        "pr": 24, "card": "t_cancel", "assignee": "worker",
+        "branch": pair["branch"], "stage": "ci-pending",
+        "pushed_sha": pair["head"], "ci_base": "main",
+        "ci_since": "2999-01-01T00:00:00+00:00",
+        "enqueued_at": "2020-01-01T00:00:00+00:00",
+    }
+    mq.save_state(doc, state)
+    handed = []
+
+    result = mq.tick(state_path=state, root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run,
+                     handback=lambda c, a, b: handed.append(c) or True)
+
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert handed == [] and gh.merged == []
+    assert not any("/check-runs" in str(c) for c in gh.calls), gh.calls
+
+
+def _plant_ci_claim(tmp_path, state, pair, pr):
+    """A VALIDATED pushed-head claim at ci-pending with a FUTURE ci_since."""
+    doc = mq.load_state(state)
+    ps = mq._project_state(doc, "alpha")
+    ps["in_flight"] = {
+        "pr": pr, "card": f"t_pr{pr}", "assignee": "worker",
+        "branch": pair["branch"], "stage": "ci-pending",
+        "pushed_sha": pair["head"], "ci_base": "main",
+        "ci_since": "2999-01-01T00:00:00+00:00",
+        "enqueued_at": "2020-01-01T00:00:00+00:00",
+    }
+    mq.save_state(doc, state)
+
+
+def _tick_with_claim(tmp_path, state, registry, gh):
+    handed = []
+    result = mq.tick(state_path=state, root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run,
+                     handback=lambda c, a, b: handed.append(c) or True)
+    return result, handed
+
+
+def test_a_superseded_red_on_the_pushed_head_holds_not_red_ci(tmp_path):
+    """Rollup red + current head only QUEUED -> the claim holds, flagged
+    waiting_on_current_head; the red-ci hand-back needs a red ON the sha."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    red = [{"__typename": "CheckRun", "name": "pytest-legs",
+            "status": "COMPLETED", "conclusion": "FAILURE"}]
+    gh = FakeGh({25: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={25: [{"statusCheckRollup": red}]},
+                head_check_runs=[{"name": "pytest-legs",
+                                  "status": "QUEUED"}])
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 25)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert result["processed"][0]["waiting_on_current_head"] is True, result
+    assert handed == [] and gh.merged == []
+    assert any("/check-runs" in str(c) for c in gh.calls), gh.calls
+
+
+def test_a_failed_run_on_the_current_head_is_still_red_ci(tmp_path):
+    """The fail-closed regression pin: a terminal FAILED ON the pushed sha
+    hands the card back exactly as before."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "pytest-legs",
+            "status": "COMPLETED", "conclusion": "FAILURE"}]
+    gh = FakeGh({26: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={26: [{"statusCheckRollup": red}]},
+                head_check_runs=[{"name": "pytest-legs",
+                                  "status": "COMPLETED",
+                                  "conclusion": "FAILURE"}])
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 26)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert handed == ["t_pr26"] and gh.merged == []
+    assert gh.comments and "CI is red" in gh.comments[0][-1]
+
+
+def test_a_superseded_red_that_outlives_the_budget_releases_to_waiting(
+        tmp_path):
+    """The re-wait is BOUNDED: the ci_since budget still expires — into the
+    rechecked wait list, never a red hand-back, never an infinite hold."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "pytest-legs",
+            "status": "COMPLETED", "conclusion": "FAILURE"}]
+    gh = FakeGh({27: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={27: [{"statusCheckRollup": red}]},
+                head_check_runs=[{"name": "pytest-legs",
+                                  "status": "IN_PROGRESS"}])
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 27)
+    doc = mq.load_state(state)
+    doc["projects"]["alpha"]["in_flight"]["ci_since"] = (
+        "2020-01-01T00:00:00+00:00")
+    mq.save_state(doc, state)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "ci-timeout", result
+    assert result["processed"][0]["waiting_on_current_head"] is True, result
+    assert handed == [] and gh.merged == [] and gh.comments == []
+    ps = mq.load_state(state)["projects"]["alpha"]
+    assert [e["pr"] for e in ps["waiting"]] == [27]
+
+
+def test_head_check_run_state_answers_red_waiting_or_nothing():
+    """The confirmation read itself: fail on the sha -> red; queued,
+    cancelled, empty or unreadable -> never red but never a merge answer."""
+    def runner_for(payload=None, *, rc=0):
+        def run(argv, **kwargs):
+            return SimpleNamespace(
+                returncode=rc,
+                stdout="" if rc else json.dumps(
+                    {"total_count": 1, "check_runs": payload or []}),
+                stderr="")
+        return run
+
+    fail = [{"name": "x", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    ok = [{"name": "x", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+    queued = [{"name": "x", "status": "QUEUED"}]
+    cancelled = [{"name": "x", "status": "COMPLETED",
+                  "conclusion": "CANCELLED"}]
+    assert mq._head_check_run_state("o/r", "s", runner=runner_for(fail)) \
+        == "red"
+    assert mq._head_check_run_state("o/r", "s", runner=runner_for(queued)) \
+        == "waiting"
+    assert mq._head_check_run_state("o/r", "s",
+                                    runner=runner_for(cancelled)) == "waiting"
+    # All-green on the sha only proves the PR-wide rollup lags: still
+    # "waiting" — merges go through the full-view path, never this read.
+    assert mq._head_check_run_state("o/r", "s", runner=runner_for(ok)) \
+        == "waiting"
+    assert mq._head_check_run_state("o/r", "s",
+                                    runner=runner_for([])) == "waiting"
+    # Unreadable is NOT "waiting": the caller keeps its fail-closed red.
+    assert mq._head_check_run_state("o/r", "s",
+                                    runner=runner_for(rc=1)) is None
+    assert mq._head_check_run_state("o/r", "",
+                                    runner=_no_runner) is None
+
+
 def test_a_green_or_unmovable_waiting_pr_is_never_handed_back(tmp_path):
     """Green returns to the FIFO; a closed or draft PR is left strictly alone."""
     pair = _repo_pair(tmp_path)
@@ -4757,9 +5022,21 @@ def test_the_hand_back_rule_and_its_once_per_base_sha_bound():
     assert mq._own_red_reason({"update_conflict": True}, None) is None
     assert mq._own_red_reason({"refreshed_main_sha": sha}, None) is None
 
-    # Who is even eligible: red/cancelled or conflicted, OPEN and not a draft.
+    # Who is even eligible: a red CONFIRMED on the current head, or a
+    # conflict — OPEN and not a draft. A cancelled run is a re-wait, never
+    # a hand-back reason (t_2de75d30: the refresh's own push cancelling a
+    # run is the race that handed #1002/#1017 back).
     assert mq._waiting_own_red({}, info(_RED_CHECK))
-    assert mq._waiting_own_red({}, info(_CANCELLED_CHECK))
+    assert not mq._waiting_own_red({}, info(_CANCELLED_CHECK))
+    # The drain drives head_red_confirmed: an UNCONFIRMED red (the
+    # current-head read said waiting, or will say so) does not hand back;
+    # an unreadable read leaves it confirmed=True, fail-closed.
+    assert not mq._waiting_own_red({}, info(_RED_CHECK),
+                                   head_red_confirmed=False)
+    assert mq._waiting_own_red({}, info(_RED_CHECK),
+                               head_red_confirmed=True)
+    assert mq._waiting_own_red({"update_conflict": True}, info(_GREEN_CHECK),
+                               head_red_confirmed=False)
     assert mq._waiting_own_red({"update_conflict": True}, info(_GREEN_CHECK))
     assert not mq._waiting_own_red({}, info(_GREEN_CHECK))
     assert not mq._waiting_own_red({}, info(_PENDING_CHECK))
