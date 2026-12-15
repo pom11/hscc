@@ -16,7 +16,9 @@
 #      are re-signed for distribution
 #   4. stage the app as "HSCC Widgets.app" (the name the cask installs), verify
 #      the signature, the hardened-runtime flag, the embedded extension and the
-#      App Group entitlement
+#      App Group entitlement — then prove that entitlement is GRANTED by
+#      something (an embedded profile entry, or the team prefix). Entitlements
+#      are a request; 1.5.1 shipped a request nothing had granted.
 #   5. notarize with `xcrun notarytool submit --keychain-profile
 #      "${HSCC_NOTARY_PROFILE:-hscc-notary}" --wait`, then staple
 #   6. zip with `ditto -c -k --keepParent` as HSCC-Widgets-<version>.zip,
@@ -112,8 +114,12 @@ TAG="${HSCC_RELEASE_TAG:-${TAG_PREFIX}${VERSION}}"
 ASSET="HSCC-Widgets-${VERSION}.zip"
 APP_NAME="HSCC Widgets"
 PREFIX="${HSCC_BUNDLE_PREFIX:-com.hscc}"
-APP_GROUP="group.${PREFIX}.ios"
 TEAM="${HSCC_DEVELOPMENT_TEAM:-}"
+# The name project.yml's HSCC_APP_GROUP expands to, spelled the same way so the
+# two cannot drift: macOS is TEAM-PREFIXED, not `group.…` (t_b53d1281 — 1.5.1
+# built this file's old `group.${PREFIX}.ios` value into an app whose profile
+# never authorized it, and the container did not exist).
+APP_GROUP="${TEAM}.${PREFIX}.mac"
 PROFILE="${HSCC_NOTARY_PROFILE:-hscc-notary}"
 BUILD="${HSCC_BUILD_NUMBER:-$(cat "$REPO_ROOT/apps/BUILD_NUMBER" 2>/dev/null || echo 1)}"
 NOTES_FILE="${HSCC_RELEASE_NOTES_FILE:-}"
@@ -389,6 +395,22 @@ verify_authority "$APP" "the app"
 verify_entitlement "$APP" "the app"
 verify_authority "$APPEX" "the embedded widget extension"
 verify_entitlement "$APPEX" "the embedded widget extension"
+
+# Entitled is not the same as GRANTED, and 1.5.1 is the proof. Every check
+# above passed on that zip: correct signature, hardened runtime, the App Group
+# entitlement present, exactly the name release.sh expected. The container it
+# named still did not exist on any Mac, because an iOS-style `group.` name is
+# only granted by a profile entry the Team Direct profiles never carried — and
+# nothing in a build, a signature or a notarization looks at that.
+#
+# So the release stops here if any entitled group of either target is in
+# neither the embedded profile's application-groups nor the team-prefixed
+# form. One implementation for both this gate and the CI self-test
+# (`bash app_group_covered_check.sh`, no args, red fixtures first).
+step "Check every App Group is actually granted"
+if ! bash "$SCRIPT_DIR/app_group_covered_check.sh" --app "$APP" --team "$TEAM"; then
+  fail "an entitled App Group is granted by nothing — see app_group_covered_check.sh above"
+fi
 
 built_version="$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist" 2>/dev/null || true)"
 [ "$built_version" = "$VERSION" ] \

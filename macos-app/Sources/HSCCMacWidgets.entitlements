@@ -6,16 +6,20 @@
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
-	<!-- The team-wide container the iOS app, its widget and the menu bar app
-	     already share: the desktop widgets read the same connection settings
-	     and last-known snapshots, never a second copy. -->
+	<!-- The SAME team-prefixed container the app target names — the desktop
+	     widgets read the connection facts and last-known snapshots the
+	     menu-bar app writes there, never a second copy. Not the iOS-style
+	     `group.` name: that form is authorized only by a profile entry the
+	     Mac Team Direct profiles do not carry (apps 1.5.1 shipped it denied). -->
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>$(HSCC_APP_GROUP)</string>
 	</array>
+	<!-- Unchanged from 1.5.1 on purpose: the stored tokens live under this
+	     access group and the profile authorizes `<team>.*` keychain groups. -->
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)$(HSCC_APP_GROUP)</string>
+		<string>$(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios</string>
 	</array>
 </dict>
 </plist>

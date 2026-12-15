@@ -166,6 +166,31 @@ struct MacSettingsView: View {
     /// `KeychainStore` the iOS app and every widget read.
     private var clustersTab: some View {
         Form {
+            // t_b53d1281 part 4 — the two App Group failures, RENDERED. The
+            // flags existed in 1.5.1 and this window read neither, which is
+            // how a container that did not exist on this Mac produced no
+            // symptom anyone could see: the menu-bar app had its own
+            // `.standard` fallback and the widgets went quietly blank.
+            // Copy is owned by `SettingsStore`, the state it describes.
+            if settings.appGroupUnavailable {
+                Section {
+                    Label(SettingsStore.appGroupUnavailableNotice,
+                          systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundColor(Theme.Semantic.bad)
+                        .accessibilityIdentifier("macAppGroupUnavailable")
+                }
+            }
+            if settings.appGroupUnconfigured {
+                Section {
+                    Label(SettingsStore.appGroupUnconfiguredNotice,
+                          systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundColor(Theme.Semantic.bad)
+                        .accessibilityIdentifier("macAppGroupUnconfigured")
+                }
+            }
+
             Section {
                 ForEach(settings.clusters) { cluster in
                     clusterRow(cluster)

@@ -18,6 +18,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 struct HSCCMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    /// apps 1.5.2 moved macOS onto a team-prefixed App Group, so the facts a
+    /// 1.5.1 build left behind (in the old container, or in `.standard` where
+    /// its own fallback put them) have to be re-saved into the new group
+    /// BEFORE any store below reads it. Declared first, and not a @StateObject,
+    /// on purpose: an `@StateObject`'s object is built the first time `body`
+    /// reads it, which is necessarily after this struct's init has finished —
+    /// so a plain let at the top of the list runs the import before any store
+    /// can look. `runAtLaunch` NSLogs what it copied, so an operator's Console
+    /// carries the evidence instead of a plist nobody can find.
+    private let legacyFacts = LegacyFactsMigration.runAtLaunch()
     @StateObject private var settings = SettingsStore()
     @StateObject private var preferences = MacPreferences()
     @StateObject private var dashboard = DashboardMonitor()
