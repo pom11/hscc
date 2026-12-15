@@ -391,3 +391,51 @@ def _no_real_unit_probe(monkeypatch):
         return
     monkeypatch.setattr(_ct, "_unit_models_probe",
                         lambda url, timeout=2: {"ok": False, "models": [], "error": "test"})
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _hermetic_kanban_home(tmp_path_factory):
+    """Pin the KANBAN root so no test in this leg reaches the live boards dir.
+
+    Same fence as ``hscc-project/conftest.py::_hermetic_kanban_home`` and the
+    daemon leg's ``_hermetic_kanban_root``. This leg needs it because
+    ``workflow.py``'s kanban-truth probes read task rows/comments through the
+    real kanban library whenever a case does not inject a fake — a straggler
+    read then lands on the operator's live boards.
+
+    WHY ``HERMES_KANBAN_HOME`` and not a sandboxed ``HERMES_HOME``: the board
+    root is ``kanban_db.kanban_home()`` = that env, else
+    ``get_default_hermes_root()`` — which maps a PROFILE-mode HERMES_HOME
+    (exactly what a dispatched worker shell carries) back to the NATIVE home.
+    So HERMES_HOME sandboxing does not fence boards; ``HERMES_KANBAN_HOME`` is
+    the one override that wins regardless of profile layout.
+
+    Deliberately NOT created: an absent root enumerates as "no boards", so an
+    accidental read finds nothing instead of a half-seeded sandbox. The worker
+    location pins are scrubbed too (they win over the root);
+    scripts/run_tests.sh scrubs them at the runner level for the leg AND its
+    children, this fixture is the in-suite floor for a direct
+    ``pytest hscc-cluster/tests`` run, which has no runner.
+
+    Doctrine (run_tests.sh, t_7e143e04): a test that newly FAILS with this pin
+    armed was passing while reading the operator's live board — a test bug to
+    fix here, never a reason to keep the pin.
+    """
+    root = str(tmp_path_factory.mktemp("kanban-home") / "kanban-root")
+    saved = {k: os.environ.pop(k, None) for k in (
+        "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
+        "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_ATTACHMENTS_ROOT")}
+    os.environ["HERMES_KANBAN_HOME"] = root
+    # get_default_hermes_root memoises on (native_home, HERMES_HOME); clear it
+    # so a test that patches HERMES_HOME cannot inherit an earlier root.
+    try:
+        import hermes_constants
+        hermes_constants._default_hermes_root_memo = None
+    except Exception:  # pragma: no cover — not imported by this leg normally
+        pass
+    yield root
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
