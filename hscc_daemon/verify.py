@@ -2426,6 +2426,52 @@ def _pinned(pins, name):
     return any(p == name or p.endswith("/" + name) for (p, _r) in pins)
 
 
+def _load_orchestrators():
+    """Import ``hscc-roles/orchestrators.py`` (the registry resolver), or None.
+
+    Same sibling-plugin loader shape as ``main_cli.load_orch_subscribe``: the
+    module may already be importable in-process, otherwise hscc-roles sits
+    beside hscc_daemon in the repo AND the deployed layout. Returns None only
+    when the plugin is genuinely absent/unimportable; the caller reports
+    UNVERIFIED rather than resolving a fallback path (a check that silently
+    resolves a DIFFERENT registry is the W1-3 defect this loader exists to
+    prevent — never trade it for an import-fragility guess).
+    """
+    try:
+        import orchestrators  # noqa: F401  (already importable)
+        return orchestrators
+    except ImportError:
+        pass
+    roles_dir = os.path.join(_repo_root(), "hscc-roles")
+    if not os.path.isdir(roles_dir):
+        return None
+    if roles_dir not in sys.path:
+        sys.path.insert(0, roles_dir)
+    try:
+        import orchestrators  # noqa: F401
+    except ImportError:
+        return None
+    return orchestrators
+
+
+def _default_registry_path():
+    """Registry to verify when the caller passes none — via the PRODUCT resolver.
+
+    Returns the expanded default path (``HSCC_REGISTRY`` env >
+    ``~/.flightdeck/registry.yaml``) straight from
+    ``orchestrators.default_registry_path`` — the exact chain the bootstrap
+    orchestrators stage resolves, read at CALL time. Returns None when the
+    resolver cannot be loaded; callers must surface UNVERIFIED, never fall
+    back to a home-only path (that home-only default was the W1-3 defect: a
+    home provisioned from an env-pointed registry was verified against a
+    different registry, or nothing).
+    """
+    orch = _load_orchestrators()
+    if orch is None:
+        return None
+    return orch.default_registry_path()
+
+
 def check_project_chat_ready(registry_path=None, profiles_dir=None):
     """Check every registered project is still chattable.
 
@@ -2441,15 +2487,18 @@ def check_project_chat_ready(registry_path=None, profiles_dir=None):
     how a project got into the registry, it must never again exist in a state
     where it cannot be chatted with.
 
-    Injectable ``registry_path`` (default ``~/.flightdeck/registry.yaml``) and
-    ``profiles_dir`` (default ``~/.hermes/profiles``) let tests drive the whole
-    check against temp dirs — exactly like ``check_plugin_payload`` takes
+    Injectable ``registry_path`` (default resolved through the product's own
+    resolver — ``HSCC_REGISTRY`` env > ``~/.flightdeck/registry.yaml``, see
+    :func:`_default_registry_path`) and ``profiles_dir`` (default
+    ``~/.hermes/profiles``) let tests drive the whole check against temp dirs
+    — exactly like ``check_plugin_payload`` takes
     injectable repo_root/plugins_dir so tests never touch the live runtime.
     The check is read-only: it opens each ``state.db`` with ``mode=ro`` and
     never writes a profile or session.
 
     Returns ``ok=None`` (not False) when the invariant cannot be determined —
-    no registry, no profiles dir, or a registry that cannot be parsed — so a
+    no registry, no profiles dir, a registry that cannot be parsed, or a
+    default that cannot be resolved (resolver plugin absent) — so a
     check that could not run never turns the overall verdict red. When it CAN
     run, it reports EVERY failing project and names which half is missing
     (profile vs session) so the fix is obvious.
@@ -2457,7 +2506,14 @@ def check_project_chat_ready(registry_path=None, profiles_dir=None):
     import sqlite3 as _sqlite3
 
     if registry_path is None:
-        registry_path = os.path.expanduser("~/.flightdeck/registry.yaml")
+        registry_path = _default_registry_path()
+        if registry_path is None:
+            return {"name": "project_chat_ready", "ok": None,
+                    "detail": "unverified: cannot resolve the registry default "
+                              "(hscc-roles resolver unavailable) and no "
+                              "registry_path was passed",
+                    "next_step": "run from a tree with hscc-roles beside "
+                                 "hscc_daemon, or set HSCC_REGISTRY"}
     if profiles_dir is None:
         profiles_dir = os.path.expanduser("~/.hermes/profiles")
 
