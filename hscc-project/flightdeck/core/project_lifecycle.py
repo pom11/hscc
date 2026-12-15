@@ -983,18 +983,25 @@ def _main():
                "error": "cannot import the Hermes runtime: %s: %s"
                         % (type(e).__name__, e)})
         return 0
-    if op in ("board_exists", "create_board", "remove_board"):
+    if op in ("board_exists", "create_board", "remove_board", "board_state"):
         # Board access needs NO profile. board_exists is Hermes' own FS
         # check; create_board touches the board DB (init_db -> the kanban
         # store), so BOTH run here: Hermes' own kanban_db stays authoritative
         # on both sides of the seam. remove_board (W2-5 purge) is Hermes'
         # retire verb — archive semantics, tombstone included — never a
-        # hand-rolled rmtree here.
+        # hand-rolled rmtree here. board_state is the purge's re-run guard:
+        # Hermes LEAVES AN ARCHIVED TOMBSTONE at the slug (hermes #43243), so
+        # board_exists alone cannot tell a live board from a retired one.
         try:
             from hermes_cli import kanban_db as _kb
             if op == "board_exists":
                 _emit({"ok": True,
                        "result": bool(_kb.board_exists(args["slug"]))})
+            elif op == "board_state":
+                _emit({"ok": True, "result": {
+                    "exists": bool(_kb.board_exists(args["slug"])),
+                    "archived": bool(_kb.read_board_metadata(
+                        args["slug"]).get("archived"))}})
             elif op == "remove_board":
                 _emit({"ok": True, "result": _kb.remove_board(
                     args["slug"], archive=bool(args.get("archive", True)))})
@@ -1251,16 +1258,35 @@ class RemoteRuntimeError(RuntimeError):
 # board with no owner to fix it. Each step is idempotent — a failed purge is
 # re-runnable once the reported cause is fixed.
 
-def _board_present(slug, _kanban):
-    """Does the board exist? Same two-posture read as :func:`ensure_board`
-    (injected provider, else the remote runtime op). A FAILED LOOK reports
-    "unknown", never a guessed yes/no (the e2a3251 honesty rule)."""
+def _board_state(slug, _kanban):
+    """``live`` | ``archived`` | ``absent`` | ``unknown`` for a board slug.
+
+    WHY NOT board_exists: a purged board's slug keeps an ``archived``
+    tombstone board.json on purpose (hermes #43243 — without it, a stale
+    dashboard tab or gateway poller that connects after the archive would
+    resurrect an empty board), so `board_exists` cannot tell a live board
+    from a retired one. Only the remote runtime op has the metadata, so an
+    injected provider without `read_board_metadata` degrades to the
+    exists-only reading (what a test double can express).
+    """
     if _kanban is not None:
-        return "yes" if _resolve_kanban(_kanban).board_exists(slug) else "no"
+        kb = _resolve_kanban(_kanban)
+        if not kb.board_exists(slug):
+            return "absent"
+        reader = getattr(kb, "read_board_metadata", None)
+        if reader is None:
+            return "live"
+        try:
+            return "archived" if reader(slug).get("archived") else "live"
+        except Exception:  # noqa: BLE001 — a failed look is never a guess
+            return "unknown"
     try:
-        return "yes" if _remote_runtime_op("board_exists", {"slug": slug}) else "no"
-    except Exception:  # noqa: BLE001 — a failed look is "unknown", not a crash
+        st = _remote_runtime_op("board_state", {"slug": slug})
+    except Exception:  # noqa: BLE001 — a failed LOOK is "unknown", not a crash
         return "unknown"
+    if not isinstance(st, dict) or not st.get("exists"):
+        return "absent"
+    return "archived" if st.get("archived") else "live"
 
 
 def _remove_board(slug, _kanban):
@@ -1326,8 +1352,12 @@ def purge_project(name, *, board=None, registry_path=None, _run=None,
                 ["hermes", "profile", "list"], os.getcwd(), _run).stdout.split())
         except Exception:  # noqa: BLE001 — a failed LOOK is a safe "unknown"
             profile_present = None
-        board_state = _board_present(board, _kanban)
-        steps.append({"step": "board", "status": board_state, "note": ""})
+        board_state = _board_state(board, _kanban)
+        steps.append({"step": "board",
+                      "status": {"live": "present", "absent": "absent",
+                                 "archived": "already archived",
+                                 "unknown": "unknown"}[board_state],
+                      "note": ""})
         steps.append({"step": "orch profile",
                       "status": ("present" if profile_present else
                                  ("absent" if profile_present is not None
@@ -1340,8 +1370,13 @@ def purge_project(name, *, board=None, registry_path=None, _run=None,
                       "note": "removed LAST"})
         return steps
 
-    if _board_present(board, _kanban) == "no":
+    if _board_state(board, _kanban) == "absent":
         steps.append({"step": "board", "status": "absent", "note": "nothing to archive"})
+    elif _board_state(board, _kanban) == "archived":
+        # Already retired by an earlier run: hermes keeps the tombstone at the
+        # slug on purpose, so this is the idempotent success, not a leftover.
+        steps.append({"step": "board", "status": "nothing", "note":
+                      "already archived (tombstone stays at the slug by design)"})
     else:
         steps.append(_record("board", lambda: _remove_board(board, _kanban)))
 
