@@ -146,6 +146,14 @@ def cmd_new(args: argparse.Namespace) -> int:
         return 1
 
     lines.append(f"\nproject {esc(repr(name))} created.")
+    # The merge queue is NOT auto-registered: a new project has no declared
+    # gates and enabling it without gates is a no-op (see
+    # merge_queue.default_reason -> "no gates"). Name the enable command
+    # instead of writing a state entry, so the operator sees the exact next
+    # step (FIX W2-3) without an enabled-but-useless ledger override.
+    lines.append("next steps:")
+    lines.append("  hscc merge-queue status          # shows the queue reason for every project")
+    lines.append(f"  hscc merge-queue enable {esc(name)}")
     make_console().print(panel("project new", "\n".join(lines)))
     return 0
 
