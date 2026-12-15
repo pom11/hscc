@@ -94,6 +94,18 @@ _HERMES = os.path.expanduser("~/.hermes/hermes-agent")
 if os.path.isdir(_HERMES) and _HERMES not in sys.path:
     sys.path.insert(0, _HERMES)
 
+# Make ``hscc_daemon`` importable the same way — self-located, never assumed.
+# The cron shim (~/.hermes/scripts/hscc-dep-watcher.py) runpy's this file with
+# sys.path[0] = the scripts dir only, so the repo root is invisible to the
+# gateway interpreter; ensure_cards' ``from hscc_daemon import board_pin`` is
+# NOT optional (it is what stops cards being written to the wrong board), and
+# it crashed 3 consecutive 08:00 passes with ModuleNotFoundError until the
+# script located its own package root (t_e9ad0ee4).
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if (os.path.isdir(os.path.join(_REPO_ROOT, "hscc_daemon"))
+        and _REPO_ROOT not in sys.path):
+    sys.path.insert(0, _REPO_ROOT)
+
 REPO = os.environ.get("HSCC_REPO", "pom11/hscc")
 LABEL = os.environ.get("HSCC_PR_LABEL", "needs-cluster-check")
 REVIEWER = os.environ.get("HSCC_PR_REVIEWER", REPO.split("/")[0])
