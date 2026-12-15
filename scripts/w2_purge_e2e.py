@@ -171,7 +171,7 @@ def main() -> int:
 
     from hermes_cli import kanban_db as kb
     from flightdeck.core import project_lifecycle as pl
-    from flightdeck import registry
+    from flightdeck.core import registry
     from hscc_daemon import orch_waker as ow
 
     def live_slugs():
