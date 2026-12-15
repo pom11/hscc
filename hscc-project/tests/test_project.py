@@ -400,6 +400,47 @@ def test_new_apply_creates_everything_and_repairs(tmp_path, capsys):
     assert len(registry.load_registry(reg)) == 1
 
 
+def test_new_apply_prints_merge_queue_enable(tmp_path, capsys):
+    """W2-3 (t_ff726563) half of the checklist: a created project's panel
+    names its queue-enable command (PRINT, not a state entry — the queue is
+    default-OFF for a gates-less new project)."""
+    reg = _reg(tmp_path)
+    run, tg, kb = FakeRun(), FakeTG(), FakeKanban()
+    rc = project_cmd.cmd_new(_ns(
+        name="zeta", repo=str(tmp_path / "zeta"), registry=reg,
+        run=run, client=tg, kanban=kb, session_db=_db_session("zeta"),
+        apply=True,
+    ))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "next steps:" in out
+    assert "hscc merge-queue enable zeta" in out
+
+
+def test_new_apply_prints_operator_checklist(tmp_path, capsys):
+    """FIX W2-4 (t_fa5c6ab5): the SUCCESS PANEL must name the two operator-
+    only steps the W2 e2e found missing — the tmux pane for <name>-orch and
+    the fleet-check cron note. A never-paned fresh orch is the exact state
+    the orchpad no-pane wake-retry loop was BORN from (t_a5970748); the
+    waker's first-run grace is a backstop, and this print is the fix proper.
+
+    Measured shape pinned: on a GREEN run the words pane, orch, tmux,
+    fleet-check and cron all reach the operator, not just a success count."""
+    reg = _reg(tmp_path)
+    run, tg, kb = FakeRun(), FakeTG(), FakeKanban()
+    rc = project_cmd.cmd_new(_ns(
+        name="zeta", repo=str(tmp_path / "zeta"), registry=reg,
+        run=run, client=tg, kanban=kb, session_db=_db_session("zeta"),
+        apply=True,
+    ))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "created." in out                      # the old last line stays
+    for token in ("pane", "tmux", "zeta-orch", "hscc project chat zeta",
+                  "fleet-check", "cron"):
+        assert token in out, f"checklist missing {token!r}"
+
+
 # --------------------------------------------------------------------------- #
 # idempotency of each step, run twice, in isolation
 # --------------------------------------------------------------------------- #
