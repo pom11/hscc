@@ -283,8 +283,14 @@ def ensure_board(slug: str, _kanban=None) -> str:
                 raise LifecycleError(
                     f"could not ensure board {slug!r}: {exc}") from exc
             return slug
-    kb = _resolve_kanban(_kanban)
     try:
+        # Provider RESOLUTION lives inside this try too (W2-2): when no Hermes
+        # source tree sits at HERMES_AGENT_PATH, kanban._load_kanban_db()
+        # raises KanbanError right here — outside a step try it escapes
+        # create_project as a traceback and violates the report-every-step
+        # contract. KanbanError's message already names the fix ("Set
+        # HERMES_AGENT_PATH if it lives elsewhere"); report it verbatim.
+        kb = _resolve_kanban(_kanban)
         exists = kb.board_exists(slug)
     except Exception as exc:  # board provider surfaced an error
         raise LifecycleError(f"could not check board {slug!r}: {exc}") from exc
