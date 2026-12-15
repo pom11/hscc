@@ -699,14 +699,21 @@ def test_run_tick_still_retries_a_live_profile_that_has_no_pane(tmp_path,
                                                                 state_path):
     """The fail-open half, end to end: an UN-retired orchestrator with no pane
     is still attempted, still audited, and still arms t_f1122b7a's backoff —
-    because an operator's pane coming back must still get its batch."""
+    because an operator's pane coming back must still get its batch.
+
+    ``fresh_grace_s=0`` is load-bearing (FIX W2-4): the fixture's profile dir
+    was just created, so without the knob OFF this board is a NEVER-PANED
+    FRESH ORCH and correctly DEFERS (pinned in
+    test_orch_waker_fresh_grace.py, not here). This test pins the MATURE
+    never-paned target — a real dead pane — which must keep the retry path."""
     db = seeded(tmp_path, state_path, board="grid")
     env = _w2_env(tmp_path, state_path, {"grid-orch": LIVE_SOUL}, panes=[])
     repl = FakeRepl(inject_raises=InjectErrorLike(
         "no_panes", "no tmux pane running a Hermes REPL for profile 'grid-orch'"))
     ow.run_tick(now=DELIVER, repl=repl, boards={"grid": db},
                 profiles_dir=env["profiles_dir"], paused_path=env["paused_path"],
-                audit_path=env["audit_path"], state_path=state_path)
+                audit_path=env["audit_path"], state_path=state_path,
+                fresh_grace_s=0)
     lines = audit_lines(env["audit_path"])
     assert len(lines) == 1 and lines[0]["ok"] is False
     assert (ow.fail_state(ow.load_state(state_path)).get("grid") or {}).get("n") == 1
