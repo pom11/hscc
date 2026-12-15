@@ -1341,8 +1341,14 @@ def purge_project(name, *, board=None, registry_path=None, _run=None,
     steps = []
 
     def _record(step, fn):
+        # fn returns a status, or a (status, note) pair when the step has a
+        # residue the operator must see even though the step is DONE.
         try:
-            return {"step": step, "status": fn(), "note": ""}
+            res = fn()
+            if isinstance(res, tuple):
+                status, note = res
+                return {"step": step, "status": status, "note": note}
+            return {"step": step, "status": res, "note": ""}
         except Exception as exc:  # noqa: BLE001 — a step failure is reported
             return {"step": step, "status": "failed", "note": f"{type(exc).__name__}: {exc}"}
 
@@ -1381,17 +1387,37 @@ def purge_project(name, *, board=None, registry_path=None, _run=None,
         steps.append(_record("board", lambda: _remove_board(board, _kanban)))
 
     def _profile():
-        listed = _run_cmd(["hermes", "profile", "list"], os.getcwd(), _run)
-        if listed.returncode != 0:
-            raise LifecycleError("`hermes profile list` failed; refusing to "
-                                 "guess whether the profile exists")
-        if profile not in (listed.stdout or "").split():
+        def _listed_profiles():
+            """The ONE liveness seam this step ever trusts. hermes' CLI list
+            prints live profiles AND a ``delete incomplete`` recovery line
+            carrying the name of any unfinished delete — so a token still
+            present here covers "left in place" in both shapes."""
+            listed = _run_cmd(["hermes", "profile", "list"], os.getcwd(), _run)
+            if listed.returncode != 0:
+                raise LifecycleError("`hermes profile list` failed; refusing "
+                                     "to guess whether the profile exists")
+            return (listed.stdout or "").split()
+
+        if profile not in _listed_profiles():
             return "absent"
-        if not delete_profile(name, _run=_run):
+        ok, cause = delete_profile_reported(name, _run=_run)
+        if ok:
+            return "deleted"
+        # Reported failure is only HALF the truth (t_47f0668d run5): hermes
+        # exits 1 for a delete that completed the removal and merely failed
+        # its identity settlement (typed ProfileIdentitySettlementPending,
+        # retry `hermes profile purge-identity <name>`), and exits 1 for a
+        # real leftover too. The rc cannot tell them; a fresh look at the
+        # same seam can. Never mark done on the rc in either direction.
+        if profile in _listed_profiles():
             raise LifecycleError(
-                f"`hermes profile delete {profile} --yes` reported failure — "
-                "left in place; fix and re-run the purge")
-        return "deleted"
+                f"`hermes profile delete {profile} --yes` reported failure"
+                f" ({cause or 'no output'}) — left in place; fix the cause "
+                "and re-run the purge")
+        return "deleted", (
+            f"delete reported failure ({cause or 'no output'}), verified "
+            "absent afterwards — hermes' typed partial success: run the "
+            "retry its output names once a gateway is live")
     steps.append(_record("orch profile", _profile))
 
     steps.append(_record("waker map", lambda: _drop_waker_entry(board, waker_path)))
@@ -1882,6 +1908,35 @@ def ensure_session(name: str, profile: str, _session_db=None) -> dict:
             pass
 
 
+def _reported_cause(proc) -> str:
+    """The delete child's own report, compacted — stderr first (hermes reports
+    failure there), last non-empty lines, clipped. A discarded child report is
+    how the run5 transient of t_47f0668d stayed undebuggable: the step said
+    only ``reported failure``."""
+    text = ((getattr(proc, "stderr", None) or "").strip()
+            or (getattr(proc, "stdout", None) or "").strip())
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return " | ".join(lines[-3:])[:400]
+
+
+def delete_profile_reported(name: str, _run=None) -> tuple:
+    """``(ok, reported_cause)`` for a ``hermes profile delete``.
+
+    A nonzero exit is NOT automatically "the profile is still there":
+    hermes' ``delete_profile`` runs rmtree + ``record_delete_finished``
+    BEFORE the identity settlement, and raises the typed
+    ``ProfileIdentitySettlementPending`` when only the settlement lags —
+    a completed removal that exits 1 and prints its own retry
+    (``hermes profile purge-identity <name>``). This function never
+    guesses: it reports. Distinguishing the two needs a fresh liveness
+    look, which is the caller's job (the purge step does exactly that).
+    """
+    profile = _orch_profile_name(name)
+    proc = _run_cmd(["hermes", "profile", "delete", profile, "--yes"],
+                    os.getcwd(), _run)
+    return getattr(proc, "returncode", 1) == 0, _reported_cause(proc)
+
+
 def delete_profile(name: str, _run=None) -> bool:
     """Remove the ``<name>-orch`` orchestrator profile (atomicity rollback).
 
@@ -1891,11 +1946,12 @@ def delete_profile(name: str, _run=None) -> bool:
     (gateway stop, service deregister, tombstone, multiplexer settle) here
     would diverge from it. Returns True when hermes reported success; False
     on a nonzero exit (the caller reports the leftover honestly).
+
+    The bool is the rollback contract (an unsettled-but-removed profile is
+    fine to roll back on); the purge step needs the cause and the
+    post-look, so it goes through :func:`delete_profile_reported`.
     """
-    profile = _orch_profile_name(name)
-    proc = _run_cmd(["hermes", "profile", "delete", profile, "--yes"],
-                    os.getcwd(), _run)
-    return getattr(proc, "returncode", 1) == 0
+    return delete_profile_reported(name, _run=_run)[0]
 
 
 def seed_session_with_digest(
