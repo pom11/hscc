@@ -3255,6 +3255,60 @@ def check_proxy_watchdog(state_read_fn=None, bind_probe=None, cap=None):
                       ":4000 bound"}
 
 
+def check_proxy_tcc(state_read_fn=None):
+    """The macOS Local Network (TCC) blackout has NOT been recorded against
+    the proxy — and when it has, the row NAMES the condition.
+
+    The W4 doctrine applied to the 4-sighting class (the morning outage,
+    11-10, 11-18, post-2.21.0 bootstrap): a fault that survives three
+    outages unnamed gets rebooted away each time and re-learnt at the next
+    one. ``check_proxy`` now classifies the shape itself — a fresh
+    Errno-65/'No route to host' signature in the live litellm.log, or a
+    failed through-proxy completion while every backend /health answered
+    200 — and stamps ``tcc_blackout`` on its own stream row. This row
+    reads that ONE definition (never re-derives a second classifier) and
+    fails loud, naming it, while the condition stands.
+
+    Three states, never a silent pass:
+      * row absent / unreadable                     -> UNVERIFIED (a
+        daemon that never reported has no evidence either way);
+      * ``tcc_blackout`` true on the last row       -> FAIL, condition
+        named verbatim as ``health.PROXY_TCC_ALARM``;
+      * anything else                               -> green.
+    """
+    name = "proxy_tcc"
+    reader = state_read_fn
+    if reader is None:
+        from . import state as _state
+        reader = _state.read_state
+    try:
+        data = reader("proxy")
+    except Exception as exc:  # noqa: BLE001 — cannot read is not "no blackout"
+        return {"name": name, "ok": None,
+                "detail": f"unverified: proxy stream row unreadable ({exc})"}
+    if not isinstance(data, dict) or "last_check" not in data:
+        return {"name": name, "ok": None,
+                "detail": "unverified: no proxy stream row — the daemon's "
+                          "proxy check has never reported, so no TCC "
+                          "verdict can be asserted"}
+    if data.get("tcc_blackout"):
+        alarm = (_health.PROXY_TCC_ALARM if _health is not None
+                 else "proxy lost Local Network permission (TCC)")
+        detail = str(data.get("tcc_detail") or alarm)
+        return {"name": name, "ok": False,
+                "detail": f"{alarm} — {detail} (last proxy row "
+                          f"{data.get('last_check')})",
+                "next_step": "System Settings > Privacy & Security > Local "
+                             "Network: re-grant access to the proxy's owning "
+                             "app, then let the daemon relaunch it from its "
+                             "own LaunchAgent context — a relaunch from a "
+                             "foreign Terminal/replay context re-loses the "
+                             "grant (the TCC-blind orphan class)"}
+    return {"name": name, "ok": True,
+            "detail": "no TCC blackout recorded on the proxy stream "
+                      f"(last proxy check {data.get('last_check')})"}
+
+
 #: Recreate actions per node per hour above which "self-healing" is really a
 #: loop. Measured bound for the 2026-12-15 .247 loop: 6/hour (one unit
 #: recreated every 10 min while still loading, for hours). The per-path
@@ -3443,6 +3497,9 @@ def run_all(**overrides):
         # installed release lagged 16 merged commits.
         check_waker_panes,
         check_proxy_watchdog,
+        # t_15be1560: the named TCC blackout — the daemon's own classifier's
+        # verdict, failed loud and named while the condition stands.
+        check_proxy_tcc,
         check_drift_heal_loop,
         check_unreleased_commits,
     ]
