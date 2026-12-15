@@ -64,6 +64,13 @@ final class SettingsStore: ObservableObject {
     /// `appGroupUnavailable` strings). Owned by the state it describes.
     static let appGroupUnconfiguredNotice = "This build can't name its App Group, so nothing saved here can reach the widgets, Live Activities, or Siri. Reinstall from a correct build."
 
+    /// The same pair for the OTHER failure, and the reason it is a constant
+    /// rather than a string in one view: macOS renders it too
+    /// (`macos-app/Sources/HSCCMac/MacSettingsView.swift`), and 1.5.1 shipped
+    /// this state published-but-never-rendered on that platform — the one
+    /// host where the failure was actually live.
+    static let appGroupUnavailableNotice = "HSCC can't open its App Group on this Mac, so nothing saved here can reach the desktop widgets. Reinstall the app from the release; if it persists, the installed copy's entitlements do not match its provisioning."
+
     /// The shared suite the extensions read from too.
     ///
     /// STATIC on purpose: `init()` reads it to seed the stored properties, and a
@@ -90,7 +97,14 @@ final class SettingsStore: ObservableObject {
         // even for an unregistered group, so this flag cannot be exercised
         // headlessly here — it is a device-only signal; the headless harness
         // instead proves the identity/save logic.)
-        appGroupUnavailable = !SharedStore.containerAvailable
+        // Both halves of "this process cannot reach the shared suite", asked
+        // about the SAME conditions the fallback below depends on
+        // (t_b53d1281): a container that does not exist (real device, no
+        // entitlement — the iOS case), or a suite handle that comes back nil
+        // even though macOS handed out a path for the name (the 1.5.1 macOS
+        // case, which this flag missed completely while `Self.suite` silently
+        // switched to `.standard`).
+        appGroupUnavailable = !(SharedStore.containerAvailable && SharedStore.suiteOpens)
         // The OTHER App Group failure (t_139168ce): the group this target
         // NAMES. A missing/empty/unexpanded HSCCAppGroup key means every
         // suite write below silently targets a bundle-id-derived group the

@@ -66,6 +66,9 @@ def test_render_carries_the_whole_cask_contract():
 def test_render_zaps_the_app_group_container_and_preferences():
     text = bc.render_cask("1.2.3", SHA)
     zap = text.split("zap trash:", 1)[1]
+    # 1.5.2's container is team-prefixed, so the row is a glob: the team id
+    # never appears in this repo (t_b53d1281).
+    assert "~/Library/Group Containers/*.com.hscc.mac" in zap
     assert "~/Library/Group Containers/group.com.hscc.ios" in zap
     assert "~/Library/Preferences/com.hscc.mac.plist" in zap
     assert "~/Library/Containers/com.hscc.mac" in zap

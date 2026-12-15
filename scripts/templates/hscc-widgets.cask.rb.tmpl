@@ -23,6 +23,11 @@ cask "hscc-widgets" do
   app "HSCC Widgets.app"
 
   zap trash: [
+    # 1.5.2+ keeps its facts in the TEAM-PREFIXED container, whose name embeds
+    # the signing team id this repo deliberately never records — hence the
+    # glob. The plain `group.com.hscc.ios` row is the 1.5.1-and-earlier
+    # location, still worth removing on an uninstall.
+    "~/Library/Group Containers/*.com.hscc.mac",
     "~/Library/Group Containers/group.com.hscc.ios",
     "~/Library/Containers/com.hscc.mac",
     "~/Library/Containers/com.hscc.mac.widgets",

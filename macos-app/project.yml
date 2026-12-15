@@ -11,11 +11,25 @@
 # reuses the iOS widget views/providers by path too; both targets join the same
 # App Group.
 #
-# The App Group is deliberately the SAME `group.com.hscc.ios` the iOS app and
-# its widget use. It is a team-wide container, not an iOS-only one, and keeping
-# one group means the operator's saved clusters are one store rather than two
-# that silently drift. Bundle identifiers are the parallel `com.hscc.mac…`
-# family; the group identifier is a container name, not a bundle id.
+# The App Group is NOT the iOS one, and that is a provisioning fact, not a
+# taste call (apps 1.5.1, card t_b53d1281). The shipped 1.5.1 zip measured:
+# both macOS targets entitled to the iOS-style `group.…` name, while the
+# embedded Mac Team Direct profiles authorize no application-groups at all —
+# so the container was denied, the extension read nil and every desktop
+# widget printed "Set up in HSCC" while the menu-bar app (which falls back to
+# .standard) looked healthy.
+#
+# On macOS the container form that needs NO profile entry is the
+# TEAM-PREFIXED sandbox group: `<TeamID>.<prefix>` — the same prefix
+# `$(AppIdentifierPrefix)` names in an entitlement, and the same prefix the
+# keychain items in these entitlements already carry. So macOS takes
+# `$(DEVELOPMENT_TEAM).$(HSCC_BUNDLE_PREFIX).mac`; iOS keeps its
+# profile-authorized `group.…` group untouched (ios-app/project.yml).
+#
+# The two apps never shared a container in practice anyway: a keychain and a
+# group container are per-machine, so the "one store" argument for reusing the
+# iOS name was never true across devices — it only ever meant "one name", and
+# that name was the one macOS would not grant.
 
 name: HSCCMac
 options:
@@ -46,10 +60,43 @@ settings:
     CURRENT_PROJECT_VERSION: "11"
     SWIFT_VERSION: "5.9"
     SWIFT_EMIT_LOC_STRINGS: YES
-    # Same derivation as the iOS spec: one prefix moves the bundle id and the
-    # App Group together. Defaults keep the shipped com.hscc / group.com.hscc.ios.
+    # One prefix moves the bundle ids and both group names together, as in the
+    # iOS spec. The GROUP FORM differs per platform on purpose:
+    #   iOS   — `group.<prefix>.ios`, authorized by the App Store / adhoc
+    #           profile's application-groups entry (ios-app/project.yml).
+    #   macOS — `<team>.<prefix>.mac`, the team-prefixed sandbox form, granted
+    #           by the team prefix alone and so NOT dependent on a
+    #           Team Direct profile entry — which is the whole lesson of
+    #           apps 1.5.1, where the iOS-style name here was entitled but
+    #           never authorized and the container silently did not exist.
+    # DEVELOPMENT_TEAM (not `$(AppIdentifierPrefix)`) is spelled out because
+    # this value must ALSO expand into Info.plist: Swift reads the group name
+    # from `HSCCAppGroup`, and the entitlement-only prefix variable does not
+    # resolve there. Same string either way — AppIdentifierPrefix is exactly
+    # `<DEVELOPMENT_TEAM>.` — one setting, two expansion points.
     HSCC_BUNDLE_PREFIX: com.hscc
-    HSCC_APP_GROUP: group.$(HSCC_BUNDLE_PREFIX).ios
+    HSCC_APP_GROUP: $(DEVELOPMENT_TEAM).$(HSCC_BUNDLE_PREFIX).mac
+    # The Keychain ACCESS GROUP stays on the old name, deliberately. Keychain
+    # groups are a different entitlement family, and the Team Direct profiles
+    # DO authorize `<team>.*` keychain groups — so 1.5.1's saved cluster
+    # tokens really are in that group on operator Macs. Renaming it with the
+    # container would strand every stored token behind a fresh prompt.
+    #
+    # There is deliberately NO build setting for it: `$(AppIdentifierPrefix)`
+    # is resolved by the code-signing entitlements pass, and whether it
+    # survives one more hop of indirection through a setting is NOT something
+    # the shipped configuration may gamble on — so it stays inline in
+    # `Sources/*.entitlements`, exactly where 1.5.1 proved it resolves.
+    # HSCC_APP_GROUP, by contrast, must be a setting because Info.plist reads
+    # it (`xcodebuild -showBuildSettings` measured the nested expansion:
+    # DEVELOPMENT_TEAM=ABC123XYZ9 -> HSCC_APP_GROUP = ABC123XYZ9.com.hscc.mac).
+    # The 1.5.1 container name, kept as a plist key so the Swift migration
+    # (SharedStore.migrateLegacyFacts) can find an older build's data WITHOUT
+    # naming any group literal in source — the same one-place rule as
+    # HSCCAppGroup itself. Readable only where that container was ever
+    # granted; where it was not, the migration falls through to .standard,
+    # which is where 1.5.1's own fallback put the data.
+    HSCC_LEGACY_APP_GROUP: group.$(HSCC_BUNDLE_PREFIX).ios
     # Filled by the release path from `generate_keys -p`; the private key never
     # leaves the operator's login keychain. Empty in a dev build is expected.
     HSCC_SPARKLE_PUBLIC_KEY: ""
@@ -213,12 +260,15 @@ targets:
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
-        # Same team-wide container as the iOS app + its extensions. The desktop
-        # widget extension reads the same connection settings.
+        # The team-prefixed container this spec's HSCC_APP_GROUP names. Both
+        # macOS targets name the SAME group, so the desktop extension reads the
+        # connection facts the menu-bar app writes — one group, two targets.
+        # apps_group_covered_check.sh refuses a release where this name is
+        # neither profile-authorized nor team-prefixed.
         com.apple.security.application-groups:
           - $(HSCC_APP_GROUP)
         keychain-access-groups:
-          - $(AppIdentifierPrefix)$(HSCC_APP_GROUP)
+          - $(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios
     dependencies:
       # The desktop widgets ship inside the app bundle; WidgetKit discovers
       # them from the embedded extension.
@@ -240,6 +290,10 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         HSCCAppGroup: $(HSCC_APP_GROUP)
+        # Where a pre-team-prefix build kept its facts (see project.yml's
+        # HSCC_LEGACY_APP_GROUP): read once at launch by
+        # SharedStore.migrateLegacyFacts, never written to.
+        HSCCLegacyAppGroup: $(HSCC_LEGACY_APP_GROUP)
         # Sparkle 2: the feed the release path publishes and the PUBLIC EdDSA
         # key printed by `generate_keys`. The private key stays in the login
         # keychain; release.sh signs the zip with it and puts the signature in
@@ -374,7 +428,7 @@ targets:
         com.apple.security.application-groups:
           - $(HSCC_APP_GROUP)
         keychain-access-groups:
-          - $(AppIdentifierPrefix)$(HSCC_APP_GROUP)
+          - $(AppIdentifierPrefix)group.$(HSCC_BUNDLE_PREFIX).ios
     info:
       path: Sources/HSCCMacWidgets/Info.plist
       properties:
@@ -382,6 +436,11 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         HSCCAppGroup: $(HSCC_APP_GROUP)
+        # Deliberately NO HSCCLegacyAppGroup key here: reading the old
+        # location is the APP's one-time job (contract rule 5 in
+        # Sources/Shared/SharedStore.swift — writes are the app's, reads are
+        # everyone's). An extension that reached back past this key would
+        # re-introduce the two-store drift this group exists to avoid.
         LSMinimumSystemVersion: "14.0"
         # WidgetKit discovers the extension through this point identifier.
         NSExtension:
