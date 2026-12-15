@@ -462,6 +462,28 @@ def save_state(doc, path=None):
     _atomic_write_json(path or state_file(), doc)
 
 
+def drop_project_state(project, path=None):
+    """Remove the WHOLE per-project entry from the ledger (the W2-5 purge step).
+
+    `project remove --purge` calls this so a retired project cannot leave a
+    queue entry (queue/waiting/held/in_flight) behind for the daemon tick to
+    keep acting on. Takes the same cross-process `_file_lock` every other
+    writer takes, so a purge cannot race a queue mutation. Absent file or
+    absent project is ``False`` and writes NOTHING — dropping nothing must
+    not stamp a fresh ``generated_at`` or create a file the daemon never had.
+    Returns True when an entry was actually removed.
+    """
+    target = path or state_file()
+    with _file_lock():
+        doc = load_state(target)
+        projects = doc.get("projects")
+        if str(project) not in projects:
+            return False
+        del projects[str(project)]
+        save_state(doc, target)
+        return True
+
+
 @contextlib.contextmanager
 def _file_lock(path=None):
     """Cross-process lock so CLI writes cannot race the daemon tick."""
