@@ -1642,6 +1642,19 @@ PROXY_STALL_NOTIFY_COOLDOWN_S = float(
 # owner is already visible — that is an immediate verdict).
 PROXY_REPAIR_VERIFY_WAIT_S = float(
     os.environ.get("HSCC_PROXY_REPAIR_VERIFY_WAIT_S", "20"))
+# THE REPLAY'S BIND WINDOW IS THE FLEET-MEASURED START TIME, NOT THE CLI'S
+# RETURN (t_352abf50). The detached replay waits for the PORT, and a
+# `sparkrun proxy start` legitimately needs ~40-60 s on this fleet before
+# :4000 has a listener (fleet-endpoint discovery, then `uv tool uvx litellm`
+# cold-start). Polling with PROXY_REPAIR_VERIFY_WAIT_S (20 s) expired while
+# the proxy was still coming up: every replay logged FAILED mid-start, fed
+# the durable streak to its cap (96 attempts logged), and :4000 stayed dead
+# behind only a stall alarm. This window carries a generous envelope (~2x)
+# over the measured 40-60 s start; a replay is judged ONLY at this deadline
+# — a replay whose proxy binds at any point before it resolves as success
+# with no streak increment, exactly like the healthy path.
+PROXY_REPLAY_BIND_WAIT_S = float(
+    os.environ.get("HSCC_PROXY_REPLAY_BIND_WAIT_S", "120"))
 
 
 def _proxy_relaunch_streak():
@@ -1778,9 +1791,21 @@ def _proxy_restart_in_flight(now=None):
     """The still-running detached replay described by the proxy state row, or None.
 
     In flight means ALL of: ``restart_state == "issued"``, the stamp is younger
-    than PROXY_RELAUNCH_DOWN_COOLDOWN_S, and the recorded ``restart_pid`` is
+    than PROXY_REPLAY_BIND_WAIT_S, and the recorded ``restart_pid`` is
     alive. Anything else means a new replay is allowed (a verified row starts
     over; a dead child with a free port is the dead-entrypoint case).
+
+    THE WINDOW IS THE REPLAY'S OWN BIND DEADLINE, not the 60 s down-cooldown
+    (t_352abf50). An ALIVE replay child IS "still starting" for the whole
+    PROXY_REPLAY_BIND_WAIT_S window — the fleet-measured start is 40-60 s and
+    the inline verify wait can be interrupted (daemon restart mid-wait).
+    Expiring the in-flight record at the 60 s down-cooldown while the child
+    was still legitimately launching let the next tick re-spawn and re-strike
+    a replay that was minutes from binding — every such tick logged FAILED
+    over a proxy that was coming up. A child that died young still releases
+    the guard IMMEDIATELY (the pid-alive probe, not the age, decides that
+    shape); a child older than the replay deadline is the deadline-exceeded
+    case, and re-trying it is correct.
     """
     from .state import read_state
     prev = read_state("proxy")
@@ -1789,7 +1814,7 @@ def _proxy_restart_in_flight(now=None):
     age = _seconds_since_stamp(
         prev.get("restart_issued_at"),
         now=now if now is not None else _proxy_clock())
-    if age is None or age < 0 or age >= PROXY_RELAUNCH_DOWN_COOLDOWN_S:
+    if age is None or age < 0 or age >= PROXY_REPLAY_BIND_WAIT_S:
         return None
     pid = prev.get("restart_pid")
     if pid is None or not _proxy_pid_alive(pid):
@@ -2440,7 +2465,7 @@ def _proxy_spawn_detached(argv, popen=None):
 
 
 def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
-                             sleep_fn=None, popen=None):
+                             sleep_fn=None, popen=None, time_fn=None):
     """Replay the recorded argv detached, then OBSERVE the port again.
 
     Success is only ``verified`` when a listener is visible on :4000 after the
@@ -2448,6 +2473,13 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
     live proxy. The wait is bounded and polls only while the port is unowned;
     the spawned process is already in its own session, so a parent that dies
     during the wait cannot cancel the restart.
+
+    THE BOUND IS PROXY_REPLAY_BIND_WAIT_S (t_352abf50), the fleet-measured
+    40-60 s start with a generous envelope — NOT the 20 s command-verify wait.
+    A proxy that binds anywhere before the deadline resolves verified/success;
+    only a deadline-exceeded proxy returns not-ok, and only that outcome may
+    feed the failed-relaunch streak. ``time_fn`` is the clock seam (tests
+    drive the deadline deterministically; production reads ``time.time``).
     """
     argv = list(argv or [])
     spawn = _proxy_spawn_detached(argv, popen=popen)
@@ -2458,13 +2490,14 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
               "output": spawn.get("error") or ""}
     if not spawn.get("ok"):
         return result
-    wait = (PROXY_REPAIR_VERIFY_WAIT_S if wait_s is None
+    wait = (PROXY_REPLAY_BIND_WAIT_S if wait_s is None
             else max(0.0, float(wait_s)))
-    deadline = time.time() + wait
+    clock = time_fn or time.time
+    deadline = clock() + wait
     listen = listener_fn or _proxy_listener
     sleep = sleep_fn or time.sleep
     owner, _cmd = listen()
-    while owner is None and time.time() < deadline:
+    while owner is None and clock() < deadline:
         sleep(1.0)
         owner, _cmd = listen()
     result["port_owner"] = owner
@@ -2475,7 +2508,8 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
     if owner is None:
         result["output"] = (f"detached replay PID {spawn.get('pid')} did not "
                             f"bind :{PROXY_PORT} within {wait:g}s "
-                            f"(log: {spawn.get('log')})")
+                            f"(replay bind deadline exceeded; "
+                            f"log: {spawn.get('log')})")
     else:
         result["output"] = (f"detached replay PID {spawn.get('pid')} is "
                             f"listening on :{PROXY_PORT} (owner PID {owner})")
@@ -2611,6 +2645,158 @@ def _archive_proxy_log_before_restart(reason):
     return res
 
 
+# ── VERIFIED STOP: a lying `proxy stop` is not a stop (t_352abf50) ──────────
+#
+# WHY THIS EXISTS. Measured on this fleet: `sparkrun proxy stop` printed
+# 'Proxy stopped' and left BOTH recorded litellm PIDs alive (the uvx wrapper
+# sparkrun tracks + its litellm child) with :4000 answering nothing. Every
+# later start was then refused — "Proxy is already running (PID ...)" —
+# because sparkrun's liveness test consults those same alive PIDs. A stop
+# whose outcome is never checked converts one lying CLI line into a
+# permanent :4000 outage. So the repair path stops, then BELIEVES the stop
+# only once it has MEASURED it: the recorded PIDs gone, the port re-read.
+#
+# THE ESCALATION SURFACE IS THE RECORDED SET AND NOTHING ELSE. TERM, then
+# KILL, only for PIDs this process captured from sparkrun's own status
+# surface and the verified port lineage at stop time — never a broad
+# pkill, never a pattern sweep, never a PID that was not in the snapshot.
+# Anything outside the set is the reap's domain (which has its own
+# cmdline veto and its own refusal on an unreadable process table).
+
+#: Grace for the recorded PIDs to exit after `proxy stop` returns — a stop
+#: issued from a CLI process does not wait by sparkrun's own contract, so
+#: the exit is async and must be awaited, briefly.
+PROXY_STOP_VERIFY_WAIT_S = float(
+    os.environ.get("HSCC_PROXY_STOP_VERIFY_WAIT_S", "15"))
+#: After SIGTERM, how long a recorded PID may take to die before SIGKILL.
+PROXY_STOP_KILL_WAIT_S = float(
+    os.environ.get("HSCC_PROXY_STOP_KILL_WAIT_S", "5"))
+
+
+def _proxy_signal(pid, sig):
+    """Seam: deliver ONE signal to ONE PID. True = delivered or already gone.
+
+    ``ProcessLookupError`` is success by definition (the PID is gone, which is
+    what the caller is verifying). Any other failure is surfaced as False —
+    never silently swallowed into a green answer.
+    """
+    try:
+        os.kill(int(pid), sig)
+    except ProcessLookupError:
+        return True
+    except Exception as exc:
+        log(f"could not signal PID {pid} ({type(exc).__name__}: {exc})",
+            "ERROR")
+        return False
+    return True
+
+
+def _proxy_recorded_gateway_pids(tracked=None):
+    """The PIDs sparkrun's own record NAMES as the gateway, snapshot NOW.
+
+    This is the kill set for stop verification and NOTHING else may ever use
+    it:
+
+      * the tracked PID from ``sparkrun proxy status --json`` — the
+        ``uv tool uvx`` wrapper sparkrun records;
+      * the :4000 listener, ONLY when it is a litellm PROVEN a descendant of
+        the tracked PID by the tri-state walk — the second recorded-shape
+        "litellm PID" of the measured incident (wrapper + child, e.g. 15701
+        + 15706).
+
+    A listener not proven descended is not in sparkrun's record: a foreign
+    :4000 owner belongs to the REAP (cmdline-vetted, orphan posture), never
+    to this path's signals. No tracked PID means nothing is recorded — the
+    hollow-record repair path signals nothing through here.
+    """
+    if tracked is None:
+        tracked = _proxy_tracked_pid()
+    pids = []
+    if tracked is not None:
+        pids.append(tracked)
+    owner, owner_cmd = _proxy_listener()
+    if (owner is not None and tracked is not None and owner != tracked
+            and "litellm" in (owner_cmd or "").lower()
+            and _pid_is_tracked_or_descendant(
+                owner, tracked, max_hops=PROXY_ANCESTRY_MAX_HOPS) is True):
+        pids.append(owner)
+    return pids
+
+
+def _proxy_stop_and_verify(recorded, run_stop_fn=None, listener_fn=None,
+                           alive_fn=None, signal_fn=None, sleep_fn=None,
+                           time_fn=None, wait_s=None, kill_wait_s=None):
+    """Run `sparkrun proxy stop`, then BELIEVE IT only if MEASURED so.
+
+    After the command returns:
+      1. wait up to ``wait_s`` for every PID in ``recorded`` to exit;
+      2. if any is still alive at that deadline, escalate TERM ->
+         (re-check) -> KILL on EXACTLY the PIDs in ``recorded`` — the
+         recorded set is both the trigger and the entire surface;
+      3. re-verify and surface honestly: ``recorded_gone`` is True only when
+         no recorded PID survives the escalation, and the final port owner
+         is reported either way (an owner outside the recorded set belongs
+         to the reap, and is reported, not touched).
+
+    Every touch is a seam (``run_stop_fn``/``listener_fn``/``alive_fn``/
+    ``signal_fn``/``sleep_fn``/``time_fn``) — the offline suite drives the
+    lying-stop scenario on fakes, against no real PID table and no real
+    :4000. This function never claims more than it measured; the CALLER
+    logs the outcome at the level the outcome deserves.
+    """
+    recorded = [int(p) for p in (recorded or [])]
+    stop = run_stop_fn if run_stop_fn is not None else (
+        lambda: run_cmd(sparkrun_bin.argv("proxy", "stop"), timeout=60))
+    res = stop() or {}
+    listen = listener_fn or _proxy_listener
+    alive = alive_fn or _proc_alive
+    sig = signal_fn or _proxy_signal
+    sleep = sleep_fn or time.sleep
+    clock = time_fn or time.time
+    wait = PROXY_STOP_VERIFY_WAIT_S if wait_s is None else max(
+        0.0, float(wait_s))
+    kill_wait = PROXY_STOP_KILL_WAIT_S if kill_wait_s is None else max(
+        0.0, float(kill_wait_s))
+
+    survivors = [p for p in recorded if alive(p)]
+    deadline = clock() + wait
+    while survivors and clock() < deadline:
+        sleep(0.5)
+        survivors = [p for p in recorded if alive(p)]
+
+    escalated, killed = [], []
+    if survivors:
+        log(f"`proxy stop` on :{PROXY_PORT} did NOT release its own recorded "
+            f"PIDs {survivors} within {wait:g}s — escalating TERM -> KILL on "
+            "the RECORDED PIDs ONLY (never a broad pkill, never a PID "
+            "outside the recorded set)", "WARN")
+        for pid in survivors:
+            sig(pid, signal.SIGTERM)
+            escalated.append(pid)
+        survivors = [p for p in survivors if alive(p)]
+        kdead = clock() + kill_wait
+        while survivors and clock() < kdead:
+            sleep(0.5)
+            survivors = [p for p in survivors if alive(p)]
+        for pid in survivors:
+            log(f"recorded proxy PID {pid} survived SIGTERM — SIGKILL "
+                "(PID taken from sparkrun's stop-time record)", "WARN")
+            sig(pid, signal.SIGKILL)
+            killed.append(pid)
+        if killed:
+            sleep(0.5)
+        survivors = [p for p in survivors if alive(p)]
+
+    port_owner, _cmd = listen()
+    return {"ok": not survivors,
+            "recorded_gone": not survivors,
+            "escalated": escalated, "killed": killed,
+            "still_alive": survivors,
+            "port_owner": port_owner,
+            "output": ((res.get("output") or "") + " "
+                       + (res.get("stderr") or ""))[:200]}
+
+
 def _proxy_repair_orphan(relaunch_hosts):
     """Full orphan repair: stop, reap any untracked litellm listener, start.
 
@@ -2618,14 +2804,17 @@ def _proxy_repair_orphan(relaunch_hosts):
     orphan was not the tracked PID, so sparkrun SIGTERMs nothing that matters
     and the new instance silently binds another port (:1708) while the orphan
     keeps :4000. So the order here is deliberate —
-      1. `sparkrun proxy stop` (the polite path, when sparkrun does track it),
-      2. reap a listener sparkrun does NOT track, cmdline-vetted first,
-      3. `sparkrun proxy start --hosts <fleet>` — plain start, no --restart:
-         after 1+2 the port is genuinely free, and --restart's own state-file
-         assumptions are what failed us.
-      4. verify the port is now owned by the tracked PID **or a descendant of
-         it** (see :func:`_pid_is_tracked_or_descendant` — sparkrun tracks the
-         launcher, the child holds the socket).
+      1.  `sparkrun proxy stop`, VERIFIED (t_352abf50 —
+          :func:`_proxy_stop_and_verify`): the recorded PIDs must be gone,
+          the port re-read, and a lying stop escalates TERM -> KILL on the
+          recorded PIDs ONLY,
+      2.  reap a listener sparkrun does NOT track, cmdline-vetted first,
+      3.  `sparkrun proxy start --hosts <fleet>` — plain start, no --restart:
+          after 1+2 the port is genuinely free, and --restart's own state-file
+          assumptions are what failed us.
+      4.  verify the port is now owned by the tracked PID **or a descendant of
+          it** (see :func:`_pid_is_tracked_or_descendant` — sparkrun tracks the
+          launcher, the child holds the socket).
 
     STALE-PID REFUSAL (t_90958eb8, step 3b): step 1+2 do NOT guarantee a free
     port — sparkrun's state file can still carry a PID that ``is_running()``
@@ -2641,11 +2830,31 @@ def _proxy_repair_orphan(relaunch_hosts):
     sleeping on a dead entrypoint.
     """
     tracked_before = _proxy_tracked_pid()
+    # Stop-time snapshot of the RECORDED set (t_352abf50): what the stop
+    # promised to release, and the ONLY PIDs its escalation may ever signal.
+    recorded = _proxy_recorded_gateway_pids(tracked_before)
     # Copy the outgoing log FIRST (t_9713c765): `proxy stop` + `proxy start`
     # end in a launch, and a launch truncates litellm.log. Read-only here — the
     # proxy may still be serving while we copy.
     _archive_proxy_log_before_restart("orphan repair")
-    run_cmd(sparkrun_bin.argv("proxy", "stop"), timeout=60)
+    stopv = _proxy_stop_and_verify(recorded)
+    if not stopv["recorded_gone"]:
+        log(f"`proxy stop` on :{PROXY_PORT} left sparkrun's own recorded PIDs "
+            f"{stopv['still_alive']} ALIVE even after TERM->KILL escalation — "
+            "continuing; the repair's end-state verification owns the final "
+            "verdict, and a later plain `proxy start` may still be refused by "
+            "these PIDs", "ERROR")
+    elif stopv["escalated"]:
+        log(f"`proxy stop` on :{PROXY_PORT} printed its success line but was "
+            f"NOT honoured until forced: escalated TERM"
+            f"{', then KILL on ' + str(stopv['killed']) if stopv['killed'] else ''} "
+            f"on the recorded PIDs {stopv['escalated']} — all released now",
+            "WARN")
+    elif stopv["port_owner"] is not None:
+        log(f"`proxy stop` released its recorded PIDs but :{PROXY_PORT} is "
+            f"still owned by PID {stopv['port_owner']} — not in the recorded "
+            "set, so it is the cmdline-vetted reap's decision, not a kill "
+            "target for this path", "WARN")
     reaped = _reap_orphan_proxy_listener(tracked_before)
     if not reaped:
         owner, cmd = _proxy_listener()
@@ -3855,9 +4064,14 @@ def check_proxy(pause_directory=None):
                             message = ("replayed recorded argv detached — "
                                        f"listening on :{PROXY_PORT} verified")
                         else:
+                            # Only reached when the REPLAY BIND DEADLINE
+                            # elapsed with no listener (t_352abf50) — a proxy
+                            # still starting inside PROXY_REPLAY_BIND_WAIT_S
+                            # is never judged, it resolves verified here or
+                            # stays in-flight on the observing tick.
                             message = ("replayed recorded argv detached — "
-                                       "verification PENDING (nothing listening "
-                                       "yet)")
+                                       "NOT listening by the replay bind "
+                                       "deadline (deadline exceeded)")
                     elif backend_drift:
                         # F4: the catalogue is fine but the live router disagrees with
                         # what is healthy, so `proxy start` alone cannot help — plain

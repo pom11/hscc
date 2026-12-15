@@ -3433,11 +3433,21 @@ class TestProxyLivenessReplay:
         assert health.check_proxy() is True
         assert health._proxy_recorded_argv() == self.RECORDED
 
-    def test_unverified_replay_is_reported_as_pending_not_back(
+    def test_deadline_exceeded_replay_is_reported_failed_not_back(
             self, tmp_hfcc_dir, monkeypatch):
+        # t_352abf50 renamed/retargeted the former
+        # test_unverified_replay_is_reported_as_pending_not_back: with the
+        # 0.0 wait there is no PENDING any more — the bind deadline has
+        # already elapsed, so the honest label is deadline-exceeded FAILED,
+        # while the still-starting shape (in-flight, no strike) is pinned by
+        # test_slow_binder_is_observed_not_spawned_again below and by
+        # test_proxy_replay_bind_wait_stop_verify_t_352abf50.py.
         health, state_dir = self._rig(
             tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
         monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        # t_352abf50: the detached replay now waits on its OWN deadline; the
+        # 0.0 no-wait intent applies to it too, or these pins sleep 120 s.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
         assert health.record_proxy_launch_argv(self.RECORDED) is not None
         calls = []
         self._popen(health, monkeypatch, calls)
@@ -3446,7 +3456,7 @@ class TestProxyLivenessReplay:
         st = self._state(state_dir)
         assert st["restart_state"] == "issued"
         assert st["restart_verified"] is False
-        assert "PENDING" in st["message"]
+        assert "deadline exceeded" in st["message"], st["message"]
         assert st["proxy_down"] is True
 
     # ── t_e2f9a9ad review: in-flight guard + bounded replays ───────────────
@@ -3478,6 +3488,9 @@ class TestProxyLivenessReplay:
         health, state_dir = self._rig(
             tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
         monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        # t_352abf50: the detached replay now waits on its OWN deadline; the
+        # 0.0 no-wait intent applies to it too, or these pins sleep 120 s.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
         owner = {"value": (None, None)}
         monkeypatch.setattr(health, "_proxy_listener",
                             lambda: owner["value"])
@@ -3519,6 +3532,9 @@ class TestProxyLivenessReplay:
         health, state_dir = self._rig(
             tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
         monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        # t_352abf50: the detached replay now waits on its OWN deadline; the
+        # 0.0 no-wait intent applies to it too, or these pins sleep 120 s.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
         assert health.record_proxy_launch_argv(self.RECORDED) is not None
         calls = []
         self._popen(health, monkeypatch, calls)
@@ -3543,6 +3559,9 @@ class TestProxyLivenessReplay:
         health, state_dir = self._rig(
             tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
         monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        # t_352abf50: the detached replay now waits on its OWN deadline; the
+        # 0.0 no-wait intent applies to it too, or these pins sleep 120 s.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
         monkeypatch.setattr(health, "_proxy_pid_alive", lambda pid: False)
         assert health.record_proxy_launch_argv(self.RECORDED) is not None
         calls = []
@@ -3571,6 +3590,9 @@ class TestProxyLivenessReplay:
         health, state_dir = self._rig(
             tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
         monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        # t_352abf50: the detached replay now waits on its OWN deadline; the
+        # 0.0 no-wait intent applies to it too, or these pins sleep 120 s.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
         asked = []
 
         def fake_exec(argv):
@@ -3595,6 +3617,9 @@ class TestProxyLivenessReplay:
         health, state_dir = self._rig(
             tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
         monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        # t_352abf50: the detached replay now waits on its OWN deadline; the
+        # 0.0 no-wait intent applies to it too, or these pins sleep 120 s.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
         monkeypatch.setattr(health.sparkrun_bin, "exec_argv",
                             lambda argv: list(argv))
         assert health.record_proxy_launch_argv(self.RECORDED) is not None
