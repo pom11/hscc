@@ -234,3 +234,54 @@ def _reset_health_cache():
     health_cache.reset_state()
     yield
     health_cache.reset_state()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _hermetic_kanban_home(tmp_path_factory):
+    """Pin the KANBAN root so no test in this leg reaches the live boards dir.
+
+    Same fence as ``hscc-project/conftest.py::_hermetic_kanban_home`` and the
+    daemon leg's ``_hermetic_kanban_root``. This leg needs it because
+    ``routes_orchestrator.py``'s busy-signal pass-through (``_busy_kanban_db``
+    -> autodown's kanban loader) reads the operator's live boards whenever a
+    case exercises the busy signal without injecting a fake lib.
+
+    WHY ``HERMES_KANBAN_HOME`` and not a sandboxed ``HERMES_HOME``: the board
+    root is ``kanban_db.kanban_home()`` = that env, else
+    ``get_default_hermes_root()`` — which maps a PROFILE-mode HERMES_HOME
+    (exactly what a dispatched worker shell carries) back to the NATIVE home.
+    So HERMES_HOME sandboxing does not fence boards; ``HERMES_KANBAN_HOME`` is
+    the one override that wins regardless of profile layout.
+
+    Deliberately NOT created: an absent root enumerates as "no boards", so an
+    accidental read finds nothing instead of a half-seeded sandbox. The worker
+    location pins are scrubbed too (they win over the root);
+    scripts/run_tests.sh scrubs them at the runner level for the leg AND its
+    children, this fixture is the in-suite floor for a direct
+    ``pytest hscc-api/tests`` run, which has no runner.
+
+    Doctrine (run_tests.sh, t_7e143e04): a test that newly FAILS with this pin
+    armed was passing while reading the operator's live board — a test bug to
+    fix here, never a reason to keep the pin.
+    """
+    root = str(tmp_path_factory.mktemp("kanban-home") / "kanban-root")
+    saved = {k: os.environ.pop(k, None) for k in (
+        "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
+        "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_ATTACHMENTS_ROOT")}
+    os.environ["HERMES_KANBAN_HOME"] = root
+    # get_default_hermes_root memoises on (native_home, HERMES_HOME); clear it
+    # so a test that patches HERMES_HOME cannot inherit an earlier root.
+    # A sys.modules lookup, not try/import/except: this leg's own
+    # test_hermes_gap_single_posture guard makes ANY `try: import hermes*` a
+    # red here, and the lookup is the same behaviour — a module not yet
+    # imported has no memo (its first get_default_hermes_root call reads the
+    # fenced env).
+    _hc = sys.modules.get("hermes_constants")
+    if _hc is not None:
+        setattr(_hc, "_default_hermes_root_memo", None)
+    yield root
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
