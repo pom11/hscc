@@ -61,6 +61,37 @@ import pytest
 
 from hscc_daemon import health
 
+
+@pytest.fixture(autouse=True)
+def _t_352abf50_stop_seams(monkeypatch):
+    """t_352abf50 added a VERIFIED-STOP leg inside ``_proxy_repair_orphan``.
+
+    The rigs in this file model numeric PIDs that are not real processes:
+    BOTH sides of the new stop leg are rig seams — escalation signals are
+    recorded, never delivered, and liveness is answered from an explicit
+    empty rig table, so an honest planted ``proxy stop`` MEASURES honest
+    on any host (review round 1 F1: the production ``_proc_alive``
+    default probes the REAL table with ``os.kill(pid, 0)`` — a rig PID
+    that happens to exist on the host read as a survivor of an honest
+    stop, and the new ERROR row fired over a healthy proxy).
+    Stop-grace polls are collapsed — these pins assert commands and
+    verdicts, not the waiting.
+    """
+    seen = []
+    monkeypatch.setattr(health, "_proxy_signal",
+                        lambda pid, sig: seen.append((int(pid), int(sig))))
+    # Review round 1 F1: the stop leg MEASURES liveness through
+    # ``_proc_alive`` — production default is a real ``os.kill(pid, 0)``
+    # probe of the host's table. Make it a rig table too: nothing is alive
+    # unless a test marks it, i.e. the honest planted ``proxy stop``
+    # releases the recorded PIDs on every host. A test that needs a
+    # survivor patches ``_proc_alive`` itself (its later setattr wins).
+    monkeypatch.setattr(health, "_proc_alive", lambda pid: False)
+    monkeypatch.setattr(health, "PROXY_STOP_VERIFY_WAIT_S", 0.0)
+    monkeypatch.setattr(health, "PROXY_STOP_KILL_WAIT_S", 0.0)
+    return seen
+
+
 # TEST-NET-1 (RFC 5737). UP was paused and has just been resumed: its unit is
 # healthy again and the live router has no backend for it — the re-attach.
 RESUMED = "192.0.2.31"
