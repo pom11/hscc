@@ -10,6 +10,7 @@ Pure shell scripts (no LLM) that monitor the HSCC cluster + Mac dispatcher host.
 | `hscc_worker_health.sh` | Probe all 4 vLLM endpoints (`100.64.0.1/.2/.3/.4:8000`). Verifies each serves the expected model id; reports unreachable hosts and model-id mismatches. |
 | `hscc_cluster_digest.sh` | Periodic summary: container count per host, endpoint health, proxy state, per-job uptime. Output is saved to the job's run history (`hermes cron list`); set `--deliver` to a real gateway target to push it to a channel. |
 | `hscc_nas_watchdog.sh` | NAS health: ping the QNAP NAS (`100.64.0.x`), check Mac `/Volumes/NAS` mount listability. Falls back to project docs for remediation. |
+| `probe_test_residue.py` | Read-only test-residue census (exit 1 = findings): board dirs under the live kanban root that no hscc registry entry binds, + aged dead/stale `hscc-test-*` tmux sockets. Deliberately not a verify check/CI leg — run by hand or cron. t_2dd37b18 (`myproj` class). |
 
 ## Install
 
