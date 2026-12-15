@@ -3520,6 +3520,12 @@ class TestProxyLivenessReplay:
 
         assert health.check_proxy() is False
         assert len(calls) == 1, "the first dead tick did not spawn"
+        # The 0.0 above only served tick 1's inline verify (a pin never
+        # sleeps). For the in-flight ticks below, restore the production
+        # default: a 0.0 in-flight window would release a still-starting
+        # child — the very mis-judgement t_352abf50 removes — and tick 2
+        # would spawn a second replay.
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 120.0)
 
         monkeypatch.setattr(health, "_proxy_clock",
                             self._clock_at_issued(state_dir, 5))
