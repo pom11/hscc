@@ -2980,12 +2980,25 @@ def check_waker_panes(boards_fn=None, activity_fn=None, resolve_fn=None,
         recent_window_s = float(os.environ.get("HSCC_WAKE_RECENT_S", "86400"))
 
     if boards_fn is None:
-        enum = orch_waker.board_enumeration()
-        if enum.get("unevaluable"):
+        # Quiet view of the SAME single enumeration the waker uses
+        # (autodown.board_db_paths — hermes owns board discovery). quiet=True
+        # because this row is a pure observer: a failed LOOK must not append
+        # to ~/.hscc/daemon.log (t_cc7b6023's pin: `hscc verify --json`
+        # writes nothing into the home). The state memo is still recorded,
+        # so the UNVERIFIED detail can name the real reason. The waker's
+        # own board_enumeration keeps the WARN — a daemon whose boards went
+        # unenumerable IS a tick-worthy event; a CLI observer asking "is it?"
+        # is not.
+        from . import autodown
+        paths = autodown.board_db_paths(quiet=True)
+        state = autodown.kanban_check_state()
+        if not paths and (state is None or state.get("ok") is False):
             return {"name": "waker_panes", "ok": None,
                     "detail": "unverified: board enumeration unreachable — "
-                              "cannot assert pane coverage for any board"}
-        boards = enum["boards"]
+                              "cannot assert pane coverage for any board"
+                              + (f" ({state.get('reason')})" if state else "")}
+        boards = {str(slug): db for slug, db in paths.items()
+                  if db and os.path.exists(os.path.expanduser(db))}
     else:
         boards = boards_fn()
 

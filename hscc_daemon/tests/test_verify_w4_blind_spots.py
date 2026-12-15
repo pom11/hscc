@@ -114,6 +114,26 @@ class TestCheckWakerPanes:
         assert r["ok"] is None
         assert "locked" in r["detail"]
 
+    def test_blind_enumeration_never_writes_the_home(self, monkeypatch,
+                                                     tmp_path):
+        """t_cc7b6023 posture: a failed LOOK by this row must not append a
+        WARN to ~/.hscc/daemon.log. The waker keeps its own WARN via
+        board_enumeration(); a pure observer renders, never logs."""
+        from hscc_daemon import autodown
+        from hscc_daemon.verify import check_waker_panes
+        seen = {"ok": None, "reason": "", "warned": False}
+        monkeypatch.setattr(autodown, "_KANBAN_LOAD", seen)
+        monkeypatch.setenv("HERMES_AGENT_PATH",
+                           str(tmp_path / "no-hermes-source"))
+        logs = []
+        monkeypatch.setattr(autodown, "log",
+                            lambda *a, **k: logs.append(a))
+        r = check_waker_panes()          # full default wiring, blind host
+        assert r["ok"] is None
+        assert "unverified" in r["detail"]
+        assert logs == [], "observer wrote a log line on a blind look"
+        assert seen["ok"] is False       # state memo still recorded
+
     def test_default_activity_counts_open_and_recent(self, tmp_path):
         """_waker_board_activity uses the ONE non-terminal predicate."""
         from hscc_daemon.verify import _waker_board_activity
