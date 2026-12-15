@@ -183,7 +183,17 @@ def main() -> int:
     def dispatch(args):
         sys.argv = ["hscc", "project", *args]
         print(f"# dispatching: {' '.join(sys.argv)}")
-        return int(H.main() or 0)
+        # H.main() ends its command with a SystemExit(rc) — the per-verb
+        # harnesses each died with it; one process running several verbs must
+        # harvest that code instead.
+        try:
+            return int(H.main() or 0)
+        except SystemExit as e:
+            code = e.code
+            return int(code) if isinstance(code, (int, type(None))) else 2
+        except Exception as exc:  # noqa: BLE001 — reported, never a traceback out
+            print(f"dispatch raised {type(exc).__name__}: {exc}")
+            return 3
 
     # ---- create ------------------------------------------------------------
     rc_new = dispatch(["new", NAME, "--repo", str(repo), "--apply"])
