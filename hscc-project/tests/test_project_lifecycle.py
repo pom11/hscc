@@ -12,6 +12,8 @@ with the same three methods ``ensure_session`` relies on. No test writes to
 network / Telegram.
 """
 
+import json
+import os
 import subprocess
 
 import pytest
@@ -65,6 +67,13 @@ class FakeRunner:
     Delegates ``hermes profile`` to a :class:`FakeHermes` and lets every other
     command (git, gh) succeed with rc 0 — so the non-under-test lifecycle
     steps (repo, roadmap, ...) pass without touching a real git repo.
+
+    The three Step 6a-roles writers (``hscc.py orch``, ``hscc.py orch-sync``,
+    ``install_payload.py``) get VALID reports rather than empty stdout:
+    each caller parses the subprocess stdout as JSON, an empty answer is a
+    ``failed:unparseable ...`` token, and since t_6232f75a a failed TEMPLATE
+    fails the profile step — a wiring fake for the default success path must
+    answer the writers the way succeeding writers answer.
     """
 
     def __init__(self, hermes):
@@ -77,6 +86,17 @@ class FakeRunner:
         if cmd and cmd[0] == "hermes":
             assert cmd[1] == "profile"
             return self.hermes.profile(cmd, cwd)
+        joined = " ".join(str(c) for c in cmd)
+        if "install_payload.py" in joined:
+            return self._proc(cmd, 0, json.dumps({"installed": ["hscc-cluster"]}))
+        if any(str(c).endswith(os.path.join("hscc-roles", "hscc.py"))
+               for c in cmd):
+            if "orch-sync" in cmd:
+                return self._proc(cmd, 0, json.dumps(
+                    {"profiles": [{"profile": "x", "soul": "unchanged",
+                                   "skills_added": [],
+                                   "skills_missing_source": []}]}))
+            return self._proc(cmd, 0, json.dumps({"changed": True}))
         return self._proc(cmd, 0)
 
 
@@ -226,9 +246,13 @@ def test_create_project_includes_profile_and_session_steps():
     steps = _steps_by_id(results)
     assert "profile" in steps and steps["profile"]["status"] == "ok"
     assert "session" in steps and steps["session"]["status"] == "ok"
-    # Profile before session, both before registry.
+    # Registry FIRST, then profile, then session. (t_6232f75a, W2-1: the old
+    # order profile < session < registry made Step 6a's template writer, which
+    # reads the registry entry, fail rc=1 on every fresh project.)
     ids = [s["id"] for s in results["steps"]]
-    assert ids.index("profile") < ids.index("session") < ids.index("registry")
+    assert ids.index("registry") < ids.index("profile") < ids.index("session")
+    # The registry write records the board; the template answered, not failed.
+    assert "template applied" in steps["profile"]["detail"]
 
 
 def test_create_project_is_idempotent_for_profile_and_session():

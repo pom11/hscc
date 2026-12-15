@@ -748,7 +748,11 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
     config.yaml), ``plugins_report`` (``install_payload.py --profile``: the
     per-profile payload fan) and ``skills_report`` (``hscc.py orch-sync
     --only``: the shared orchestrator skill pack). All report tokens; none
-    can fail the step. The payload and skill-pack passes run on BOTH paths;
+    raises. What t_6232f75a changed is the REPORTING: ``create_project``
+    treats a ``failed:`` TEMPLATE token as a failed profile step (a home
+    without its Role template is the thin-stub defect, not a pass) — the
+    payload/skill-pack/tier/orchpad tokens stay best-effort detail lines.
+    The payload and skill-pack passes run on BOTH paths;
     the TEMPLATE writer runs always on the create path but on the exists
     path only while the home is genuinely bare — MARKER-FIRST, so "bare"
     means the SOUL carries no ``## Role:`` marker (a missing/unreadable
@@ -1779,12 +1783,17 @@ def create_project(
           "retry": <reconstructed retry command, or None>,
         }
 
-    The registry is ALWAYS written at the end reflecting every step that
-    succeeded — even when a later step failed — so a half-created project is
-    recorded, never lost. Only a failed *repo* step withholds the registry
-    entry (``repo`` is the one mandatory field). Functional step failures
-    never escape as exceptions: they are collected into the report. Only a
-    genuinely unexpected error (not a LifecycleError) propagates.
+    The registry is written as soon as its own inputs exist — after the
+    repo/board/roadmap steps and BEFORE the profile step — because Step 6a's
+    template writer (``hscc.py orch``) resolves the project identity FROM the
+    registry (t_6232f75a: writing it last made every fresh project's template
+    fail rc=1). The entry's content never depended on the profile/session
+    steps, so a half-created project is still recorded, never lost: the write
+    happens before they run and a failed session leaves it in place. Only a
+    failed *repo* step withholds the entry (``repo`` is the one mandatory
+    field). Functional step failures never escape as exceptions: they are
+    collected into the report. Only a genuinely unexpected error (not a
+    LifecycleError) propagates.
 
     Atomicity of the profile + session pair (t_9a9aeab1): a profile CREATED
     by this run is rolled back (``hermes profile delete -y``, Hermes' own
@@ -1872,7 +1881,51 @@ def create_project(
     else:
         results.append({"id": "roadmap", "status": "skipped"})
 
+    # --- Step 5: registry entry — BEFORE the profile step (t_6232f75a, W2-1) ---
+    # WHY HERE: Step 6a's TEMPLATE writer (`hscc.py orch <project>`) resolves the
+    # project's identity — including its board — FROM the registry
+    # (orchestrators.py raises "unknown project ... not in the registry" and
+    # "no 'board' in the registry"). Writing this entry after the profile step
+    # made every FRESH project fail the template rc=1 — the thin-stub
+    # `<name>-orch` class the 6a-roles block exists to prevent — and the
+    # failure hid inside an ok step as a `template failed:rc=1` token.
+    # The "half-created project is still recorded, never lost" guarantee is
+    # unchanged by the move: this entry's CONTENT depends only on repo/board/
+    # topic/roadmap (steps 1-4, all done here), never on the profile/session
+    # steps, and those steps still run afterwards with a failed session still
+    # leaving the entry in place. A registry write failure stays a REPORTED
+    # failure (rc=1 + retry hint), never a traceback escaping the command
+    # (t_9a9aeab1 second-run confusion: the operator's rerun "registered" only
+    # because the first run died before the write; a crash here would leave the
+    # run state undocumented).
+    try:
+        ensure_registry(
+            registry_path,
+            name=name,
+            repo=repo,
+            board=name if include_board and any(
+                r["id"] == "board" and r["status"] == "ok" for r in results
+            ) else None,
+            topic=topic_val,
+            roadmap=roadmap_val,
+        )
+        results.append({"id": "registry", "status": "ok",
+                        "detail": f"registered {name}"})
+    except Exception as exc:
+        failed = True
+        results.append(
+            {
+                "id": "registry", "status": "failed",
+                "detail": f"registry write failed: {exc}",
+                "retry": f"flightdeck project new {name} --repo {repo} --apply",
+            }
+        )
+
     # --- Step 5a: orchestrator profile (<name>-orch) ---
+    # W2-1 (t_6232f75a): a profile CREATED by this run, tracked separately
+    # from the step status, so the session-failure rollback below still fires
+    # when the step reports a failed TEMPLATE on an otherwise-created home.
+    profile_created = False
     tier: dict = {}
     orchpad: dict = {}
     template: dict = {}
@@ -1885,6 +1938,7 @@ def create_project(
                               skills_report=skills,
                               plugins_report=plugins)
         detail = f"profile {name}-orch {prof}"
+        profile_created = prof == "created"
         # R5: an unseeded home is not silent. The tier write is best-effort, so its
         # outcome is reported rather than allowed to fail the step.
         if tier.get("status"):
@@ -1902,10 +1956,27 @@ def create_project(
         # the step detail, never a reason to fail project creation.
         if orchpad.get("status"):
             detail += f", orchpad: {orchpad['status']}"
-        results.append(
-            {"id": "profile", "status": "ok" if prof == "created" else "skipped",
-             "detail": detail}
-        )
+        # W2-1 (t_6232f75a): a FAILED template is a failed step. The other
+        # sub-tokens above are best-effort by design (R5 repair posture: a
+        # re-run finishes a half-provisioned home); the template is not — a
+        # profile whose SOUL never got the ``## Role:`` template is exactly
+        # the thin-stub ``<name>-orch`` that made ``hermes -p <name>-orch``
+        # unusable, and reporting it as ``ok`` with a ``template
+        # failed:rc=1`` clause buried in the detail hid a deterministic
+        # fresh-project defect from every green run.
+        if str(template.get("status", "")).startswith("failed:"):
+            failed = True
+            results.append(
+                {
+                    "id": "profile", "status": "failed", "detail": detail,
+                    "retry": f"flightdeck project new {name} --repo {repo} --apply",
+                }
+            )
+        else:
+            results.append(
+                {"id": "profile", "status": "ok" if prof == "created" else "skipped",
+                 "detail": detail}
+            )
     except LifecycleError as exc:
         failed = True
         results.append(
@@ -1951,9 +2022,11 @@ def create_project(
     # back through Hermes' own delete verb: no orphan stub <name>-orch profile
     # survives a half-finished run (the operator's brew-venv repro left one).
     # An already-existing profile ("skipped") is never deleted — not ours.
-    if session_failed and any(
-        r["id"] == "profile" and r["status"] == "ok" for r in results
-    ):
+    # Atomicity rollback (t_9a9aeab1) — keyed on profile_created (W2-1: a run
+    # whose TEMPLATE step failed still CREATED the home, and must roll it back
+    # too; keying on the step's ok status would leak the thin-stub orphan this
+    # whole defect class is about).
+    if session_failed and profile_created:
         if delete_profile(name, _run=_run):
             results = [r for r in results if r["id"] != "profile"]
             results.insert(
@@ -1970,34 +2043,10 @@ def create_project(
                            f"delete {name}-orch --yes"}
             )
 
-    # --- Step 6: registry entry (records every surface that succeeded) ---
-    # A registry write failure is a REPORTED failure (rc=1 + retry hint), not
-    # a traceback escaping the command (t_9a9aeab1 second-run confusion: the
-    # operator's rerun "registered" only because the first run died before the
-    # write; a crash here would leave the run state undocumented).
-    try:
-        ensure_registry(
-            registry_path,
-            name=name,
-            repo=repo,
-            board=name if include_board and any(
-                r["id"] == "board" and r["status"] == "ok" for r in results
-            ) else None,
-            topic=topic_val,
-            roadmap=roadmap_val,
-        )
-        results.append({"id": "registry", "status": "ok",
-                        "detail": f"registered {name}"})
-    except Exception as exc:
-        failed = True
-        results.append(
-            {
-                "id": "registry", "status": "failed",
-                "detail": f"registry write failed: {exc}",
-                "retry": f"flightdeck project new {name} --repo {repo} --apply",
-            }
-        )
-
+    # --- Report ---
+    # The registry was already written (Step 5 above); a session failure
+    # rolls the created profile back but leaves the entry — the half-created
+    # project stays recorded, never lost (docstring).
     retry = None
     if failed:
         retry = f"flightdeck project new {name} --repo {repo} --apply"
