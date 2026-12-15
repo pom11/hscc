@@ -74,6 +74,20 @@ enum SharedStore {
     static var containerAvailable: Bool {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) != nil
     }
+
+    /// Whether a `UserDefaults` handle for THIS build's group can be opened.
+    ///
+    /// The honest PAIR of the app's one permitted fallback: that fallback
+    /// fires on a NIL handle, so the flag reporting it has to be asked about
+    /// the same condition and not about a neighbouring one.
+    ///
+    /// `containerAvailable` alone could not have caught the apps-1.5.1 macOS
+    /// defect: an entitled-but-unauthorized iOS-style name resolves a
+    /// container URL there — macOS hands back a path for a group it will not
+    /// grant — while the suite handle still came back nil, which is exactly
+    /// when `SettingsStore` began writing to `.standard`. Two conditions, two
+    /// signals; the flag needs both.
+    static var suiteOpens: Bool { UserDefaults(suiteName: appGroupID) != nil }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,9 +204,26 @@ enum AppGroup {
     /// groups with no error anywhere. Those surfaces gate on
     /// `configuredSuiteName == nil` and show an error instead of writing.
     static var configuredSuiteName: String? {
-        guard let configured = Bundle.main.object(forInfoDictionaryKey: "HSCCAppGroup") as? String,
+        suiteNameForInfoKey("HSCCAppGroup")
+    }
+
+    /// The container an OLDER build of this target used, when the release
+    /// configures one (macOS only — see `HSCCLegacyAppGroup` in
+    /// macos-app/project.yml). nil on iOS, where the group never moved.
+    static var legacyConfiguredSuiteName: String? {
+        suiteNameForInfoKey("HSCCLegacyAppGroup")
+    }
+
+    /// The shared rule for both plist keys: a name must be present, non-empty,
+    /// expanded, and — for the team-prefixed macOS form — carry an actual
+    /// team. An unset `DEVELOPMENT_TEAM` expands to the empty string, which
+    /// would otherwise hand back `.com.hscc.mac`: a name as silently wrong as
+    /// the missing-key case this guard was written for.
+    private static func suiteNameForInfoKey(_ key: String) -> String? {
+        guard let configured = Bundle.main.object(forInfoDictionaryKey: key) as? String,
               !configured.isEmpty,
-              !configured.hasPrefix("$(") else {
+              !configured.hasPrefix("$("),
+              !configured.hasPrefix(".") else {
             return nil
         }
         return configured
@@ -243,6 +274,120 @@ enum AppGroup {
     // writer (via `AppThemeSelection` below). The surfaces it will drive are
     // still separate cards — nothing renders from this key yet.
     static let themeKey = "hscc.theme"
+
+    /// The marker `LegacyFactsMigration` writes into the NEW group once it has
+    /// looked. Deliberately not in `migratableKeys`: it is bookkeeping, not a
+    /// fact, and a key the extensions read is a key someone must define.
+    static let legacyMigratedKey = "hscc.legacyFactsImported"
+
+    /// Every key the first-launch import may copy
+    /// (`LegacyFactsMigration.migrate`). An explicit list, in one place, built
+    /// from the constants above rather than transcribed — a key that joins the
+    /// store later is a one-line addition here, and
+    /// `macos-app/scripts/legacy_facts_check.sh` fails the day a stored key
+    /// is missing from it.
+    static let migratableKeys: [String] = [
+        hostKey, portKey, fallbackHostsKey, lastWorkingHostKey,
+        clustersKey, activeClusterIDKey,
+        snapStateKey, snapModelCountKey, snapIdleMinutesKey, snapNodes,
+        snapTimestampKey, snapErrorKey, snapRunningKey, snapQueueKey, snapBlockedKey,
+        widgetSettingsKey, themeKey,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// First-launch import of facts an OLDER build stored somewhere else
+// ---------------------------------------------------------------------------
+//
+// Why this exists at all (apps 1.5.1 → 1.5.2, card t_b53d1281): moving macOS
+// from the iOS-style container to the team-prefixed one relocates the ONLY
+// place the desktop extension can read, so an upgrading operator's saved
+// cluster would otherwise read as "not configured" in both the widgets AND
+// the menu-bar app.
+//
+// The two places 1.5.1 data can actually be, tried in this order:
+//
+//   1. the container named by `HSCCLegacyAppGroup` — readable only on a Mac
+//      where that container was really granted (it was NOT on the fleet's,
+//      which is the defect this card fixes);
+//   2. the app's own `.standard` defaults, which is where 1.5.1's ONE
+//      permitted fallback put every value when the group handle was nil.
+//
+// Writes go only to the new group (contract rule 5: writes are the app's);
+// neither legacy location is written to, and the whole pass runs once.
+enum LegacyFactsMigration {
+    /// What one pass did. Returned, not logged-and-forgotten: the caller can
+    /// surface it, and a headless gate can assert it.
+    struct Outcome: Equatable {
+        /// False when the marker was already there — nothing was read or written.
+        var ran: Bool
+        /// The keys that got a value, in `AppGroup.migratableKeys` order.
+        var copiedKeys: [String]
+        /// One entry per copied key: which legacy source answered it.
+        var sources: [String]
+    }
+
+    /// Copy every key the older build had into `target`, first source wins.
+    ///
+    /// PARAMETER-DRIVEN on purpose. `UserDefaults(suiteName:)` hands back a
+    /// SHARED handle per suite name, so a gate that passed the same name twice
+    /// would "prove" the copy by reading the same object twice — the two names
+    /// must differ for the assertion to mean anything, and a caller-supplied
+    /// list is what lets a gate name them at all.
+    @discardableResult
+    static func migrate(target: UserDefaults,
+                        legacy: [(name: String, defaults: UserDefaults)],
+                        keys: [String] = AppGroup.migratableKeys,
+                        markerKey: String = AppGroup.legacyMigratedKey) -> Outcome {
+        guard !target.bool(forKey: markerKey) else {
+            return Outcome(ran: false, copiedKeys: [], sources: [])
+        }
+        var copied: [String] = []
+        var sources: [String] = []
+        for key in keys {
+            for source in legacy {
+                guard let value = source.defaults.object(forKey: key) else { continue }
+                target.set(value, forKey: key)
+                copied.append(key)
+                sources.append(source.name)
+                break
+            }
+        }
+        // Set even when nothing was found: a second scan on every launch, for a
+        // location that will never gain data, is a bug waiting for a future key.
+        target.set(true, forKey: markerKey)
+        if !copied.isEmpty {
+            NSLog("HSCC: imported %d pre-team-prefix fact(s) into the App Group (%@): %@",
+                  copied.count,
+                  Set(sources).sorted().joined(separator: "+"),
+                  copied.joined(separator: ","))
+        }
+        return Outcome(ran: true, copiedKeys: copied, sources: sources)
+    }
+
+    /// The app-side entry point: the new group, the legacy container where the
+    /// release names one, then the app's own defaults.
+    ///
+    /// Runs once, at launch, BEFORE any store reads the suite. No-op when the
+    /// build names no legacy group (every iOS target, and any bare harness),
+    /// so an iOS build never pulls its `.standard` defaults into the group.
+    @discardableResult
+    static func runAtLaunch() -> Outcome {
+        // No fallback here, deliberately: with no group handle there is
+        // nothing to import INTO, and inventing one from `.standard` would
+        // read like a success while the extensions still see nothing. The
+        // missing handle is what `appGroupUnavailable` reports, not this.
+        guard let suite = UserDefaults(suiteName: AppGroup.suiteName) else {
+            return Outcome(ran: false, copiedKeys: [], sources: [])
+        }
+        var legacy: [(name: String, defaults: UserDefaults)] = []
+        if let legacyName = AppGroup.legacyConfiguredSuiteName,
+           let old = UserDefaults(suiteName: legacyName) {
+            legacy.append((name: "group", defaults: old))
+            legacy.append((name: "standard", defaults: .standard))
+        }
+        return migrate(target: suite, legacy: legacy)
+    }
 }
 
 // ---------------------------------------------------------------------------
