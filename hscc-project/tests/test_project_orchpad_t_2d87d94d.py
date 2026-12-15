@@ -13,11 +13,17 @@ HERMES_HOME. No hermes CLI, no pip, no network, no live profile tree.
 import argparse
 import json
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from flightdeck.commands import project as project_cmd
 from flightdeck.core import project_lifecycle as lifecycle
+
+# sibling-suite helper (precedent: test_project_runtime_delegation.py)
+sys.path.insert(0, str(Path(__file__).parent))
+from test_project_lifecycle import writer_success  # noqa: E402
 
 
 @pytest.fixture
@@ -49,6 +55,10 @@ class Runner:
 
     def __call__(self, cmd, cwd):
         self.calls.append(list(cmd))
+        # t_6232f75a: success-path writer answers (see writer_success).
+        rep = writer_success(cmd)
+        if rep is not None:
+            return rep
         if cmd[:2] == ["hermes", "profile"]:
             verb = cmd[2]
             if verb == "list":

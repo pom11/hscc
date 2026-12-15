@@ -17,12 +17,19 @@ import argparse
 import io
 import json
 import subprocess
+import sys
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import pytest
 
 from flightdeck.commands import project as project_cmd
 from flightdeck.core import project_lifecycle, registry, session_discovery
+
+# reuse the sibling suite's writer-answer helper (precedent:
+# test_project_runtime_delegation.py imports these fakes across files)
+sys.path.insert(0, str(Path(__file__).parent))
+from test_project_lifecycle import writer_success  # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -62,6 +69,12 @@ class FakeRun:
         if self.fail_cmd and cmd[: len(self.fail_cmd)] == list(self.fail_cmd):
             self.fail_cmd = None
             return self._proc(cmd, 1, "", self.fail_stderr)
+        # Success-path writers get success reports (t_6232f75a): a failed
+        # TEMPLATE now fails the profile step, so a green-path fake must not
+        # answer the JSON-parsing writer callers with empty stdout.
+        rep = writer_success(cmd)
+        if rep is not None:
+            return rep
 
         if cmd[0] == "hermes":
             if cmd[1] == "profile":

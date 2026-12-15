@@ -134,6 +134,31 @@ def _db_provider(db):
     return _open
 
 
+def writer_success(cmd):
+    """A success report for a Step 6a-roles writer call, else None.
+
+    The writers' callers PARSE subprocess stdout as JSON, so a canned
+    success-path runner that answers them with empty stdout produces a
+    ``failed:unparseable ...`` token — and since t_6232f75a a failed TEMPLATE
+    fails the profile step. Any whole-flow fake must answer the writers the
+    way succeeding writers answer; shared by the sibling suites that drive
+    ``create_project`` end to end.
+    """
+    joined = " ".join(str(c) for c in cmd)
+    if "install_payload.py" in joined:
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"installed": ["hscc-cluster"]}), "")
+    if any(str(c).endswith(os.path.join("hscc-roles", "hscc.py")) for c in cmd):
+        if "orch-sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(
+                {"profiles": [{"profile": "x", "soul": "unchanged",
+                               "skills_added": [],
+                               "skills_missing_source": []}]}), "")
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"changed": True}), "")
+    return None
+
+
 class FakeKanban:
     """A stand-in for ``hermes_cli.kanban_db``: ``board_exists`` + ``create_board``.
 
