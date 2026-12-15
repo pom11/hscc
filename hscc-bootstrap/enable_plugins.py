@@ -88,10 +88,15 @@ WORKER_PROXY_URL = os.environ.get("HSCC_WORKER_PROXY_URL", "http://localhost:400
 WORKER_MODEL = os.environ.get("HSCC_WORKER_MODEL", "worker-model")
 WORKER_PROXY_KEY = os.environ.get("HSCC_WORKER_PROXY_KEY", "sk-sparkrun")
 DEFAULT_ASSIGNEE = os.environ.get("HSCC_DEFAULT_ASSIGNEE", "worker")
-# Concurrency: board-wide cap + per-profile cap. Defaults sized so the single
-# `worker` catch-all role can run many tasks in parallel (the proxy spreads them).
-MAX_IN_PROGRESS = int(os.environ.get("HSCC_MAX_IN_PROGRESS", "30"))
-MAX_IN_PROGRESS_PER_PROFILE = int(os.environ.get("HSCC_MAX_IN_PROGRESS_PER_PROFILE", "10"))
+# Concurrency: board-wide cap + per-profile cap. Defaults are the FLEET answer
+# — the same 10/3 that preserve_gateway_env.hscc_gateway_env() re-asserts into
+# the gateway plist and that the live ~/.hermes/config.yaml carries. They used
+# to be 30/10 (t_dd03a5c7 / W1 t_fa5bc898): the fleet's 10/3 lived ONLY as
+# gateway-plist env, and a bootstrap CLI run never has that env, so every
+# fresh home was fill-wired to the old loose pair — the named 30/10 footgun.
+# Env stays the override; fill-if-absent keeps any cap a config already names.
+MAX_IN_PROGRESS = int(os.environ.get("HSCC_MAX_IN_PROGRESS", "10"))
+MAX_IN_PROGRESS_PER_PROFILE = int(os.environ.get("HSCC_MAX_IN_PROGRESS_PER_PROFILE", "3"))
 # WS4 review flow: auto-pair a reviewer task behind each coder/role task, and
 # escalate after N consecutive rejects (the circuit breaker's failure_limit).
 REVIEW_ROLES = os.environ.get(
@@ -99,10 +104,14 @@ REVIEW_ROLES = os.environ.get(
     "worker,coder,backend-engineer,frontend-engineer,ml-engineer,data-engineer,devops-engineer").split(",")
 REVIEWER_PROFILE = os.environ.get("HSCC_REVIEWER_PROFILE", "reviewer")
 REJECT_ESCALATE_LIMIT = int(os.environ.get("HSCC_REJECT_ESCALATE_LIMIT", "3"))
-# Subagent parallelism per delegate batch — sized for the worker pool (the proxy
-# load-balances across worker GPUs). Spawn depth stays flat (1) by default;
+# Subagent parallelism per delegate batch. Default 2 = live parity
+# (t_dd03a5c7): the live config has carried 2 since the operator set it, and
+# the old code default 9 was the same footgun shape as the 30/10 caps — a
+# loose default a fresh home would be wired to. An operator who grows the
+# worker pool raises this via HSCC_MAX_CONCURRENT_CHILDREN (or edits config;
+# fill-if-absent then preserves it). Spawn depth stays flat (1) by default;
 # nesting (2+) multiplies cost and is opt-in.
-MAX_CONCURRENT_CHILDREN = int(os.environ.get("HSCC_MAX_CONCURRENT_CHILDREN", "9"))
+MAX_CONCURRENT_CHILDREN = int(os.environ.get("HSCC_MAX_CONCURRENT_CHILDREN", "2"))
 # Gateway LAN IPs — env-overridable; defaults match the live HSCC topology.
 # ORCH_MODEL_HOST: the orchestrator vLLM node (runs models :8000)
 # GATEWAY_HOST: the gateway Mac Studio (runs Hermes + dashboard :3000 + LB :4000)
@@ -770,8 +779,8 @@ def _ensure_delegation(cfg):
     # is deliberate — it throttles fan-out to protect the fleet under load — so
     # we preserve it and NEVER raise it back toward the default. Only fill when
     # the key is absent or not an int-like value. This is a safety cap; silently
-    # replacing the operator's 2 with 9 is exactly the reversion a bootstrap
-    # must not do.
+    # replacing the operator's 1 with the default is exactly the reversion a
+    # bootstrap must not do.
     cur = d.get("max_concurrent_children")
     if not _is_int_like(cur):
         d["max_concurrent_children"] = MAX_CONCURRENT_CHILDREN
