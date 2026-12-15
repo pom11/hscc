@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>HSCCAppGroup</key>
 	<string>$(HSCC_APP_GROUP)</string>
+	<key>HSCCLegacyAppGroup</key>
+	<string>$(HSCC_LEGACY_APP_GROUP)</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
