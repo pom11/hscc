@@ -100,10 +100,20 @@ def _env(sandbox):
            if k not in ("HERMES_HOME", "HSCC_DIR", "HERMES_SCRIPTS",
                         "RECIPES_DIR", "HSCC_REGISTRY", "HERMES_BIN",
                         "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE",
+                        "HERMES_KANBAN_HOME",
                         "HERMES_DELEGATED_CHILD_CONTEXT", "HSCC_BOOTSTRAP_SH",
                         "PYTHONPATH", "TMUX")}
     env.update({
         "HERMES_HOME": str(sandbox["hermes"]),
+        # The sandbox OWNS its kanban root. Before the leg-level
+        # _hermetic_kanban_home fence this held only by accident: an unset
+        # HERMES_KANBAN_HOME made the children resolve the board root from
+        # their sandboxed HERMES_HOME. The fence (and any real
+        # HERMES_KANBAN_HOME in a developer's shell) is inherited by these
+        # children and outranks HERMES_HOME, so an un-pinned child wrote its
+        # board under the FENCE while _current_board read the sandbox —
+        # "default" != "general" on every provisioned-board assert.
+        "HERMES_KANBAN_HOME": str(sandbox["hermes"]),
         "HSCC_DIR": str(sandbox["hscc"]),
         "HERMES_SCRIPTS": str(sandbox["home"] / "scripts"),
         "RECIPES_DIR": str(sandbox["home"] / "recipes"),
