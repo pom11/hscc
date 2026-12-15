@@ -50,6 +50,10 @@ EXPECTED_RUN_ALL_ROWS = (
     "project_chat_ready",
     "autodown_interlock",    # GAP-F-6 (#161)
     "dispatcher_self_heal",  # GAP-F-7 (#161)
+    "waker_panes",           # W4 (t_8da156b4)
+    "proxy_watchdog",        # W4 (t_8da156b4)
+    "drift_heal_loop",       # W4 (t_8da156b4)
+    "unreleased_commits",    # W4 (t_8da156b4)
 )
 
 
@@ -183,6 +187,21 @@ def _hermetic_new_checks_overrides(tmp_path, healthy=True):
     # the real ~/.hscc/dispatcher_recover.json even if the redirect misses.
     recover_absent = tmp_path / "nope_dispatcher_recover.json"
 
+    # W4 (t_8da156b4) — the four blind-spot rows. Without these the run_all
+    # tests would reach the operator's live tmux (pane sweep), the live
+    # proxy stream row and :4000, the live heal-breaker ledger, and the
+    # live repo's git history.
+    #   waker_panes: zero boards is the honest "fresh host" answer — the
+    # per-board paths are pinned in TestCheckWakerPanes.
+    #   proxy_watchdog: a supervised proxy at streak 0 with :4000 bound.
+    #   drift_heal_loop: an empty strike ledger.
+    #   unreleased_commits: a .git marker in the stub repo + a fake git
+    #     runner answering 0 (installed == trunk).
+    (tmp_path / "repo" / ".git").mkdir(exist_ok=True)
+
+    def _fake_git_run(argv, timeout):
+        return 0, "0\n"
+
     return {
         "script": str(sweep),
         "python": sys.executable,
@@ -196,6 +215,25 @@ def _hermetic_new_checks_overrides(tmp_path, healthy=True):
         "balancer_module": str(tmp_path / "sparkrun_balancer.py"),
         "interlock_state_file": str(interlock),
         "recover_state_file": str(recover_absent),
+        "boards_fn": (lambda: {}) if healthy else
+                     (lambda: {"alpha": str(tmp_path / "b.db")}),
+        "activity_fn": (lambda db, now, window: {"open": 0, "recent": 0})
+                       if healthy else
+                       (lambda db, now, window: {"open": 2, "recent": 0}),
+        "resolve_fn": (lambda board, orch_map=None: "alpha-orch"),
+        "pane_fn": (lambda: [{"profile": "alpha-orch"}]) if healthy else
+                   (lambda: []),
+        "config_fn": lambda: {"orch_map": {}, "skip_boards": []},
+        "paused_fn": lambda: set(),
+        "state_read_fn": (lambda name: {"relaunch_streak": 0}) if healthy
+                         else (lambda name: {"relaunch_streak": 96}),
+        "bind_probe": (lambda: True) if healthy else (lambda: False),
+        "snapshot_fn": (lambda now=None, window=None: {"nodes": []})
+                       if healthy else
+                       (lambda now=None, window=None:
+                        {"nodes": [{"node": "node-a", "strikes": 99}]}),
+        "installed_version": "9.9.9",
+        "git_run": _fake_git_run,
         # deployed_vs_released pins (GAP-E-2): deployed side is the plugins
         # dir every run_all test already plants; released side is the fake
         # keg above; the preserve manifest points at a deliberately absent
