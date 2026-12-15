@@ -742,6 +742,39 @@ def test_created_profile_rolled_back_when_session_step_fails(tmp_path):
     assert results["ok"] is False
 
 
+def test_created_profile_rolls_back_even_when_template_step_failed(tmp_path):
+    """W2-1 (t_6232f75a): rollback keys on profile_created, not step status.
+
+    Pre-fix the rollback fired only when the profile step reported ``ok`` —
+    once a failed template started failing the step, keying on its status
+    would have leaked exactly the orphan stub this guard exists to prevent.
+    """
+    import os as _os
+    import subprocess as _sp
+
+    hermes = FakeHermes(exists=())
+    base = FakeRunner(hermes)
+    roles_mark = _os.path.join("hscc-roles", "hscc.py")
+
+    def runner(cmd, cwd):
+        proc = base(cmd, cwd)
+        if any(str(c).endswith(roles_mark) for c in cmd) and "orch-sync" not in cmd:
+            return _sp.CompletedProcess(cmd, 1, "", "unknown project")
+        return proc
+
+    results = lifecycle.create_project(
+        **_args(tmp_path),
+        _run=runner,
+        _session_db=lambda profile: None,  # session step fails too
+        _kanban=FakeKanban(),
+    )
+    steps = {s["id"]: s for s in results["steps"]}
+    assert steps["profile"]["status"] == "rolled_back"
+    assert hermes.profile_delete_calls == ["probe-orch"]
+    assert hermes._exists == []
+    assert results["ok"] is False
+
+
 def test_existing_profile_never_deleted_on_session_failure(tmp_path):
     hermes = FakeHermes(exists=("probe-orch",))
     results = lifecycle.create_project(

@@ -255,6 +255,66 @@ def test_create_project_includes_profile_and_session_steps():
     assert "template applied" in steps["profile"]["detail"]
 
 
+def test_template_failure_fails_the_profile_step():
+    """W2-1 (t_6232f75a): the hidden-failure class, pinned.
+
+    Pre-fix, a failing template left the profile step ``ok`` with the
+    failure buried in the detail line — every fresh project shipped the
+    thin-stub home this way. A ``failed:`` template token must fail the
+    STEP (and the run) with a retry hint.
+    """
+    base = FakeRunner(FakeHermes(exists=()))
+    roles_mark = os.path.join("hscc-roles", "hscc.py")
+
+    def runner(cmd, cwd):
+        proc = base(cmd, cwd)
+        if any(str(c).endswith(roles_mark) for c in cmd) and "orch-sync" not in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, "",
+                "unknown project 'myproj': not in the registry and not "
+                "the `general` sentinel")
+        return proc
+
+    results = lifecycle.create_project(
+        **_default_project_args(),
+        _run=runner,
+        _session_db=_db_provider(FakeSessionDB()),
+        _kanban=FakeKanban(),
+    )
+    steps = _steps_by_id(results)
+    assert steps["profile"]["status"] == "failed"
+    assert "template failed:rc=1" in steps["profile"]["detail"]
+    assert "unknown project" in steps["profile"]["detail"]
+    assert results["ok"] is False
+    assert steps["profile"]["retry"] == (
+        "flightdeck project new myproj --repo /tmp/fakerepo_lifecycle_x --apply")
+
+
+def test_other_writer_failures_stay_best_effort():
+    """The t_20559af9 posture, re-pinned from the other side: payload /
+    skills failures remain detail tokens, not step failures."""
+    base = FakeRunner(FakeHermes(exists=()))
+
+    def runner(cmd, cwd):
+        proc = base(cmd, cwd)
+        joined = " ".join(str(c) for c in cmd)
+        if "install_payload.py" in joined or "orch-sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "writer down")
+        return proc
+
+    results = lifecycle.create_project(
+        **_default_project_args(),
+        _run=runner,
+        _session_db=_db_provider(FakeSessionDB()),
+        _kanban=FakeKanban(),
+    )
+    steps = _steps_by_id(results)
+    assert steps["profile"]["status"] == "ok"
+    assert results["ok"] is True
+    assert "payload failed:rc=1" in steps["profile"]["detail"]
+    assert "skills failed:rc=1" in steps["profile"]["detail"]
+
+
 def test_create_project_is_idempotent_for_profile_and_session():
     db = FakeSessionDB(titled=("myproj",))
     results = lifecycle.create_project(
