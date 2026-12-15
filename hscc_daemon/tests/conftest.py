@@ -427,6 +427,13 @@ def _isolate_hscc(tmp_path, monkeypatch):
             # tick into "cooldown" and silently skip its repair. Rebound
             # fresh, same reason as above.
             (health, "_drift_last_scoped_repair", {}),
+            # health.py (t_46f124bb) — the per-UNIT never-served cap of the
+            # scoped backend-drift repair + its alert latch. Same order-hazard:
+            # a test that capped (node, port) would make the NEXT test's
+            # repair refuse, or a test that alerted would find notify empty.
+            # Rebound fresh, same reason as above.
+            (health, "_drift_repair_never_served", {}),
+            (health, "_drift_repair_cap_alerted", set()),
             # health.py (t_cbc4daa7) — the dead-in-Up /v1/models refusal
             # streaks. In-process only, but a test leaving a 1..N-1 streak on
             # a shared (node, port) would make the NEXT test's first refusal

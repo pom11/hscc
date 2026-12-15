@@ -378,3 +378,34 @@ def _reset_latch():
     reaching the next test — the suite must not pass or fail on ORDER.
     """
     health._reset_paused_stale_router_state()
+
+
+# ── t_46f124bb: the F1 grace's evidence seam ─────────────────────────────
+# The scoped drift repair now consults the SHARED _unit_is_still_loading
+# before recreating: it resolves container age through sparkrun (fence-
+# blocked here) and fails CLOSED when it has no age at all. These
+# scenarios are about a backend that WAS serving and then died, so they
+# now carry that history explicitly: an OLD, already-served container for
+# every (node, port), as a fake state seam. The tests' own assertions do
+# not change — without this, every drift recreate would correctly shield.
+_GRACE_OLD_TS = 1_600_000_000.0
+
+
+class _AllServed:
+    def get(self, key, default=None):
+        return {"created_ts": _GRACE_OLD_TS, "has_served": True}
+
+    def __setitem__(self, key, value):
+        pass
+
+    def pop(self, key, default=None):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _units_had_served(monkeypatch):
+    monkeypatch.setattr(health, "_worker_container_created_ts",
+                        lambda node, port: _GRACE_OLD_TS)
+    monkeypatch.setattr(health, "_worker_container_state", _AllServed())
+    monkeypatch.setattr(health, "_save_worker_container_state",
+                        lambda: None)

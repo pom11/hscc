@@ -113,6 +113,24 @@ _worker_last_autoheal = {}   # (node, port) -> wall-clock ts of last auto-heal
 # purpose — a restart may re-attempt, it may not double-issue inside a window).
 _drift_last_scoped_repair = {}
 
+# Per-unit never-served cap — the UNIT-keyed companion of the F5 breaker
+# (t_46f124bb). F5 is NODE-keyed with a 900 s window (heal_breaker), which is
+# structurally blind to a drift-repair loop: a unit repaired at a cadence of
+# >= cooldown can never fit HEAL_BREAKER_MAX=6 strikes inside that window.
+# Measured .247 incident 2026-12-15: 44 recreates of ONE still-loading unit
+# at ~10-min cadence over 8 h, ZERO breaker trips. The window is the wrong
+# instrument for this shape anyway — the invariant is a SERVE event, not a
+# clock: a unit recreated N times since it last served is being destroyed
+# mid-load, not recovered. Count is CONSECUTIVE (durable has_served clears
+# the slate when the unit finally answers /health), so a legitimately
+# recovered unit gets a fresh budget. In-memory like _drift_last_scoped_repair
+# above, on the same documented purpose: a daemon restart may re-attempt;
+# it may not keep hammering inside one daemon's life without tripping.
+DRIFT_REPAIR_MAX_NEVER_SERVED = int(
+    os.environ.get("HSCC_DRIFT_REPAIR_MAX_NEVER_SERVED", "3"))
+_drift_repair_never_served = {}    # (node, port) -> consecutive never-served recreates
+_drift_repair_cap_alerted = set()  # keys already alerted at the cap (latch, like heal_breaker)
+
 # Durable per-unit container-age bookkeeping — the signal the startup grace
 # keys on. For each (node, port): the container's creation epoch (from docker
 # inspect) and whether that container has ever answered /health. PERSISTED to
@@ -3004,10 +3022,23 @@ def _repair_drifted_backends(dead_hostports, now=None):
     F2/F5/F1 discipline mirrors the worker stream (check_workers' auto-heal
     block): the proxy tick already holds the ``proxy-relaunch`` lease (F2) —
     held ACROSS this call so a sibling stream sees one repair in flight — and
-    the F5 breaker strike is per-UNIT (node, port), the same key the worker
-    stream strikes, so the two streams cannot double- or zero-count a unit.
-    The per-unit cooldown reuses ``WORKER_AUTOHEAL_COOLDOWN_MINUTES`` so the
-    window is one documented knob, not a new one.
+    the F5 breaker gate runs per attempted repair, ahead of the issue (a tick
+    that does nothing must not count as something). The per-unit cooldown
+    reuses ``WORKER_AUTOHEAL_COOLDOWN_MINUTES`` so the window is one
+    documented knob, not a new one.
+
+    TWO GATES AHEAD OF THE STRIKE (t_46f124bb, the live .247 loop):
+      * F1 LOAD GRACE — a drift-dead backend is exactly a backend not
+        answering the probe, INCLUDING every still-loading container, so the
+        SHARED :func:`_unit_is_still_loading` predicate guards this path too.
+        Without it, a unit that needs more than a cooldown to load is
+        destroyed on every cooldown tick and can never come up (measured: 44
+        recreates of one still-loading unit over 8 h).
+      * PER-UNIT NEVER-SERVED CAP — F5's node-keyed 900 s window is
+        arithmetically blind to a >= cooldown loop (at most 2-3 strikes ever
+        fit inside it), which is why 44 recreates rode ZERO breaker trips.
+        :data:`DRIFT_REPAIR_MAX_NEVER_SERVED` counts recreates since the
+        unit last served and refuses with an operator alert past the cap.
 
     Returns (handled, note). ``handled`` False with a WHY-note means this is
     not a scoped case and the caller must take the global restart path,
@@ -3032,6 +3063,57 @@ def _repair_drifted_backends(dead_hostports, now=None):
                 "re-issuing, and not restarting the proxy for it")
             acted.append((label, "cooldown"))
             continue
+        # F1 LOAD GRACE — the SHARED predicate, same semantics as the
+        # worker-stream auto-heal call site (5705): fail_closed=True, because
+        # a scoped drift recreate is the same destructive force-recreate this
+        # call issues. Ahead of EVERY strike and stamp: a grace-skip does
+        # nothing and must count as nothing (the t_8e5ab6cb ordering rule).
+        if _unit_is_still_loading(key, node, port, now, fail_closed=True):
+            log(f"proxy drift repair: backend {hp} — container younger than "
+                f"{WORKER_AUTOHEAL_LOAD_GRACE}s and has never served — still "
+                "loading, NOT recreating it (the router keeps the dead "
+                "backend until the load completes or the grace expires)")
+            acted.append((label, "load grace"))
+            continue
+        # PER-UNIT NEVER-SERVED CAP (module constant, t_46f124bb). Keyed on
+        # the durable has_served fact: a unit that served since this stream's
+        # last recreate starts a fresh budget; one that has been recreated
+        # DRIFT_REPAIR_MAX_NEVER_SERVED times without EVER serving is being
+        # destroyed mid-load in a loop, and the loop stops HERE with a loud,
+        # latch-once operator alert (heal_breaker's de-dup discipline).
+        rec = _worker_container_state.get(key)
+        if rec and rec.get("has_served"):
+            _drift_repair_never_served.pop(key, None)
+            _drift_repair_cap_alerted.discard(key)
+        n_never_served = _drift_repair_never_served.get(key, 0)
+        if n_never_served >= DRIFT_REPAIR_MAX_NEVER_SERVED:
+            if key not in _drift_repair_cap_alerted:
+                _drift_repair_cap_alerted.add(key)
+                msg = (f"Stopped drift repair for unit {label} ({node}:{port}) "
+                       f"after {n_never_served} recreates that never served — "
+                       f"each one destroyed a load in progress. The router "
+                       f"still points at this backend: that is a deployment "
+                       f"problem (check heal-*.log / hscc heal-status {node}), "
+                       f"not one more recreate. A daemon restart or the unit "
+                       f"answering /health re-arms it.")
+                log(f"proxy drift repair: backend {hp} — {msg}", "ERROR")
+                try:
+                    send_macos_notification("HSCC: drift repair capped", msg,
+                                            priority="high")
+                except Exception:
+                    pass
+                emit_event("drift_repair.capped", {
+                    "node": node, "port": port, "unit": label,
+                    "recreates": n_never_served,
+                    "cap": DRIFT_REPAIR_MAX_NEVER_SERVED,
+                    "severity": "critical",
+                }, source="health")
+            else:
+                log(f"proxy drift repair: backend {hp} — still refusing "
+                    f"({n_never_served} never-served recreates, cap "
+                    f"{DRIFT_REPAIR_MAX_NEVER_SERVED})", "WARN")
+            acted.append((label, f"never-served cap ({n_never_served})"))
+            continue
         allowed, note = _note_heal_action(node, port, "worker-relaunch",
                                           f"proxy-drift: {label}")
         if not allowed:
@@ -3039,6 +3121,7 @@ def _repair_drifted_backends(dead_hostports, now=None):
             acted.append((label, f"breaker: {note}"))
             continue
         _drift_last_scoped_repair[key] = now
+        _drift_repair_never_served[key] = n_never_served + 1
         res = _autoheal_worker_fn(key, f"proxy-drift: {label}", node, port)
         status = (res.get("status") or res.get("ok") or res.get("error") or "?")
         log(f"proxy drift repair: backend {hp} → unit {label} recreate "
