@@ -122,7 +122,7 @@ def main() -> int:
     assert not str(home).startswith(str(REAL_HOME)), home
     (home / ".hermes").mkdir()
     iso = home / "iso"
-    (iso / "logs").mkdir()
+    (iso / "logs").mkdir(parents=True)
     repo = iso / "dev" / NAME
     for k in list(os.environ):
         if k.startswith(UNSET_PREFIXES):
