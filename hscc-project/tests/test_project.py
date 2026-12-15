@@ -387,6 +387,26 @@ def test_new_apply_creates_everything_and_repairs(tmp_path, capsys):
     assert len(registry.load_registry(reg)) == 1
 
 
+def test_new_apply_prints_merge_queue_enable(tmp_path, capsys):
+    """FIX W2-3: a created project's panel names its queue-enable command.
+
+    The queue is default-OFF for a new project (no declared gates ->
+    merge_queue.default_reason reports "no gates"), and a CLI enable override
+    without gates buys nothing, so `project new` deliberately writes NO state
+    entry — the pinned fix is the printed command, not a registration."""
+    reg = _reg(tmp_path)
+    run, tg, kb = FakeRun(), FakeTG(), FakeKanban()
+    rc = project_cmd.cmd_new(_ns(
+        name="zeta", repo=str(tmp_path / "zeta"), registry=reg,
+        run=run, client=tg, kanban=kb, session_db=_db_session("zeta"),
+        apply=True,
+    ))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "next steps:" in out
+    assert "hscc merge-queue enable zeta" in out
+
+
 # --------------------------------------------------------------------------- #
 # idempotency of each step, run twice, in isolation
 # --------------------------------------------------------------------------- #
