@@ -93,9 +93,8 @@ DEFAULT_BACKOFF_S = 900
 #: survives the per-tick stamp and the log stays rate-limited to one line per
 #: window instead of one per 30 s tick.
 PANELESS_STATE_KEY = "paneless"
-#: The two reasons a nudge target can be confirmed unreachable (stable
-#: vocabulary — both go into the state document, the tick report and the stream
-#: message, so a doctor/verify row added later greps these, not prose).
+#: Stable vocabulary — goes into the state document, the tick report and the
+#: stream message, so a doctor/verify row added later greps these, not prose.
 #: ``retired-orch-profile``: the profile's own ``SOUL.md`` carries
 #: ``main_orch.RETIRED_MARKER`` — hscc's migration retired it in place and the
 #: retirement text says outright "do not create, dispatch or claim work here".
@@ -119,6 +118,22 @@ REASON_LEGACY_IDENTITY = "legacy-cluster-identity"
 #: this profile, or the resolved target no longer being the parked one (an
 #: operator ``orch_map`` remap releases the park on its very next tick).
 REASON_NO_PANE_PERSISTENT = "no-pane-persistent"
+#: The FOURTH reason (FIX W2-4, t_fa5c6ab5) — and the only TRANSIENT one:
+#: zero panes AND the target's profile directory was created inside the
+#: first-run grace window. This is a fresh ``<board>-orch`` from
+#: ``hscc project new`` whose operator has not opened its pane yet — the
+#: exact state ``project new`` leaves behind by construction, which is how
+#: the orchpad ~2200-failed-wake loop was BORN (t_a5970748). Unlike the two
+#: retirement reasons, :func:`tick` DEFERS on this one: the batch is KEPT
+#: (pending), nothing is attempted, and the accumulated wake goes out the
+#: moment a pane appears, or normal retry resumes when the grace expires.
+REASON_FRESH_GRACE = "fresh-orch-grace"
+#: How long a never-paned fresh profile earns that deferral, seconds from the
+#: profile directory's creation (FIX W2-4). One day covers "created at 10:00,
+#: operator opens the pane when they next sit down"; after it the board
+#: belongs to the ordinary retry/backoff path — the grace is bounded, never
+#: a permanent mute.
+DEFAULT_FRESH_GRACE_S = 86_400
 #: Longest tail of distinct event lines in one nudge before "+N more".
 MAX_LINES = 6
 #: Truncation budgets (stopgap-identical).
@@ -316,8 +331,9 @@ def backoff_seconds_left(ent, now, backoff_s=DEFAULT_BACKOFF_S,
     return left if left > 0 else 0.0
 
 
-def paneless_reason(pane_count, retired=False, legacy_identity=False):
-    """Why a nudge to this orchestrator target can NEVER land, or ``None``.
+def paneless_reason(pane_count, retired=False, legacy_identity=False,
+                    fresh_grace=False):
+    """Why a nudge to this orchestrator target can NEVER land right now, or ``None``.
 
     THE TWO-HALF RULE (t_7b2d3dba). A board is skipped only when BOTH hold:
 
@@ -335,17 +351,28 @@ def paneless_reason(pane_count, retired=False, legacy_identity=False):
     point of the conjunction:
 
       * (A) alone is the ordinary dead-pane case t_f1122b7a already owns: the
-        operator's own orchestrator pane, briefly gone. Retrying (bounded by the
-        backoff) is right, because when they reopen it the accumulated batch
-        must still go out. Silencing it would lose the wake.
+        operator's own orchestrator pane, briefly gone. Retrying (bounded by
+        the backoff) is right, because when they reopen it the accumulated
+        batch must still go out. Silencing it would lose the wake.
       * (B) alone would blind a nudge that still WORKS: a retired profile with a
         pane open in tmux can be talked to, and a label must never switch off a
         delivery that lands.
 
+    THE THIRD, TRANSIENT EVIDENCE (FIX W2-4, t_fa5c6ab5): (A) + ``fresh_grace``
+    — the target's profile directory was created inside the first-run grace
+    window — returns :data:`REASON_FRESH_GRACE`. It joins the skip VERDICT but
+    not the skip CONSEQUENCE: :func:`tick` treats that one reason specially and
+    DEFERS instead of draining, because a never-paned fresh orch from
+    ``project new`` is expected to have a pane the moment the operator follows
+    the printed checklist, and the wakes it missed during grace must still go
+    out then. It is bounded twice over — a pane appearing, or the directory
+    ageing past the window — so it can never become a permanent mute.
+
     A FAILED sweep is not "zero panes": blindness is unknown and unknown never
     skips. The caller enforces that (:func:`make_paneless_checker`); this
-    function takes a count and two booleans instead of doing the reading itself,
-    which is what makes the verdict testable with no tmux in the process at all.
+    function takes a count and three booleans instead of doing the reading
+    itself, which is what makes the verdict testable with no tmux in the
+    process at all.
     """
     if pane_count != 0:
         return None
@@ -353,6 +380,8 @@ def paneless_reason(pane_count, retired=False, legacy_identity=False):
         return REASON_RETIRED_PROFILE
     if legacy_identity:
         return REASON_LEGACY_IDENTITY
+    if fresh_grace:
+        return REASON_FRESH_GRACE
     return None
 
 
@@ -1485,6 +1514,26 @@ def tick(now=None, boards=None, paused=(), has_orch=None, inject=None,
             at = now if announce else float(prev.get("at", now))
             skip_state[b] = {"at": at, "n": n, "profile": str(target),
                              "reason": str(reason)}
+            if reason == REASON_FRESH_GRACE:
+                # FIRST-RUN GRACE (FIX W2-4, t_fa5c6ab5) — the ONE skip that
+                # keeps the batch. A never-paned fresh <board>-orch is not a
+                # retired identity: a pane IS expected, the operator just has
+                # not opened it yet. Draining would DROP wakes that become
+                # deliverable the moment that pane exists, so the batch stays
+                # in `pending` exactly as on the dead-pane retry path — and
+                # nothing is attempted: no inject, no audit line, no wake
+                # claim, no failure-count tick. Bounded twice over: a pane
+                # appearing ends it, and so does the directory ageing past the
+                # grace window, after which normal retry owns the board.
+                if announce:
+                    LOG.warning("orch-waker %s -> %s: fresh orch, no pane yet "
+                                "(%s) — nudge deferred, %d pending line(s) kept "
+                                "(no audit line, no wake claim)",
+                                b, target, reason, len(pend))
+                paneless_report.append({"board": b, "profile": str(target),
+                                        "reason": str(reason), "ticks": n,
+                                        "since": at})
+                continue
             if announce:
                 LOG.warning("orch-waker %s -> %s: no pane and none expected (%s) "
                             "— nudge skipped, %d pending line(s) drained "
@@ -1841,8 +1890,48 @@ def legacy_cluster_identity(profile: str, board: str, hscc_dir=None) -> bool:
     return str(profile) in legacy and str(board) == main_board
 
 
+def profile_age_seconds(name: str, profiles_dir=None, hermes_home=None,
+                        now=None, _stat=None):
+    """Seconds since this profile DIRECTORY came into existence, or None.
+
+    The "fresh orch" evidence for the first-run grace (FIX W2-4,
+    t_fa5c6ab5): ``hscc project new`` provisions ``<name>-orch`` by CREATING
+    the profile directory, so the directory's creation time IS the
+    provisioning time — the fact the waker needs, read from the same
+    ``profiles_dir`` layout :func:`profile_is_retired` uses.
+
+    macOS records creation as ``st_birthtime``; where that field is absent
+    ``st_mtime`` is the best-available proxy, and it errs long (a directory
+    still gaining files reads younger than it is) — a LONGER grace is the
+    safe direction, because grace only ever defers, never drains.
+
+    Never raises: a missing or unreadable directory answers None, and None
+    is UNKNOWN — unknown never skips, the standing posture of this module.
+    ``_stat`` is the seam tests use to hand back a born directory of any
+    age (``os.utime`` cannot backdate a birthtime, so without the seam the
+    grace-expiry path would be untestable on macOS).
+    """
+    if not name:
+        return None
+    home = _resolve(hermes_home or DEFAULT_HERMES_HOME)
+    pdir = (_resolve(profiles_dir) if profiles_dir
+            else os.path.join(home, "profiles"))
+    path = os.path.join(pdir, str(name))
+    try:
+        st = (_stat or os.stat)(path)
+    except OSError:
+        return None
+    born = getattr(st, "st_birthtime", None)
+    if born is None:
+        born = getattr(st, "st_mtime", None)
+    if born is None:  # pragma: no cover — a stat_result always has mtime
+        return None
+    return max(0.0, (_real_time() if now is None else float(now)) - float(born))
+
+
 def make_paneless_checker(profiles_dir=None, hermes_home=None, repl=None,
-                          hscc_dir=None):
+                          hscc_dir=None, fresh_grace_s=DEFAULT_FRESH_GRACE_S,
+                          now=None, _profile_age=None):
     """Build the ``tick(paneless=...)`` seam: ``(board, profile) -> reason|None``.
 
     The wiring half of :func:`paneless_reason`. Cost discipline matters — this
@@ -1860,15 +1949,23 @@ def make_paneless_checker(profiles_dir=None, hermes_home=None, repl=None,
         verdict is about. A board-keyed cache would let one profile borrow
         another's "this is the retired cluster identity" answer, which silences
         a lane that was never retired (pinned by
-        ``test_the_identity_verdict_never_leaks_between_profiles_of_one_board``).
+        ``test_the_identity_verdict_never_leaks_between_profiles_of_one_board``);
+      * the FRESH-ORCH age (FIX W2-4) costs one ``stat`` per profile, asked
+        only after the sweep confirmed zero panes AND no retirement record
+        said no-pane-is-expected — i.e. only for exactly the boards the old
+        code would have retried forever.
 
     Blindness is sticky and never skips: no ``repl`` module, or a sweep that
     raised (no socket, or the ambiguous two-servers refusal ``repl_inject``
     refuses to guess between) means "unknown", and unknown keeps the existing
-    retry path — the same fail-open posture as every other read in this module.
+    retry path — the same fail-open posture as every other read in this
+    module. An unreadable profile DIRECTORY answers the same way via
+    :func:`profile_age_seconds` returning None.
     """
     cache: dict = {"panes": None, "blind": None}
     retired_cache: dict = {}
+    age_cache: dict = {}
+    age_fn = _profile_age or profile_age_seconds
     #: Keyed by the PAIR this seam answers for. ``check(board, profile)`` is
     #: public (``tick(paneless=...)``) and ``legacy_cluster_identity`` reads BOTH
     #: halves, so a board-keyed cache would hand a second profile of the same
@@ -1919,7 +2016,19 @@ def make_paneless_checker(profiles_dir=None, hermes_home=None, repl=None,
             if key not in legacy_cache:
                 legacy_cache[key] = legacy_cluster_identity(name, board, hscc_dir)
             if not legacy_cache[key]:
-                return None                  # (B) fails: a pane IS expected
+                # No retirement record — but a NEVER-PANED FRESH ORCH is the
+                # third, transient evidence (FIX W2-4, t_fa5c6ab5): zero panes
+                # AND a profile directory created inside the grace window.
+                # tick DEFERS on this reason (keeps the batch); it never
+                # drains. An unreadable directory answers None = unknown =
+                # no skip.
+                if name not in age_cache:
+                    age_cache[name] = age_fn(name, profiles_dir, hermes_home,
+                                             now=now)
+                age = age_cache[name]
+                fresh = (age is not None and fresh_grace_s > 0
+                         and age < float(fresh_grace_s))
+                return paneless_reason(count, fresh_grace=fresh)
         return paneless_reason(count, retired=retired,
                                legacy_identity=not retired)
 
@@ -2126,6 +2235,11 @@ CONFIG_DEFAULTS = {
     "fail_threshold": DEFAULT_FAIL_THRESHOLD,
     "backoff_s": DEFAULT_BACKOFF_S,
     "skip_boards": [],
+    # First-run grace for a never-paned fresh <board>-orch (FIX W2-4,
+    # t_fa5c6ab5): seconds after profile-directory creation during which a
+    # zero-pane board DEFERS (keeps the batch) instead of attempting retries.
+    # 0 disables it — the pre-W2-4 retry-every-window behavior.
+    "fresh_grace_s": DEFAULT_FRESH_GRACE_S,
 }
 
 #: Hard floors for the numeric knobs. Zero/negative would turn the debounce
@@ -2138,7 +2252,11 @@ CONFIG_DEFAULTS = {
 #: ``POLL_S`` — the same number as ``daemon_ops.PERIODIC_INTERVALS``' cadence for
 #: this stream (kept equal on purpose; see :func:`stream_cadence`).
 _KNOB_FLOOR = {"debounce_s": 0, "min_gap_s": 0, "poll_s": 1,
-               "fail_threshold": 1, "backoff_s": POLL_S}
+               "fail_threshold": 1, "backoff_s": POLL_S,
+               # 0 is a legitimate value here (grace OFF, the pre-W2-4
+               # retry-every-window behavior); negatives clamp to 0 like this
+               # floor already does for the other zero-floored knobs.
+               "fresh_grace_s": 0}
 
 
 def _coerce_knob(key, value):
@@ -2532,7 +2650,7 @@ def waker_tick(now=None, config_path=None, state_path=None, paused_path=None,
             debounce_s=cfg["debounce_s"], min_gap_s=cfg["min_gap_s"],
             orch_map=cfg["orch_map"], fail_threshold=cfg["fail_threshold"],
             backoff_s=cfg["backoff_s"], skip_boards=cfg["skip_boards"],
-            hscc_dir=hscc_dir)
+            hscc_dir=hscc_dir, fresh_grace_s=cfg["fresh_grace_s"])
         if report.get("unevaluable"):
             entry.update(ok=False, last_scan=now,
                          boards_unevaluable=True,
@@ -2947,7 +3065,8 @@ def run_tick(now=None, boards=None, state_path=None, paused_path=None,
              debounce_s=DEBOUNCE_S, min_gap_s=MIN_GAP_S,
              orch_map=None, fail_threshold=DEFAULT_FAIL_THRESHOLD,
              backoff_s=DEFAULT_BACKOFF_S, wake_ledger=None, skip_boards=(),
-             paneless=None, hscc_dir=None):
+             paneless=None, hscc_dir=None,
+             fresh_grace_s=DEFAULT_FRESH_GRACE_S):
     """One waker pass wired end to end: scan -> decide -> inject -> audit.
 
     The public entry (W3 calls it every ~30 s from the daemon loop). Defaults
@@ -2995,7 +3114,9 @@ def run_tick(now=None, boards=None, state_path=None, paused_path=None,
             if paneless is None:
                 paneless = make_paneless_checker(profiles_dir=profiles_dir,
                                                  hermes_home=hermes_home,
-                                                 repl=repl, hscc_dir=hscc_dir)
+                                                 repl=repl, hscc_dir=hscc_dir,
+                                                 fresh_grace_s=fresh_grace_s,
+                                                 now=now)
 
         return tick(
             now=now,
