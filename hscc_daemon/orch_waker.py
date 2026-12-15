@@ -104,6 +104,21 @@ PANELESS_STATE_KEY = "paneless"
 #: (the same retirement, recorded by identity rather than by SOUL text).
 REASON_RETIRED_PROFILE = "retired-orch-profile"
 REASON_LEGACY_IDENTITY = "legacy-cluster-identity"
+#: t_a5970748 — the THIRD terminal skip: a nudge target with a CONFIRMED zero
+#: pane count (measured — the same half (A) as the two above) that has ALSO
+#: failed ``fail_threshold`` consecutive delivery attempts. The persistence
+#: count is the second half, and it is what separates this from the ordinary
+#: dead-pane case t_f1122b7a was built for: a pane briefly gone must keep
+#: retrying so it gets its batch back, but a profile that has been tried,
+#: failed, and been measured pane-less again is a permanently-unreachable
+#: target — retrying it on the 30 s poll is the anti-pattern that turned one
+#: bad owner mapping into 2,203 audit lines with zero successes. A board in
+#: this state is PARKED: ONE alarm, the batch advances (drains — the watermark
+#: has already passed, exactly as for the two reasons above), and the retry
+#: clock NEVER re-arms. Release requires positive evidence: a pane SEEN for
+#: this profile, or the resolved target no longer being the parked one (an
+#: operator ``orch_map`` remap releases the park on its very next tick).
+REASON_NO_PANE_PERSISTENT = "no-pane-persistent"
 #: Longest tail of distinct event lines in one nudge before "+N more".
 MAX_LINES = 6
 #: Truncation budgets (stopgap-identical).
@@ -1097,12 +1112,30 @@ def _claim_take(pend, db_path, profile, claims):
     return keep, gone
 
 
+def _probe_pane(board, profile, no_pane):
+    """Ask the ``no_pane`` seam, never letting it raise into the tick.
+
+    ``None`` on an absent seam or a raising seam — the same fail-open
+    posture as every other read in this module: "cannot tell" is NOT
+    "confirmed absent", and only a CONFIRMED absence may park a board.
+    """
+    if no_pane is None:
+        return None
+    try:
+        return no_pane(profile)
+    except Exception as e:  # noqa: BLE001 — unknown, never "absent"
+        LOG.info("orch-waker %s -> %s: pane probe raised (%s) — unknown, "
+                 "nothing is terminal about an unmeasured pane", board,
+                 profile, e)
+        return None
+
+
 def tick(now=None, boards=None, paused=(), has_orch=None, inject=None,
          state_path=None, boards_dir=None, hermes_home=None,
          warned=None, debounce_s=DEBOUNCE_S, min_gap_s=MIN_GAP_S,
          report=None, orch_map=None, fail_threshold=DEFAULT_FAIL_THRESHOLD,
          backoff_s=DEFAULT_BACKOFF_S, wake_ledger=None, wake_claim=None,
-         paneless=None):
+         paneless=None, no_pane=None):
     """One waker pass: scan every board, batch/debounce/rate-limit, decide.
 
     Applies and PERSISTS the state file (the only side effect); returns the
@@ -1193,6 +1226,25 @@ def tick(now=None, boards=None, paused=(), has_orch=None, inject=None,
                            every other delivery gate and before the claim is
                            taken — see the block comment in the loop.
                            :func:`make_paneless_checker` builds the real one.
+      * ``no_pane``        — ``(profile) -> True | False | None``: the raw
+                           pane-absence fact, without the expectation half
+                           (t_a5970748). ``True`` = a sweep that SUCCEEDED
+                           counted ZERO panes for this profile, ``False`` = the
+                           sweep counted at least one, ``None`` = blind
+                           (unknown — never terminal). Two consumers: the
+                           failure branch parks a board (ONE alarm, batch
+                           advanced, retry clock never re-arms) when
+                           ``fail_threshold`` consecutive failures coincide
+                           with ``True``, and a parked board's every future
+                           batch drains instead of re-attempting until the
+                           probe says ``False`` or the resolved target changes.
+                           ``run_tick`` wires it off the SAME
+                           :func:`make_paneless_checker` instance as
+                           ``paneless`` (one ``hermes_panes()`` sweep per
+                           pass, never one per seam); a caller bringing a
+                           plain ``paneless`` callable without its ``.probe``
+                           attribute keeps the pre-t_a5970748 behaviour
+                           verbatim — no probe, no parking.
     """
     if now is None:
         import time
@@ -1354,6 +1406,55 @@ def tick(now=None, boards=None, paused=(), has_orch=None, inject=None,
                 {"board": b, "msg": build_message(b, pend),
                  "lines": list(dict.fromkeys(p[1] for p in pend))}, ok=None))
             continue
+        # ── the persistent no-pane PARK (t_a5970748) ──────────────────────
+        # A board parked by the failure branch (below, at the send) re-checks
+        # here for every future batch. The retry clock is GONE — nothing on a
+        # timer releases a park; only positive evidence does. Two exits: the
+        # resolved target is no longer the parked one (an ``orch_map`` remap
+        # clears a stale verdict immediately — the same operator edit that
+        # resets the failure counters, and the answer to the 2,203-line
+        # orchpad storm), or a fresh sweep SEES a pane for the parked profile.
+        # Still absent, or blind (unknown): stay parked — a sweep that cannot
+        # see cannot release anything, and a re-attempt resolves nothing an
+        # attempt just failed to resolve. Placement matches the
+        # pane-expectation gate below it: after every delivery gate, before
+        # the claim is taken, so a board that will not speak claims nothing.
+        parked = skip_state.get(b)
+        if parked and parked.get("reason") == REASON_NO_PANE_PERSISTENT:
+            if parked.get("profile") != orch_profile:
+                LOG.info("orch-waker %s: park was recorded for target %r but "
+                         "the resolved target is now %r — park released",
+                         b, parked.get("profile"), orch_profile)
+                skip_state.pop(b, None)
+            else:
+                seen = _probe_pane(b, orch_profile, no_pane)
+                if seen is False:
+                    LOG.info("orch-waker %s -> %s: a pane is back — park "
+                             "released, the next matured batch delivers",
+                             b, orch_profile)
+                    skip_state.pop(b, None)
+                else:
+                    # Announce-windowing, verbatim from the pane-expectation
+                    # gate: ONE LOG line per backoff_s window, `n` still
+                    # counts every batch it covered, so `status` can tell a
+                    # board parked for a week from one parked this minute.
+                    announce = (now - float(parked.get("at", now))
+                                >= backoff_s)
+                    n = int(parked.get("n", 0)) + 1
+                    at = now if announce else float(parked.get("at", now))
+                    skip_state[b] = {"at": at, "n": n, "profile": orch_profile,
+                                     "reason": REASON_NO_PANE_PERSISTENT}
+                    if announce:
+                        LOG.warning("orch-waker %s -> %s: still no pane "
+                                    "(parked, %d batch(es) covered) — %d "
+                                    "pending line(s) advanced, no retry",
+                                    b, orch_profile, n, len(pend))
+                    st["pending"].pop(b, None)
+                    paneless_report.append(
+                        {"board": b, "profile": orch_profile,
+                         "reason": REASON_NO_PANE_PERSISTENT,
+                         "ticks": n, "since": at})
+                    continue
         # ── the pane-expectation gate (t_7b2d3dba) ────────────────────────
         # Everything above says "this board owes a nudge and it is due". This
         # asks the one remaining question — could it LAND? A target with
@@ -1456,14 +1557,49 @@ def tick(now=None, boards=None, paused=(), has_orch=None, inject=None,
         else:
             n = (fails.get(b) or {}).get("n", 0) + 1
             fails[b] = {"n": n, "at": now}
-            LOG.warning("orch-waker %s: delivery FAILED — pending kept for retry", b)
+            # ── the terminal test (t_a5970748) ────────────────────────────
+            # The moment a persistence threshold has been crossed is the one
+            # moment worth asking whether the target has a pane AT ALL — one
+            # probe, memoised per tick like every other pane read. A
+            # CONFIRMED zero turns this board from "back off and retry
+            # forever" into PARKED: ONE alarm, the batch advances, the retry
+            # clock never re-arms. A pane that is PRESENT, or a sweep that
+            # cannot tell, keeps the t_f1122b7a windowed-retry path verbatim:
+            # an operator's own pane, briefly gone, must still get its batch.
+            absent = None
             if n >= fail_threshold:
-                # ONE line per armed window (the window itself suppresses the
-                # per-tick retry warnings) — the operator's signal that this
-                # board's orchestrator pane is not there.
-                LOG.warning("orch-waker %s: %d consecutive delivery failures — "
-                            "backing off %ss (pending kept, no audit lines)",
-                            b, n, backoff_s)
+                absent = _probe_pane(b, orch_profile, no_pane)
+            if absent is True:
+                st["pending"].pop(b, None)   # advance: the watermark already
+                # passed these events — they are never re-examined, re-audited
+                # or re-sent. Re-sending them per 30 s is the exact 2,203-line
+                # storm this rule deletes.
+                fails.pop(b, None)           # no window to honour — a
+                # timer-retry against a confirmed-dead target is the
+                # anti-pattern, not the fix.
+                skip_state[b] = {"at": now, "n": 1, "profile": orch_profile,
+                                 "reason": REASON_NO_PANE_PERSISTENT}
+                LOG.warning("orch-waker %s -> %s: %d consecutive delivery "
+                            "failures and a CONFIRMED zero-pane sweep — "
+                            "PARKED: %d pending line(s) advanced, no further "
+                            "retries until a pane is SEEN or the owner is "
+                            "remapped (an orch_map edit releases on its very "
+                            "next tick)",
+                            b, orch_profile, n, len(pend))
+                paneless_report.append(
+                    {"board": b, "profile": orch_profile,
+                     "reason": REASON_NO_PANE_PERSISTENT,
+                     "ticks": 1, "since": now})
+            else:
+                LOG.warning("orch-waker %s: delivery FAILED — pending kept "
+                            "for retry", b)
+                if n >= fail_threshold:
+                    # ONE line per armed window (the window itself suppresses the
+                    # per-tick retry warnings) — the operator's signal that this
+                    # board's orchestrator pane is not there.
+                    LOG.warning("orch-waker %s: %d consecutive delivery "
+                                "failures — backing off %ss (pending kept, "
+                                "no audit lines)", b, n, backoff_s)
         decisions.append(decision)
 
     if fails:
@@ -1786,6 +1922,25 @@ def make_paneless_checker(profiles_dir=None, hermes_home=None, repl=None,
                 return None                  # (B) fails: a pane IS expected
         return paneless_reason(count, retired=retired,
                                legacy_identity=not retired)
+
+    def probe(profile):
+        """The RAW absence fact for the terminal rule (t_a5970748), no
+        expectation half: ``True`` = a sweep that SUCCEEDED counted zero
+        panes for this profile, ``False`` = it counted at least one,
+        ``None`` = blind. Reads the SAME memoised sweep as ``check``, so the
+        per-tick tmux budget stays ONE ``hermes_panes()`` for both seams.
+        """
+        if not profile:
+            return None
+        panes, blind = _panes_by_profile()
+        if blind:
+            return None
+        return int(panes.get(str(profile), 0)) == 0
+
+    # Dynamic attribute (invisible to static checkers, read at the wiring
+    # via getattr(..., "probe", None) — an absent attribute means
+    # "no probe", which is exactly the pre-t_a5970748 behaviour).
+    setattr(check, "probe", probe)
     return check
 
 
@@ -2855,7 +3010,13 @@ def run_tick(now=None, boards=None, state_path=None, paused_path=None,
             debounce_s=debounce_s, min_gap_s=min_gap_s,
             orch_map=orch_map, fail_threshold=fail_threshold,
             backoff_s=backoff_s, wake_ledger=wake_ledger,
-            paneless=paneless)
+            paneless=paneless,
+            # t_a5970748: the terminal no-pane rule reads the SAME checker
+            # instance as the pane-expectation gate (``getattr`` — a caller
+            # that brought a plain callable gets None, i.e. no probe and the
+            # pre-t_a5970748 behaviour verbatim), so the whole pass costs
+            # one hermes_panes() sweep, never one per seam.
+            no_pane=getattr(paneless, "probe", None))
     except Exception:  # noqa: BLE001 — the daemon loop must survive anything
         LOG.exception("orch-waker: tick failed — will retry next tick")
         if report is not None:
