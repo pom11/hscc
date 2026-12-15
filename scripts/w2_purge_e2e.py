@@ -268,14 +268,22 @@ def main() -> int:
     # CLI: the registry entry is already gone, so the CLI lookup would refuse
     # before the gate under test is reached. A raw remove_board on an archived
     # slug SUCCEEDS and archives the tombstone — this must not.
+    # Re-purge = the re-run this verb is designed for, AFTER the CLI purge
+    # completed. Ordering matters (run5 lesson): an in-process re-run BEFORE
+    # the CLI rc check completes the SAME deletion and hides a first-pass
+    # profile-step failure behind a green re-purge. `nothing` + exactly ONE
+    # _archived entry is the gate pin — a raw remove_board on an archived
+    # slug SUCCEEDS and archives the tombstone, producing a second entry.
+    # Status-tolerant reg2: a re-purge of a fully-purged project reports
+    # 'gone'; of one whose first pass bailed early, 'removed' — both correct.
     steps2 = pl.purge_project(NAME, dry_run=False)
     board2 = next(s for s in steps2 if s["step"] == "board")
     reg2 = next(s for s in steps2 if s["step"] == "registry entry")
     dirs2 = (sorted(p.name for p in archived_root.glob(f"{NAME}-*"))
              if archived_root.is_dir() else [])
     rep.check("5. re-purge: board step reports `nothing` (gate holds), registry "
-              "`gone`, still exactly ONE _archived entry",
-              board2["status"] == "nothing" and reg2["status"] == "gone"
+              "converges ('gone'/'removed'), still exactly ONE _archived entry",
+              board2["status"] == "nothing" and reg2["status"] in ("gone", "removed")
               and len(dirs2) == 1,
               {"board_step": board2, "registry_step": reg2["status"],
                "archived_dirs": dirs2})
