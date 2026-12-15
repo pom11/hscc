@@ -71,6 +71,23 @@ import pytest
 
 from hscc_daemon import health
 
+
+@pytest.fixture(autouse=True)
+def _t_352abf50_stop_seams(monkeypatch):
+    """t_352abf50 added a VERIFIED-STOP leg inside ``_proxy_repair_orphan``.
+
+    The rigs in this file model numeric PIDs that are not real processes:
+    record any escalation signal rather than let the production default
+    (``os.kill``) touch a process table, and collapse the stop-grace polls
+    — these pins assert commands and verdicts, not the waiting.
+    """
+    seen = []
+    monkeypatch.setattr(health, "_proxy_signal",
+                        lambda pid, sig: seen.append((int(pid), int(sig))))
+    monkeypatch.setattr(health, "PROXY_STOP_VERIFY_WAIT_S", 0.0)
+    monkeypatch.setattr(health, "PROXY_STOP_KILL_WAIT_S", 0.0)
+    return seen
+
 UP = "192.0.2.30"          # healthy unit the live router still serves
 GONE = "192.0.2.40"        # healthy unit the live router DROPPED -> drift
 PORT = 8001
