@@ -138,11 +138,14 @@ def _hermetic_kanban_home(tmp_path_factory):
     os.environ["HERMES_KANBAN_HOME"] = root
     # get_default_hermes_root memoises on (native_home, HERMES_HOME); clear it
     # so a test that patches HERMES_HOME cannot inherit an earlier root.
-    try:
-        import hermes_constants
-        hermes_constants._default_hermes_root_memo = None
-    except Exception:  # pragma: no cover — not imported by this leg normally
-        pass
+    # A sys.modules lookup, not try/import/except: the SAME shape the
+    # hscc-api leg needs (its test_hermes_gap_single_posture guard makes ANY
+    # `try: import hermes*` a red there), and the lookup is the same
+    # behaviour — a module not yet imported has no memo (its first
+    # get_default_hermes_root call reads the fenced env).
+    _hc = sys.modules.get("hermes_constants")
+    if _hc is not None:
+        setattr(_hc, "_default_hermes_root_memo", None)
     yield root
     for k, v in saved.items():
         if v is None:
