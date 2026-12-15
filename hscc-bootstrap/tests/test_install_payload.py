@@ -243,12 +243,55 @@ def test_unreadable_file_fails_the_equality_closed(tmp_path, monkeypatch):
     fail-safe on unreadable files)."""
     repo = _make_repo(tmp_path)
     plugins = tmp_path / "plugins"
-    install_payload.install_payload(repo, plugins, ["hscc-cluster"], ts="A")
+    install_payload.install_payload(repo, plugins, ["hscc-cluster", "README.md"], ts="A")
     monkeypatch.setattr(install_payload, "_sha_file", lambda _p: None)
     assert install_payload._deployed_matches_payload(
         repo / "hscc-cluster", plugins / "hscc-cluster") is False
     assert install_payload._deployed_matches_payload(
         repo / "README.md", plugins / "README.md") is False
+
+
+def test_two_pass_fan_out_is_manifest_stable(tmp_path, monkeypatch):
+    """t_76bb199c acceptance, at fan-out scale: two consecutive
+    install_payload_profiles passes over a whole home (root plugins + the
+    selected profile homes) leave the ENTIRE home tree — backups included —
+    manifest-stable: 0 added, 0 removed, 0 changed. This is the card's
+    full-tree md5-diff criterion pinned; the pre-fix tree grew ~13k files
+    per re-run pass because every pass moved every deployed entry to a
+    fresh timestamped plugins-backups dir."""
+    import hashlib
+    import os as _os
+    from pathlib import Path
+
+    monkeypatch.setenv("HSCC_DIR", str(tmp_path / "no-hscc-state"))
+    repo = _make_repo(tmp_path)
+    home = tmp_path / "home" / ".hermes"
+    # 'general' = default main-orchestrator name (always selected);
+    # 'worker' = a DEFAULT_TARGET_PROFILES seed member.
+    for prof in ("general", "worker"):
+        (home / "profiles" / prof / "plugins").mkdir(parents=True)
+    payload = ["hscc-cluster", "README.md"]
+    install_payload.install_payload_profiles(
+        repo, home / "plugins", payload, ts="run1")
+
+    def manifest():
+        return {str((Path(dp) / fn).relative_to(home.parent.parent)):
+                hashlib.sha256((Path(dp) / fn).read_bytes()).hexdigest()
+                for dp, _dn, fns in _os.walk(home.parent.parent) for fn in fns}
+
+    m1 = manifest()
+    r2 = install_payload.install_payload_profiles(
+        repo, home / "plugins", payload, ts="run2")
+    m2 = manifest()
+
+    assert set(m2) - set(m1) == set()      # nothing new (no .bak-<run2>)
+    assert set(m1) - set(m2) == set()      # nothing gone
+    assert not [p for p in m1 if m1[p] != m2.get(p)]   # nothing rewritten
+    # Every payload entry, in every home this pass visited, reports the
+    # fixed point.
+    for r in [r2] + r2["profiles"]:
+        assert set(r["unchanged"]) == set(payload)
+        assert r["backed_up"] == []
 
 
 def test_backup_goes_to_plugins_backups_dir(tmp_path):
