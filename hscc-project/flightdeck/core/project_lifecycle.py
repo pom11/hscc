@@ -983,16 +983,28 @@ def _main():
                "error": "cannot import the Hermes runtime: %s: %s"
                         % (type(e).__name__, e)})
         return 0
-    if op in ("board_exists", "create_board"):
+    if op in ("board_exists", "create_board", "remove_board", "board_state"):
         # Board access needs NO profile. board_exists is Hermes' own FS
         # check; create_board touches the board DB (init_db -> the kanban
         # store), so BOTH run here: Hermes' own kanban_db stays authoritative
-        # on both sides of the seam.
+        # on both sides of the seam. remove_board (W2-5 purge) is Hermes'
+        # retire verb — archive semantics, tombstone included — never a
+        # hand-rolled rmtree here. board_state is the purge's re-run guard:
+        # Hermes LEAVES AN ARCHIVED TOMBSTONE at the slug (hermes #43243), so
+        # board_exists alone cannot tell a live board from a retired one.
         try:
             from hermes_cli import kanban_db as _kb
             if op == "board_exists":
                 _emit({"ok": True,
                        "result": bool(_kb.board_exists(args["slug"]))})
+            elif op == "board_state":
+                _emit({"ok": True, "result": {
+                    "exists": bool(_kb.board_exists(args["slug"])),
+                    "archived": bool(_kb.read_board_metadata(
+                        args["slug"]).get("archived"))}})
+            elif op == "remove_board":
+                _emit({"ok": True, "result": _kb.remove_board(
+                    args["slug"], archive=bool(args.get("archive", True)))})
             else:
                 _kb.create_board(args["slug"])  # mkdir -p semantics
                 _emit({"ok": True, "result": True})
@@ -1232,6 +1244,215 @@ class RemoteRuntimeError(RuntimeError):
         super().__init__(message)
         self.code = code
 
+
+# --------------------------------------------------------------------------- #
+# purge — the retirement path (W2-5, t_cfd0d762)
+# --------------------------------------------------------------------------- #
+# `project remove --apply` was always registry-only, which left EVERY other
+# artifact `new` created behind: the board stayed enumerable and wakeable (the
+# waker's `<board>-orch` convention survives when the profile is deleted, but a
+# LEFT-BEHIND board with a live profile is exactly the orphan the W2 e2e
+# measured). `purge_project` retires them all, in the order below, and the
+# REGISTRY ENTRY GOES LAST: a crash mid-way leaves a still-registered project
+# whose missing parts are repairable with `project repair`, never an orphan
+# board with no owner to fix it. Each step is idempotent — a failed purge is
+# re-runnable once the reported cause is fixed.
+
+def _board_state(slug, _kanban):
+    """``live`` | ``archived`` | ``absent`` | ``unknown`` for a board slug.
+
+    WHY NOT board_exists: a purged board's slug keeps an ``archived``
+    tombstone board.json on purpose (hermes #43243 — without it, a stale
+    dashboard tab or gateway poller that connects after the archive would
+    resurrect an empty board), so `board_exists` cannot tell a live board
+    from a retired one. Only the remote runtime op has the metadata, so an
+    injected provider without `read_board_metadata` degrades to the
+    exists-only reading (what a test double can express).
+    """
+    if _kanban is not None:
+        kb = _resolve_kanban(_kanban)
+        if not kb.board_exists(slug):
+            return "absent"
+        reader = getattr(kb, "read_board_metadata", None)
+        if reader is None:
+            return "live"
+        try:
+            return "archived" if reader(slug).get("archived") else "live"
+        except Exception:  # noqa: BLE001 — a failed look is never a guess
+            return "unknown"
+    try:
+        st = _remote_runtime_op("board_state", {"slug": slug})
+    except Exception:  # noqa: BLE001 — a failed LOOK is "unknown", not a crash
+        return "unknown"
+    if not isinstance(st, dict) or not st.get("exists"):
+        return "absent"
+    return "archived" if st.get("archived") else "live"
+
+
+def _remove_board(slug, _kanban):
+    """Hermes' OWN retire verb — ``kanban_db.remove_board(slug)`` ARCHIVES the
+    board dir to ``boards/_archived/<slug>-<ts>/`` (recoverable) and reverts
+    the current-board pointer. Never re-implemented here."""
+    res = (_resolve_kanban(_kanban).remove_board(slug) if _kanban is not None
+           else _remote_runtime_op("remove_board", {"slug": slug}))
+    if isinstance(res, dict):
+        return res.get("action") or "removed"
+    return "removed"
+
+
+def _drop_waker_entry(board, waker_path):
+    """Drop the board's ``orch_map`` entry. The ONLY reason flightdeck touches
+    the daemon's config at all: a stale entry would outlive the profile and
+    silently mis-route wakes. Lazily imported — a missing daemon reports
+    "unavailable", it never crashes the purge (the review.py/message.py
+    pattern)."""
+    try:
+        from hscc_daemon import orch_waker
+    except ImportError:
+        return "unavailable"
+    return orch_waker.drop_orch_map_entry(board, path=waker_path)
+
+
+def _drop_queue_entry(project, queue_path):
+    """Drop the project's merge-queue state entry (same lazy-peer-import
+    posture as :func:`_drop_waker_entry`)."""
+    try:
+        from hscc_daemon import merge_queue
+    except ImportError:
+        return "unavailable"
+    return ("dropped" if merge_queue.drop_project_state(project, path=queue_path)
+            else "nothing")
+
+
+def purge_project(name, *, board=None, registry_path=None, _run=None,
+                  _kanban=None, waker_path=None, queue_path=None,
+                  dry_run=False):
+    """Retire every artifact of ``name`` except the repo (survives by design).
+
+    Fixed step order, each reported as ``{"step", "status", "note"}``:
+    board -> orch profile -> waker map -> queue entry -> registry entry LAST.
+    ``dry_run`` enumerates presence only — it runs no mutation and writes no
+    file. Statuses: ``present``/``absent``/``unknown`` (dry run) and
+    ``archived``/``deleted``/``removed``/``gone``/``dropped``/``nothing``/
+    ``unavailable``/``failed: <cause>`` (apply).
+    """
+    board = board or name
+    profile = _orch_profile_name(name)
+    steps = []
+
+    def _record(step, fn):
+        # fn returns a status, or a (status, note) pair when the step has a
+        # residue the operator must see even though the step is DONE.
+        try:
+            res = fn()
+            if isinstance(res, tuple):
+                status, note = res
+                return {"step": step, "status": status, "note": note}
+            return {"step": step, "status": res, "note": ""}
+        except Exception as exc:  # noqa: BLE001 — a step failure is reported
+            return {"step": step, "status": "failed", "note": f"{type(exc).__name__}: {exc}"}
+
+    if dry_run:
+        try:
+            profile_present = (profile in _run_cmd(
+                ["hermes", "profile", "list"], os.getcwd(), _run).stdout.split())
+        except Exception:  # noqa: BLE001 — a failed LOOK is a safe "unknown"
+            profile_present = None
+        board_state = _board_state(board, _kanban)
+        steps.append({"step": "board",
+                      "status": {"live": "present", "absent": "absent",
+                                 "archived": "already archived",
+                                 "unknown": "unknown"}[board_state],
+                      "note": ""})
+        steps.append({"step": "orch profile",
+                      "status": ("present" if profile_present else
+                                 ("absent" if profile_present is not None
+                                  else "unknown")), "note": ""})
+        steps.append({"step": "waker map", "status": "unchecked", "note":
+                      "checked at apply; a stale entry is dropped if present"})
+        steps.append({"step": "queue entry", "status": "unchecked", "note":
+                      "checked at apply; dropped if present"})
+        steps.append({"step": "registry entry", "status": "present",
+                      "note": "removed LAST"})
+        return steps
+
+    if _board_state(board, _kanban) == "absent":
+        steps.append({"step": "board", "status": "absent", "note": "nothing to archive"})
+    elif _board_state(board, _kanban) == "archived":
+        # Already retired by an earlier run: hermes keeps the tombstone at the
+        # slug on purpose, so this is the idempotent success, not a leftover.
+        steps.append({"step": "board", "status": "nothing", "note":
+                      "already archived (tombstone stays at the slug by design)"})
+    else:
+        steps.append(_record("board", lambda: _remove_board(board, _kanban)))
+
+    def _profile():
+        def _listed_profiles():
+            """The ONE liveness seam this step ever trusts. hermes' CLI list
+            prints live profiles AND a ``delete incomplete`` recovery line
+            carrying the name of any unfinished delete — so a token still
+            present here covers "left in place" in both shapes."""
+            listed = _run_cmd(["hermes", "profile", "list"], os.getcwd(), _run)
+            if listed.returncode != 0:
+                raise LifecycleError("`hermes profile list` failed; refusing "
+                                     "to guess whether the profile exists")
+            return (listed.stdout or "").split()
+
+        if profile not in _listed_profiles():
+            return "absent"
+        ok, cause = delete_profile_reported(name, _run=_run)
+        if ok:
+            return "deleted"
+        # Reported failure is only HALF the truth (t_47f0668d run5): hermes
+        # exits 1 for a delete that completed the removal and merely failed
+        # its identity settlement (typed ProfileIdentitySettlementPending,
+        # retry `hermes profile purge-identity <name>`), and exits 1 for a
+        # real leftover too. The rc cannot tell them; a fresh look at the
+        # same seam can. Never mark done on the rc in either direction.
+        if profile in _listed_profiles():
+            raise LifecycleError(
+                f"`hermes profile delete {profile} --yes` reported failure"
+                f" ({cause or 'no output'}) — left in place; fix the cause "
+                "and re-run the purge")
+        return "deleted", (
+            f"delete reported failure ({cause or 'no output'}), verified "
+            "absent afterwards — hermes' typed partial success: run the "
+            "retry its output names once a gateway is live")
+    steps.append(_record("orch profile", _profile))
+
+    steps.append(_record("waker map", lambda: _drop_waker_entry(board, waker_path)))
+    steps.append(_record("queue entry", lambda: _drop_queue_entry(name, queue_path)))
+
+    # Registry LAST — and ONLY if nothing failed. That is the whole point of
+    # the ordering: the registry entry is what makes a half-retired project
+    # FINDABLE and repairable (`project repair`, or a re-run of this purge
+    # once the reported cause is fixed). Dropping it after a failed step would
+    # recreate exactly the W2-5 orphan this verb exists to remove — an
+    # unregistered project whose profile/board still live.
+    blocked = [s["step"] for s in steps if s["status"] == "failed"]
+    if blocked:
+        steps.append({"step": "registry entry", "status": "skipped", "note":
+                      f"not removed — {', '.join(blocked)} failed; fix the "
+                      "cause and re-run (every step is idempotent)"})
+        return steps
+
+    # `remove_project` raises ProjectNotFoundError, so the lookup is inlined:
+    # absence IS the idempotent success — an earlier crashed run already
+    # removed it.
+    def _registry():
+        try:
+            registry.get_project(name, path=registry_path)
+        except registry.ProjectNotFoundError:
+            return "gone"
+        registry.remove_project(name, path=registry_path)
+        return "removed"
+    steps.append(_record("registry entry", _registry))
+    return steps
+
+
+# --------------------------------------------------------------------------- #
+# Remote ops under the hermes venv interpreter
+# --------------------------------------------------------------------------- #
 
 def _remote_default_run(cmd, cwd) -> subprocess.CompletedProcess:
     """Production runner for remote ops: same shape as ``_default_run`` plus a
@@ -1687,6 +1908,35 @@ def ensure_session(name: str, profile: str, _session_db=None) -> dict:
             pass
 
 
+def _reported_cause(proc) -> str:
+    """The delete child's own report, compacted — stderr first (hermes reports
+    failure there), last non-empty lines, clipped. A discarded child report is
+    how the run5 transient of t_47f0668d stayed undebuggable: the step said
+    only ``reported failure``."""
+    text = ((getattr(proc, "stderr", None) or "").strip()
+            or (getattr(proc, "stdout", None) or "").strip())
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return " | ".join(lines[-3:])[:400]
+
+
+def delete_profile_reported(name: str, _run=None) -> tuple:
+    """``(ok, reported_cause)`` for a ``hermes profile delete``.
+
+    A nonzero exit is NOT automatically "the profile is still there":
+    hermes' ``delete_profile`` runs rmtree + ``record_delete_finished``
+    BEFORE the identity settlement, and raises the typed
+    ``ProfileIdentitySettlementPending`` when only the settlement lags —
+    a completed removal that exits 1 and prints its own retry
+    (``hermes profile purge-identity <name>``). This function never
+    guesses: it reports. Distinguishing the two needs a fresh liveness
+    look, which is the caller's job (the purge step does exactly that).
+    """
+    profile = _orch_profile_name(name)
+    proc = _run_cmd(["hermes", "profile", "delete", profile, "--yes"],
+                    os.getcwd(), _run)
+    return getattr(proc, "returncode", 1) == 0, _reported_cause(proc)
+
+
 def delete_profile(name: str, _run=None) -> bool:
     """Remove the ``<name>-orch`` orchestrator profile (atomicity rollback).
 
@@ -1696,11 +1946,12 @@ def delete_profile(name: str, _run=None) -> bool:
     (gateway stop, service deregister, tombstone, multiplexer settle) here
     would diverge from it. Returns True when hermes reported success; False
     on a nonzero exit (the caller reports the leftover honestly).
+
+    The bool is the rollback contract (an unsettled-but-removed profile is
+    fine to roll back on); the purge step needs the cause and the
+    post-look, so it goes through :func:`delete_profile_reported`.
     """
-    profile = _orch_profile_name(name)
-    proc = _run_cmd(["hermes", "profile", "delete", profile, "--yes"],
-                    os.getcwd(), _run)
-    return getattr(proc, "returncode", 1) == 0
+    return delete_profile_reported(name, _run=_run)[0]
 
 
 def seed_session_with_digest(
