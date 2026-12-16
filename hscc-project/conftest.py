@@ -7,6 +7,51 @@ import pytest
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _hermetic_kanban_home(tmp_path_factory):
+    """Pin the KANBAN root so no test in this leg can write the live boards dir.
+
+    WHY THIS IS SEPARATE FROM ``_sandbox_qa_home``. Hermes resolves the board
+    root through ``kanban_db.kanban_home()`` = ``HERMES_KANBAN_HOME`` env, else
+    ``get_default_hermes_root()`` — which maps a PROFILE-mode HERMES_HOME
+    (``<native>/.hermes/profiles/<x>``, exactly what a dispatched worker shell
+    carries) back to the NATIVE home. So sandboxing HERMES_HOME does not fence
+    boards whenever it resolves home — measured: with HERMES_HOME=
+    ~/.hermes/profiles/devops and the board pins scrubbed, ``boards_root()``
+    returned the operator's live ``~/.hermes/kanban/boards``. flightdeck owns
+    real board writers (``kanban.create_board``, ``hygiene.apply_card_plan``,
+    ``project_lifecycle``); a straggler test that forgets the ``_kdb`` fake (or
+    runs a smoke without pytest at all) lands its throwaway board on the
+    operator's live root. ``HERMES_KANBAN_HOME`` is the
+    one override that wins regardless of profile layout — the same pin the
+    daemon leg applies (``hscc_daemon/tests/conftest.py``
+    ``_hermetic_kanban_root``).
+
+    Deliberately NOT created: an absent root enumerates as "no boards", so an
+    accidental read finds nothing instead of a half-seeded sandbox.
+    ``HERMES_KANBAN_DB``/``_BOARD`` are scrubbed too: they pin a *worker's*
+    board location and win over this root (see run_tests.sh SUITE_ENV_UNSET).
+    """
+    root = str(tmp_path_factory.mktemp("kanban-home") / "kanban-root")
+    saved = {k: os.environ.pop(k, None) for k in (
+        "HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
+        "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_ATTACHMENTS_ROOT")}
+    os.environ["HERMES_KANBAN_HOME"] = root
+    # get_default_hermes_root memoises on (native_home, HERMES_HOME); clear it
+    # so a test that patches HERMES_HOME cannot inherit an earlier root.
+    try:
+        import hermes_constants
+        hermes_constants._default_hermes_root_memo = None
+    except Exception:  # pragma: no cover — not imported by this leg normally
+        pass
+    yield root
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _sandbox_qa_home(tmp_path_factory):
     """Point HERMES_HOME at a per-session temp sandbox for the whole suite.
 

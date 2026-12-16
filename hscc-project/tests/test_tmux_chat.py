@@ -21,8 +21,13 @@ command-level tests use the existing `exec_seam` + the new `chat_env` pin.
 """
 
 import argparse
+import contextlib
+import os
+import pathlib
 import shutil
+import socket
 import subprocess
+import time
 
 import pytest
 
@@ -258,21 +263,82 @@ def test_session_profiles_addresses_the_session_not_its_window_zero(monkeypatch)
                       "#{pane_tty}"]]
 
 
+# --------------------------------------------------------------------------- #
+# Real-server helper (t_2dd37b18). DUPLICATED DELIBERATELY: the legs are
+# separate pytest rootdirs with no cross-leg import precedent — keep in sync
+# with the sibling copy in hscc_daemon/tests/test_main_cli.py.
+# --------------------------------------------------------------------------- #
+
+def _tmux_socket_path(name):
+    """The socket path tmux derives from ``-L <name>``: /tmp/tmux-<uid>/<name>."""
+    return pathlib.Path(f"/tmp/tmux-{os.getuid()}") / name
+
+
+def _tmux_socket_serving(path):
+    """True only while a live server ACCEPTS on that socket (pure connect
+    probe; no bytes are sent, so a live server is not disturbed)."""
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1.0)
+        s.connect(str(path))
+    except OSError:
+        return False
+    finally:
+        s.close()
+    return True
+
+
+@contextlib.contextmanager
+def _real_tmux_server(tmp_path):
+    """A real tmux server on a throwaway ``-L`` socket, reclaimed for good.
+
+    WHY kill-server ALONE LEAKS (t_2dd37b18, two orphan ``hscc-test-*``
+    sockets in /tmp/tmux-501 off a 2.20.0-era run): ``kill-server`` is async —
+    the socket is unlinked by the *server* on its exit path, so a server that
+    dies on a signal, or a leg SIGKILLed mid-test, strands the socket file.
+    And the name is deterministic (12-char tail of ``tmp_path.name``), so one
+    leak silently survives every later run of the same test. This teardown
+    does what a trap CANNOT do for a SIGKILLed leg — the next run reclaims it:
+    at setup it unlinks a dead leftover of this test's own name, and at
+    teardown it kills, waits until the socket stops serving, then unlinks it
+    itself. A live socket is never touched.
+    (No trap can fix SIGKILL — see skill shell-cleanup-signal-matrix; that
+    residue class is the probe's job: scripts/probe_test_residue.py.)
+    """
+    name = f"hscc-test-{tmp_path.name[-12:]}"
+    sock = _tmux_socket_path(name)
+    if sock.exists() and not _tmux_socket_serving(sock):
+        sock.unlink(missing_ok=True)
+
+    def tmux(*args):
+        return subprocess.run(["tmux", "-L", name, *map(str, args)],
+                              capture_output=True, text=True)
+
+    try:
+        yield tmux
+    finally:
+        tmux("kill-server")  # rc!=0 when the server already exited: fine
+        deadline = time.monotonic() + 5.0
+        while (sock.exists() and _tmux_socket_serving(sock)
+               and time.monotonic() < deadline):
+            time.sleep(0.1)
+        if not _tmux_socket_serving(sock):
+            # GONE or DEAD — either way it is ours to reclaim. Still SERVING
+            # after 5s is pathological: leave it and let the residue probe
+            # (scripts/probe_test_residue.py) report it rather than orphan a
+            # live server from its own address.
+            sock.unlink(missing_ok=True)
+
+
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="tmux not installed")
 def test_chatless_session_named_zero_on_a_real_tmux_server(tmp_path, monkeypatch):
     """The fake runner cannot model tmux target resolution, so use a real
     throwaway server (`tmux -L`, never the default): session `0` already has
     window 0; the chat must open at the next free index, not "index 0 in use"."""
-    socket = f"hscc-test-{tmp_path.name[-12:]}"
-
-    def tmux(*args):
-        return subprocess.run(["tmux", "-L", socket, *map(str, args)],
-                              capture_output=True, text=True)
-
-    created = tmux("new-session", "-d", "-s", "0", "-n", "operator",
-                   "sleep", "30")
-    assert created.returncode == 0, created.stderr
-    try:
+    with _real_tmux_server(tmp_path) as tmux:
+        created = tmux("new-session", "-d", "-s", "0", "-n", "operator",
+                       "sleep", "30")
+        assert created.returncode == 0, created.stderr
         monkeypatch.setattr(tmux_chat, "run_tmux", tmux)
         monkeypatch.setattr(tmux_chat, "run_ps", lambda tty: "-zsh\n")
         monkeypatch.setattr(tmux_chat, "session_name", lambda project: "0")
@@ -286,8 +352,6 @@ def test_chatless_session_named_zero_on_a_real_tmux_server(tmp_path, monkeypatch
         assert windows.returncode == 0, windows.stderr
         assert "0 operator" in windows.stdout, windows.stdout
         assert "1 " in windows.stdout, windows.stdout
-    finally:
-        tmux("kill-server")
 
 
 def test_session_name_sanitised():
