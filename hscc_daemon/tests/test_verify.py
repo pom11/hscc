@@ -2048,6 +2048,88 @@ class TestCheckProjectChatReady:
         assert r["ok"] is True
         assert "nothing to verify" in r["detail"]
 
+    # ── W1-3: the DEFAULT resolves through the product resolver (HSCC_REGISTRY
+    # env > home default), not a home-only chain. These are the only tests
+    # that exercise the default at all — every test above passes an explicit
+    # registry_path — and each stays hermetic via monkeypatched env/HOME.
+
+    def test_default_honours_hscc_registry_env(self, tmp_path, monkeypatch):
+        """No registry_path + HSCC_REGISTRY set -> verifies the ENV registry.
+
+        Pre-fix the check resolved home-only and never saw this file: on a CI
+        host (no live registry) it returned UNVERIFIED here, and on a host
+        carrying a live ~/.flightdeck it silently verified THAT registry —
+        the W1-3 defect (a home provisioned from an env-pointed registry
+        checked against the wrong project set, or nothing).
+        """
+        registry = tmp_path / "env-registry.yaml"
+        registry.write_text(_registry_yaml(["alpha"]))
+        monkeypatch.setenv("HSCC_REGISTRY", str(registry))
+        prof = tmp_path / "profiles" / "alpha-orch"
+        prof.mkdir(parents=True)
+        _make_state_db_with_session(prof / "state.db", "alpha")
+        from hscc_daemon.verify import check_project_chat_ready
+        r = check_project_chat_ready(profiles_dir=str(tmp_path / "profiles"))
+        assert r["ok"] is True, r["detail"]
+
+    def test_default_explicit_kwarg_beats_env(self, tmp_path, monkeypatch):
+        """Explicit registry_path keeps precedence over HSCC_REGISTRY."""
+        decoy = tmp_path / "decoy.yaml"
+        decoy.write_text(_registry_yaml(["decoy"]))  # would fail: no decoy-orch
+        good = tmp_path / "good.yaml"
+        good.write_text(_registry_yaml(["alpha"]))
+        monkeypatch.setenv("HSCC_REGISTRY", str(decoy))
+        prof = tmp_path / "profiles" / "alpha-orch"
+        prof.mkdir(parents=True)
+        _make_state_db_with_session(prof / "state.db", "alpha")
+        from hscc_daemon.verify import check_project_chat_ready
+        r = check_project_chat_ready(registry_path=str(good),
+                                     profiles_dir=str(tmp_path / "profiles"))
+        assert r["ok"] is True, r["detail"]
+
+    def test_default_empty_env_counts_unset(self, tmp_path, monkeypatch):
+        """Empty HSCC_REGISTRY behaves as unset -> home default (fake HOME).
+
+        Pins the resolver's ``or``-chain semantics THROUGH the check: an
+        exported-but-empty variable must not resolve to "" and must land on
+        <fake HOME>/.flightdeck/registry.yaml (absent -> honest UNVERIFIED
+        naming the fake path — the check never reads a real home here).
+        """
+        fake_home = tmp_path / "home"
+        fake_home.mkdir()
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("HSCC_REGISTRY", "")
+        from hscc_daemon.verify import check_project_chat_ready
+        r = check_project_chat_ready(profiles_dir=str(tmp_path / "profiles"))
+        assert r["ok"] is None
+        assert str(fake_home / ".flightdeck" / "registry.yaml") in r["detail"]
+
+    def test_default_resolver_unavailable_is_unverified(self, tmp_path, monkeypatch):
+        """No hscc-roles tree + no registry_path -> ok None, never a guess.
+
+        The loader failing must surface UNVERIFIED with an honest detail —
+        NOT a fallback to a home-only path (that silent fallback would
+        re-create the very seam divergence this fix closes).
+        """
+        from hscc_daemon import verify
+        monkeypatch.delenv("HSCC_REGISTRY", raising=False)
+        # Force the loader's every path to miss: cached modules dropped, the
+        # real hscc-roles dir removed from sys.path (a sibling test may have
+        # inserted it), and _repo_root pointed at an empty dir.
+        for name in ("orchestrators", "generator", "rolelib", "main_orch",
+                     "orch_subscribe"):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        real_roles = os.path.join(verify._repo_root(), "hscc-roles")
+        monkeypatch.setattr(
+            sys, "path",
+            [p for p in sys.path if os.path.abspath(p) != real_roles])
+        monkeypatch.setattr(verify, "_repo_root",
+                            lambda: str(tmp_path / "no-tree"))
+        r = verify.check_project_chat_ready(
+            profiles_dir=str(tmp_path / "profiles"))
+        assert r["ok"] is None
+        assert "cannot resolve the registry default" in r["detail"]
+
 
 # ── provider_routing: no direct fleet node in any hermes config under uniform_pool ──
 

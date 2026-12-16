@@ -111,6 +111,19 @@ def _registry_path(path: Optional[str]) -> str:
         os.environ.get("HSCC_REGISTRY") or DEFAULT_REGISTRY_PATH)
 
 
+def default_registry_path() -> str:
+    """The effective default registry path: ``HSCC_REGISTRY`` env > default.
+
+    Public form of :func:`_registry_path` for callers OUTSIDE this package
+    that must resolve the same default the product resolves — today
+    ``hscc_daemon/verify.py``'s ``check_project_chat_ready``, whose
+    home-only default verified a different registry than provisioning had
+    pointed at via the env (W1-3 seam divergence). Route new defaults here;
+    do not hand-copy the chain into a third module.
+    """
+    return _registry_path(None)
+
+
 def _load_projects(path: Optional[str]) -> list[dict]:
     """Parse the registry's ``projects:`` list. Missing file -> empty list."""
     p = _registry_path(path)
