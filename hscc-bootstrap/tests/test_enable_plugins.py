@@ -221,20 +221,20 @@ def test_routing_preserves_operator_choices(tmp_path):
 
 
 def test_delegation_low_cap_survives_reconcile(tmp_path):
-    # The operator bug: max_concurrent_children 2 was silently flipped to the
-    # default 9 on every enable() run, because the old guard only PRESERVED
+    # The operator bug: a low max_concurrent_children was silently flipped to
+    # the default on every enable() run, because the old guard only PRESERVED
     # values LARGER than the default and raised smaller ones toward it. A lower
     # operator cap is STRICTER (throttles fan-out — a safety brake), so a
     # bootstrap must preserve it, exactly as kanban max_in_progress is. Run a
-    # full reconcile over a config whose capacity is deliberately 2 and prove
-    # it stays 2.
+    # full reconcile over a config whose capacity is deliberately 1 (below the
+    # 2 default) and prove it stays 1.
     cfg = _fully_wired_cfg()
-    cfg["delegation"]["max_concurrent_children"] = 2  # operator's cap, below default
+    cfg["delegation"]["max_concurrent_children"] = 1  # operator's cap, below default
     path = _write(tmp_path / "config.yaml", cfg)
     res = enable_plugins.enable(path)
     # Nothing changed at all — the reconcile is a no-op over the operator config.
     assert "max_concurrent_children" not in res["delegation"]
-    assert yaml.safe_load(open(path))["delegation"]["max_concurrent_children"] == 2
+    assert yaml.safe_load(open(path))["delegation"]["max_concurrent_children"] == 1
 
 
 def test_delegation_string_cap_preserved(tmp_path):
@@ -375,6 +375,60 @@ def test_defaults_are_aliases_when_env_unset():
     assert ep.WORKER_MODEL != "Qwen/Qwen3.6-27B-FP8"
 
 
+# ── t_dd03a5c7: dispatch-cap default pin (the 30/10 footgun guard) ──────────
+
+_CAP_ENV_KEYS = ("HSCC_MAX_IN_PROGRESS", "HSCC_MAX_IN_PROGRESS_PER_PROFILE",
+                 "HSCC_MAX_CONCURRENT_CHILDREN")
+
+
+def test_cap_defaults_are_fleet_parity_when_env_unset(monkeypatch):
+    """A bare bootstrap CLI run (no gateway-plist env) lands live-parity caps.
+
+    W1 bootstrap e2e (t_fa5bc898): the 10/3 fleet answer lived ONLY as
+    gateway-plist env, so a bootstrap CLI run — never carrying that env —
+    fill-wired every fresh home to the old loose code defaults (30/10 +
+    delegation 9), reproducing the named footgun verbatim. The defaults now
+    ARE the fleet answer and this pins them as literals, NOT symbolically:
+    asserting against ep.MAX_IN_PROGRESS here would re-green by itself if
+    someone reverted the default. Same reasoning for delegation as caps:
+    fill-if-absent keeps an operator's deliberate value, a default may only
+    ever be the value a fresh home should actually get.
+    """
+    import importlib
+    import enable_plugins as ep
+    for key in _CAP_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    importlib.reload(ep)   # constants bind from env at import (reload-test convention)
+    assert ep.MAX_IN_PROGRESS == 10
+    assert ep.MAX_IN_PROGRESS_PER_PROFILE == 3
+    assert ep.MAX_CONCURRENT_CHILDREN == 2
+    # Cross-check the fleet source of truth: preserve_gateway_env re-asserts
+    # the same pair into the gateway plist — code default and plist answer may
+    # not diverge (the divergence WAS this bug).
+    import preserve_gateway_env as pge
+    want = pge.hscc_gateway_env()
+    assert ep.MAX_IN_PROGRESS == int(want["HSCC_MAX_IN_PROGRESS"])
+    assert ep.MAX_IN_PROGRESS_PER_PROFILE == int(
+        want["HSCC_MAX_IN_PROGRESS_PER_PROFILE"])
+
+
+def test_cap_env_overrides_still_win(monkeypatch):
+    """The env-override path is untouched: an operator/fleet env still wins."""
+    import importlib
+    import enable_plugins as ep
+    for key, val in zip(_CAP_ENV_KEYS, ("6", "2", "4")):
+        monkeypatch.setenv(key, val)
+    importlib.reload(ep)
+    assert (ep.MAX_IN_PROGRESS, ep.MAX_IN_PROGRESS_PER_PROFILE,
+            ep.MAX_CONCURRENT_CHILDREN) == (6, 2, 4)
+    # Re-read clean for later tests (module constants are NOT auto-reverted
+    # by monkeypatch — every reload test restores the clean state itself).
+    for key in _CAP_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    importlib.reload(ep)
+    assert ep.MAX_IN_PROGRESS == 10
+
+
 def test_worker_model_override_wins(monkeypatch):
     """HSCC_WORKER_MODEL forces a concrete id, bypassing the alias default."""
     monkeypatch.setenv("HSCC_WORKER_MODEL", "my-org/my-worker-concrete")
@@ -502,7 +556,7 @@ def test_caps_raised_when_too_low(tmp_path):
 
 
 def test_caps_preserved_when_operator_set_low(tmp_path):
-    """A deliberate operator-set lower cap (6/2) is NOT raised to defaults (30/10).
+    """A deliberate operator-set lower cap (6/2) is NOT raised to defaults (10/3).
     Mirror the failure_limit pattern: a lower value is STRICTER, never clobbered."""
     cfg = _fully_wired_cfg()
     cfg["kanban"]["max_in_progress"] = 6
@@ -519,7 +573,8 @@ def test_caps_preserved_when_operator_set_low(tmp_path):
 def test_caps_preserved_when_stored_as_string_or_float(tmp_path):
     """An int-LIKE operator cap ("6" / 6.0) is still an operator-set cap and
     must NOT be clobbered back to the default — the isinstance(int)-only guard
-    used to silently raise these to 30/10 (the concurrency-reversion footgun)."""
+    used to silently raise these to the loose old defaults 30/10 (the
+    concurrency-reversion footgun)."""
     cfg = _fully_wired_cfg()
     cfg["kanban"]["max_in_progress"] = "6"          # string digit
     cfg["kanban"]["max_in_progress_per_profile"] = 2.0  # whole float
