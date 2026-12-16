@@ -34,8 +34,9 @@ A PR that is not green yet sits in ``waiting``; EVERY tick re-checks that list
 whether or not the active queue is empty.  That drain is the ONLY door back:
 the claim step never takes an entry out of ``waiting`` itself, because anything
 still there was probed on this same tick and found not green.  A wait-listed
-PR whose checks are ``red`` (or ``cancelled``) gets its branch updated onto
-the current base with
+PR whose checks are ``red`` on the CURRENT head — a terminal fail on the
+exact sha, not a run a newer commit cancelled, not a FAILED still reported
+for a superseded head — gets its branch updated onto the current base with
 ``gh pr update-branch``, which re-runs CI on a base that may since have been
 fixed; the entry records the base sha it was refreshed onto, so this happens
 at most once per base commit per PR and cannot loop.  After a push the new
@@ -1671,22 +1672,64 @@ def _gate_report(text, *, note=None):
     return "\n".join([header, *lines, "", tail])
 
 
-def _truthy_check(entry):
-    """True/False/None for one statusCheckRollup entry (None = still pending)."""
+#: Conclusions that read as "this run finished green enough".
+_PASSING_CONCLUSIONS = ("SUCCESS", "NEUTRAL", "SKIPPED")
+
+#: What GitHub reports for a run a newer commit pushed aside
+#: (``cancel-in-progress: true`` on the PR workflow, an operator's Cancel
+#: button, or a queue's own ``update-branch`` push). NOT a verdict about the
+#: code, and not a terminal one: the successor run on the new head is the
+#: answer. A cancelled entry is therefore a re-wait, never a red — grading
+#: it red is the cancel-in-progress hand-back race (t_2de75d30, the shapes
+#: measured on #1002/#1017: branch updated, run cancelled, card handed back
+#: ~60 s later with no test failure anywhere).
+CANCELLED_CONCLUSION = "CANCELLED"
+
+
+def _check_outcome(entry):
+    """"pass", "fail", "cancelled" for one rollup row; None while pending.
+
+    Single grading source for the two shapes ``statusCheckRollup`` mixes.
+    "fail" means TERMINALLY failed: a still-queued or running row answers
+    None, and a cancelled row answers "cancelled" so callers can tell
+    "not green yet" from "will answer" from "answered red".
+    """
     if not isinstance(entry, dict):
         return None
     # CheckRun shape
     if "conclusion" in entry or entry.get("__typename") == "CheckRun":
         conclusion = (entry.get("conclusion") or "").upper()
         if not conclusion:
-            status = (entry.get("status") or "").upper()
-            return None if status and status != "COMPLETED" else None
-        return conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED")
-    # StatusContext shape
+            return None                    # QUEUED / IN_PROGRESS: no verdict
+        if conclusion in _PASSING_CONCLUSIONS:
+            return "pass"
+        if conclusion == CANCELLED_CONCLUSION:
+            return "cancelled"
+        return "fail"
+    # StatusContext shape (legacy commit status: SUCCESS/FAILURE/ERROR/
+    # PENDING — a PENDING status is still running, which the old read
+    # graded as not-green-and-red; it is neither, it is pending)
     state = (entry.get("state") or "").upper()
-    if state:
-        return state in ("SUCCESS", "NEUTRAL", "SKIPPED")
-    return None
+    if not state:
+        return None
+    if state in _PASSING_CONCLUSIONS:
+        return "pass"
+    if state == "PENDING":
+        return None
+    return "fail"
+
+
+def _truthy_check(entry):
+    """True/False/None for one statusCheckRollup entry (None = still pending).
+
+    Kept for the green-scan callers (:func:`_checks_green`): a cancelled
+    row is NOT green (False) even though it is no longer red — the
+    tri-state that separates those is :func:`_checks_verdict`.
+    """
+    outcome = _check_outcome(entry)
+    if outcome is None:
+        return None
+    return outcome == "pass"
 
 
 def _checks_green(rollup, *, required_checks=False):
@@ -1715,6 +1758,15 @@ def _checks_verdict(info, *, required_checks=False):
     check still running (hold the claim, look again) with a check that failed
     (hand back to the worker). An empty rollup is only green when GitHub
     positively said the base requires no checks, mirroring :func:`_checks_green`.
+
+    "red" requires a TERMINAL failure: a run a newer commit cancelled
+    contributes "pending", not "red" — the successor on the new head is what
+    will answer, and grading the cancelled row red is what handed #1002/#1017
+    back ~60 s after the queue's own push. A FAILED row still answers red here
+    even though it may belong to a superseded commit: this function is
+    PR-wide and cannot tell (the ``gh`` rollup carries no ``headSha`` —
+    measured, do not re-guess it); the CALLER that is about to act on a red
+    confirms it on the current head via :func:`_head_check_run_state`.
     """
     rollup = (info or {}).get("statusCheckRollup")
     if not rollup:
@@ -1723,10 +1775,12 @@ def _checks_verdict(info, *, required_checks=False):
         return "pending"
     pending = False
     for entry in rollup:
-        verdict = _truthy_check(entry)
-        if verdict is False:
+        outcome = _check_outcome(entry)
+        if outcome == "fail":
             return "red"
-        if verdict is not True:
+        if outcome != "pass":
+            # still running, or cancelled by a newer commit: not green,
+            # and NOT an answer about the code yet.
             pending = True
     return "pending" if pending else "green"
 
@@ -1798,6 +1852,13 @@ WAITING_REASON_CHANGES_REQUESTED = "changes-requested"
 WAITING_REASON_CHECKS_PENDING = "checks-pending"
 WAITING_REASON_MERGE_UNKNOWN = "merge-unknown"
 
+#: Not red, and not the ordinary "still running" either: a run a newer
+#: commit cancelled has no successor yet, or a rollup red has been CONFIRMED
+#: (by the drain's :func:`_head_check_run_state` read) to belong to a
+#: superseded head. The work to wait for is the terminal run on the CURRENT
+#: head — nothing on this PR needs clearing, and nothing needs handing back.
+WAITING_REASON_ON_CURRENT_HEAD = "waiting-on-current-head"
+
 
 def _waiting_reason(info, *, required_checks=None):
     """Why a ``gh pr view`` answer makes this PR not ready: ``(code, detail)``.
@@ -1840,6 +1901,11 @@ def _waiting_reason(info, *, required_checks=None):
         return WAITING_REASON_CHANGES_REQUESTED, \
             "reviewDecision=CHANGES_REQUESTED"
     if checks == "pending":
+        names = _cancelled_check_names(info)
+        if names:
+            return (WAITING_REASON_ON_CURRENT_HEAD,
+                    f"run(s) cancelled by a newer commit ({', '.join(names)}); "
+                    "waiting for the terminal run on the current head")
         return WAITING_REASON_CHECKS_PENDING, "CI is still running"
     if mergeable in ("", "UNKNOWN"):
         return WAITING_REASON_MERGE_UNKNOWN, \
@@ -3685,12 +3751,16 @@ def _remote_base_sha(repo, base, git_runner=None):
 
 
 def _red_on_stale_base(entry, info):
-    """True when a waiting entry's checks are red/cancelled AND a refresh is
+    """True when a waiting entry's checks are red AND a refresh is
     still allowed for it.
 
-    A ``CANCELLED`` check lands here too: GitHub cancels a run when a newer
-    commit pushes it aside, ``_truthy_check`` reads that as not-green, and the
-    PR is then waiting on a verdict that can never arrive.  No ``required``
+    A CANCELLED run no longer qualifies (t_2de75d30): the successor run a
+    cancel-in-progress push schedules IS the answer that will arrive, so a
+    cancelled-only rollup is a re-wait, not a refresh. Grading it red and
+    refreshing was the loop that handed a PR back ~60 s after its own
+    update-branch. A FAILED row left from a superseded head is filtered
+    before it reaches here, by the drain's current-head confirmation.
+    No ``required``
     answer is needed: an empty rollup reads as green or pending, never red, so
     this cannot be flipped by branch protection.  A PR that is not open, a
     draft, or a refresh that already conflicted (card 2 hands that one back) is
@@ -3857,17 +3927,25 @@ def _refresh_stale_red(project, cfg, base, entries, *, state_path,
 MAX_HANDBACK_CHECK_NAMES = 8
 
 
-def _waiting_own_red(entry, info):
+def _waiting_own_red(entry, info, *, head_red_confirmed=True):
     """True when a wait-listed PR is red in a way only its author can clear.
 
-    Two shapes: the checks read red/cancelled, or the base update conflicted
-    (a hard wall whatever CI says — the PR cannot land however green it is). A
+    Two shapes: the checks read red ON THE CURRENT HEAD
+    (``head_red_confirmed`` — the drain's :func:`_head_check_run_state`
+    read answered "red", or could not be answered, in which case the
+    caller keeps its fail-closed red), or the base update conflicted (a
+    hard wall whatever CI says — the PR cannot land however green it is).
+    A CANCELLED run belongs to neither shape any more (t_2de75d30): a
+    run the refresh's own push cancelled is a re-wait for the successor,
+    never a hand-back reason. A
     closed, merged or draft PR is left strictly alone: the queue has no claim on
     it and a comment there is noise.
     """
     if str(info.get("state", "")).upper() != "OPEN" or info.get("isDraft"):
         return False
-    return bool(entry.get("update_conflict")) or _checks_verdict(info) == "red"
+    if bool(entry.get("update_conflict")):
+        return True
+    return _checks_verdict(info) == "red" and head_red_confirmed
 
 
 def _own_red_reason(entry, base_sha):
@@ -3910,6 +3988,25 @@ def _failing_check_names(info, cap=MAX_HANDBACK_CHECK_NAMES):
     if len(names) <= cap:
         return names
     return names[:cap] + [f"(+{len(names) - cap} more)"]
+
+
+def _cancelled_check_names(info, cap=MAX_HANDBACK_CHECK_NAMES):
+    """The names of the rollup's CANCELLED runs (empty when none).
+
+    A cancelled row is no longer graded red (see :func:`_check_outcome`);
+    these are the names that make a pending rollup a *waiting for the
+    successor on the current head* one rather than an ordinary
+    ``checks-pending``, and they are what the waiting reason renders.
+    """
+    names = []
+    for item in (info or {}).get("statusCheckRollup") or []:
+        if _check_outcome(item) != "cancelled":
+            continue
+        if isinstance(item, dict):
+            names.append(str(item.get("name") or item.get("context") or "?"))
+        else:
+            names.append("?")
+    return names[:cap]
 
 
 def _card_from_branch(branch):
@@ -4274,7 +4371,21 @@ def _drain_waiting(project, cfg, *, state_path, git_runner=None,
                 f"{_age_span(budget_s)}); re-add with `hscc merge-queue add "
                 f"{project} {pr}` once green", "WARN")
             continue
-        if _waiting_own_red(entry, info):
+        # Acting on a red needs a red ON THE CURRENT HEAD. The rollup is
+        # PR-wide: a FAILED run a newer commit superseded, or a cancelled
+        # run from the refresh's own push, reads red here indefinitely
+        # (t_2de75d30 — the #1017 hand-back landed ~60 s after the queue's
+        # own update-branch). Confirm once against the head THIS read
+        # reports, BEFORE the refresh trigger and the hand-back below: an
+        # unconfirmed red is a waiting-on-current-head entry, not an
+        # actionable one. An update_conflict is a structural wall and
+        # needs no confirmation.
+        head_state = None
+        if _checks_verdict(info) == "red" and not entry.get("update_conflict"):
+            head_state = _head_check_run_state(
+                cfg["repo"], info.get("headRefOid"), runner=gh_runner)
+        if _waiting_own_red(entry, info,
+                            head_red_confirmed=head_state != "waiting"):
             red.append((entry, info))
         # Every entry this pass probed and left waiting OWES its reason on the
         # entry itself (t_cab1f418): a wait list of bare `{pr, attempts}` rows
@@ -4283,6 +4394,14 @@ def _drain_waiting(project, cfg, *, state_path, git_runner=None,
         if pr is not None:
             patch = _waiting_reason_patch(
                 _waiting_reason(info, required_checks=required))
+            if head_state == "waiting":
+                # The pure classifier saw a FAILED row and cannot know it
+                # belongs to a superseded commit; this read just proved it.
+                # That proof is what the surface must show.
+                patch = _waiting_reason_patch(
+                    (WAITING_REASON_ON_CURRENT_HEAD,
+                     "rollup red carries no terminal failure on the "
+                     "current head; waiting for the terminal run there"))
             if patch is not None:
                 reasons[pr] = patch
     if drops:
@@ -4292,7 +4411,9 @@ def _drain_waiting(project, cfg, *, state_path, git_runner=None,
         # entry the same pass removed; `_stamp_waiting` re-reads fresh and
         # skips anything that already left the wait list.
         _stamp_waiting(state_path, project, reasons)
-    # Not green because its own checks are red/cancelled: the wait list used to
+    # Not green because its own checks are red ON THE CURRENT HEAD (the
+    # confirmation above filtered cancelled/superseded reds out): the wait
+    # list used to
     # be passive about that forever. Two answers, and the SAME base sha decides
     # which, so it is probed once here and handed to both passes:
     #   red on a base it has not been tried against yet -> ONE update-branch
@@ -4494,6 +4615,48 @@ def _await_settled_head(project, cfg, pr, info, head_sha, *, pre_push_sha,
     return latest, state
 
 
+def _head_check_run_state(repo, head_sha, runner=None):
+    """What the check runs of EXACTLY this sha answer: "red", "waiting", None.
+
+    The rollup a ``gh pr view`` reports is PR-wide — it keeps showing runs
+    of superseded commits and runs a newer commit cancelled — and the CLI's
+    projection carries no ``headSha`` per entry (measured, not guessed).
+    So "grade only the current head" needs a SHA-scoped read
+    (``commits/<sha>/check-runs``), asked ONLY before a rollup red would be
+    ACTED on (refresh, hand-back, red-ci). It never merges on this read:
+    even an all-green answer returns "waiting", so the next tick's rollup
+    says "green" through the full-view path.
+
+    "red"     a run on this exact sha terminally failed — fail-closed
+              preserved: a genuine FAILED on the current head stays red.
+    "waiting" no terminal failure is proven on this sha: a run is queued
+              or running, a run was cancelled, no runs are scheduled yet
+              (the push has not been picked up), or every run passed
+              (which only proves the PR-wide rollup is lagging).
+    None      the read could not be answered. Callers KEEP their
+              rollup-based red: a confirmation that cannot answer must
+              never flip a genuine FAILED to non-red.
+    """
+    if not head_sha:
+        return None
+    proc = _gh(["api", f"repos/{repo}/commits/{head_sha}/check-runs",
+                "--per-page", "100"], None, runner)
+    if proc is None or proc.returncode != 0:
+        return None
+    try:
+        body = json.loads(proc.stdout or "")
+    except (TypeError, ValueError):
+        return None
+    runs = body.get("check_runs") if isinstance(body, dict) else None
+    if not isinstance(runs, list):
+        return None
+    if not runs:
+        return "waiting"        # nothing scheduled on this head yet
+    if "fail" in [_check_outcome(run) for run in runs]:
+        return "red"
+    return "waiting"
+
+
 def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                         state_path, cwd, git_runner, gh_runner, handback,
                         log, ci_since=None, pre_push_sha=None):
@@ -4574,6 +4737,32 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
     required = _required_for_info(cfg, base, info, git_runner, gh_runner)
     verdict = _checks_verdict(info, required_checks=required)
     if verdict == "red":
+        # Acting on a red needs a red ON THIS SHA. The PR-wide rollup
+        # reports a run the newer head cancelled, or a FAILED left from
+        # before this push, for as long as the successor schedules —
+        # confirming first is what keeps the queue's OWN push from
+        # handing the card back for a cancellation it caused (t_2de75d30,
+        # the #1002/#1017 shape: pushed 20:54:42Z, handed back 20:55:57Z).
+        head_state = _head_check_run_state(cfg["repo"], head_sha,
+                                           runner=gh_runner)
+        if head_state == "waiting":
+            if _ci_pending_expired(since, budget_s):
+                _requeue_waiting(state_path, project, entry)
+                log(f"merge-queue {project}: PR #{pr} no terminal failure "
+                    f"on the pushed head {head_sha[:12]} after "
+                    f"{budget_s}s (the rollup red belongs to a cancelled or "
+                    "superseded run); released to the wait list", "WARN")
+                return {"pr": pr, "result": "ci-timeout",
+                        "timeout_s": budget_s,
+                        "waiting_on_current_head": True}
+            log(f"merge-queue {project}: PR #{pr} rollup red but no "
+                f"terminal failure on the pushed head {head_sha[:12]}; "
+                "waiting on the terminal run for the current head", "INFO")
+            _hold_ci_pending(state_path, project, entry, head_sha=head_sha,
+                             base=base, since=since, log=log,
+                             pre_push_sha=pre_push_sha)
+            return {"pr": pr, "result": CI_PENDING_STAGE,
+                    "waiting_on_current_head": True}
         body = (
             f"Merge queue: CI is red on the pushed head {head_sha[:12]}.\n\n"
             "The project gates passed locally and the queue pushed this head, "
