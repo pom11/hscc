@@ -52,6 +52,7 @@ EXPECTED_RUN_ALL_ROWS = (
     "dispatcher_self_heal",  # GAP-F-7 (#161)
     "waker_panes",           # W4 (t_8da156b4)
     "proxy_watchdog",        # W4 (t_8da156b4)
+    "proxy_tcc",             # t_15be1560
     "drift_heal_loop",       # W4 (t_8da156b4)
     "unreleased_commits",    # W4 (t_8da156b4)
 )
@@ -225,8 +226,11 @@ def _hermetic_new_checks_overrides(tmp_path, healthy=True):
                    (lambda: []),
         "config_fn": lambda: {"orch_map": {}, "skip_boards": []},
         "paused_fn": lambda: set(),
-        "state_read_fn": (lambda name: {"relaunch_streak": 0}) if healthy
-                         else (lambda name: {"relaunch_streak": 96}),
+        "state_read_fn": (lambda name: {"relaunch_streak": 0,
+                                        "completion": "stubbed healthy"})
+                         if healthy else
+                         (lambda name: {"relaunch_streak": 96,
+                                        "completion": "stubbed red"}),
         "bind_probe": (lambda: True) if healthy else (lambda: False),
         "snapshot_fn": (lambda now=None, window=None: {"nodes": []})
                        if healthy else
