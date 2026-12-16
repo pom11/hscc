@@ -70,10 +70,16 @@ def test_doctor_blocks_when_cluster_missing(tmp_path):
 
 
 def test_reinstall_is_idempotent(tmp_path):
+    """t_76bb199c: idempotence means the second run is a TRUE no-op — the
+    identical tree is reported unchanged and NOTHING is backed up or
+    rewritten. (Re-backing-up the tree it had just written is the defect
+    this card removes: ~13k files of churn per re-run pass.)"""
     repo = _fake_repo(tmp_path)
     plugins = tmp_path / "plugins"
     payload = ["hscc-cluster"]
     install_payload.install_payload(repo, plugins, payload, ts="A")
     r2 = install_payload.install_payload(repo, plugins, payload, ts="B")
-    assert "hscc-cluster.bak-B" in r2["backed_up"]   # prior backed up
+    assert r2["backed_up"] == []                     # nothing to preserve
+    assert r2["unchanged"] == ["hscc-cluster"]       # the fixed point
+    assert not (plugins.parent / "plugins-backups").exists()
     assert (plugins / "hscc-cluster" / "__init__.py").is_file()
