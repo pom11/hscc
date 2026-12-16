@@ -3286,11 +3286,22 @@ def check_proxy_tcc(state_read_fn=None):
     except Exception as exc:  # noqa: BLE001 — cannot read is not "no blackout"
         return {"name": name, "ok": None,
                 "detail": f"unverified: proxy stream row unreadable ({exc})"}
-    if not isinstance(data, dict) or "last_check" not in data:
+    if not isinstance(data, dict):
         return {"name": name, "ok": None,
                 "detail": "unverified: no proxy stream row — the daemon's "
                           "proxy check has never reported, so no TCC "
                           "verdict can be asserted"}
+    # The TCC classifier has NEVER run: no tcc_blackout key AND no
+    # completion key of its own. The completion probe is the PRIMARY
+    # detector (the log signature only corroborates an already-red tick),
+    # so a row predating it carries no evidence either way —
+    # UNVERIFIED. A row that DID run the probe and recorded no blackout
+    # IS the evidence of none: green.
+    if not data.get("tcc_blackout") and "completion" not in data:
+        return {"name": name, "ok": None,
+                "detail": "unverified: the proxy row carries neither "
+                          "tcc_blackout nor a completion verdict — the TCC "
+                          "classifier has never run against it"}
     if data.get("tcc_blackout"):
         alarm = (_health.PROXY_TCC_ALARM if _health is not None
                  else "proxy lost Local Network permission (TCC)")
