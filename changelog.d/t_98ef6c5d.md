@@ -1,3 +1,6 @@
+kind: Fixed
+task: t_98ef6c5d
+
 ## merge-queue: `add` now refuses a queue that can never drain
 
 `hscc merge-queue add <project> <pr>` wrote straight to the ledger, so an
