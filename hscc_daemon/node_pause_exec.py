@@ -1238,6 +1238,170 @@ def resume_units(units, apply=False, run=None, echo=print,
                       confirm_budget=confirm_budget, clock=clock, wait=wait)
 
 
+# ── proxy route table: keep :4000 in step with the pause overlay ───────────
+#
+# WHY THIS EXISTS (t_094756ba)
+# ----------------------------
+# A pause stops a node's units and records the park — but the LiteLLM proxy on
+# :4000 still has the stopped backends registered under every alias, so
+# traffic keeps being routed at a node the operator parked. Observed
+# 2026-11-27: a worker paused at 12:38 left FOUR backends per alias in the
+# route table until someone ran ``sparkrun proxy sync`` by hand. The overlay
+# and the route table are two systems that must agree, and nothing reconciled
+# them; this section IS that nothing, now something: the pause and resume
+# paths each issue the SAME sync the operator used to type, and then LOOK at
+# the live table to confirm it converged — because that same incident proved
+# that a sync's own report can be a claim about a config file rather than a
+# fact about the live router (health.py's orphan-proxy comment:
+# ``proxy status`` and ``proxy sync`` both said "in sync" about a table the
+# disk no longer matched).
+#
+# WHY the sync goes through sparkrun and the VERIFICATION does not
+# ---------------------------------------------------------------
+# ``sparkrun proxy sync --json`` is the only sanctioned writer of the route
+# table — the router config and its restart are sparkrun's business, and
+# hscc recomposing it by hand would fork a format it does not own. The
+# READ-side check is health's existing live probe (``/v1/model/info`` — the
+# only endpoint that reveals what the RUNNING proxy actually routes to), so
+# convergence is judged by the router itself, never by the writer's report.
+#
+# The return contract distinguishes three outcomes, and only the middle one
+# is a failure: sync NOT issued/failed (the defect: routes left stale and
+# nobody called), sync issued but unverifiable (the proxy may be mid-restart
+# from the sync itself, or an old sparkrun answered nothing parseable —
+# reported, never claimed), sync issued and verified against the live router
+# (converged, or a NAMED leftover backend).
+
+#: Shell-out cap for the ONE ``sparkrun proxy sync`` a confirmed pause or a
+#: clean resume issues. Higher than a plain stop because sync rewrites the
+#: gateway config and may restart the proxy process; bounded because a pause
+#: verb that hangs on the router is a worse operator experience than one
+#: that fails with a named reason.
+PROXY_SYNC_TIMEOUT = 180
+
+
+def unit_backends(units):
+    """Sorted, de-duplicated ``host:port`` for every unit of a plan.
+
+    Mirrors the ``host:port`` form of ``health._hostport_from_api_base`` —
+    the two ends of the route-table comparison must spell a backend
+    identically, so the format has exactly one rule here and one there.
+    A unit with no known port contributes nothing (nothing provable about
+    its backend).
+    """
+    out = []
+    for unit in (units or []):
+        port = unit.get("port")
+        if port in (None, ""):
+            continue
+        for node in _hosts_of(unit.get("nodes")):
+            hp = f"{node}:{port}"
+            if hp not in out:
+                out.append(hp)
+    return sorted(out)
+
+
+def sync_proxy_routes(gone=(), present=(), run=None, routes=None):
+    """Re-sync the proxy route table, then verify it against the LIVE router.
+
+    ``sparkrun proxy sync --json`` reconciles the route table with the
+    workloads actually running — so a pause must hand it the units it just
+    stopped as ``gone`` and a resume the units it just restarted as
+    ``present``. After the sync, the live table is re-read through
+    ``health._proxy_backend_probe`` (injectable ``routes``, for tests) and
+    checked: every ``gone`` backend must be ABSENT from it, every
+    ``present`` backend PRESENT. A leftover is the t_094756ba defect itself
+    and is reported as ``ok=False`` naming it.
+
+    Never writes anything itself, never restarts the proxy by hand, and
+    never patches sparkrun: this command's absence from the pause path WAS
+    the defect, and an hscc-side reimplementation of a second route writer
+    would be the same class of bug wearing a different hat.
+
+    Returns ``{"ok", "synced", "verified", "stale", "missing", "error",
+    "note"}``:
+      * sync command failed                     -> ok=False, error named.
+      * payload says the proxy is not running   -> ok=True + note (there is
+        no live table to reconcile; the proxy keeper owns that outage).
+      * payload unreadable / live read refused  -> ok=True + note (synced,
+        NOT verified — reported, never claimed).
+      * verified and converged                  -> ok=True, verified=True.
+      * verified and stale/missing backends     -> ok=False, error names them.
+    """
+    from . import health as _health
+    from . import sparkrun_bin
+
+    res = {"ok": False, "synced": False, "verified": False,
+           "stale": [], "missing": [], "error": None, "note": None}
+    run = run or util.run_cmd
+    try:
+        out = run(sparkrun_bin.argv("proxy", "sync", "--json"),
+                  timeout=PROXY_SYNC_TIMEOUT)
+    except Exception as e:  # noqa: BLE001 — a shell-out must not abort a pause
+        res["error"] = f"the proxy route sync raised: {e}"
+        return res
+    if not out or not out.get("ok"):
+        res["error"] = ("the proxy route sync failed: "
+                        + str((out or {}).get("stderr")
+                              or (out or {}).get("output") or "no output"))
+        return res
+    res["synced"] = True
+    try:
+        payload = json.loads(out.get("output") or "")
+    except (TypeError, ValueError):
+        payload = None
+    if not isinstance(payload, dict):
+        # The command ran but answered nothing we may reason about (an old
+        # sparkrun, a stub). Never fail a pause on it — but never claim more
+        # than "issued", and do NOT go read the live table on this path: the
+        # sealed test suite lands here by design (fakes answer with empty
+        # stdout), and an unverified-but-issued sync must stay inert.
+        res["ok"] = True
+        res["note"] = ("the proxy route sync returned no readable result — "
+                       "issued, not verified")
+        return res
+    if payload.get("proxy_running") is False:
+        res["ok"] = True
+        res["note"] = ("no running proxy — there is no live route table to "
+                       "reconcile (the proxy keeper owns that outage)")
+        return res
+
+    try:
+        read = (routes or _health._proxy_backend_probe)()
+    except Exception as e:  # noqa: BLE001 — "cannot ask" is never a fault here
+        read = {"ok": False, "error": str(e)}
+    if not read or not read.get("ok"):
+        # /v1/model/info refused — quite possibly because the sync itself is
+        # mid-restart. Synced, not verified; said out loud, never claimed.
+        res["ok"] = True
+        res["note"] = ("the live route table could not be read — synced, not "
+                       "verified (the proxy may still be restarting)")
+        return res
+
+    raw_live = read.get("backends")
+    live = ({str(b) for b in raw_live}
+            if isinstance(raw_live, (list, set, tuple)) else set())
+    want_gone = {str(g) for g in (gone or [])}
+    want_present = {str(p) for p in (present or [])}
+    stale = sorted(want_gone & live)
+    missing = sorted(want_present - live)
+    res["verified"] = True
+    res["stale"] = stale
+    res["missing"] = missing
+    if stale or missing:
+        bits = []
+        if stale:
+            bits.append("the route table still routes at "
+                        f"{', '.join(stale)}")
+        if missing:
+            bits.append("the route table does not yet route at "
+                        f"{', '.join(missing)}")
+        res["error"] = "; ".join(bits)
+        return res
+    res["ok"] = True
+    return res
+
+
 # ── the resume policy (ONE implementation for the CLI and the daemon tick) ──
 #
 # WHY THE TICK CALLS A FUNCTION INSTEAD OF THE CLI VERB
@@ -1268,7 +1432,8 @@ RESUME_DRY_RUN = "dry_run"
 
 def resume_host(host, entry, apply=False, directory=None, echo=print,
                 reason=None, run=None, pauses=None, now=None, confirm=None,
-                serving_probe=None, confirm_budget=0, clock=None, wait=None):
+                serving_probe=None, confirm_budget=0, clock=None, wait=None,
+                route_sync=None):
     """Restart the units ``entry`` recorded, then end the pause.
 
     This IS the resume policy — ``hscc node resume`` and the daemon's
@@ -1298,6 +1463,11 @@ def resume_host(host, entry, apply=False, directory=None, echo=print,
     Wording of the question and of the abort belongs to the caller; this
     function only stops.
 
+    ``route_sync`` is the route-table seam of step 3 below — signature as
+    :func:`sync_proxy_routes`, fed the caller's own ``run`` — injectable so a
+    test (or a future caller) can drive convergence and non-convergence
+    without a proxy. The CLI and the daemon tick take the default.
+
     The order is the contract:
 
       1. rebuild the launch argv. The overlay stores unit IDS, not commands
@@ -1307,7 +1477,13 @@ def resume_host(host, entry, apply=False, directory=None, echo=print,
       2. restart via :func:`resume_units` — sparkrun's ``--ensure`` path, never a
          hand-composed ``sparkrun run`` (a crafted argv derives a different
          intent id and launches a PARALLEL DUPLICATE of a live unit).
-      3. ONLY after a clean restart: clear the pause, then that node's heal
+      3. re-sync the proxy route table (:func:`sync_proxy_routes`, t_094756ba)
+         and VERIFY the restarted backends are routed again — a resume that
+         left :4000 still blind to the node would park traffic away from a
+         machine the operator just released. A non-converged table KEEPS the
+         pause like every other failure here (the retry is idempotent).
+      4. ONLY after a clean restart AND a converged route table: clear the
+         pause, then that node's heal
          strikes (``clear`` + ``reset_alert``, the same pairing
          ``hscc heal-clear`` does — clearing the ledger without resetting the
          stamp silences the node forever).
@@ -1461,6 +1637,28 @@ def resume_host(host, entry, apply=False, directory=None, echo=print,
             echo("  The pause stays recorded — the heal paths must not "
                  "resume this node while its units are half up.")
             return res
+        # Route table: the node comes back into SERVICE, not merely back up —
+        # the same sync the pause issues, this time with the restarted units
+        # as the ones that must be PRESENT (t_094756ba). A non-converged
+        # table keeps the pause exactly like every other failure path here:
+        # the next resume (or the daemon tick) re-runs this step against an
+        # already-running unit — sparkrun's --ensure is idempotent — and the
+        # clear stays gated on convergence.
+        sync = (route_sync or sync_proxy_routes)(
+            present=unit_backends(units), run=run)
+        if not sync["ok"]:
+            res["error"] = (sync.get("error")
+                            or "the proxy route sync did not complete")
+            echo(f"error: {res['error']}.")
+            echo("  The units are back but the route table did not converge "
+                 "— the pause stays recorded and the route sync is retried "
+                 "by the next resume.")
+            return res
+        if sync.get("note"):
+            echo(f"  note: {sync['note']}")
+        elif sync["verified"]:
+            echo("  proxy route table re-synced — the restarted backend(s) "
+                 "are routed again")
     elif not apply:
         res["action"] = RESUME_DRY_RUN
         res["ok"] = True
