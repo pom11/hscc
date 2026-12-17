@@ -30,6 +30,14 @@ import pytest
 from hscc_daemon import node_pause_exec as npe
 from hscc_daemon import serving, sparkrun_bin, util
 
+
+def route_sync_ok(**kw):
+    """A converged route sync, for resume tests that are NOT about the
+    route-table leg (t_094756ba added that leg to the resume contract;
+    :mod:`test_node_cli` and the t_094756ba suite pin the leg itself)."""
+    return {"ok": True, "synced": True, "verified": True, "stale": [],
+            "missing": [], "error": None, "note": None}
+
 # ── the fixture fleet (placeholders only) ──────────────────────────────────
 ORCH = "192.0.2.11"
 W1 = "192.0.2.12"
@@ -1635,7 +1643,8 @@ class TestResumeConfirmationEndpoints:
                     "detached": True, "timed_out": True}
 
         res = npe.resume_host(host, entry, apply=True, directory=overlay,
-                              echo=lines, run=cut_loose)
+                              echo=lines, run=cut_loose,
+                              route_sync=route_sync_ok)
         assert res["action"] == npe.RESUME_RESUMED, res
         assert res["ok"] is True and res["pause_cleared"] is True
         assert res["detached"] == ["reasoner"]
@@ -1697,7 +1706,7 @@ class TestExtendedResumeConfirmationWindow:
         res = npe.resume_host(
             host, entry, apply=True, directory=overlay, echo=lines,
             run=cut_loose, serving_probe=probe, confirm_budget=budget,
-            clock=clock, wait=clock.wait)
+            clock=clock, wait=clock.wait, route_sync=route_sync_ok)
         return res, host, overlay, launches, asks, clock, lines
 
     def test_a_unit_that_answers_late_is_resumed_with_no_second_launch(
