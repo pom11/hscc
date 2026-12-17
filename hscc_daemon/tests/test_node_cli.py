@@ -119,6 +119,18 @@ class Recorder:
         return {"ok": True, "output": "", "stderr": ""}
 
 
+def is_route_sync(cmd):
+    """Whether one recorded argv is the proxy route sync of t_094756ba.
+
+    One helper for every count assertion in this file: a confirmed pause and
+    a clean resume each add exactly ONE ``proxy sync`` command, so lifecycle
+    counts read off the non-sync commands and the sync is asserted for
+    PRESENCE — the call itself is the fix, and an assertion that filters it
+    out of the count must still not let it go unasserted.
+    """
+    return list(cmd)[1:3] == ["proxy", "sync"]
+
+
 @pytest.fixture
 def fleet(monkeypatch):
     """Patch the three seams a node verb can reach: config, status, exec."""
@@ -557,14 +569,22 @@ class TestPauseConfirmation:
         tty("y")
         rc, out = run(["pause", W3])
         assert rc == 0, out
-        assert len(fleet.calls) == 2, fleet.calls
-        assert all("stop" in " ".join(c) for c in fleet.calls)
+        stops = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(stops) == 2 and all("stop" in " ".join(c) for c in stops), \
+            fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once "\
+            "(t_094756ba)"
 
     def test_capital_Y_proceeds_too(self, fleet, tty):
         tty("Y")
         rc, out = run(["pause", W4])
         assert rc == 0, out
-        assert len(fleet.calls) == 1
+        stops = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(stops) == 1 and "stop" in " ".join(stops[0]), fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
 
     @pytest.mark.parametrize("answer", ["", "n", "N", "yes", "yEs", "y y", " "])
     def test_anything_but_y_aborts_and_records_nothing(self, fleet, tty, answer):
@@ -593,7 +613,12 @@ class TestPauseConfirmation:
         rc, out = run(["pause", W3, "--yes"])
         assert rc == 0, out
         assert "--yes given" in out, "the report must record nobody was asked"
-        assert len(fleet.calls) == 2
+        stops = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(stops) == 2 and all("stop" in " ".join(c) for c in stops), \
+            fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
 
     def test_a_refusal_never_reaches_the_question(self, fleet, never_asks):
         """Both guards are answered before the ask, so a refused node cannot
@@ -798,7 +823,11 @@ class TestUniformPoolOrchestratorGuard:
         rc, out = run(["pause", POOL_B, "--yes"])
         assert rc == 0, out
         assert "orchestrator-model stays served by" in out
-        assert len(pool.calls) == 1, pool.calls
+        stops = [c for c in pool.calls if not is_route_sync(c)]
+        assert len(stops) == 1 and "stop" in " ".join(stops[0]), pool.calls
+        assert sum(is_route_sync(c) for c in pool.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
         entry = node_pauses.paused(POOL_B)
         assert entry is not None and entry["stopped"] is True
 
@@ -846,8 +875,12 @@ class TestPauseConfirmed:
         tty("y")
         rc, out = run(["pause", W3, "--reason", "disk swap", "--until", "2h"])
         assert rc == 0, out
-        assert len(fleet.calls) == 2, fleet.calls
-        assert all("stop" in " ".join(c) for c in fleet.calls)
+        stops = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(stops) == 2 and all("stop" in " ".join(c) for c in stops), \
+            fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
         entry = node_pauses.paused(W3)
         assert entry is not None
         assert entry["units"] == ["w3a", "w3b"]
@@ -873,7 +906,11 @@ class TestPauseConfirmed:
         tty("y")
         rc, out = run(["pause", W4])
         assert rc == 0, out
-        assert len(fleet.calls) == 1, fleet.calls
+        stops = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(stops) == 1 and "stop" in " ".join(stops[0]), fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
         entry = node_pauses.paused(W4)
         assert entry is not None and entry["units"] == ["w4"]
         assert entry["span_nodes"] == [W4] and entry["stopped"] is True
@@ -1039,8 +1076,12 @@ class TestResume:
         assert node_pauses.paused(W1) is not None
         rc, out = run(["resume", W1, "--yes"])
         assert rc == 0, out
-        assert len(fleet.calls) == 2, fleet.calls
-        assert all("--ensure" in " ".join(c) for c in fleet.calls)
+        restarts = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(restarts) == 2 and all("--ensure" in " ".join(c)
+                                          for c in restarts), fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the resume must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
         assert node_pauses.paused(W1) is None, "pause must be cleared"
         assert heal_breaker.strike_count(W1) == 0, "strikes must be cleared"
         assert heal_breaker.suspended(W1) == 0.0
