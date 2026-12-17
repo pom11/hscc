@@ -477,9 +477,12 @@ class TestExpiredResumesAndClears:
         assert heal_breaker.strike_count(W1) == 0, \
             "heal strikes must be cleared with the pause"
         assert heal_breaker.suspended(W1) == 0.0
-        # Two recorded units, two sparkrun --ensure calls, and nothing else.
-        assert len(fleet.calls) == 2, fleet.calls
-        assert all("run" in c and "--ensure" in c for c in fleet.calls), \
+        # Two recorded units, two sparkrun --ensure calls, plus the ONE
+        # route-table re-sync of t_094756ba — and nothing else.
+        syncs = [c for c in fleet.calls if c[1:3] == ["proxy", "sync"]]
+        launches = [c for c in fleet.calls if c[1:3] != ["proxy", "sync"]]
+        assert len(launches) == 2 and len(syncs) == 1, fleet.calls
+        assert all("run" in c and "--ensure" in c for c in launches), \
             "resume must re-issue the declared workload through --ensure"
         assert "auto-resumed 1 expired pause" in entry["message"]
         assert [name for name, _e in stamps.stamped] == [npe.STREAM_NAME]
@@ -609,7 +612,9 @@ class TestNotYetDueIsUntouched:
         seed(overlay, until=at(-1))
         assert npe.expiry_tick(now=NOW, directory=overlay, write=Stamps(),
                                echo=Lines(), run=fleet)["resumed"] == [W1]
-        assert len(fleet.calls) == 2, fleet.calls
+        # One --ensure burst plus the single route re-sync (t_094756ba).
+        assert len([c for c in fleet.calls
+                    if c[1:3] != ["proxy", "sync"]]) == 2, fleet.calls
 
 
 # ── ACCEPT 4: no pauses ⇒ the tick costs nothing ────────────────────────────
