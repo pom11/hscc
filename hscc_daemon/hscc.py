@@ -1877,8 +1877,33 @@ def _node_pause(argv):
               "running on it — nothing here counts it as down. Fix the stop and "
               f"re-run 'hscc node pause {host}', or stop that unit by hand.")
         return 1
+    # ── the route table: a paused node must STOP being routed here ─────────
+    # t_094756ba: the 11-27 incident left a paused worker in the :4000 route
+    # table (4 backends per alias) until someone ran `sparkrun proxy sync` by
+    # hand. The stop of a unit is the event the router must learn about, so
+    # the sync belongs to THIS action, not to whoever notices next. The
+    # executor's helper issues it through sparkrun and then checks the LIVE
+    # router; an unverified-but-issued sync (no JSON, proxy mid-restart from
+    # the sync itself) is reported, never claimed. A verified-but-stale table
+    # fails the verb LOUDLY: the pause overlay is right and stays — the
+    # route-table leg is what gets retried, by re-running this verb or by
+    # the manual sync this used to be.
+    sync = node_pause_exec.sync_proxy_routes(
+        gone=node_pause_exec.unit_backends(units))
     print(f"paused {host}: {len(recorded)} unit(s) stopped — "
           f"{', '.join(recorded)}; overlay at {node_pauses.overlay_path()}")
+    if not sync["ok"]:
+        print(f"error: {sync['error']}.")
+        print("  The units are stopped and the pause is recorded, but the "
+              "route table was not reconciled — traffic may still reach "
+              f"{host}. Fix sparkrun and re-run 'sparkrun proxy sync', or "
+              f"re-run 'hscc node pause {host}' (the stops are idempotent).")
+        return 1
+    if sync["note"]:
+        print(f"note: {sync['note']}")
+    elif sync["verified"]:
+        print("proxy route table re-synced and confirmed — "
+              f"{host} is no longer routed")
     return 0
 
 
