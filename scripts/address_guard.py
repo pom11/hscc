@@ -881,8 +881,9 @@ ATTRIBUTION_TRAILER = re.compile(
 # machine-local config would make this gate's verdict differ per machine, and a
 # gate whose verdict depends on a file pytest never sees is a leg that is green
 # on one host and red on another. CI materialises the GitHub secret
-# GUARD_BANNED_NAMES into a 0600 file and passes --names-file; the commit-msg
-# hook passes the operator's own file only when it exists.
+# GUARD_BANNED_NAMES into a 0600 file and passes --names-file to BOTH the
+# PR-message step and the tree step (t_68aeb8b7); the local hooks pass the
+# operator's own file only when it exists.
 PRIVATE_NAME_COMMENT = "#"
 
 
@@ -990,6 +991,93 @@ def scan_message_text(text, names_file=None, scope="message"):
     return message_offenders(text, patterns, scope)
 
 
+# ── tree-side private names (t_68aeb8b7) ─────────────────────────────────────
+#
+# The gap this closes is MEASURED, not hypothetical: a private project-lane
+# name reached public `main` inside a TRACKED FILE (PR #1027), and no gate
+# could have seen it — the banned-names list was wired only into the MESSAGE
+# path, so the tree paths (--staged, --tracked) scanned addresses / home
+# paths / hostnames / build artefacts and never names. These functions add
+# the name class to the SAME populations the public gates already read.
+# NO second scanner: detection is `private_name_patterns` verbatim, one
+# detector per class, shared with the message mode.
+#
+# Offenders ride the MESSAGE form (`rel:line: <class suffix>`), never
+# `report()`'s — an offender for an address is `rel:line: <value>`, and
+# `report()` ECHOES the matched value (which is why the CI address step must
+# pipe through redact_guard_report.py). A banned NAME has no such redactor:
+# a name-masker would have to know the private list, and the private list
+# must not live anywhere CI could print it. So a name offender is WHERE and
+# WHY only — the same posture as the message mode, at the same callers.
+
+
+def scan_blob_names(rel, data, patterns):
+    """PRIVATE-NAME offenders for one file's bytes — value-free.
+
+    The SAME skip policy as ``scan_blob``'s decode section: a declared asset
+    and a NUL-bearing blob stay unread here too, so the name class can never
+    render a verdict on bytes the public classes never read (the hook and
+    the CI job disagreeing about one file is this repo's recurring lesson).
+    A build ARTEFACT is not this function's business — it is refused by NAME
+    by the public scan, and the callers exclude it here for the same reason.
+    """
+    if is_skipped_asset(rel) or (not isinstance(data, str) and b"\0" in data):
+        return []
+    if not isinstance(data, str):
+        data = data.decode("utf-8", errors="ignore")
+    offenders = []
+    for i, line in enumerate(data.split("\n"), 1):
+        for pat in patterns:
+            if pat.search(line):
+                offenders.append(f"{rel}:{i}: {MSG_CLASS_PRIVATE_NAME}")
+    return offenders
+
+
+def scan_paths_names(root, rels, patterns, read=None):
+    """Name offenders across ``rels`` (relative to ``root``) from disk.
+
+    Population rules mirror ``scan_paths`` exactly: skipped assets are not
+    decoded by either scan, a build artefact is refused by the PUBLIC scan
+    on its name (nothing a name scan adds or subtracts), missing/unreadable
+    files are skipped, and the name scan therefore reads EXACTLY the files
+    the public scan already reads — never one more.
+    """
+    root = Path(root)
+    read = read or (lambda p: p.read_bytes())
+    offenders = []
+    for rel in rels:
+        if is_build_artefact(rel) or is_skipped_asset(rel):
+            continue
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            blob = read(p)
+        except OSError:
+            continue
+        offenders.extend(scan_blob_names(rel, blob, patterns))
+    return offenders
+
+
+def scan_tracked_names(repo, patterns):
+    """Name offenders over the tracked tree (mirrors ``scan_tracked``)."""
+    return scan_paths_names(repo, tracked_paths(repo), patterns)
+
+
+def scan_staged_names(repo, patterns):
+    """Name offenders over the STAGED index (mirrors ``scan_staged``).
+
+    Index content, never the working tree — the same reason the public
+    staged gate reads ``:path`` blobs: the 2026-08-30 audit caught a
+    scrubbed worktree over a dirty committed blob.
+    """
+    rels = staged_paths(repo)
+    return [o
+            for rel, blob in staged_blobs(repo, rels).items()
+            if not is_build_artefact(rel)   # refused by name by the public gate
+            for o in scan_blob_names(rel, blob, patterns)]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Block real operator addresses from commits.")
     ap.add_argument("--staged", action="store_true", help="scan the staged tree (pre-commit default)")
@@ -999,8 +1087,9 @@ def main(argv=None):
                     help="scan ONE message/body text instead of a tree "
                          "('-' reads stdin): commit messages, PR title+body")
     ap.add_argument("--names-file", default=None, metavar="PATH",
-                    help="with --message-file: private banned names, one per "
-                         "line (no default — an explicit missing file is rc=2)")
+                    help="private banned names, one per line, with "
+                         "--message-file, --tracked or --staged "
+                         "(no default — an explicit missing file is rc=2)")
     args = ap.parse_args(argv)
 
     if args.message_file is not None:
@@ -1034,20 +1123,55 @@ def main(argv=None):
         repo = Path(args.repo).resolve() if args.repo else Path(
             _git(".", ["rev-parse", "--show-toplevel"]).stdout.decode().strip()
         )
+        # A named names file loads BEFORE anything is read — fail-closed, like
+        # the message mode: a caller that names a names file and gets a scan
+        # WITHOUT the names is a gate going green while blind (load_names_file
+        # raises GuardError for a missing/unreadable file, and the NO default
+        # path is load-bearing: the tree verdict must never vary by a file
+        # nobody named).
+        patterns = (private_name_patterns(load_names_file(args.names_file))
+                    if args.names_file is not None else [])
         if args.tracked:
             offenders, scope = scan_tracked(repo), "tracked tree"
+            name_offenders = scan_tracked_names(repo, patterns) if patterns else []
         else:
             offenders, scope = scan_staged(repo), "staged tree"
+            name_offenders = scan_staged_names(repo, patterns) if patterns else []
     except GuardError as exc:
         print(f"address_guard: CANNOT RUN — {exc}", file=sys.stderr)
         return 2
-    if offenders:
+    if offenders and args.names_file is not None:
+        # NAMES MODE IS VALUE-FREE FOR THE WHOLE VERDICT. An address/home/
+        # hostname offender is `rel:line: <value>`, and this mode has no
+        # redactor by design (a name-masker would have to know the private
+        # list — see the message/body section). So the public detail prints
+        # as a count and a pointer; the address scan (this guard WITHOUT
+        # --names-file, piped through redact_guard_report.py in CI) owns the
+        # redacted public report. The findings still count toward the exit
+        # code below — withheld from the text, never withheld from the verdict.
+        print(f"address_guard: {len(offenders)} public-class finding(s) in the "
+              f"{scope} — values withheld in --names-file mode; run the "
+              "address scan without --names-file for the redacted report.",
+              file=sys.stderr)
+    elif offenders:
         print(report(offenders, scope), file=sys.stderr)
+    if name_offenders:
+        print(message_report(name_offenders, scope=scope), file=sys.stderr)
+        # Machine-readable marker for the CI step: it must tell a NAME-driven
+        # rc=1 (advisory under NAMES_GUARD_ENFORCE, this card) from a
+        # PUBLIC-driven rc=1 (owned by the address step and its own
+        # ADDRESS_GUARD_ENFORCE) without re-parsing the human text.
+        print(f"address_guard: NAMES_FINDINGS={len(name_offenders)}",
+              file=sys.stderr)
     # The exit code is the BLOCKING subset, not the whole report. The home class is
     # advisory until the tracked-tree baseline is scrubbed, and an advisory note
     # must not fail a commit, the suite or the CI job — a check that fails on
     # something the author cannot fix is the check that gets --no-verify'd.
-    if blocking(offenders):
+    # A private-name finding is NOT advisory here: unlike the home class it has
+    # no committed baseline to scrub first (the lists live outside the repo and
+    # arrive per run), and the ADVISORY-vs-HARD decision for a names run is the
+    # CI step's, made from this exit code + the marker — never the guard's.
+    if blocking(offenders) or name_offenders:
         return 1
     return 0
 
