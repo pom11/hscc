@@ -114,17 +114,41 @@ def test_derived_subjects_match_the_real_carrier_series():
     """Regression for the 2.5-cutover near-miss: `git am` FOLDS and re-wraps
     long patch subjects, so a naive one-line / exact-equal derivation matched
     nothing. Read the repo's own patches/hermes/ (pure file reads — the git
-    half stays injected) and pin the full 7-subject series with the fold
-    joined."""
+    half stays injected). The series length is DERIVED from the directory
+    listing, never a literal: appending a carrier patch must never redden
+    this row again. The fold teeth are self-discovering — every patch whose
+    raw Subject header wraps is re-checked independently against its derived
+    subject, so 0001..00N and anything added later are all covered."""
     from pathlib import Path
     here = Path(dhr.__file__).resolve().parent
-    subs = dhr._patch_subjects(here.parent / "patches" / "hermes")
-    assert len(subs) == 7, subs
+    pdir = here.parent / "patches" / "hermes"
+    files = sorted(pdir.glob("*.patch"))
+    subs = dhr._patch_subjects(pdir)
+    # one subject per carrier patch (a Subject-less header silently drops)
+    assert len(subs) == len(files), [f.name for f in files]
     assert all("\n" not in s and not s.startswith("[PATCH") for s in subs), subs
     assert subs[0] == "fix(kanban): rewrite unknown create-assignee to " \
         "default_assignee", subs[0]
-    # the longest, formerly-folded one:
-    assert subs[6].startswith("fix(kanban): resolve a card whose active_pr"), subs[6]
+    # The formerly-folded subjects: independently find each wrapped Subject
+    # header and require its FINAL continuation fragment to survive verbatim
+    # in the derived subject. A parse that stops at the fold truncates the
+    # subject yet still passes the newline/leak checks — this catches it.
+    folded = 0
+    for f, s in zip(files, subs):
+        lines = f.read_text(errors="replace").splitlines()
+        i = next(i for i, line in enumerate(lines)
+                 if line.startswith("Subject:"))
+        cont = []
+        j = i + 1
+        while j < len(lines) and lines[j][:1] in (" ", "\t"):
+            cont.append(lines[j].strip())
+            j += 1
+        if not cont:
+            continue
+        folded += 1
+        assert cont[-1] in s, (f.name, s)
+    assert folded, "no folded Subject headers in patches/hermes/ — the fold " \
+        "regression this test exists for can no longer be exercised here"
 
 
 # ---------------------------------------------------------------------------
