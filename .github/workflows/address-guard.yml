@@ -31,6 +31,17 @@ name: address-guard
 #                                          to fail OPEN because of capitalisation)
 #     (a guard that CANNOT RUN fails either way — never a silent pass)
 #
+#   NAMES_GUARD_ENFORCE                  -> the SAME truthiness set, but it gates
+#                                          ONLY the private-name tree step
+#                                          (t_68aeb8b7). The two ENFORCE
+#                                          variables are deliberately separate:
+#                                          a name false-positive must never be
+#                                          able to mute the address class, or
+#                                          the reverse. Advisory (unset) until a
+#                                          measured rc=0 of the names scan over
+#                                          main exists — never ship a
+#                                          red-by-default gate.
+#
 # Red alone does not stop a merge. To make it block, require this check
 # ("address-guard / guard") in branch protection — for PRs only (option b), or
 # also enforced on pushes to main (option c):
@@ -84,6 +95,27 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # One GUARD_BANNED_NAMES -> RUNNER_TEMP recipe for BOTH names consumers
+      # (the tree step below and the PR-message step at the end — t_68aeb8b7
+      # factored it out of the message step rather than duplicating it).
+      # umask 077 so the materialised list is 0600; the path is the fixed
+      # RUNNER_TEMP convention both consumers use. An UNSET secret is the
+      # pinned ::warning:: posture — the file exists but is empty, the
+      # private-name class is absent, every public class still runs.
+      - name: Materialise the banned-names list
+        env:
+          BANNED_NAMES: ${{ secrets.GUARD_BANNED_NAMES }}
+        run: |
+          set -u
+          umask 077
+          names="$RUNNER_TEMP/guard-banned-names.txt"
+          : > "$names"
+          if [ -n "${BANNED_NAMES:-}" ]; then
+            printf '%s\n' "$BANNED_NAMES" > "$names"
+          else
+            echo "::warning::GUARD_BANNED_NAMES secret is unset — private reviewer/profile/project names are NOT scanned (the public classes — AI-name via the guard's delegation to ai_name_guard.py, attribution trailers, address/home-path and hostname patterns — still are)"
+          fi
 
       # --tracked scans every file git tracks in the checked-out commit (measured
       # ~0.13 s over ~1070 files). stdlib only, no network, exit 0 clean / 1 leak
@@ -139,6 +171,104 @@ jobs:
             esac
             echo "::warning::real operator address in the committed tree (advisory: ADDRESS_GUARD_ENFORCE is not set to true) — see the file:line list above"
           fi
+          exit 0
+
+      # ── private names in the TRACKED tree (t_68aeb8b7) ────────────────────
+      # The incident class: a private project-lane name reached public `main`
+      # INSIDE a tracked file (PR #1027). Every tree gate ran — none carried a
+      # names list; the message step never covers a file body. So this step
+      # runs the SAME guard with the SAME materialised list, on BOTH triggers
+      # (the message step stays pull_request-only: main's own history is out
+      # of its scope, a tree scan is not).
+      #
+      # NO REDACTOR RUNS HERE AND NONE IS NEEDED: in --names-file tree mode
+      # the guard's report is value-free BY CONSTRUCTION (message-mode
+      # offender form, class suffixes only; the public-class detail is
+      # withheld from that mode's output entirely). A banned name has no
+      # redactor that does not already know the private list.
+      #
+      # Advisory behind its OWN variable, NAMES_GUARD_ENFORCE (never reuse
+      # ADDRESS_GUARD_ENFORCE — the two classes must never mute each other):
+      # a finding prints a ::warning:: and the step exits 0 until the
+      # variable says true|1|yes. rc=2 fails either way — a guard that
+      # cannot run is never a silent pass.
+      #
+      # A public-driven rc=1 (NAMES_FINDINGS marker ABSENT) is not
+      # double-adjudicated here: the address step above owns the public
+      # classes and its own ADDRESS_GUARD_ENFORCE, with the redactor.
+      - name: Scan committed tree for private names
+        env:
+          ENFORCE: ${{ vars.NAMES_GUARD_ENFORCE }}
+        run: |
+          set +e
+          python3 scripts/address_guard.py --tracked \
+            --names-file "$RUNNER_TEMP/guard-banned-names.txt" \
+            >"${RUNNER_TEMP}/names-guard.out" 2>"${RUNNER_TEMP}/names-guard.err"
+          rc=$?
+          cat "${RUNNER_TEMP}/names-guard.out"
+          cat "${RUNNER_TEMP}/names-guard.err"
+          set -e
+          if [ "$rc" -eq 2 ]; then
+            echo "::error::private-names guard could not run — failing closed even in advisory mode"
+            exit 2
+          fi
+          if [ "$rc" -ne 0 ] && grep -q '^address_guard: NAMES_FINDINGS=' "${RUNNER_TEMP}/names-guard.err"; then
+            # Normalised exactly like ADDRESS_GUARD_ENFORCE: a capitalised
+            # value can never make this step fail OPEN.
+            case "$(printf '%s' "${ENFORCE:-}" | tr '[:upper:]' '[:lower:]')" in
+              true|1|yes)
+                echo "::error::private name in the committed tree — see the file:line list above (values withheld)"
+                exit 1
+                ;;
+            esac
+            echo "::warning::private name in the committed tree (advisory: NAMES_GUARD_ENFORCE is not set to true) — see the file:line list above (values withheld)"
+          fi
+          exit 0
+
+      # Fixture self-check for the step above, on the runner, so "the names
+      # class fires and the report stays value-free" is MEASURED in CI and
+      # not assumed. The plant and its names file live in RUNNER_TEMP in a
+      # throwaway git repo and hold INVENTED tokens ONLY (zeta-fixture-name):
+      # a real lane name may never enter a fixture — a test that embeds the
+      # private name it exists to block is the same bug, under test. The
+      # trailing ::warning:: is the advisory posture demonstrated for real:
+      # a handled finding is an annotation, the step stays green.
+      - name: Private-names guard — fixture self-check
+        run: |
+          set -euo pipefail
+          umask 077
+          smoke="$RUNNER_TEMP/names-smoke"
+          rm -rf "$smoke"
+          mkdir -p "$smoke/repo"
+          printf 'zeta-fixture-name\n' > "$smoke/names.txt"
+          printf 'carried over from zeta-fixture-name-sandbox\n' > "$smoke/repo/plant.md"
+          git -C "$smoke/repo" init -q
+          git -C "$smoke/repo" add plant.md
+          git -C "$smoke/repo" -c user.name=fixture -c user.email=fixture@example.invalid \
+            commit -q -m plant
+          set +e
+          python3 scripts/address_guard.py --tracked --repo "$smoke/repo" \
+            --names-file "$smoke/names.txt" \
+            >"$RUNNER_TEMP/names-smoke.out" 2>"$RUNNER_TEMP/names-smoke.err"
+          rc=$?
+          if [ "$rc" -ne 1 ]; then
+            echo "::error::names fixture scan returned rc=$rc, expected 1 — the tree names class is broken"
+            cat "$RUNNER_TEMP/names-smoke.err"
+            exit 1
+          fi
+          # The offender report may name file, line and class — never the
+          # value. If this grep ever fires, the step above is echoing too.
+          if grep -q 'zeta-fixture-name' "$RUNNER_TEMP/names-smoke.out" "$RUNNER_TEMP/names-smoke.err"; then
+            echo "::error::the private-names report echoed the fixture value — review before any merge"
+            exit 3
+          fi
+          grep -q '^address_guard: NAMES_FINDINGS=' "$RUNNER_TEMP/names-smoke.err" || {
+            echo "::error::NAMES_FINDINGS marker missing — the tree step's marker contract is broken"
+            exit 4
+          }
+          set -e
+          echo "fixture names finding handled: rc=1, marker present, report value-free"
+          echo "::warning::names-guard advisory path proven: a private-name finding is an annotation, not a red step (fixture run)"
           exit 0
 
       # ── AI-assistant names (scripts/ai_name_guard.py) ─────────────────────
@@ -243,15 +373,17 @@ jobs:
       #
       # GUARD_BANNED_NAMES (repository SECRET, one name per line — reviewer/
       # AI-persona names, private profile names, private project names) is
-      # materialised to a 0600 file and handed to the driver. It is a SECRET
-      # because a committed banned-list would PUBLISH the private names it
-      # exists to hide. Unset -> a warning annotation: the public classes
-      # still run (AI-name via the guard's single AI-name authority,
-      # scripts/ai_name_guard.py — delegated, never duplicated here — plus
-      # attribution trailers and address/home-path/hostname shapes); only the
-      # private-name class is absent. The driver itself fails closed (rc=2)
-      # on an explicitly-named names file that is missing, so a secret that
-      # fails to materialise mid-rollback cannot scan "clean".
+      # materialised to a 0600 file by the shared step at the top (t_68aeb8b7)
+      # and handed to the driver from there — one recipe for this step and
+      # the tree step. It is a SECRET because a committed banned-list would
+      # PUBLISH the private names it exists to hide. Unset -> the warning
+      # annotation from that step: the public classes still run (AI-name via
+      # the guard's single AI-name authority, scripts/ai_name_guard.py —
+      # delegated, never duplicated here — plus attribution trailers and
+      # address/home-path/hostname shapes); only the private-name class is
+      # absent. The driver itself fails closed (rc=2) on an explicitly-named
+      # names file that is missing, so a materialisation step that failed
+      # outright cannot scan "clean".
       #
       # The step's OWN output is value-free by construction — the guard's
       # message-mode report never echoes a matched name (see the message/body
@@ -260,20 +392,14 @@ jobs:
       - name: Scan PR title/body + commit messages for banned identity
         if: github.event_name == 'pull_request'
         env:
-          BANNED_NAMES: ${{ secrets.GUARD_BANNED_NAMES }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           set -u
-          umask 077
+          # Materialised 0600 by the shared step above (always exists there;
+          # possibly empty = the pinned unset-secret posture).
           names="$RUNNER_TEMP/guard-banned-names.txt"
-          : > "$names"
-          if [ -n "${BANNED_NAMES:-}" ]; then
-            printf '%s\n' "$BANNED_NAMES" > "$names"
-          else
-            echo "::warning::GUARD_BANNED_NAMES secret is unset — private reviewer/profile/project names are NOT scanned (the public classes — AI-name via the guard's delegation to ai_name_guard.py, attribution trailers, address/home-path and hostname patterns — still are)"
-          fi
           # gh writes the JSON to 0700 RUNNER_TEMP files; neither file is ever
           # echoed — they are PR-authored text and may themselves be the leak.
           gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --paginate \

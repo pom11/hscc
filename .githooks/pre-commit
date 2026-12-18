@@ -69,7 +69,21 @@ fi
 # --staged reads the INDEX (staged blobs), never the working tree: the 2026-08-30
 # audit's pre-push check grepped the working tree, which had already been scrubbed
 # while the committed blob still carried the address.
-"$PY" "$GUARD" --staged --repo "$TOP"
+#
+# Private names (t_68aeb8b7): the incident class — a banned name committed
+# INSIDE a tracked file — was invisible to this gate, which only ran the
+# public classes. It now passes the operator's own names file WHEN IT EXISTS,
+# blocking, mirroring the commit-msg precedent. Explicit path only: the guard
+# never discovers a machine-local file by itself (its own NO-default-path
+# rule — a gate whose verdict depends on an undiscovered file is green on one
+# host and red on another). CI (address-guard.yml) is the guarantee; this is
+# the fast local echo.
+names="$HOME/.hscc/guard-banned-names.txt"
+if [ -f "$names" ]; then
+  "$PY" "$GUARD" --staged --repo "$TOP" --names-file "$names"
+else
+  "$PY" "$GUARD" --staged --repo "$TOP"
+fi
 rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "" >&2
