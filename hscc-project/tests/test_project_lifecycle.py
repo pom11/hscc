@@ -12,6 +12,8 @@ with the same three methods ``ensure_session`` relies on. No test writes to
 network / Telegram.
 """
 
+import json
+import os
 import subprocess
 
 import pytest
@@ -65,6 +67,13 @@ class FakeRunner:
     Delegates ``hermes profile`` to a :class:`FakeHermes` and lets every other
     command (git, gh) succeed with rc 0 — so the non-under-test lifecycle
     steps (repo, roadmap, ...) pass without touching a real git repo.
+
+    The three Step 6a-roles writers (``hscc.py orch``, ``hscc.py orch-sync``,
+    ``install_payload.py``) get VALID reports rather than empty stdout:
+    each caller parses the subprocess stdout as JSON, an empty answer is a
+    ``failed:unparseable ...`` token, and since t_6232f75a a failed TEMPLATE
+    fails the profile step — a wiring fake for the default success path must
+    answer the writers the way succeeding writers answer.
     """
 
     def __init__(self, hermes):
@@ -77,6 +86,17 @@ class FakeRunner:
         if cmd and cmd[0] == "hermes":
             assert cmd[1] == "profile"
             return self.hermes.profile(cmd, cwd)
+        joined = " ".join(str(c) for c in cmd)
+        if "install_payload.py" in joined:
+            return self._proc(cmd, 0, json.dumps({"installed": ["hscc-cluster"]}))
+        if any(str(c).endswith(os.path.join("hscc-roles", "hscc.py"))
+               for c in cmd):
+            if "orch-sync" in cmd:
+                return self._proc(cmd, 0, json.dumps(
+                    {"profiles": [{"profile": "x", "soul": "unchanged",
+                                   "skills_added": [],
+                                   "skills_missing_source": []}]}))
+            return self._proc(cmd, 0, json.dumps({"changed": True}))
         return self._proc(cmd, 0)
 
 
@@ -112,6 +132,31 @@ def _db_provider(db):
         return db
 
     return _open
+
+
+def writer_success(cmd):
+    """A success report for a Step 6a-roles writer call, else None.
+
+    The writers' callers PARSE subprocess stdout as JSON, so a canned
+    success-path runner that answers them with empty stdout produces a
+    ``failed:unparseable ...`` token — and since t_6232f75a a failed TEMPLATE
+    fails the profile step. Any whole-flow fake must answer the writers the
+    way succeeding writers answer; shared by the sibling suites that drive
+    ``create_project`` end to end.
+    """
+    joined = " ".join(str(c) for c in cmd)
+    if "install_payload.py" in joined:
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"installed": ["hscc-cluster"]}), "")
+    if any(str(c).endswith(os.path.join("hscc-roles", "hscc.py")) for c in cmd):
+        if "orch-sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(
+                {"profiles": [{"profile": "x", "soul": "unchanged",
+                               "skills_added": [],
+                               "skills_missing_source": []}]}), "")
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"changed": True}), "")
+    return None
 
 
 class FakeKanban:
@@ -226,9 +271,73 @@ def test_create_project_includes_profile_and_session_steps():
     steps = _steps_by_id(results)
     assert "profile" in steps and steps["profile"]["status"] == "ok"
     assert "session" in steps and steps["session"]["status"] == "ok"
-    # Profile before session, both before registry.
+    # Registry FIRST, then profile, then session. (t_6232f75a, W2-1: the old
+    # order profile < session < registry made Step 6a's template writer, which
+    # reads the registry entry, fail rc=1 on every fresh project.)
     ids = [s["id"] for s in results["steps"]]
-    assert ids.index("profile") < ids.index("session") < ids.index("registry")
+    assert ids.index("registry") < ids.index("profile") < ids.index("session")
+    # The registry write records the board; the template answered, not failed.
+    assert "template applied" in steps["profile"]["detail"]
+
+
+def test_template_failure_fails_the_profile_step():
+    """W2-1 (t_6232f75a): the hidden-failure class, pinned.
+
+    Pre-fix, a failing template left the profile step ``ok`` with the
+    failure buried in the detail line — every fresh project shipped the
+    thin-stub home this way. A ``failed:`` template token must fail the
+    STEP (and the run) with a retry hint.
+    """
+    base = FakeRunner(FakeHermes(exists=()))
+    roles_mark = os.path.join("hscc-roles", "hscc.py")
+
+    def runner(cmd, cwd):
+        proc = base(cmd, cwd)
+        if any(str(c).endswith(roles_mark) for c in cmd) and "orch-sync" not in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 1, "",
+                "unknown project 'myproj': not in the registry and not "
+                "the `general` sentinel")
+        return proc
+
+    results = lifecycle.create_project(
+        **_default_project_args(),
+        _run=runner,
+        _session_db=_db_provider(FakeSessionDB()),
+        _kanban=FakeKanban(),
+    )
+    steps = _steps_by_id(results)
+    assert steps["profile"]["status"] == "failed"
+    assert "template failed:rc=1" in steps["profile"]["detail"]
+    assert "unknown project" in steps["profile"]["detail"]
+    assert results["ok"] is False
+    assert steps["profile"]["retry"] == (
+        "flightdeck project new myproj --repo /tmp/fakerepo_lifecycle_x --apply")
+
+
+def test_other_writer_failures_stay_best_effort():
+    """The t_20559af9 posture, re-pinned from the other side: payload /
+    skills failures remain detail tokens, not step failures."""
+    base = FakeRunner(FakeHermes(exists=()))
+
+    def runner(cmd, cwd):
+        proc = base(cmd, cwd)
+        joined = " ".join(str(c) for c in cmd)
+        if "install_payload.py" in joined or "orch-sync" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "writer down")
+        return proc
+
+    results = lifecycle.create_project(
+        **_default_project_args(),
+        _run=runner,
+        _session_db=_db_provider(FakeSessionDB()),
+        _kanban=FakeKanban(),
+    )
+    steps = _steps_by_id(results)
+    assert steps["profile"]["status"] == "ok"
+    assert results["ok"] is True
+    assert "payload failed:rc=1" in steps["profile"]["detail"]
+    assert "skills failed:rc=1" in steps["profile"]["detail"]
 
 
 def test_create_project_is_idempotent_for_profile_and_session():
