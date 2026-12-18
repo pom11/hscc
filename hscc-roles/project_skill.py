@@ -3,7 +3,7 @@
 The supply side of the ``Unknown skill(s)`` worker-death class (t_987dfe8b). The
 canonical copy of a project skill lives in the ``<project>-orch`` profile's own
 skills tree — that is where the orchestrator authors and keeps it (measured:
-``vigil-project`` / ``gateclerk-project`` / ``bc-ai-connector-project`` all live
+``alpha-project`` / ``bravo-project`` / ``charlie-project`` all live
 there; distribution to worker profiles was a manual ``cp`` with no tool). This
 module copies it, on demand, into named profiles — the shapes the manual
 pattern never got wrong:
