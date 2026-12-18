@@ -45,6 +45,20 @@ Commands:
                            READ from; it defaults to <hermes-home>/skills, so
                            --hermes-home DIR moves it to DIR/skills (an
                            explicit --skills-source always wins).
+  project-skill <project> --to A[,B…] [--from DIR] [--dry-run] [--force]
+            [--json] [--hermes-home DIR]
+                           Fan the canonical <project>-project skill from the
+                           <project>-orch profile's skills tree (override the
+                           read tree with --from DIR) into the named worker
+                           profiles. Collision-guarded (a name that already
+                           resolves from another path is never duplicated),
+                           no-churn (an existing resolving copy is left
+                           alone unless --force, which backs it up under
+                           <profile>/skills-backups/ — never deletes).
+                           Refuses with exit 2 when the canonical is absent
+                           (nothing written); a per-target failure exits 1.
+                           Supply hook for the "Unknown skill(s)" worker-death
+                           class: card refusals name this verb.
   reasoning-sync [--dry-run] [--json] [--hermes-home DIR]
                            Set agent/delegation reasoning_effort in every live
                            profile from the applied template's reasoning policy
@@ -72,6 +86,7 @@ import author
 import autonomy
 import orchestrators
 import orch_sync
+import project_skill
 import reasoning_sync
 import role_soul_check
 import migrate_main
@@ -768,6 +783,76 @@ def cmd_orch_sync(argv):
     return 0
 
 
+def cmd_project_skill(argv):
+    """`project-skill`: see project_skill.py. --dry-run reports without writing.
+
+    Usage: hscc.py project-skill <project> --to A[,B] [--from DIR]
+                                [--dry-run] [--force] [--json]
+                                [--hermes-home DIR]
+
+    Writes the target profiles' ``skills/`` trees, so like every writing
+    command it takes ``--hermes-home DIR`` (see HOME_FLAG): an assertion,
+    refused with exit 2 and nothing written when hermes' resolver disagrees.
+    The canonical read tree defaults to
+    ``<profiles-dir>/<project>-orch/skills``; ``--from DIR`` always wins.
+    """
+    rest = list(argv)
+    _target, rest, err = _take_home_flag(rest, "project-skill")
+    if err is not None:
+        return err
+    usage = ("Usage: hscc.py project-skill <project> --to A[,B] "
+             f"[--from DIR] [--dry-run] [--force] [--json] [{HOME_FLAG} DIR]")
+    to, from_dir = None, None
+    dry, force, as_json = False, False, False
+    positional = []
+    while rest:
+        a = rest.pop(0)
+        if a == "--dry-run":
+            dry = True
+        elif a == "--force":
+            force = True
+        elif a == "--json":
+            as_json = True
+        elif a in ("--to", "--from") and rest:
+            v = rest.pop(0)
+            if a == "--to":
+                to = [x.strip() for x in v.split(",") if x.strip()]
+            else:
+                from_dir = v
+        elif a.startswith("-"):
+            _usage(usage)
+            return 1
+        else:
+            positional.append(a)
+    if len(positional) != 1 or not to:
+        _usage(usage)
+        return 1
+    report = project_skill.fan_project_skill(
+        positional[0], rolelib.PROFILES_DIR, to,
+        source_root=from_dir, dry_run=dry, force=force)
+    if report["refused"]:
+        if as_json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+            return report["refused"]["code"]
+        _usage(f"project-skill: {report['refused']['reason']}")
+        return report["refused"]["code"]
+    if as_json:
+        # --json byte-identity: raw print(json.dumps), never themed.
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        tb = table("hscc-roles project-skill "
+                   + escape(report["skill"])
+                   + (" (dry run)" if dry else ""))
+        for col in ("profile", "action", "backup", "note"):
+            tb.add_column(col)
+        for t in report["targets"]:
+            tb.add_row(escape(t["profile"]), escape(t["action"]),
+                       escape(t["backup"] or "-"), escape(t["reason"]))
+        make_console().print(tb)
+    return (project_skill.EXIT_TARGET_FAILED
+            if any(t["action"] == "error" for t in report["targets"]) else 0)
+
+
 def cmd_reasoning_sync(argv):
     """`reasoning-sync`: see reasoning_sync.py.
 
@@ -843,6 +928,8 @@ def main():
         return cmd_provision_check(sys.argv[2:])
     if cmd == "orch-sync":
         return cmd_orch_sync(sys.argv[2:])
+    if cmd == "project-skill":
+        return cmd_project_skill(sys.argv[2:])
     if cmd == "reasoning-sync":
         return cmd_reasoning_sync(sys.argv[2:])
     make_console(file=sys.stderr).print(
