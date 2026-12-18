@@ -103,10 +103,11 @@ class FreshRunner:
     the template write, checked AT THE CALL, not inferred from the outcome.
     """
 
-    def __init__(self, env, registry_path, project):
+    def __init__(self, env, registry_path, project, fail_orch=False):
         self.env = env
         self.registry_path = registry_path
         self.project = project
+        self.fail_orch = fail_orch  # inject the rc=1 writer failure at the call
         self.calls = []
         self.exists = []
         self.registry_at_orch_call = []  # one bool per orch invocation
@@ -136,6 +137,13 @@ class FreshRunner:
                 stderr="")
         if self._is_orch_call(cmd):
             self.registry_at_orch_call.append(self._entry_present())
+            if self.fail_orch:
+                # the real defect's shape: registered project, writer still rc=1
+                import subprocess
+                return subprocess.CompletedProcess(
+                    cmd, 1, "",
+                    f"unknown project '{self.project}': not in the registry "
+                    "and not the `general` sentinel")
         import subprocess
         return subprocess.run(cmd, cwd=cwd, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -204,3 +212,57 @@ def test_fresh_project_new_gets_the_template(sandbox, sealed_env, tmp_path):
     assert config.get("toolsets"), config.keys()
     assert (config.get("model") or {}).get("api_key"), \
         f"fresh home must carry the model api_key; got {sorted(config)}"
+
+
+@hermes_runtime
+def test_fresh_template_failure_reports_failed_not_ok(sandbox, sealed_env,
+                                                      tmp_path):
+    """Reviewer assertion (t_c92bf776): when the TEMPLATE writer fails, the
+    profile step reports FAILED (rc != 0), not ok — on the SAME fresh-
+    registry posture as the card test.
+
+    The original silence: a fresh project's writer died rc=1, the run still
+    reported the profile step ``ok`` with ``template failed:rc=1`` buried in
+    the detail, and the thin-stub home shipped. Here the ordering fix is NOT
+    what breaks — the registry entry IS present at the orch call (witnessed)
+    — the writer itself answers rc=1, and the step AND the run must go red
+    even though a thin home is all that ends up on disk.
+    """
+    name, profile = "w2probe", "w2probe-orch"
+    home = sandbox["root"] / "profiles" / profile
+    registry = str(tmp_path / "fresh-registry.yaml")  # ABSENT — fresh machine
+    assert not os.path.exists(registry)
+
+    _seed_shared_skills(sandbox["root"])
+    runner = FreshRunner(sealed_env, registry, name, fail_orch=True)
+
+    res = lifecycle.create_project(
+        name,
+        repo=str(tmp_path / "dev" / name),
+        registry_path=registry,
+        _run=runner,
+        _kanban=FakeKanban(),
+        _session_db=_db_provider(FakeSessionDB()),
+    )
+
+    steps = {s["id"]: s for s in res["steps"]}
+
+    # the writer ran against a REGISTERED project: this is a failing writer,
+    # not a missing entry — the ordering evidence still holds at the call
+    assert runner.registry_at_orch_call, "the orch writer never ran"
+    assert all(runner.registry_at_orch_call), runner.registry_at_orch_call
+
+    # FAILED (rc != 0), not ok: the step reports the writer's non-zero rc…
+    step = steps["profile"]
+    assert step["status"] == "failed", step
+    import re
+    m = re.search(r"template failed:rc=(-?\d+)", step["detail"])
+    assert m and int(m.group(1)) != 0, step["detail"]
+    assert "template applied" not in step["detail"], step["detail"]
+    # …the run is red, and the step carries the retry hint
+    assert res["ok"] is False, res["steps"]
+    assert step.get("retry"), step
+
+    # the stub-home silence, pinned from the report side: no template landed
+    # (writer never completed) yet nothing here reads green
+    assert not (home / "config.yaml").exists()
