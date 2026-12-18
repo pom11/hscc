@@ -1112,5 +1112,149 @@ def test_message_mode_does_not_disturb_the_tree_gates(tmp_path):
     assert address_guard.find_in_text(f"{ZEPH} {MARN} {QUILT}") == []
 
 
+# ── tree-side private names (t_68aeb8b7) ─────────────────────────────────────
+#
+# The incident this section keeps fixed: a private project-lane name reached
+# public `main` INSIDE a tracked file, and no gate could have seen it —
+# --names-file was a message-mode flag only. Fixtures here use INVENTED
+# tokens only (the card's own `zeta-fixture-name`): a test that embeds a real
+# lane name to prove real lane names are blocked is the same bug, under test.
+
+ZETA = "zeta-fixture-name"                       # invented fixture token
+
+
+def _tree_names_file(tmp_path, *names):
+    nf = tmp_path / "tree-names.txt"
+    nf.write_text("\n".join(names) + "\n", encoding="utf-8")
+    return nf
+
+
+def _guard_cli(*args):
+    return subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "address_guard.py"), *args],
+        capture_output=True)
+
+
+def test_tree_names_hit_clean_and_missing(tmp_path):
+    """The exit contract of the new flag, pinned all three ways: 1 / 0 / 2."""
+    r = _repo(tmp_path)
+    nf = _tree_names_file(tmp_path, ZETA)
+
+    clean = _guard_cli("--tracked", "--repo", str(r), "--names-file", str(nf))
+    assert clean.returncode == 0, clean.stderr.decode()
+    assert clean.stdout == b"" and clean.stderr == b""        # silence on pass
+
+    (r / "leak.md").write_text(f"carried from {ZETA}-sandbox\n", encoding="utf-8")
+    _git(r, "add", "leak.md")
+    # the staged gate (the hook's population: INDEX content) sees it first...
+    staged = _guard_cli("--staged", "--repo", str(r), "--names-file", str(nf))
+    assert staged.returncode == 1
+    assert "NAMES_FINDINGS=1" in staged.stderr.decode()
+    # ...and so does the tracked gate, after the commit reaches the tree.
+    _git(r, "commit", "-q", "-m", "x", "--no-verify")
+    dirty = _guard_cli("--tracked", "--repo", str(r), "--names-file", str(nf))
+    assert dirty.returncode == 1
+    assert "private name" in dirty.stderr.decode()
+
+    # An explicitly-named names file that is NOT THERE is cannot-run, never a
+    # name-blind "clean" tree — the same fail-closed posture as message mode.
+    missing = _guard_cli("--tracked", "--repo", str(r),
+                         "--names-file", str(tmp_path / "nope.txt"))
+    assert missing.returncode == 2
+    assert b"CANNOT RUN" in missing.stderr
+    # and the cannot-run text names only {p.name}, never the file's directory
+    assert str(tmp_path).encode() not in missing.stderr
+
+
+def test_tree_names_report_never_carries_the_value(tmp_path):
+    """THE load-bearing pin of this mode: the offender line is `<file>:<line>:
+    <class>` — the WHERE and the WHY, never the WHAT. `report()` echoes the
+    matched value; the names class may never ride it, because no redactor
+    could mask a name without already knowing the private list."""
+    r = _repo(tmp_path)
+    (r / "leak.md").write_text(f"lane {ZETA}-lead rebased onto main\n", encoding="utf-8")
+    _git(r, "add", "leak.md")
+    _git(r, "commit", "-q", "-m", "x", "--no-verify")
+    proc = _guard_cli("--tracked", "--repo", str(r),
+                      "--names-file", str(_tree_names_file(tmp_path, ZETA + "-lead")))
+    assert proc.returncode == 1
+    printed = proc.stdout.decode() + proc.stderr.decode()
+    assert ZETA not in printed, "the report echoed the banned value"
+    # ...and still USEFUL: the author gets the file, the line, and the fix.
+    assert "leak.md:1" in printed and "private name" in printed
+    assert "BANNED IDENTITY" in printed and "withheld" in printed
+
+
+def test_tree_names_never_prints_the_public_value(tmp_path):
+    """NAMES MODE IS VALUE-FREE FOR THE WHOLE VERDICT. An address offender is
+    `rel:line: <value>` by design, so in a names run the public detail prints
+    as a count and a pointer only — this mode has no redactor and runs none.
+    The findings still count: exit 1, and the NAMES_FINDINGS marker tells the
+    CI step whether the rc=1 has a name in it. Without the flag, the
+    pre-existing redacted-in-CI address report stands UNCHANGED."""
+    r = _repo(tmp_path)
+    (r / "addr.md").write_text(f"host {REAL_LAN}\n", encoding="utf-8")
+    (r / "both.md").write_text(f"host {REAL_LAN} and {ZETA} named\n", encoding="utf-8")
+    _git(r, "add", "-A")
+    _git(r, "commit", "-q", "-m", "x", "--no-verify")
+    proc = _guard_cli("--tracked", "--repo", str(r),
+                      "--names-file", str(_tree_names_file(tmp_path, ZETA)))
+    assert proc.returncode == 1
+    printed = proc.stdout.decode() + proc.stderr.decode()
+    assert REAL_LAN not in printed, "names mode echoed an address value"
+    assert ZETA not in printed
+    assert "public-class finding(s)" in printed        # the value-free pointer
+    assert "NAMES_FINDINGS=1" in printed               # name-driven rc=1
+
+    # No names at all -> the pre-existing contract, byte for byte: same rc,
+    # and the address value in the local report (CI redacts it downstream).
+    plain = _guard_cli("--tracked", "--repo", str(r))
+    assert plain.returncode == 1
+    assert f"addr.md:1: {REAL_LAN}" in plain.stderr.decode()
+
+    # Public-driven rc=1 WITHOUT a name hit: marker absent — the CI step must
+    # read this as the address class, not silence the name verdict.
+    public_only = _guard_cli("--tracked", "--repo", str(r),
+                             "--names-file", str(_tree_names_file(tmp_path, "nothing-shaped-like-this")))
+    assert public_only.returncode == 1
+    assert "NAMES_FINDINGS=" not in public_only.stderr.decode()
+
+
+def test_tree_names_keep_the_word_boundary_and_skip_policy(tmp_path):
+    """One detector per class, VERBATIM: the left word bound and the
+    right-open-on-`-` bound are the message mode's (`private_name_patterns`),
+    and the read policy is the public scan's — a declared asset or a NUL blob
+    is unread to BOTH, or the gates start disagreeing about one file."""
+    pats = address_guard.private_name_patterns([ZETA])
+    # incident shape: banned X fires on X-sandbox (right-unbounded on `-`)
+    assert address_guard.scan_blob_names(
+        "a.md", f"carried from {ZETA}-sandbox\n".encode(), pats) == [
+        f"a.md:1: {address_guard.MSG_CLASS_PRIVATE_NAME}"]
+    # a banned name mid-word is prose (left bound), same as message mode
+    assert address_guard.scan_blob_names(
+        "a.md", b"management overhead\n",
+        address_guard.private_name_patterns(["gem"])) == []
+    # the public scan's silence, mirrored exactly
+    assert address_guard.scan_blob_names(
+        "a.md", b"\x00blob " + ZETA.encode() + b"\x00\n", pats) == []
+    assert address_guard.scan_blob_names(
+        "logo.png", ZETA.encode() + b"\n", pats) == []
+
+
+def test_tree_staged_names_judges_the_index_not_the_worktree(tmp_path):
+    """A scrubbed worktree over a dirty staged blob: the pre-commit hook's
+    exact scenario, mirrored from the public staged gate."""
+    r = _repo(tmp_path)
+    (r / "a.md").write_text(f"lane {ZETA} planned\n", encoding="utf-8")
+    _git(r, "add", "a.md")
+    (r / "a.md").write_text("scrubbed\n", encoding="utf-8")          # operator scrubs
+    nf = str(_tree_names_file(tmp_path, ZETA))
+    staged = _guard_cli("--staged", "--repo", str(r), "--names-file", nf)
+    assert staged.returncode == 1                                    # index is dirty
+    assert "NAMES_FINDINGS=1" in staged.stderr.decode()
+    clean_worktree = _guard_cli("--tracked", "--repo", str(r), "--names-file", nf)
+    assert clean_worktree.returncode == 0                            # disk is clean
+
+
 # keep pytest import light: imported late so the module-under-test load order is explicit
 import pytest  # noqa: E402
