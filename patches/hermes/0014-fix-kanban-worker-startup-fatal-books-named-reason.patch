@@ -1,0 +1,247 @@
+From dce9b294c89eef2a95fae6adb131bebfd2ceecb0 Mon Sep 17 00:00:00 2001
+From: pom11 <parsecoriginalmastercraft@gmail.com>
+Date: Fri, 18 Dec 2026 14:38:39 +0200
+Subject: [PATCH] fix(kanban): a worker startup fatal books its named reason on
+ the card
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Two cards died at boot with only `[kanban-worker-exit] rc=1` and an empty
+log on the board; the cause (a forced-load skill the assignee profile does
+not have) surfaced only through a manual `hermes -p <profile> chat -s
+<skill>` run. The retry-then-give-up cycle was not self-explaining.
+
+- `_run_task_turns` names the offenders and the assignee profile in the
+  raise instead of the bare `kanban_skills_unavailable` token.
+- New general hook `startup_failure_reason(exc)`: `Type: message`,
+  redacted, capped — booked as `error` on the attempt's `worker_result`
+  event by both start-fatal paths (turn exit, and `record_start_failure`
+  beside the 75/78/1 credential exit).
+- The submitter echoes the booked reason to the worker log (stderr, like
+  the exit trailer), so the per-tick dead-worker sweep — which never
+  reaps the worker and reads only the log — folds the reason into the
+  crashed record instead of "exited with code 1, empty output".
+
+GATE tests (red on base, green here): a simulated unknown_skill boot
+leaves a named reason containing the offending skill and the assignee
+profile on the card's event log, and the reason chained through the
+submitter's log line reaches the dead-worker crash record.
+---
+ gateway/session_kanban.py                |  38 +++++++--
+ hermes_cli/kanban_worker_client.py       |   5 ++
+ tests/gateway/test_kanban_result_exit.py | 103 +++++++++++++++++++++++
+ 3 files changed, 139 insertions(+), 7 deletions(-)
+
+diff --git a/gateway/session_kanban.py b/gateway/session_kanban.py
+index dbda4581577..44f7ab83bff 100644
+--- a/gateway/session_kanban.py
++++ b/gateway/session_kanban.py
+@@ -290,7 +290,7 @@ def _run_worker_turns(agent, frame, history):
+                                           **({'task_id': task_id} if task_id else {}),
+                                           **({'turn_author': author} if author is not None else {}))
+     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+-    code, last_output, steer = 1, '', None
++    code, last_output, steer, error = 1, '', None, None
+     try:
+         result = _run_task_turns(agent, frame, history, context)
+         code = turn_exit_code(result, kanban_worker=True)
+@@ -305,22 +305,40 @@ def _run_worker_turns(agent, frame, history):
+         return result
+     except Exception as exc:
+         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
++        # Book WHY beside the exit code: a startup fatal that dies with no reply printed
++        # otherwise reaches the board as nothing but ``rc=1``.
++        error = startup_failure_reason(exc)
+         raise
+     finally:
+-        _record_worker_result(context, code, last_output, steer)
++        _record_worker_result(context, code, last_output, steer, error=error)
++
++
++_STARTUP_ERROR_CAP = 300
++
++
++def startup_failure_reason(exc):
++    """A named, bounded reason for a worker that died before its work: ``Type: message``,
++    redacted like every other card-facing value. Deliberately GENERAL — an unresolvable
++    forced-load skill was the live incident, but every startup-time fatal must reach the card
++    as a named reason instead of a silent rc=1 with empty output."""
++    from hermes_cli import kanban_db as kb
++    return kb.redact_review_value(f'{type(exc).__name__}: {exc}'.strip())[:_STARTUP_ERROR_CAP]
+ 
+ 
+ def record_start_failure(frame, exc):
+     """The worker died before any turn ran (agent construction resolves credentials): book the
+-    one-shot CLI's credential exit (75 quota wall / 78 re-login / 1) instead of a bare crash."""
++    one-shot CLI's credential exit (75 quota wall / 78 re-login / 1) instead of a bare crash,
++    and the reason beside it — the retry-then-give-up cycle must be self-explaining from the
++    board alone."""
+     context = json.loads(frame['policy'].get('kanban_json') or 'null')
+     if context is None:
+         return
+     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
++    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '',
++                          error=startup_failure_reason(exc))
+ 
+ 
+-def _record_worker_result(context, code, last_output, pending_steer=None):
++def _record_worker_result(context, code, last_output, pending_steer=None, error=None):
+     _TURNS_DONE.set()
+     import os
+     from hermes_cli.kanban_db_connect import connect_closing
+@@ -331,7 +349,8 @@ def _record_worker_result(context, code, last_output, pending_steer=None):
+             # result in the immutable attempt event stream instead.
+             kb._append_event(conn, context['task_id'], 'worker_result',
+                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
+-                 'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {})},
++                 'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {}),
++                 **({'error': error} if error else {})},
+                 run_id=context['run_id'])
+ 
+ 
+@@ -437,7 +456,12 @@ def _run_task_turns(agent, frame, history, context):
+     from agent.skill_commands import build_preloaded_skills_prompt
+     skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
+     if missing and not loaded:
+-        raise ValueError('kanban_skills_unavailable')
++        # Name the offenders and the profile that lacks them: this raise ends the attempt, and the
++        # board must show WHY. Silent version shipped twice-crashed cards (rc=1, empty log; the
++        # cause only surfaced through a manual `hermes -p <profile> chat -s <skill>` run).
++        from agent.skill_commands import format_missing_skills
++        raise ValueError(f"kanban_skills_unavailable: {format_missing_skills(missing)} — none of the "
++                         f"card's forced skills resolve for assignee profile {context['profile']!r}")
+     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
+ 
+diff --git a/hermes_cli/kanban_worker_client.py b/hermes_cli/kanban_worker_client.py
+index 3632b00447a..5ec97a03418 100644
+--- a/hermes_cli/kanban_worker_client.py
++++ b/hermes_cli/kanban_worker_client.py
+@@ -135,6 +135,11 @@ def _exit_code(receipt, params, board_db):
+         raise GatewayClientError('Kanban execution unknown; retained by owner')
+     from gateway.session_kanban import worker_result
+     result = worker_result(board_db, params)
++    # A startup fatal is booked as ``error`` on the attempt's worker_result event and prints no
++    # reply of its own: name it on the log too, so the dead-worker sweep's crashed record quotes
++    # the reason instead of ``rc=1`` with empty output.
++    if result.get('error'):
++        print(f'kanban worker startup failed: {result["error"]}', file=sys.stderr, flush=True)
+     # The attempt's reply ends the log, as a one-shot worker's did: crash diagnostics quote it.
+     if result.get('last_output'):
+         print(result['last_output'])
+diff --git a/tests/gateway/test_kanban_result_exit.py b/tests/gateway/test_kanban_result_exit.py
+index af16aa71629..a28ec83b1a3 100644
+--- a/tests/gateway/test_kanban_result_exit.py
++++ b/tests/gateway/test_kanban_result_exit.py
+@@ -119,3 +119,106 @@ def test_managed_result_redacts_secrets_straddling_the_tail_cut(tmp_path, monkey
+     output = session_kanban.worker_result(path, context)["last_output"]
+     assert len(output) <= 500
+     assert leaked not in output
++
++
++# --- startup-fatal legibility (unknown_skill incident: two cards died with only
++# ``[kanban-worker-exit] rc=1`` and an empty log on the board) -------------------
++
++_GHOST_SKILL = "ghost-pipeline-skill"
++_GHOST_PROFILE = "ghost-worker"
++
++
++def test_unknown_skill_boot_books_named_reason_on_the_card(tmp_path, monkeypatch):
++    """GATE: a simulated unknown_skill boot leaves a NAMED reason on the card's event log —
++    the offending skill and the assignee profile — not just rc=1 with an empty output."""
++    path, context = _bound_claim(tmp_path, monkeypatch)
++    context = dict(context, skills=[_GHOST_SKILL], profile=_GHOST_PROFILE)
++    # Every forced skill fails to resolve for this profile, as on the live cards.
++    monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt",
++                        lambda skills, **_kw: ("", [], list(skills)))
++    frame = {"policy": {"kanban_json": json.dumps(context)}}
++
++    with pytest.raises(ValueError) as raised:
++        session_kanban.run_worker_turns(SimpleNamespace(session_id="s"), frame, [])
++
++    result = session_kanban.worker_result(path, context)
++    assert result["exit_code"] == 1
++    assert _GHOST_SKILL in result["error"]
++    assert _GHOST_PROFILE in result["error"]
++    assert result["last_output"] == ""  # a startup fatal has no reply: the error is the reason
++    # The raise itself already names the offenders (grep-able token kept as the prefix).
++    assert str(raised.value).startswith("kanban_skills_unavailable")
++    assert _GHOST_SKILL in str(raised.value) and _GHOST_PROFILE in str(raised.value)
++
++
++def test_any_startup_fatal_books_named_reason(tmp_path, monkeypatch):
++    """The hook is general, not skill-specific: any turn-time fatal names itself on the card."""
++    path, context = _bound_claim(tmp_path, monkeypatch)
++
++    def boom(*_args):
++        raise RuntimeError("agent construction hit a wall")
++
++    monkeypatch.setattr(session_kanban, "_run_task_turns", boom)
++    frame = {"policy": {"kanban_json": json.dumps(context)}}
++
++    with pytest.raises(RuntimeError):
++        session_kanban.run_worker_turns(SimpleNamespace(), frame, [])
++
++    assert session_kanban.worker_result(path, context)["error"] == "RuntimeError: agent construction hit a wall"
++
++
++def test_start_failure_books_the_reason_beside_the_credential_exit(tmp_path, monkeypatch):
++    """record_start_failure already booked 75/78/1; it must now also name WHY, on the same event."""
++    path, context = _bound_claim(tmp_path, monkeypatch)
++    frame = {"policy": {"kanban_json": json.dumps(context)}}
++
++    session_kanban.record_start_failure(frame, RuntimeError("no provider credentials"))
++
++    result = session_kanban.worker_result(path, context)
++    assert result["exit_code"] == 1
++    assert result["error"] == "RuntimeError: no provider credentials"
++
++
++def test_startup_reason_redacts_secrets(tmp_path, monkeypatch):
++    """The booked reason is card-facing: a secret in an exception message is masked first."""
++    path, context = _bound_claim(tmp_path, monkeypatch)
++    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
++
++    def boom(*_args):
++        raise RuntimeError(f"provider rejected {secret}")
++
++    monkeypatch.setattr(session_kanban, "_run_task_turns", boom)
++    frame = {"policy": {"kanban_json": json.dumps(context)}}
++
++    with pytest.raises(RuntimeError):
++        session_kanban.run_worker_turns(SimpleNamespace(), frame, [])
++
++    error = session_kanban.worker_result(path, context)["error"]
++    assert secret not in error
++    assert "provider rejected" in error
++
++
++def test_submitter_reason_reaches_the_dead_worker_crash_record(tmp_path, monkeypatch, capsys):
++    """Board-side half of the gate, chained end to end: the reason the submitter prints
++    (exact pinned line) lands in the worker log, and the dead-worker sweep folds it into
++    the crashed record — so the retry-then-give-up cycle reads a reason, not
++    'exited with code 1' with empty output."""
++    from hermes_cli import kanban_worker_client as kwc
++    from hermes_cli import kanban_db_dispatch as kbd
++
++    path, context = _bound_claim(tmp_path, monkeypatch)
++    reason = f"ValueError: kanban_skills_unavailable: Unknown skill(s): {_GHOST_SKILL}"
++    monkeypatch.setattr(session_kanban, "worker_result", lambda *_args: {"exit_code": 1, "error": reason})
++
++    assert kwc._exit_code({"status": "terminal"}, {}, str(path)) == 1
++    err = capsys.readouterr().err
++    assert err.splitlines()[-1] == f"kanban worker startup failed: {reason}"
++
++    log = kb.worker_log_path(context["task_id"])
++    log.parent.mkdir(parents=True, exist_ok=True)
++    log.write_text(err + "\n[kanban-worker-exit] rc=1\n", encoding="utf-8")
++
++    dead = kbd._classify_dead_worker(999999, "host:owner", 1, task_id=context["task_id"])
++
++    assert _GHOST_SKILL in dead.error_text
++    assert dead.event_payload["worker_output"]
+-- 
+2.54.0 (Apple Git-157)
+
