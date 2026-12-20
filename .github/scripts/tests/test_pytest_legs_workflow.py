@@ -454,3 +454,32 @@ def test_no_other_workflow_silently_lost_its_triggers():
             "pays twice for the same gate on every branch commit, and a "
             "cancelled duplicate is a check that can never read green"
         )
+
+
+def test_the_legs_aggregator_names_a_capacity_kill_apart_from_red():
+    """t_6a93c5ac: the 2026-12-15 class — leg hscc_daemon jobs land
+    cancelled at ~15 min with ZERO steps and no runner name (pool lease
+    reclaim); five of them across 60 runs, while every passing daemon leg
+    finished in 9.0-13.7 min under the job's 30-min budget. Those kills
+    arrive here as a needs-result of `cancelled` (or `abandoned`) and used
+    to print the generic "leg is red or could not run" — a capacity
+    artifact handed to the queue as a defect (it cost two red-hand spawns,
+    #1002/#1003, the latter resolved no-defect). Pin the three-way split:
+    success green, cancelled|abandoned named cancelled/timeout, everything
+    else the genuine-red branch — and all failure branches still exit 1."""
+    legs_job = _text()[_text().index("\n  legs:\n    name: legs") :]
+    assert re.search(r"^\s+cancelled \| abandoned\)$", legs_job, re.MULTILINE), (
+        "the aggregator lost the branch that names a cancelled/abandoned "
+        "matrix result apart from a test-failure red"
+    )
+    assert "cancelled/timeout" in legs_job, "the kill must be NAMED, not just failed"
+    assert "not a test failure" in legs_job
+    assert 'at least one selected leg is red or could not run' in legs_job, (
+        "the generic red branch must survive — naming the kill must not "
+        "swallow genuine failures"
+    )
+    assert legs_job.count("exit 1") == 3, (
+        "select-failure, cancelled/timeout, and genuine-red are the three "
+        "fail-closed branches; a fourth exit or a lost one is a gate that "
+        "can pass without evidence"
+    )
