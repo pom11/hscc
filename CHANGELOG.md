@@ -11,6 +11,226 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.22.0] - 2026-12-20
+
+### Added
+* `hscc-roles`: new `project-skill <project> --to A[,B]` verb — fans the canonical
+  `<project>-project` skill from the `<project>-orch` profile's skills tree
+  (`--from DIR` overrides) into named worker profiles. Collision-guarded via
+  `skill_guard.resolution` + `guard_write` (a name already resolving from another
+  path is never duplicated), no-churn (an existing resolving copy is left alone
+  unless `--force`, which moves it to `<profile>/skills-backups/` — never
+  deletes), honors `skills.disabled` and the `.no-bundled-skills` opt-out,
+  refuses with exit 2 before any write when the canonical is absent. Supply
+  hook for the `Unknown skill(s)` worker-death class. 21 new tests
+  (`hscc-roles/tests/test_project_skill.py`), all offline on tmp_path trees.
+New `gateway_leak` daemon stream guards the Hermes gateway against the
+upstream thread/handle leak. Every 60 s it samples the gateway's thread
+count, footprint and the host's free swap (macOS launchctl/ps/footprint/
+sysctl, Linux /proc + systemctl — same host, both platforms). When
+threads or footprint cross the configured thresholds (default 1500 /
+8 GB) it restarts the gateway DRAINED: ready cards held, running
+workers given a bounded grace (default 600 s), the operator-approved
+`launchctl kickstart -k` (or `systemctl --user restart` on Linux), the
+existing gateway health check polled until GREEN, then the hold
+released. Free swap under the floor (default 500 MB) skips the drain
+wait but still respects the rate limit — never more than one leak
+restart per 6 h, persisted in the daemon's own state dir. Every breach
+(first of an episode) and every restart writes an `events.jsonl` row,
+and `hscc status` gains a `gateway_leak` row: red means "still
+leaking", never "the guard is unwell". Knobs live in
+`~/.hscc/gateway-leak.json` (all optional, sensible defaults):
+`enabled`, `threads_threshold`, `footprint_gb_threshold`,
+`drain_timeout_s`, `drain_poll_s`, `rate_limit_s`,
+`swap_free_floor_mb`, `restart_verify_timeout_s`. No real kickstart is
+ever executed from the test suite — the production restart path
+carries a suite fence of its own.
+* `hscc-roles`: role specs for the four un-specced worker lanes —
+  `carrier-al-dev` (sandbox RC burn + 70659 CIP/battery arms, qa clone),
+  `doc-writer` (docs-corrections B-lane, technical-writer clone),
+  `ecofire-flows-worker` (F01-class code cards, worker clone),
+  `release-engineer` (release cuts: bump/fold/tag/tap, devops-engineer clone).
+  Each lane already exists as a live profile with a hand-written
+  `profile.yaml`; the specs mirror those descriptions and the live
+  `config.yaml` preloads, so the census
+  (`test_every_hscc_owned_worker_profile_has_role_spec`) is green again and
+  `hscc-roles generate` no longer skips the four.
+
+### Fixed
+- **The macOS Local Network (TCC) proxy blackout is now detected, NAMED,
+  and relaunched grant-keeping.** Four outages of this class (the morning
+  of 12-16, 11-10, 11-18, and post-2.21.0 bootstrap) ran with the health
+  surface green or generically red: a LIVE proxy on :4000 that macOS
+  refuses to let dial the LAN (`OSError: [Errno 65] No route to host` to
+  every backend, every chat 500s, `/v1/models` answered 200 from litellm's
+  own memory). `check_proxy` now classifies the shape — a fresh
+  Errno-65/'No route to host' signature in the live litellm.log
+  (mtime-windowed), or a failed through-proxy completion while EVERY
+  backend /health answered 200 — raises the NAMED alarm 'proxy lost Local
+  Network permission (TCC)' on DETECTION (not at the relaunch streak),
+  stamps `tcc_blackout` on the proxy stream row, and under that verdict
+  relaunches ONLY via the daemon's own LaunchAgent-context
+  `proxy start --restart` — the foreign-provenance detached replay is
+  bypassed (replaying an interactive shell's argv is how the TCC-blind
+  orphan class is reborn) — with recovery declared only by a REAL
+  completion through the proxy, never by port-up or rc-0. New
+  `hscc verify` row `proxy_tcc` fails loud and names the condition while
+  it stands.
+- **`merge-queue` — a cancelled run, or one left on a superseded head, is
+  never graded red, so the queue's own branch update no longer hands a PR
+  back at it.** `pytest-legs` has `cancel-in-progress: true`, so when the
+  queue pushed a new head the in-flight run was cancelled and the next
+  tick read the still-reported rollup as red: branch updated at
+  20:54:42Z, card handed back at 20:55:57Z, with no test failure anywhere
+  (measured on #1002 and #1017). Two rules now. `CANCELLED` is a
+  non-terminal outcome, so it no longer triggers a base refresh, a
+  wait-list hand-back or a `red-ci` at all — the successor run on the new
+  head is what answers. And a rollup red only becomes actionable once
+  `gh api commits/<sha>/check-runs` shows a terminal failure ON that
+  sha, because the PR-wide rollup carries no per-entry `headSha`;
+  an unconfirmed red re-waits instead, bounded by the existing
+  `ci_pending_timeout_s` budget on a claim and by the rechecked wait list
+  otherwise, and records
+  `waiting_reason: waiting-on-current-head` so
+  `hscc merge-queue status` names what it is waiting for. Fail-closed is
+  preserved: a FAILED on the current head still goes red, and a
+  confirmation read that cannot be answered never flips a genuine red
+  off. No CI workflow and no test leg changed.
+- **`project_skill` module docstring published its example skill names.**
+  The three backtick-quoted ``<project>-project`` example names on line 6
+  (shipped by PR 1027) were live project-lane profile names in a public
+  repo. All three are replaced in place with neutral examples
+  `alpha-project` / `bravo-project` / `charlie-project`. Forward fix only;
+  `main` history untouched — the old blob stays reachable from GitHub's
+  managed PR refs regardless.
+- **The carrier-series doctor test no longer rots with every appended
+  patch.** `test_derived_subjects_match_the_real_carrier_series` pinned the
+  series at a literal 7 subjects while `patches/hermes/` grows, so the row
+  went redder every time a carrier patch landed (the 0014 branch measured
+  `8 == 7` while main sat green — a landmine, not a flake). The length is
+  now DERIVED from the directory listing — still one subject per
+  `*.patch`, so a patch with a missing Subject header still fails — and the
+  formerly index-pinned long-subject check (`subs[6]`, coupled to the
+  7-series) became a self-discovering loop: every patch whose raw Subject
+  header folds is re-read independently and must carry its FINAL
+  continuation fragment into the derived subject. A naive fold-truncating
+  parse (the 2.5-cutover near-miss the test exists for) still goes red —
+  mutation-proven — on 0001..00N and any patch appended later.
+- **`hscc project new` provisions the orchestrator TEMPLATE on a fresh
+  project.** Step 6a's template writer (`hscc-roles/hscc.py orch <project>`)
+  resolves the project identity — including its board — FROM the registry, but
+  `create_project` wrote the registry entry LAST, so every first run died at
+  the writer (`rc=1`, "unknown project ... not in the registry") and shipped
+  the thin-stub `<name>-orch` — generic ~667 B SOUL, no config.yaml, no model
+  `api_key` — while the profile step reported **ok** with
+  `template failed:rc=1` buried in its detail line (measured in the W2
+  isolated-HOME e2e: new-run.log / template-repro.log / new-run2.log —
+  deterministic on ordering, an existing entry flips rc to 0). The registry
+  write now runs as Step 5, immediately after the roadmap step: its content
+  depends only on steps 1-4, so the "half-created project is still recorded,
+  never lost" guarantee is unchanged. The entry's board field is still written
+  only when the board step actually succeeded, and a failed registry write
+  stays a REPORTED step.
+- **A failed template can no longer hide inside a passing step.**
+  `create_project` now marks the profile step `failed` (run `ok: False`,
+  retry hint) whenever the template report carries a `failed:` token; the
+  tier/payload/skills/orchpad tokens stay best-effort detail lines per their
+  R5 / t_20559af9 design. The session-failure rollback keys on a
+  `profile_created` flag instead of the step's `ok` status, so a home this run
+  created whose template failed still rolls back — no orphan stub.
+- **`address_guard` now scans banned private names on the TREE too.**
+  The gate gap PR #1027 measured: a private project-lane name reached public
+  `main` inside a tracked file, invisible to every gate, because
+  `--names-file` was a message-mode flag only. `--tracked`/`--staged` now
+  accept a caller-named names file (never a discovered default); hits report
+  as `<file>:<line>: private name` with the VALUE withheld — no redactor
+  can mask a name it would have to know. CI gains an advisory
+  `Scan committed tree for private names` step (both triggers, its own
+  `NAMES_GUARD_ENFORCE`, rc=2 fails even advisory) over a single shared
+  `GUARD_BANNED_NAMES` materialisation; `.githooks/pre-commit` passes the
+  operator's own names file when it exists.
+- **Bootstrap re-runs now reach a payload fixed point.**
+  `install_payload.install_payload` moved the ENTIRE deployed entry to a fresh
+  timestamped `plugins-backups/<label>.bak-<ts>` on every pass whenever the
+  destination existed — identical content included. Fan that across the root
+  home + every target-profile home and each re-run rewrote ~13k files (W1
+  isolated-home 4-run measurement: +16 205/−298, then +12 207/−1 870 per
+  re-run — bootstrap never converged, and the backup pile churned disk
+  continuously). `_copy_into` now tests the fixed point FIRST
+  (`_deployed_matches_payload`: two-way content compare over the shipped set
+  only, the exact `_ignore` rules, so deployed `__pycache__`/`.pyc` Hermes
+  regenerates neither force a re-copy nor get clobbered by one): an entry
+  already byte-identical is reported under the new summary key `unchanged`
+  and touched not at all — no backup dir, no rmtree, no mtime. Real
+  differences keep the full GAP-E-1 ceremony (detect → preserve → backup →
+  overwrite) byte-for-byte unchanged; an operator-added file is a real
+  difference, never a skip; an unreadable file fails equality CLOSED to the
+  backup path. `force` no longer rewrites identical files either — it opts
+  out of the drift *ceremony*, not out of convergence.
+- Test shapes pinned: second run is a true no-op (content + mtime snapshot
+  equal, zero `plugins-backups` entries); deployed-pyc-only delta still a
+  no-op and the .pyc untouched; extra deployed file still backs up AND
+  flags drift; force on an identical tree still destroys nothing; the
+  retain-limit/non-machine-stamp cases mutate per pass so a real backup
+  exists to bound.
+- **A fresh `hscc-bootstrap --yes` wired the named 30/10 footgun into every
+  new home's `config.yaml`.** The fleet dispatch answer (caps 10/3,
+  `delegation.max_concurrent_children` 2) lived only as gateway-plist env —
+  a bootstrap CLI run never carries it — so the loose code defaults
+  (30 / 10 / 9) were what a bare bootstrap filled, and
+  `config_wiring` stayed green because it checks presence, not value.
+  The `enable_plugins.py` defaults now ARE the fleet answer 10/3 + 2
+  (the same pair `preserve_gateway_env.hscc_gateway_env()` re-asserts
+  into the plist and the live config carries). The env-override path and
+  fill-if-absent preservation of any operator-set cap are unchanged —
+  only the value a never-touched home gets moved.
+Two review defects closed on the gateway-leak guard (PR 1033), plus one
+defect its own live dry-run caught. (1) An EMPTY board is no longer
+mistaken for UNKNOWN: the running-worker count now asks
+`kanban_pause.list_cards_ok` — `ok=True, []` is 0 running (the drain
+completes), `ok=False` is a read error (UNKNOWN, never "drained") — and
+a board store that cannot be enumerated poisons the count to UNKNOWN
+instead of reading as "no boards". Every drain against an empty board
+used to burn the full 600 s bound. (2) Drain holds are crash-durable:
+the plan `{board: [card-ids]}` + the exact hold reason are persisted to
+`gateway-leak-state.json` BEFORE the first block, the entry is cleared
+only after a clean release, and a daemon start replays any recorded
+entry — unblocking ONLY cards still blocked with the guard's own
+`DRAIN gateway-leak restart …` reason, keeping anything a third party
+blocked, and leaving undecidable cards alone. A daemon that dies
+mid-drain no longer leaves cards blocked forever on a reason that
+promises "resumes automatically". (3) Live read proof against the real
+gateway caught the footprint parser of this host's `footprint -p`
+shape (`Footprint: 3933 MB` — mid-line label, two-letter units,
+space): it returned UNKNOWN forever, a blind footprint eye; the
+parser now anchors the measured header and both unit families.
+
+### Verified
+- **Fresh-run e2e, mutation-proven:**
+  `hscc-project/tests/test_project_new_fresh_template_t_6232f75a.py` calls
+  `create_project` with the registry file ABSENT and the writers REAL (only
+  the `hermes` CLI and the orchpad pip door faked). It witnesses at each
+  `orch` invocation that the registry entry is already on disk, and pins the
+  end state as the card demanded: TEMPLATE-applied SOUL (`## Role:` /
+  `## Operational`) and a config.yaml carrying `toolsets` + the model
+  `api_key` — not merely a created profile. Red on origin/main's ordering
+  (`res["ok"] is False`), green on this branch.
+- Unit pins cover the reporting halves: a failing `orch` call fails the
+  profile step with the retry command; payload/skills failures stay detail
+  tokens (the t_20559af9 posture, pinned from the other side); the rollback
+  fires for a created home whose template step failed. `hscc-project` leg
+  green (43 + 17 tests under the gate PY, zero skips on the runtime files).
+- Red-before-green: the new default-pin test fails on the pre-fix code
+  (`assert 30 == 10`) and passes after.
+- `hscc-bootstrap/tests/test_enable_plugins.py`: 99 -> **101** cases
+  (literal default pins — deliberately NOT symbolic, a symbolic assert
+  re-greens itself on a revert — plus env-override and preserve-semantics
+  cases re-tuned for the new defaults).
+- Full `hscc-bootstrap` leg + the cap-adjacent suites
+  (`test_doctor.py`, `test_preserve_gateway_env.py`,
+  `test_ensure_gateway_plist.py`,
+  `test_doctor_hermes_runtime_t_ca46414d.py`;
+  `hscc-cluster` declaration/caps tripwires) green under hermes' venv.
 ## [2.21.0] - 2026-12-15
 
 ### Added
