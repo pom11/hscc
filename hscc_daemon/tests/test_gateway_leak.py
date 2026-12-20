@@ -415,6 +415,60 @@ def test_parse_footprint_cli_tolerant():
     assert gl._parse_footprint_cli("nothing parseable") is None
 
 
+# ------------------------------------------------------------ drain source
+#
+# t_e97a0f2e (PR 1033 review) DEFECT 1: the drain count must tell an
+# EMPTY board (0 running — a concluded answer, the drain is done) from a
+# READ ERROR (UNKNOWN — the drain may never treat a failed scan as
+# drained). The old `if not cards: return None` conflated them, so every
+# drain against one empty board burned the full 600 s bound. Two legs,
+# two SEPARATE pins.
+
+def _wire_drain(monkeypatch, enum, reads):
+    """Fake BOTH default sources of _default_running_workers."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(gl, "_enum_boards_ok", lambda: enum)
+
+    def _read(board, run=None):
+        return reads[board]
+
+    monkeypatch.setattr(kp, "list_cards_ok", _read)
+
+
+def test_drain_empty_board_is_zero_running_not_unknown(monkeypatch):
+    # LEG A — empty board: 0 running, a REAL answer.
+    _wire_drain(monkeypatch,
+                (True, ["alpha-board", "bravo-board"]),
+                {"alpha-board": (True, []),
+                 "bravo-board": (True, [{"id": "t_9", "status": "ready"}])})
+    assert gl._default_running_workers() == 0
+
+
+def test_drain_read_error_is_unknown_not_zero(monkeypatch):
+    # LEG B — read error: the whole count is UNKNOWN; a board that could
+    # not answer is NOT evidence of drained workers.
+    _wire_drain(monkeypatch,
+                (True, ["alpha-board", "bravo-board"]),
+                {"alpha-board": (True, []), "bravo-board": (False, [])})
+    assert gl._default_running_workers() is None
+
+
+def test_drain_failed_board_enumeration_is_unknown(monkeypatch):
+    # Same error class at the OTHER source: an un-openable board store
+    # must not read as "no boards => no workers => drained".
+    _wire_drain(monkeypatch, (False, []), {})
+    assert gl._default_running_workers() is None
+
+
+def test_drain_counts_running_across_answered_boards(monkeypatch):
+    _wire_drain(monkeypatch,
+                (True, ["alpha-board", "bravo-board"]),
+                {"alpha-board": (True, [{"id": "a", "status": "running"},
+                                        {"id": "b", "status": "ready"}]),
+                 "bravo-board": (True, [{"id": "c", "status": "running"}])})
+    assert gl._default_running_workers() == 2
+
+
 def test_conftest_seal_makes_defaults_harmless():
     """The autouse seal answers: the DEFAULT sampling seams return None
     here, so a check that forgot its fakes lands sampling-unavailable."""

@@ -447,14 +447,29 @@ def _run_argv(argv, timeout=30):
 # Dispatch gate (drain) — hold READY cards, never touch RUNNING ones
 # --------------------------------------------------------------------------
 
-def _enum_boards():
-    """Board names through autodown's ONE enumeration (same boards every
-    kanban surface fights over). [] when nothing resolves."""
+def _enum_boards_ok():
+    """``(ok, [board names])`` — ``ok=False`` means enumeration FAILED (UNKNOWN).
+
+    Same empty-vs-error discipline as ``kanban_pause.list_cards_ok``
+    (t_e97a0f2e): an operator with genuinely no boards is ``True, []`` —
+    0 running cards is then a CONCLUDED answer — while a board store that
+    cannot be opened must poison a running-count to UNKNOWN, not quietly
+    read as "no boards, no workers, drain complete".
+    """
     try:
         from .autodown import _enum_board_names, _load_kanban_db_or_default
-        return list(_enum_board_names(_load_kanban_db_or_default()))
+        return True, list(_enum_board_names(_load_kanban_db_or_default()))
     except Exception:  # noqa: BLE001
-        return []
+        return False, []
+
+
+def _enum_boards():
+    """Board names through autodown's ONE enumeration (same boards every
+    kanban surface fights over). [] when nothing resolves — callers that
+    must not read a failed enumeration as "no boards" want
+    :func:`_enum_boards_ok` instead."""
+    _ok, boards = _enum_boards_ok()
+    return boards
 
 
 def _hold_board(board, reason, run_hermes):
@@ -465,11 +480,18 @@ def _hold_board(board, reason, run_hermes):
     alone and only stop NEW dispatch. The board-pin refusal of the
     pause module applies to these writes, so a refusal holds nothing
     back (fail-open per board: the gateway restart still proceeds for
-    the boards we could hold).
+    the boards we could hold). A failed READ is the same fail-open
+    shape, now NAMED (``list_cards_ok``): nothing can be held on a
+    board we cannot inventory.
     """
     from . import kanban_pause
     held = []
-    for card in kanban_pause.list_cards(board, run=run_hermes):
+    ok, cards = kanban_pause.list_cards_ok(board, run=run_hermes)
+    if not ok:
+        log(f"gateway-leak: board '{board}' could not be inventoried — "
+            "no cards held on it", "WARN")
+        return held
+    for card in cards:
         if card.get("status") != "ready":
             continue
         why = kanban_pause.write_refusal(board)
@@ -513,14 +535,26 @@ def _default_release_dispatch(held):
 
 def _default_running_workers():
     """Total RUNNING cards across all boards (drain progress signal).
-    None = UNKNOWN (we cannot see); 0 = drained."""
+    None = UNKNOWN (we cannot see); 0 = drained (every board ANSWERED).
+
+    The empty-vs-error split lives at the SOURCE (t_e97a0f2e, PR 1033
+    review): the old ``if not cards: return None`` read every EMPTY board
+    as UNKNOWN, so any drain against an empty board burned the full
+    ``drain_timeout_s`` for nothing. Now an empty board is 0 running — a
+    concluded answer — and only a READ ERROR (``ok=False``, or a failing
+    enumeration) poisons the total to UNKNOWN. The reverse shortcut is
+    equally forbidden: a failed scan may never read as "drained", which
+    would kickstart over live workers.
+    """
     from . import kanban_pause
+    ok, boards = _enum_boards_ok()
+    if not ok:
+        return None
     total = 0
-    for board in _enum_boards():
-        cards = kanban_pause.list_cards(board, run=kanban_pause._run_hermes)
-        if not cards:
-            # [] on a read error is UNKNOWN, [] on an empty board is 0 —
-            # the drain must not read a failed scan as "done".
+    for board in boards:
+        board_ok, cards = kanban_pause.list_cards_ok(
+            board, run=kanban_pause._run_hermes)
+        if not board_ok:
             return None
         total += sum(1 for c in cards if c.get("status") == "running")
     return total

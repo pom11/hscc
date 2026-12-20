@@ -434,3 +434,59 @@ def test_pause_parks_active_orchestrator_crons_and_resume_restores_them(env):
     rep = kp.resume(["low"], **kw)
     assert rep["low"]["crons_resumed"] == ["aaa111"]
     assert c.jobs == {"aaa111": "active", "bbb222": "paused"}     # pre-paused job stays paused
+
+
+# ---------------------------------------------------------------------------
+# list_cards_ok — the ok/error split at the SOURCE (t_e97a0f2e, PR 1033 review)
+# ---------------------------------------------------------------------------
+
+def _cli(stdout, rc=0):
+    def run(argv, env=None):
+        r = _Row()
+        r.returncode = rc
+        r.stdout = stdout
+        r.stderr = ""
+        return r
+    return run
+
+
+class _Row:
+    """CompletedProcess-shaped fake answer."""
+
+    returncode = 0
+    stdout = ""
+    stderr = ""
+
+
+def test_list_cards_ok_empty_board_is_ok_and_empty():
+    # An EMPTY board is a concluded answer: ok=True, []. A caller that
+    # counts cards from this must get 0, not UNKNOWN.
+    assert kp.list_cards_ok("alpha", run=_cli("[]")) == (True, [])
+    assert kp.list_cards_ok("alpha", run=_cli("")) == (True, [])
+
+
+def test_list_cards_ok_read_errors_are_not_empty():
+    # Every un-concluded answer is ok=False — never a bare [] that an
+    # empty-board caller would read as "0 cards".
+    boom = _cli('[{"id": "t_1", "status": "ready"}]')
+
+    def raises(argv, env=None):
+        raise OSError("hermes gone")
+
+    assert kp.list_cards_ok("alpha", run=_cli("boom", rc=2)) == (False, [])
+    assert kp.list_cards_ok("alpha", run=_cli("{not json")) == (False, [])
+    assert kp.list_cards_ok("alpha", run=_cli('{"id": 1}')) == (False, [])
+    assert kp.list_cards_ok("alpha", run=raises) == (False, [])
+    # sanity: a GOOD read stays ok with its rows (the False legs above are
+    # about the SHAPE, not the fake swallowing everything).
+    ok, cards = kp.list_cards_ok("alpha", run=boom)
+    assert ok is True and cards == [{"id": "t_1", "status": "ready"}]
+
+
+def test_list_cards_contract_unchanged_rows_and_error_shapes():
+    # list_cards keeps its historical contract over the new source:
+    # rows on a good read, [] on a read error.
+    rows = [{"id": "t_1", "status": "ready"}]
+    assert kp.list_cards("alpha", run=_cli('[{"id": "t_1", "status": "ready"}]')) == rows
+    assert kp.list_cards("alpha", run=_cli("boom", rc=2)) == []
+    assert kp.list_cards("alpha", run=_cli("{nope")) == []
