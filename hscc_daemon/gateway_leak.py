@@ -220,19 +220,25 @@ def _probe_argv(argv, timeout=10):
 
 
 _SIZE_SUFFIX = {"K": 1024.0, "M": 1024.0 ** 2, "G": 1024.0 ** 3,
-                "T": 1024.0 ** 4, "B": 1.0}
+                "T": 1024.0 ** 4, "B": 1.0,
+                # Measured 2026 macOS shapes: ``footprint -p`` prints
+                # ``Footprint: 3933 MB`` — two-letter units, space after
+                # the number. The one-letter family stays (both shapes
+                # exist across releases; see _parse_size pins).
+                "KB": 1024.0, "MB": 1024.0 ** 2, "GB": 1024.0 ** 3,
+                "TB": 1024.0 ** 4}
 
 
 def _parse_size(token):
-    """'25.10M' / '8.0G' / '610K' / '1234B' -> float bytes, or None.
+    """'25.10M' / '8.0G' / '3933 MB' / '610K' / '1234B' -> float bytes, or None.
 
     The suffix is REQUIRED (bare "4096" -> None): every kB-based source
     (/proc/meminfo, /proc/status) multiplies its OWN extracted digits,
     and a unit-less bare number would silently land a kB figure in a
     bytes field — the 1024x understatement would suppress a real breach.
     """
-    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([KMGTB])", token or "",
-                     re.IGNORECASE)
+    m = re.fullmatch(r"\s*([0-9]*\.?[0-9]+)\s*([KMGT]?B|[KMGT])",
+                     token or "", re.IGNORECASE)
     if not m:
         return None
     try:
@@ -277,29 +283,39 @@ def _parse_linux_status(text):
     return threads, rss
 
 
+#: Measured 2026 macOS shape (this host, live dry-run): the summary is a
+#: COLUMN-0 header with the label MID-line —
+#:   ``python3 [41850]: 64-bit    Footprint: 3933 MB (16384 bytes per page)``
+#: The lookbehind keeps ``phys_footprint`` (and any other *_footprint)
+#: from anchoring if such a line ever lands unindented.
+_FOOTPRINT_ANCHOR = re.compile(
+    r"(?<![A-Za-z_])Footprint:\s*([0-9]*\.?[0-9]+\s*[KMGT]?B|[0-9]*\.?[0-9]+\s*[KMGT])",
+    re.IGNORECASE)
+
+
 def _parse_footprint_cli(text):
     """``footprint -p <pid>`` output -> footprint bytes, or None.
 
-    Tolerant by design: the SUMMARY line is anchored at column 0 (the
-    table's region rows are indented and named, e.g. "    IOSurface:  ..."),
-    and its size is the line's LAST token. A shape change returns None
+    Tolerant by design: the anchor is a NON-INDENTED line carrying
+    ``Footprint: <size>`` — the measured header (above) has the label
+    mid-line, the older shape anchored it at column 0. The table's
+    region rows are indented and named, so the indent rule excludes
+    them, and ``TOTAL`` table rows (which lead with the DIRTY column,
+    not a labelled size) are never parsed. A shape change returns None
     (= UNKNOWN, stream reports degradation) rather than a wrong number —
     a wrong 0 would suppress a real breach forever, a wrong big number
     would kickstart a healthy gateway on every tick.
     """
     if not text:
         return None
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if line != stripped:          # indented = a table row, not the summary
+    for line in text.splitlines():
+        if line != line.strip():        # indented = a table row, not a header
             continue
-        low = stripped.lower()
-        if low.startswith("footprint:") or low.startswith("total"):
-            tokens = stripped.replace(":", " ").split()
-            for tok in reversed(tokens):
-                size = _parse_size(tok)
-                if size is not None and size > 0:
-                    return size
+        m = _FOOTPRINT_ANCHOR.search(line)
+        if m:
+            size = _parse_size(m.group(1))
+            if size is not None and size > 0:
+                return size
     return None
 
 

@@ -748,3 +748,40 @@ def test_run_restart_keeps_the_entry_when_release_fails(
     assert out["action"] == "confirmed-restart"
     assert out["held"] == {"alpha-board": ["t_1"]}
     assert gl.HOLDS_KEY in gl._load_record(path)   # refused release => kept
+
+
+def test_parse_size_two_letter_units():
+    # The live dry-run (t_e97a0f2e): the real `footprint -p` prints
+    # "3933 MB" — two-letter units, space-separated. Refusing them read
+    # a healthy host's footprint as UNKNOWN FOREVER (a blind eye).
+    assert gl._parse_size("3933 MB") == 3933.0 * 1024.0 ** 2
+    assert gl._parse_size("4096 KB") == 4096.0 * 1024.0
+    assert gl._parse_size("1.5GB") == 1.5 * 1024.0 ** 3
+    assert gl._parse_size("2 TB") == 2.0 * 1024.0 ** 4
+    # the unit-REQUIRED law survives the widening:
+    assert gl._parse_size("4096") is None
+    assert gl._parse_size("12 XB") is None
+
+
+def test_parse_footprint_cli_measured_2026_shape():
+    # Verbatim measured output (live dry-run, this host): the header
+    # carries the label MID-line with a two-letter unit; the indented
+    # aux rows and the TOTAL table row are NOT the anchor.
+    out = ("======================================================================\n"
+           "python3 [41850]: 64-bit    Footprint: 3933 MB (16384 bytes per page)\n"
+           "======================================================================\n"
+           "\n"
+           "  Dirty      Clean  Reclaimable    Regions    Category\n"
+           "    ---        ---          ---        ---    ---\n"
+           "2014 MB        0 B          0 B        523    Malloc Large\n"
+           "3933 MB      52 MB        48 KB       6622    TOTAL\n"
+           "\n"
+           "Auxiliary data:\n"
+           "    phys_footprint: 3933 MB\n"
+           "    phys_footprint_peak: 3940 MB\n")
+    assert gl._parse_footprint_cli(out) == 3933.0 * 1024.0 ** 2
+    # an UNINDENTED phys_footprint line must not anchor either
+    # (lookbehind): only the labelled Footprint header.
+    assert gl._parse_footprint_cli(
+        "phys_footprint: 9.0G\nFootprint: 1.0G\n") == 1.0 * 1024.0 ** 3
+    assert gl._parse_footprint_cli("TOTAL 9.0G\nnothing") is None
