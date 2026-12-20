@@ -393,7 +393,7 @@ def cmd_stop():
 # disk (or the ones the daemon knows about) are listed; "heartbeat"/"nas" etc.
 # fall through to a "never" row when the daemon hasn't written them yet.
 _STATUS_STREAMS = ["dgx", "gateway", "local", "heartbeat", "nas", "watchdog",
-                   "triggers", "engine_wedge", "dispatcher"]
+                   "triggers", "engine_wedge", "dispatcher", "gateway_leak"]
 
 
 def _status_for(state):

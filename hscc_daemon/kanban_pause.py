@@ -377,27 +377,54 @@ def paused_boards(state: dict) -> list:
 def list_cards(board: str, run: Callable = _run_hermes) -> list:
     """``[{"id", "status"}]`` for every card on ``board`` (``[]`` on error).
 
-    The child environment is decided per call by :func:`read_child_env`
-    (t_70c97264): with a worker pin in the environment and nothing handed over,
-    the child answers for the PINNED board and this list — the pause's whole
-    "every card is accounted for" inventory — would be another board's. A
-    conflicting pin therefore either gets a scrubbed child environment or the
-    probe is never run and ``[]`` comes back with a WARN naming the pin, which is
-    the same "[] on error" contract this function has always had for a failing
-    CLI. The passes below refuse the whole board before reading it, so the
-    scrubbed read is the shape a standalone caller gets.
+    Kept as the historical contract for callers that only consume the rows;
+    a caller that must NOT read a failed scan as an empty board (or an empty
+    board as a failure) asks :func:`list_cards_ok`, which answers the two
+    apart. The child environment rules of :func:`read_child_env`
+    (t_70c97264) apply unchanged — they moved into the sibling, this is the
+    ``cards`` half of it with the error leg folded to ``[]`` as always.
+    """
+    _ok, cards = list_cards_ok(board, run=run)
+    return cards
+
+
+def list_cards_ok(board: str, run: Callable = _run_hermes):
+    """``(ok, [{"id", "status"}])`` — ``ok=False`` is a READ ERROR, not emptiness.
+
+    WHY THIS EXISTS (t_e97a0f2e, PR 1033 review). ``[]`` used to be this
+    reader's only failure answer, which is a fact about the CALLER, not the
+    source: a caller that guards ``if not cards`` reads a genuinely EMPTY
+    board as UNKNOWN and burns its whole bound waiting for a state that is
+    already reached, while a caller that ignores the empty list restarts
+    over live workers on a scan that merely failed. Only the source knows
+    which happened, so the source says so: ``ok=True, []`` is the empty
+    board (a real, concluded answer — zero cards), ``ok=False`` is
+    everything un-concluded — pin-blocked read, raising runner, non-zero
+    exit, unparseable or non-list JSON.
+
+    The child-environment decision is the same per-call
+    :func:`read_child_env` one (t_70c97264): with a worker pin in the
+    environment the child is either handed a scrubbed copy or the probe is
+    never run (``ok=False`` with the WARN naming the pin).
     """
     child_env, blocked = read_child_env(board, run)
     if blocked:
-        return []
+        return False, []
     argv = ["--board", board, "list", "--json"]
-    r = run(argv) if child_env is None else run(argv, env=child_env)
+    try:
+        r = run(argv) if child_env is None else run(argv, env=child_env)
+    except Exception:  # noqa: BLE001 - a runner that raises is a read error
+        return False, []
+    if getattr(r, "returncode", 1) != 0:
+        return False, []
     try:
         rows = json.loads(r.stdout or "[]")
     except ValueError:
-        return []
-    return [{"id": c.get("id"), "status": c.get("status")}
-            for c in rows if isinstance(c, dict) and c.get("id")]
+        return False, []
+    if not isinstance(rows, list):
+        return False, []
+    return True, [{"id": c.get("id"), "status": c.get("status")}
+                  for c in rows if isinstance(c, dict) and c.get("id")]
 
 
 def _hold(board: str, card: dict, reason: str, run: Callable) -> bool:
