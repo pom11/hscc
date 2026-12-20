@@ -798,6 +798,17 @@ def run_daemon_loop():
     except Exception as e:
         log(f"Autodown startup hook error (daemon starting anyway): {e}",
             "ERROR")
+    # gateway-leak DEFECT 2 (t_e97a0f2e, PR 1033 review): a daemon killed
+    # inside the up-to-600 s drain used to leave every held card blocked
+    # FOREVER on a reason that promises "resumes automatically". The hold
+    # plan is now persisted before the first block; THIS is the other
+    # half — replay it at start, releasing ONLY cards still carrying our
+    # DRAIN reason. No recorded entry (the normal boot) = one file read.
+    try:
+        gateway_leak.release_holds_on_start_defensive()
+    except Exception as e:
+        log(f"gateway-leak startup hook error (daemon starting anyway): {e}",
+            "ERROR")
     # Self-clean dead cruft on startup: .corrupt-*/.stale + uncapped .bak.* groups.
     try:
         pruned = prune_dead_files()

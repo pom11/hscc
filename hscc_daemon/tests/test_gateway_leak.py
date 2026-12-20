@@ -476,3 +476,275 @@ def test_conftest_seal_makes_defaults_harmless():
     assert gl._default_threads(1) is None
     assert gl._default_footprint_gb(1) is None
     assert gl._default_swap_free_mb() is None
+
+
+# ----------------------------------------------------- crash-durable holds
+#
+# t_e97a0f2e (PR 1033 review) DEFECT 2: holds were memory-only — a
+# daemon crash/restart inside the up-to-600 s drain left every held card
+# blocked FOREVER on a reason that promises "resumes automatically".
+# The hold PLAN is now persisted BEFORE the first block and cleared
+# AFTER a clean release; a daemon start replays the entry, unblocking
+# ONLY cards still carrying our reason.
+
+class _Proc:
+    """CompletedProcess-shaped answer for the fake CLIs."""
+
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+class _StartCli:
+    """Fake hermes CLI for the startup replay: list/show/unblock verbs."""
+
+    def __init__(self, cards, reasons, block_fail=False, unblock_fail=False):
+        self.cards = {b: dict(v) for b, v in cards.items()}   # id -> status
+        self.reasons = dict(reasons)                           # id -> reason
+        self.block_fail = block_fail
+        self.unblock_fail = unblock_fail
+        self.calls = []
+
+    def __call__(self, argv, env=None):
+        self.calls.append(list(argv))
+        board, verb = argv[1], argv[2]
+        r = _Proc()
+        if verb == "list":
+            r.stdout = json.dumps([{"id": i, "status": s} for i, s in
+                                   self.cards.get(board, {}).items()])
+        elif verb == "show":
+            cid = argv[3]
+            evs = []
+            if cid in self.reasons:
+                evs = [{"kind": "blocked", "run_id": None,
+                        "payload": {"kind": "dependency",
+                                    "reason": self.reasons[cid]}}]
+            r.stdout = json.dumps({"task": {"id": cid}, "events": evs})
+        elif verb == "unblock":
+            r.returncode = 1 if self.unblock_fail else 0
+            if not self.unblock_fail:
+                self.cards[board][argv[3]] = "ready"
+        elif verb == "block":
+            if self.block_fail:
+                r.returncode = 1
+            else:
+                self.cards[board][argv[5]] = "blocked"
+        return r
+
+
+def _holds_state(tmp_path, reason, boards):
+    """Write a state file exactly as a drain would have left it, return
+    the path (the crash sim: this is all the previous process managed)."""
+    path = str(tmp_path / "gateway-leak-state.json")
+    gl._save_record({"last_restart_at": 900.0,
+                     "holds": gl._holds_doc(reason, boards)}, path)
+    return path
+
+
+def test_kill_between_hold_and_release_comes_back_ready(tmp_path, monkeypatch):
+    """The ordered card-pin: write state as if the daemon died mid-drain,
+    restart the guard's startup path with fakes -> held cards come back."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    reason = (f"{gl.HOLD_REASON_PREFIX} (threads 4489 > 1500) — do not "
+              "dispatch; resumes automatically")
+    path = _holds_state(tmp_path, reason, {"alpha-board": ["t_1", "t_2"]})
+    cli = _StartCli({"alpha-board": {"t_1": "blocked", "t_2": "blocked"}},
+                    {"t_1": reason, "t_2": reason})
+
+    rep = gl.release_recorded_holds(path=path, run=cli)
+
+    assert rep == {"released": ["alpha-board/t_1", "alpha-board/t_2"],
+                   "kept": [], "skipped": [], "failed": []}
+    assert cli.cards["alpha-board"] == {"t_1": "ready", "t_2": "ready"}
+    unblocks = [c for c in cli.calls if c[2] == "unblock"]
+    assert [c[3] for c in unblocks] == ["t_1", "t_2"]
+    # the trail is cleared only after a clean release
+    assert gl.HOLDS_KEY not in gl._load_record(path)
+    assert gl._load_record(path)["last_restart_at"] == 900.0  # rest intact
+
+
+def test_startup_release_never_touches_a_third_party_block(tmp_path,
+                                                          monkeypatch):
+    """Card-pin: a third-party block with a DIFFERENT reason is not
+    unblocked — even when our holds entry names the card."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    ours = (f"{gl.HOLD_REASON_PREFIX} (threads 4489 > 1500) — do not "
+            "dispatch; resumes automatically")
+    path = _holds_state(tmp_path, ours, {"alpha-board": ["t_1", "t_2"]})
+    cli = _StartCli({"alpha-board": {"t_1": "blocked", "t_2": "blocked"}},
+                    {"t_1": ours,
+                     "t_2": "PAUSED by operator — priority hold"})
+
+    rep = gl.release_recorded_holds(path=path, run=cli)
+
+    assert rep["released"] == ["alpha-board/t_1"]
+    assert rep["kept"] == ["alpha-board/t_2"]
+    assert cli.cards["alpha-board"]["t_2"] == "blocked"   # untouched
+    assert [c[3] for c in cli.calls if c[2] == "unblock"] == ["t_1"]
+    # a kept third-party is NOT a failure — the entry clears (the card
+    # was decided, not undecidable).
+    assert gl.HOLDS_KEY not in gl._load_record(path)
+
+
+def test_startup_release_skips_moved_on_and_failed_boards(tmp_path,
+                                                          monkeypatch):
+    """ready (someone already unblocked) / vanished => skipped, never
+    re-written; an unreadable board FAILS its leg and KEEPS the entry."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    ours = f"{gl.HOLD_REASON_PREFIX} (x) — do not dispatch; resumes automatically"
+    path = _holds_state(tmp_path, ours,
+                        {"alpha-board": ["t_1", "t_gone"],
+                         "beta-board": ["t_9"]})
+    cli = _StartCli({"alpha-board": {"t_1": "ready"},          # moved on
+                     "beta-board": {}},
+                    {})
+
+    real_read = kp.list_cards_ok
+
+    def _read(board, run=None):
+        if board == "beta-board":
+            return (False, [])                                # read error
+        return real_read(board, run=run)
+
+    monkeypatch.setattr(kp, "list_cards_ok", _read)
+    rep = gl.release_recorded_holds(path=path, run=cli)
+
+    assert rep["skipped"] == ["alpha-board/t_1", "alpha-board/t_gone"]
+    assert rep["failed"] == ["beta-board/t_9"]
+    assert not [c for c in cli.calls if c[2] == "unblock"]
+    assert gl.HOLDS_KEY in gl._load_record(path)              # kept retry
+
+
+def test_startup_release_noop_without_entry(tmp_path):
+    calls = []
+
+    def spy(argv, env=None):
+        calls.append(list(argv))
+        return _Proc()
+
+    rep = gl.release_recorded_holds(
+        path=str(tmp_path / "absent.json"), run=spy)
+    assert rep == {"released": [], "kept": [], "skipped": [], "failed": []}
+    assert calls == []                                        # normal boot
+
+
+def test_foreign_holds_entry_releases_nothing(tmp_path):
+    # A holds entry NOT naming our prefix is not ours — leave it, touch
+    # nothing (never a second writer's bookkeeping).
+    path = str(tmp_path / "gateway-leak-state.json")
+    gl._save_record({"holds": {"reason": "PAUSED elsewhere",
+                               "boards": {"alpha": ["t_1"]}}}, path)
+    rep = gl.release_recorded_holds(path=path, run=lambda a, env=None: _Proc())
+    assert rep["failed"] == ["foreign-entry"]
+    assert gl._load_record(path)["holds"]["reason"] == "PAUSED elsewhere"
+
+
+def test_defensive_hook_swallows_everything(monkeypatch):
+    # The daemon-start hook must never be able to stop the boot.
+    def boom(*a, **k):
+        raise RuntimeError("state file is a cursed object")
+
+    monkeypatch.setattr(gl, "_load_record", boom)
+    assert gl.release_holds_on_start_defensive() is None      # no raise
+
+
+def test_default_hold_persists_the_plan_before_the_first_block(
+        tmp_path, monkeypatch):
+    """The write-order pin: the FIRST block argv may only fire once the
+    holds entry is already on disk; a plan that cannot be persisted
+    blocks NOTHING."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(gl, "_enum_boards_ok",
+                        lambda: (True, ["alpha-board"]))
+    monkeypatch.setattr(kp, "list_cards_ok",
+                        lambda board, run=None: (True, [
+                            {"id": "t_1", "status": "ready"},
+                            {"id": "t_2", "status": "running"}]))
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    path = str(tmp_path / "gateway-leak-state.json")
+    events = []
+
+    def run(argv, env=None):
+        a = list(argv)
+        events.append(a)
+        if a[2] == "block":
+            # THE ordering assertion: state on disk BEFORE any block.
+            doc = gl._load_record(path)
+            assert doc.get(gl.HOLDS_KEY), "block fired before the holds write"
+        return _Proc()
+
+    reason = f"{gl.HOLD_REASON_PREFIX} (x) — do not dispatch; resumes automatically"
+    held = gl._default_hold_dispatch(reason, run_hermes=run,
+                                     record_path=path)
+    assert held == {"alpha-board": ["t_1"]}                   # t_2 running
+    doc = gl._load_record(path)
+    assert doc[gl.HOLDS_KEY]["boards"] == {"alpha-board": ["t_1"]}
+    assert doc[gl.HOLDS_KEY]["reason"] == reason
+    blocks = [a for a in events if a[2] == "block"]
+    assert [a[5] for a in blocks] == ["t_1"]                  # argv id slot
+
+    # un-persistable plan => no blocks at all
+    events.clear()
+    held2 = gl._default_hold_dispatch(
+        reason, run_hermes=run, record_path="/nonexistent-dir/x/state.json")
+    assert held2 == {}
+    assert not [a for a in events if a[2] == "block"], (
+        "an untracked hold is the forever-block class — must not fire")
+
+
+def test_run_restart_default_gate_clears_the_entry_after_release(
+        tmp_path, monkeypatch):
+    """Whole-sequence pin with the DEFAULT gate: the holds entry exists
+    during the drain and is GONE after a clean release."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(gl, "_enum_boards_ok",
+                        lambda: (True, ["alpha-board"]))
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    path = str(tmp_path / "gateway-leak-state.json")
+    cli = _StartCli({"alpha-board": {"t_1": "ready"}}, {})
+    monkeypatch.setattr(kp, "_run_hermes", cli)
+
+    def _running():
+        # mid-drain sample: the trail is on disk while workers drain,
+        # which is exactly the window a kill used to orphan cards in.
+        doc = gl._load_record(path)
+        assert doc.get(gl.HOLDS_KEY), "holds not persisted before the drain"
+        return 0
+
+    out = gl.run_restart(
+        _cfg(), {}, "threads 4489 > 1500", now=1.0, ceiling=False,
+        running_fn=_running, kickstart_fn=lambda: {"success": True},
+        gateway_ok_fn=lambda: True, sleep_fn=lambda s: None,
+        emit_fn=lambda *a, **k: None, record_path=path)
+    assert out["action"] == "confirmed-restart"
+    assert out["held"] == {"alpha-board": ["t_1"]}
+    doc = gl._load_record(path)
+    assert gl.HOLDS_KEY not in doc, "entry must not survive a clean release"
+    assert doc["last_restart_at"] == 1.0
+    # and the drain really moved the card to blocked before release
+    assert cli.cards["alpha-board"]["t_1"] == "ready"     # released
+
+
+def test_run_restart_keeps_the_entry_when_release_fails(
+        tmp_path, monkeypatch):
+    """A release that could not complete keeps the trail — the NEXT
+    daemon start finishes the job (no orphaned cards, no lost list)."""
+    from hscc_daemon import kanban_pause as kp
+    monkeypatch.setattr(gl, "_enum_boards_ok",
+                        lambda: (True, ["alpha-board"]))
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    path = str(tmp_path / "gateway-leak-state.json")
+    cli = _StartCli({"alpha-board": {"t_1": "ready"}}, {},
+                    unblock_fail=True)
+    monkeypatch.setattr(kp, "_run_hermes", cli)
+
+    out = gl.run_restart(
+        _cfg(), {}, "threads 4489 > 1500", now=1.0, ceiling=False,
+        running_fn=lambda: 0, kickstart_fn=lambda: {"success": True},
+        gateway_ok_fn=lambda: True, sleep_fn=lambda s: None,
+        emit_fn=lambda *a, **k: None, record_path=path)
+    assert out["action"] == "confirmed-restart"
+    assert out["held"] == {"alpha-board": ["t_1"]}
+    assert gl.HOLDS_KEY in gl._load_record(path)   # refused release => kept

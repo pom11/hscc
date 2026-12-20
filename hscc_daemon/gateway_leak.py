@@ -447,6 +447,251 @@ def _run_argv(argv, timeout=30):
 # Dispatch gate (drain) — hold READY cards, never touch RUNNING ones
 # --------------------------------------------------------------------------
 
+#: Every card this guard blocks carries a reason starting with this
+#: prefix, and ONLY cards whose current blocked-reason starts with it are
+#: ever released. The prefix is a contract (grep before renaming): the
+#: daemon-start recovery and the release paths decide "ours vs
+#: third-party" from it.
+HOLD_REASON_PREFIX = "DRAIN gateway-leak restart"
+
+#: Key of the crash-durable holds entry inside
+#: ``gateway-leak-state.json`` (t_e97a0f2e, PR 1033 review DEFECT 2).
+HOLDS_KEY = "holds"
+
+
+def _holds_doc(reason, plan):
+    """The persisted holds entry: WHICH reason was written, WHICH cards
+    it was written for, WHEN. Written BEFORE the first block, cleared
+    AFTER the release — everything in between is a replayable trail."""
+    return {"reason": reason, "armed_at": now_iso(),
+            "boards": {b: sorted(ids) for b, ids in plan.items() if ids}}
+
+
+def _clear_holds(path=None):
+    """Drop the holds entry from the record (leave every other key)."""
+    record = _load_record(path)
+    if HOLDS_KEY not in record:
+        return
+    record.pop(HOLDS_KEY, None)
+    _save_record(record, path)
+
+
+def _default_hold_dispatch(reason, *, run_hermes=None, record_path=None,
+                           load_fn=None, save_fn=None):
+    """Engage the dispatch gate: {board: [held ids]}, crash-durably.
+
+    Deliberately NOT ``kanban_pause.pause``: pause RECLAIMS running
+    cards (stops the workers) — a drain must leave running workers
+    alone and only stop NEW dispatch.
+
+    Order is the point (DEFECT 2): inventory every board, PLAN the
+    holds, PERSIST the plan into the state record, and only then write
+    the first block. A daemon killed anywhere in between leaves a
+    trail naming exactly the cards that may carry our reason, and
+    :func:`release_recorded_holds` finishes the job at the next start —
+    instead of leaving cards blocked FOREVER on a reason that promises
+    "resumes automatically". A plan that cannot be persisted blocks
+    NOTHING (an untracked hold is the forever-block class).
+
+    Per-board failure stays fail-open as it has always been here: a
+    board we cannot inventory, or cannot write (the pause module's
+    board-pin refusal), contributes no holds and a WARN — the restart
+    still proceeds for the boards we could hold.
+    """
+    from . import kanban_pause
+    run = run_hermes or kanban_pause._run_hermes
+    load_fn = load_fn or _load_record
+    save_fn = save_fn or _save_record
+    ok, boards = _enum_boards_ok()
+    plan = {}
+    for board in (boards if ok else []):
+        board_ok, cards = kanban_pause.list_cards_ok(board, run=run)
+        if not board_ok:
+            log(f"gateway-leak: board '{board}' could not be inventoried — "
+                "no cards held on it", "WARN")
+            continue
+        ids = [c["id"] for c in cards if c.get("status") == "ready"]
+        if ids:
+            plan[board] = ids
+    if not plan:
+        return {}
+    try:
+        record = load_fn(record_path)
+        record[HOLDS_KEY] = _holds_doc(reason, plan)
+        save_fn(record, record_path)
+    except OSError as e:
+        log(f"gateway-leak: holds plan not persisted ({e}) — NO cards "
+            "blocked (an untracked hold is the forever-block class)",
+            "ERROR")
+        return {}
+    held = {}
+    for board, ids in plan.items():
+        why = kanban_pause.write_refusal(board)
+        if why:
+            log(f"gateway-leak: cannot write board '{board}' ({why}) — "
+                "no cards held on it", "WARN")
+            continue
+        got = []
+        for cid in ids:
+            r = run(["--board", board, "block", "--kind", "dependency",
+                     cid, reason])
+            if getattr(r, "returncode", 1) == 0:
+                got.append(cid)
+        if got:
+            held[board] = got
+    return held
+
+
+def _default_release_dispatch(held):
+    """Release the gate: unblock exactly the ids we blocked."""
+    from . import kanban_pause
+    failed = []
+    for board, ids in (held or {}).items():
+        why = kanban_pause.write_refusal(board)
+        if why:
+            failed.extend(f"{board}/{cid}" for cid in ids)
+            continue
+        for cid in ids:
+            r = kanban_pause._run_hermes(["--board", board, "unblock", cid])
+            if getattr(r, "returncode", 1) != 0:
+                failed.append(f"{board}/{cid}")
+    return failed
+
+
+def _read_block_reason(board, cid, run):
+    """The LATEST ``blocked`` event's reason for one card; None = UNKNOWN.
+
+    ``list --json`` rows do not carry block reasons — a task's EVENTS
+    do — so the keep-vs-release decision reads ``show --json`` per
+    candidate card. Only the latest blocked event counts: a re-block
+    supersedes ours, and releasing a card somebody else parked under a
+    different reason is the exact harm this read exists to prevent.
+    """
+    from . import kanban_pause
+    argv = ["--board", board, "show", cid, "--json"]
+    child_env, blocked = kanban_pause.read_child_env(board, run)
+    if blocked:
+        return None
+    try:
+        r = run(argv) if child_env is None else run(argv, env=child_env)
+    except Exception:  # noqa: BLE001 - cannot ask = UNKNOWN = untouched
+        return None
+    if getattr(r, "returncode", 1) != 0:
+        return None
+    try:
+        doc = json.loads(r.stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    reason = None
+    for ev in doc.get("events") or []:
+        if isinstance(ev, dict) and ev.get("kind") == "blocked":
+            payload = ev.get("payload")
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    payload = None
+            reason = (payload.get("reason")
+                      if isinstance(payload, dict) else None)
+    return reason if isinstance(reason, str) else None
+
+
+def release_recorded_holds(path=None, run=None):
+    """Replay a drain the last daemon never finished (daemon-start hook).
+
+    Reads the persisted holds entry. For every recorded card: a card
+    that is GONE or has MOVED ON is skipped; a card still ``blocked``
+    whose current blocked-reason carries OUR prefix (this episode's
+    exact string, or an older drain this guard also owns) is unblocked;
+    a card blocked by ANYBODY ELSE is KEPT; a card whose reason we
+    cannot READ is left alone (UNKNOWN never mutates). The entry is
+    cleared only once nothing FAILED — a failure means the next start
+    retries the same list.
+
+    Never raises. Returns ``{released, kept, skipped, failed}``.
+    """
+    from . import kanban_pause
+    run = run or kanban_pause._run_hermes
+    report = {"released": [], "kept": [], "skipped": [], "failed": []}
+    record = _load_record(path)
+    doc = record.get(HOLDS_KEY)
+    if doc is None:
+        return report                                   # the normal boot
+    if not isinstance(doc, dict) or not isinstance(doc.get("boards"), dict):
+        log("gateway-leak: malformed holds entry — leaving it untouched, "
+            "releasing nothing", "WARN")
+        report["failed"].append("malformed-entry")
+        return report
+    reason = str(doc.get("reason") or "")
+    if not reason.startswith(HOLD_REASON_PREFIX):
+        log("gateway-leak: holds entry names a foreign reason — leaving it "
+            "untouched, releasing nothing", "ERROR")
+        report["failed"].append("foreign-entry")
+        return report
+    for board, ids in sorted(doc["boards"].items()):
+        why = kanban_pause.write_refusal(board)
+        if why:
+            report["failed"].extend(f"{board}/{cid}" for cid in ids)
+            continue
+        ok, cards = kanban_pause.list_cards_ok(board, run=run)
+        if not ok:
+            # Cannot inventory: every recorded card on this board is
+            # undecidable — fail the leg, keep the entry for a retry.
+            report["failed"].extend(f"{board}/{cid}" for cid in ids)
+            continue
+        by_id = {c["id"]: c for c in cards}
+        for cid in [str(i) for i in (ids or [])]:
+            tag = f"{board}/{cid}"
+            row = by_id.get(cid)
+            if row is None or row.get("status") != "blocked":
+                report["skipped"].append(tag)           # gone / moved on
+                continue
+            br = _read_block_reason(board, cid, run)
+            if br is None:
+                report["failed"].append(tag)            # UNKNOWN: untouched
+            elif not br.startswith(HOLD_REASON_PREFIX):
+                report["kept"].append(tag)              # third-party block
+            else:
+                r = run(["--board", board, "unblock", cid])
+                if getattr(r, "returncode", 1) == 0:
+                    report["released"].append(tag)
+                else:
+                    report["failed"].append(tag)
+    if not report["failed"]:
+        try:
+            _clear_holds(path)
+        except OSError as e:
+            log(f"gateway-leak: holds entry not cleared after release "
+                f"({e}) — the next daemon start replays it (safe: only "
+                "cards still carrying the DRAIN reason are ever touched)",
+                "WARN")
+    if any(report.values()):
+        log(f"gateway-leak: hold recovery — released {len(report['released'])}, "
+            f"kept {len(report['kept'])}, skipped {len(report['skipped'])}, "
+            f"failed {len(report['failed'])}"
+            + (f" ({', '.join(report['failed'][:6])})" if report["failed"] else ""))
+    return report
+
+
+def release_holds_on_start_defensive():
+    """Daemon-start hook (autodown.resume_from_restart_defensive precedent).
+
+    NO-OP when nothing was recorded — the file read is the only work a
+    normal boot pays. Everything else is fully guarded: a broken
+    recovery can never keep the daemon from starting.
+    """
+    try:
+        record = _load_record()
+        if record.get(HOLDS_KEY) is None:
+            return
+        release_recorded_holds()
+    except Exception as e:  # noqa: BLE001
+        log(f"gateway-leak: startup hold-recovery error (daemon starting "
+            f"anyway): {e}", "ERROR")
+
+
 def _enum_boards_ok():
     """``(ok, [board names])`` — ``ok=False`` means enumeration FAILED (UNKNOWN).
 
@@ -470,67 +715,6 @@ def _enum_boards():
     :func:`_enum_boards_ok` instead."""
     _ok, boards = _enum_boards_ok()
     return boards
-
-
-def _hold_board(board, reason, run_hermes):
-    """Block READY cards on one board, RETURN the held ids.
-
-    Deliberately NOT ``kanban_pause.pause``: pause RECLAIMS running
-    cards (stops the workers) — a drain must leave running workers
-    alone and only stop NEW dispatch. The board-pin refusal of the
-    pause module applies to these writes, so a refusal holds nothing
-    back (fail-open per board: the gateway restart still proceeds for
-    the boards we could hold). A failed READ is the same fail-open
-    shape, now NAMED (``list_cards_ok``): nothing can be held on a
-    board we cannot inventory.
-    """
-    from . import kanban_pause
-    held = []
-    ok, cards = kanban_pause.list_cards_ok(board, run=run_hermes)
-    if not ok:
-        log(f"gateway-leak: board '{board}' could not be inventoried — "
-            "no cards held on it", "WARN")
-        return held
-    for card in cards:
-        if card.get("status") != "ready":
-            continue
-        why = kanban_pause.write_refusal(board)
-        if why:
-            log(f"gateway-leak: cannot write board '{board}' ({why}) — "
-                "no cards held on it", "WARN")
-            return held
-        r = run_hermes(["--board", board, "block", "--kind", "dependency",
-                        card["id"], reason])
-        if getattr(r, "returncode", 1) == 0:
-            held.append(card["id"])
-    return held
-
-
-def _default_hold_dispatch(reason):
-    """Engage the dispatch gate: {board: [held ids]} across every board."""
-    from . import kanban_pause
-    held = {}
-    for board in _enum_boards():
-        ids = _hold_board(board, reason, kanban_pause._run_hermes)
-        if ids:
-            held[board] = ids
-    return held
-
-
-def _default_release_dispatch(held):
-    """Release the gate: unblock exactly the ids we blocked."""
-    from . import kanban_pause
-    failed = []
-    for board, ids in (held or {}).items():
-        why = kanban_pause.write_refusal(board)
-        if why:
-            failed.extend(f"{board}/{cid}" for cid in ids)
-            continue
-        for cid in ids:
-            r = kanban_pause._run_hermes(["--board", board, "unblock", cid])
-            if getattr(r, "returncode", 1) != 0:
-                failed.append(f"{board}/{cid}")
-    return failed
 
 
 def _default_running_workers():
@@ -624,6 +808,17 @@ def run_restart(cfg, record, reason, *, now, ceiling,
     gateway_ok_fn = gateway_ok_fn or _gateway_is_green
     sleep_fn = sleep_fn or time.sleep
     save_fn = save_fn or _save_record
+    # The holds bookkeeping belongs to the DEFAULT gate path (the
+    # production one): a test that injects hold_fn owns its own
+    # tracking, and a test that injects one half of the gate would get
+    # a half-wired trail — so the durable entry is written/cleared only
+    # when the module's own dispatch is engaged (t_e97a0f2e).
+    default_gate = hold_fn is _default_hold_dispatch
+    if default_gate:
+        _outer_hold = hold_fn
+
+        def hold_fn(reason, _f=_outer_hold, _p=record_path):  # noqa: ANN001
+            return _f(reason, record_path=_p)
     if emit_fn is None:
         from .desktop import emit_event
         emit_fn = emit_event
@@ -637,7 +832,7 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         wait = cfg["rate_limit_s"] - since
         return {"action": "rate-limited", "seconds_until_next": round(wait, 1)}
 
-    hold_reason = (f"DRAIN gateway-leak restart ({reason}) — do not "
+    hold_reason = (f"{HOLD_REASON_PREFIX} ({reason}) — do not "
                    "dispatch; resumes automatically")
     held = {}
     drain = "skipped-ceiling" if ceiling else "ok"
@@ -703,14 +898,36 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         except Exception as e:  # noqa: BLE001
             release_failed = [f"release-error: {e}"]
         if release_failed:
-            log(f"gateway-leak: cards NOT released ({', '.join(release_failed[:8])}) "
-                "— unblock them manually", "ERROR")
+            log(f"gateway-leak: cards NOT released "
+                f"({', '.join(release_failed[:8])}) — unblock them "
+                "manually; the holds entry is KEPT, so the next daemon "
+                "start retries the same list", "ERROR")
+        elif default_gate:
+            # 6b. the crash trail did its job only once the release ran
+            # CLEAN (t_e97a0f2e): anything still blocked keeps the
+            # entry, and a stale-but-harmless replay is safe by the
+            # reason-match rule inside release_recorded_holds.
+            try:
+                _clear_holds(record_path)
+            except OSError as e:
+                log(f"gateway-leak: holds entry not cleared ({e}) — the "
+                    "next daemon start replays the release (safe: only "
+                    "cards still carrying the DRAIN reason are touched)",
+                    "WARN")
 
     restarted = ok and confirmed is not False
     record["history"] = (record.get("history") or [])[-19:] + [{
         "at": now_iso(), "reason": reason, "success": bool(ok),
         "confirmed_green": confirmed, "drain": drain, "ceiling": bool(ceiling),
     }]
+    if default_gate and HOLDS_KEY not in record:
+        # This tail write is whole-record-shaped; the holds entry lives
+        # only on disk until the release clears it. Refresh it from the
+        # source of truth so a KEPT entry (failed release) is never
+        # clobbered by the history write (t_e97a0f2e).
+        disk = _load_record(record_path)
+        if HOLDS_KEY in disk:
+            record[HOLDS_KEY] = disk[HOLDS_KEY]
     try:
         save_fn(record, record_path)
     except OSError as e:  # already restarted — losing history is logged only
