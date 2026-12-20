@@ -952,6 +952,34 @@ def _hermetic_process_table(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _hermetic_gateway_leak_sampling(monkeypatch):
+    """The gateway-leak guard never samples the real host by default (t_9a199369).
+
+    ``gateway_leak``'s default sampling reads the host the gateway lives on
+    (launchctl/ps/footprint/sysctl on macOS, /proc on Linux). Stub them to
+    the fail-closed answer — ``None`` = UNKNOWN — so a test that forgot its
+    own seam lands in the guard's own ``sampling-unavailable`` branch and
+    acts on NOTHING (a restart needs a confirmed sample; UNKNOWN never
+    qualifies). The mutation path needs no default stub here:
+    ``gateway_leak._default_kickstart`` carries the production
+    ``suite_fence.under_pytest()`` refusal, which also crosses into
+    spawned children — a fence, and a fence is not a seam to erase.
+    A test that wants to sample installs its own fakes for the
+    ``*_fn`` parameters of ``check_gateway_leak``.
+    """
+    from hscc_daemon import gateway_leak
+
+    for attr, value in (("_default_pid", lambda: None),
+                        ("_default_threads", lambda pid: None),
+                        ("_default_footprint_gb", lambda pid: None),
+                        ("_default_swap_free_mb", lambda: None)):
+        if getattr(gateway_leak, attr) is value:
+            raise AssertionError(f"seal did not stick: {attr} already stubbed")
+        monkeypatch.setattr(gateway_leak, attr, value)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _hermetic_board_handback(monkeypatch):
     """A queue hand-back never reaches the operator's board from a test.
 

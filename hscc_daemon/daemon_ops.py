@@ -137,6 +137,17 @@ PERIODIC_INTERVALS = {
     # (idle, resumed, kept, skipped, raising), so a deliberately idle stream is
     # never mistaken for a dead one.
     "node_pause_expiry": 60,
+    # t_9a199369 (gateway-leak guard): sample the gateway's thread count /
+    # footprint / free-swap every tick (the gateway-supervision class, 60 s)
+    # and, on a confirmed leak, restart it drained through the
+    # operator-approved kickstart path. Sampling is 4 cheap host reads; the
+    # mutation path is rate-limited to one restart per 6 h, so a fast tick
+    # only bounds leak-growth blindness between restarts. The tick stamps
+    # gateway_leak.json on EVERY path (disabled, sampling-unavailable,
+    # healthy, breach/restart outcomes), so verify's per-stream rule
+    # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
+    # guard, and a red row means "still leaking" — never "guard unwell".
+    "gateway_leak": 60,
 }
 
 
@@ -742,6 +753,7 @@ def run_daemon_loop():
     from . import main_wakeups
     from . import kanban_pause
     from . import node_pause_exec
+    from . import gateway_leak
     from .proxy_stall import check_proxy_stall
     from .stream_silence import check_stream_silence
     from .metrics_history import check_metrics_history
@@ -871,6 +883,12 @@ def run_daemon_loop():
         # idle overlay is a visibly-healthy stream, and a past-due pause the
         # daemon could not resume is a red stream rather than a silent skip.
         "node_pause_expiry": node_pause_exec.check_node_pause_expiry,
+        # t_9a199369: the gateway-leak guard. Same supervised-thread
+        # machinery as every stream above. Its mutation path (a drained
+        # gateway kickstart) is rate-limited inside the feature module
+        # (gateway_leak.run_restart) and fenced against the suite via
+        # suite_fence — a test can never bounce the live gateway.
+        "gateway_leak": gateway_leak.check_gateway_leak,
     }
 
     # GAP-B-6 (t_2039a319): both cadences come from PERIODIC_INTERVALS — the
