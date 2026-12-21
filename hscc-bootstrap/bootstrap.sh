@@ -797,9 +797,20 @@ resolve_hermes_dir() {
 hdr "Install: hermes/sparkrun patches"
 # Reapply the curated upstream patches (kanban review + kanban_task_claimed
 # resume hook live in hermes core, so the review/resume features need them on a
-# fresh official install). Non-fatal: a machine already on a patched/newer
-# hermes will report patches that don't re-apply — that's expected, not an error.
-# But "no checkout found" is NOT the same report, and used to read as if it were.
+# fresh official install). Non-fatal: a machine whose upstream moved will
+# report patches that don't re-apply — that's expected, not an error. But
+# "no checkout found" is NOT the same report, and used to read as if it were.
+# RT-6 (t_d5c598c1): an already-patched checkout now checks GREEN, so a
+# failure here can no longer mean "already patched" — it is a fault (unknown
+# set, missing patch dir, non-git target, unreadable history) or drift (one
+# named patch does not apply against current upstream). RT-6b (t_51525ca7):
+# never discard apply_patches.py's stderr — the warn must carry the reason the
+# script itself gave; a warning that is never evidence is what hid both bugs.
+patch_err_report() {
+  # One indented line per reason apply_patches.py wrote to its stderr file.
+  if [ -s "$1" ]; then sed 's/^/    /' "$1"
+  else echo "    (apply_patches.py named no reason — re-run the --check below and read its full output)"; fi
+}
 if $SKIP_PATCHES; then warn "skipped"
 elif $DRY_RUN; then
   if resolve_hermes_dir; then plan "patches: apply_patches.py --target $HERMES_DIR --set hermes --check then apply (resolved via $HERMES_DIR_FROM; + sparkrun set when ~/sparkrun exists)"
@@ -808,15 +819,28 @@ elif ! resolve_hermes_dir; then
   warn "no hermes-agent checkout found under the homes ladder — the hermes/sparkrun patch sets were NOT applied (run: $PYBIN $BOOT_DIR/apply_patches.py --target <hermes-agent> --set hermes --check)"
 else
   ok "hermes checkout: $HERMES_DIR (ladder: $HERMES_DIR_FROM)"
-  CHK=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes --check 2>/dev/null)
+  _PCHK_ERR="$(mktemp "${TMPDIR:-/tmp}/hscc-patch-check.XXXXXX")"
+  _PAPP_OUT="$(mktemp "${TMPDIR:-/tmp}/hscc-patch-apply.XXXXXX")"
+  _PAPP_ERR="$(mktemp "${TMPDIR:-/tmp}/hscc-patch-apply-err.XXXXXX")"
+  CHK=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes --check 2>"$_PCHK_ERR")
   if echo "$CHK" | grep -q '"ok": true'; then
-    "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes >/dev/null 2>&1 \
-      && ok "hermes patches applied" || warn "hermes patch apply reported issues"
+    if "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes >"$_PAPP_OUT" 2>"$_PAPP_ERR"; then
+      # applied_count: 0 means the skip-everything path — "this checkout is
+      # current" is a different fact from "N patches applied", so say which.
+      NNEW=$(grep -o '"applied_count": [0-9][0-9]*' "$_PAPP_OUT" | grep -o '[0-9][0-9]*$')
+      if [ "${NNEW:-0}" -gt 0 ]; then ok "hermes patches applied ($NNEW new)"; else ok "hermes patches: none missing, this checkout is current"; fi
+    else
+      warn "hermes patch apply FAILED at $HERMES_DIR — apply_patches.py gave:"
+      patch_err_report "$_PAPP_ERR"
+    fi
     [ -d "$HOME/sparkrun" ] && { "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HOME/sparkrun" --set sparkrun >/dev/null 2>&1 \
       && ok "sparkrun patches applied" || warn "sparkrun patch apply reported issues"; }
   else
-    warn "patches not cleanly applicable at $HERMES_DIR (already patched, or upstream drifted — run: $PYBIN $BOOT_DIR/apply_patches.py --target $HERMES_DIR --set hermes --check)"
+    warn "patches NOT applicable at $HERMES_DIR — apply_patches.py gave:"
+    patch_err_report "$_PCHK_ERR"
+    warn "  re-check by hand: $PYBIN $BOOT_DIR/apply_patches.py --target $HERMES_DIR --set hermes --check"
   fi
+  rm -f "$_PCHK_ERR" "$_PAPP_OUT" "$_PAPP_ERR"
 fi
 
 hdr "Install: enable HSCC plugins + toolsets"

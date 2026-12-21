@@ -182,10 +182,18 @@ def test_no_raw_join_remains_in_the_patch_stage():
 def test_missing_checkout_is_reported_as_not_applied_not_drift():
     stage = _stage()
     assert "! resolve_hermes_dir" in stage, \
-        "no-checkout must be its own branch, ahead of the drift message"
-    drift_line = [ln for ln in stage.splitlines() if "upstream drifted" in ln]
-    assert drift_line and "$HERMES_DIR" in drift_line[0], \
-        "the drift message must name the checkout it actually checked"
+        "no-checkout must be its own branch, ahead of the fail message"
+    # RT-6b: the fail branch must name the checkout AND carry the script's
+    # own reason — the old either/or ("already patched, or upstream drifted")
+    # is retired because RT-6 made an already-patched checkout check GREEN,
+    # so "already patched" can no longer be a failure reason at all.
+    assert "already patched, or upstream drifted" not in _code_lines(stage), \
+        "the retired either/or must not return: a failure now always has a "\
+        "named cause, and the stage must print it"
+    fail_line = [ln for ln in _code_lines(stage).splitlines()
+                 if "NOT applicable" in ln]
+    assert fail_line and "$HERMES_DIR" in fail_line[0], \
+        "the fail message must name the checkout it actually checked"
 
 
 def test_check_and_apply_target_the_same_resolved_dir():
