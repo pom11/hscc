@@ -32,9 +32,10 @@ class _FakeEngine:
         return {"ok": True}
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-A: dry_run=true reaches only the "
-                                       "speak branch; the backing is invoked "
-                                       "dry_run=False regardless")
+@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 A: dry_run=true "
+                                       "reaches only the speak branch; the "
+                                       "backing is invoked dry_run=False "
+                                       "regardless")
 def test_cluster_up_dry_run_reaches_the_backing(monkeypatch):
     eng = _FakeEngine()
     monkeypatch.setattr(routes_ops, "_load_cluster_engine", lambda: eng)
@@ -59,11 +60,12 @@ def _client_frame(op, payload, fin=True, mask=b"\x01\x02\x03\x04"):
     return bytes([b0, 0x80 | len(payload)]) + mask + masked
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-B: reassembly is per-iter_frames-"
-                                       "call state; a CONTINUATION arriving on "
-                                       "the next feed raises 'continuation "
-                                       "frame without a data frame' instead of "
-                                       "finishing the message")
+@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 B: reassembly is "
+                                       "per-iter_frames-call state; a "
+                                       "CONTINUATION arriving on the next feed "
+                                       "raises 'continuation frame without a "
+                                       "data frame' instead of finishing the "
+                                       "message")
 def test_fragmented_message_spanning_feeds_reassembles():
     dec = ws_frame.FrameDecoder()
     first = list(ws_frame.iter_frames(
@@ -80,14 +82,18 @@ def test_fragmented_message_spanning_feeds_reassembles():
 #     ws_frame.iter_frames accumulates `curr` with no total-size fence)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-D: iter_frames bounds each "
-                                       "frame at max_payload but reassembles "
-                                       "unbounded across CONTINUATIONs")
+@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 D: iter_frames "
+                                       "bounds each frame at max_payload but "
+                                       "reassembles unbounded across "
+                                       "CONTINUATIONs")
 def test_reassembled_total_respects_max_payload():
     dec = ws_frame.FrameDecoder(max_payload=8)
+    # One 3-frame message (fin only on the last CONTINUATION): each frame is
+    # 8 bytes and passes the per-frame check; only the 24-byte TOTAL breaks
+    # the declared ceiling.
     blob = (
         _client_frame(ws_frame.OP_TEXT, b"x" * 8, fin=False)
-        + _client_frame(ws_frame.OP_CONTINUATION, b"x" * 8)
+        + _client_frame(ws_frame.OP_CONTINUATION, b"x" * 8, fin=False)
         + _client_frame(ws_frame.OP_CONTINUATION, b"x" * 8)
     )
     out = list(ws_frame.iter_frames(dec, blob))
@@ -104,11 +110,12 @@ def test_reassembled_total_respects_max_payload():
 #     ALREADY-UPGRADED socket and logs an 'unhandled error' traceback)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-C: WSProtocolError from a "
-                                       "malformed client frame has no handler "
-                                       "in the WS session path; a spec-"
-                                       "violating client becomes a server-side "
-                                       "unhandled 500 instead of a clean drop")
+@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 C: WSProtocolError "
+                                       "from a malformed client frame has no "
+                                       "handler in the WS session path; a "
+                                       "spec-violating client becomes a "
+                                       "server-side unhandled 500 instead of a "
+                                       "clean drop")
 def test_drain_socket_drops_malformed_close_without_raising():
     a, b = socket.socketpair()
     try:
@@ -127,11 +134,11 @@ def test_drain_socket_drops_malformed_close_without_raising():
 #     gates on _valid_profile_name at :344)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT-E: an option-looking or path-"
-                                       "bearing source/name is passed verbatim "
-                                       "into ['hermes', 'profile', 'install', "
-                                       "source, ...] — no validation, unlike "
-                                       "the export path")
+@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 E: an option-looking "
+                                       "or path-bearing source/name is passed "
+                                       "verbatim into ['hermes', 'profile', "
+                                       "'install', source, ...] — no "
+                                       "validation, unlike the export path")
 def test_profile_install_rejects_option_like_source_and_name(monkeypatch):
     seen = {}
 
