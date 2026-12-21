@@ -53,18 +53,16 @@ def _status(solo):
             "total_containers": 1, "host_count": 1}
 
 
-# AUDIT t_4ceebcce: these reproduce the live drift, so they FAIL on an
-# unfixed tree. xfail(strict=True) keeps the legs green while the defect
-# stands — and a future fix flips XPASS -> hard error, forcing this pin to
-# be removed exactly when the consumer is ported to the 0.4.2 key.
-XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT t_4ceebcce: consumer reads the pre-rename 'cluster_id' "
-           "solo-entry key; sparkrun 0.4.2 emits 'workload_id' "
-           "(core/cluster_manager.py:601, rename bba61557)")
+# AUDIT t_4ceebcce: each repro asserts the CORRECT behaviour and carries a
+# per-finding xfail(strict=True) — they FAIL (xfailed) on an unfixed tree,
+# and a future fix flips XPASS -> hard error, forcing the marker to be
+# removed exactly when the consumer is ported to the 0.4.2 key.
 
 
-@XFAIL
+@pytest.mark.xfail(strict=True, reason=(
+    "AUDIT t_4ceebcce F1: solo id lost — health.py:629 reads the pre-rename "
+    "'cluster_id' key while sparkrun 0.4.2 emits 'workload_id' "
+    "(core/cluster_manager.py:601, rename bba61557)"))
 def test_workloads_carries_solo_id():
     """F1: the fleet-view workload must carry the 0.4.2 solo id."""
     w = health._workloads_from_cluster_status(_status(_solo_042()))
@@ -75,7 +73,10 @@ def test_workloads_carries_solo_id():
         f"'cluster_id' key")
 
 
-@XFAIL
+@pytest.mark.xfail(strict=True, reason=(
+    "AUDIT t_4ceebcce F1: no-recipe solo name degrades to '? (host)' because "
+    "the id read at health.py:629 returns nothing for the 0.4.2 'workload_id' "
+    "key"))
 def test_workloads_name_without_recipe_carries_id():
     """F1b: no recipe meta => name is '<cid> (host)', not '? (host)'."""
     solo = _solo_042()
@@ -84,7 +85,9 @@ def test_workloads_name_without_recipe_carries_id():
     assert w[0]["name"] == f"{CID} ({H})"
 
 
-@XFAIL
+@pytest.mark.xfail(strict=True, reason=(
+    "AUDIT t_4ceebcce F2: A2 refusal detail names nobody — launch_guard.py:160 "
+    "reads the pre-rename 'cluster_id' key while 0.4.2 emits 'workload_id'"))
 def test_launch_guard_foreign_carries_solo_id():
     """F2: the A2 refusal detail must name the foreign solo workload."""
     found = lg.live_vllm_on_host(_status(_solo_042()), H)
