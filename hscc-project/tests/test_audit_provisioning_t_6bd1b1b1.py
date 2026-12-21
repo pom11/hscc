@@ -1,7 +1,9 @@
 """AUDIT t_6bd1b1b1 — provisioning/purge repros (docs/audit/2026-12/
-AUDIT-project-provisioning.md). READ-ONLY audit: these tests PIN CURRENT
-BEHAVIOUR — they pass today, and each one names the business-logic statement
-the pinned behaviour violates. A fix card inverts the assertion.
+AUDIT-project-provisioning.md). READ-ONLY audit: no fixes in this PR.
+
+Convention (reviewer 18:53): each repro asserts the CORRECT behaviour and
+carries @pytest.mark.xfail(strict=True, reason="AUDIT <card> F<n>: ...").
+Today every xfail fails for the pinned bug; the fix PR deletes the marker.
 
 Every subprocess goes through the injectable ``_run`` seam — no real git, no
 real hermes, nothing reaching :4000/~/.cache/sparkrun/~/.hscc (SAFETY
@@ -11,7 +13,7 @@ F1 (medium) — an ensure_roadmap commit failure is reported as an ok roadmap
      step (project_lifecycle.py:2167-2169), yet the untracked ROADMAP.md it
      leaves is exactly what _purge_repo_guard (commands/project.py:345-357,
      git_state.uncommitted_files counts untracked) refuses the purge on.
-     SHOULD: a seed whose commit failed must not report ok, because its
+     LAW: a seed whose commit failed must not report ok, because its
      known consequence is to re-open the trap PR #1020 existed to close
      ("a brand-new project could never be retired").
 F3 (medium) — the create_project atomicity rollback (project_lifecycle.py:
@@ -19,7 +21,7 @@ F3 (medium) — the create_project atomicity rollback (project_lifecycle.py:
      (project_lifecycle.py:1963-1981). PR #1022 measured that rc cannot tell
      a completed removal from a leftover, and the PURGE step gained the
      post-look (project_lifecycle.py:1444-1461) — the ROLLBACK did not.
-     SHOULD: the rollback verifies absence through the same
+     LAW: the rollback verifies absence through the same
      ``hermes profile list`` seam before claiming a leftover.
 """
 
@@ -28,6 +30,8 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_project_lifecycle import (  # noqa: E402
@@ -86,7 +90,13 @@ def _guard_status_stub(cmd, cwd):
     return _proc(cmd, 0)
 
 
-def test_f1_roadmap_commit_failure_reports_ok_yet_blocks_purge(tmp_path):
+@pytest.mark.xfail(
+    strict=True,
+    reason="AUDIT t_6bd1b1b1 F1: a failed roadmap commit still marks the "
+           "step ok (project_lifecycle.py:2167-2169) while the untracked "
+           "seed it leaves re-opens the PR #1020 purge trap",
+)
+def test_f1_failed_roadmap_commit_must_not_report_ok(tmp_path):
     repo = str(tmp_path / "myrepo")
     registry = str(tmp_path / "registry.json")
     hermes = FakeHermes(exists=[])
@@ -102,20 +112,27 @@ def test_f1_roadmap_commit_failure_reports_ok_yet_blocks_purge(tmp_path):
 
     roadmap = [s for s in result["steps"] if s["id"] == "roadmap"]
     assert roadmap, "roadmap step missing"
-    # The commit failed — and the step still reports ok:
-    assert roadmap[0]["status"] == "ok"
-    assert "commit failed" in roadmap[0]["detail"]
-    # ...while the same state is precisely what refuses the only exit verb:
+    # LAW: the commit failed, so the roadmap step must not report ok.
+    assert roadmap[0]["status"] != "ok", \
+        f"failed roadmap commit reported as status={roadmap[0]['status']!r}"
+    # Harm (correct behaviour, stays green after the fix): the untracked seed
+    # this failure leaves is exactly what refuses the only exit verb.
     from flightdeck.commands import project as project_cmd
     note = project_cmd._purge_repo_guard(repo, _run=_guard_status_stub)
     assert note and "ROADMAP.md" in note, \
         f"expected the purge guard to refuse on the untracked seed, got {note!r}"
 
 
-def test_f3_rollback_delete_reports_leftover_that_does_not_exist():
+@pytest.mark.xfail(
+    strict=True,
+    reason="AUDIT t_6bd1b1b1 F3: rollback delete claims 'could not roll "
+           "back' on rc==1 without the post-delete profile-list look the "
+           "purge step gained in PR #1022 (project_lifecycle.py:2326-2341)",
+)
+def test_f3_rollback_must_verify_absence_before_claiming_leftover():
     """1022-class: rc=1 delete whose removal COMPLETED (profile absent from
-    the next list — hermes rmtree's before the identity settlement) is
-    reported by the rollback as a leftover requiring manual deletion."""
+    the next list — hermes rmtree's before the identity settlement) must not
+    be reported by the rollback as a leftover requiring manual deletion."""
 
     class _SettlementPendingHermes(FakeHermes):
         """delete: removal completes (name vanishes from the list), but the
@@ -150,6 +167,8 @@ def test_f3_rollback_delete_reports_leftover_that_does_not_exist():
     assert steps["session"]["status"] == "failed"
     # The rollback ran and hermes removed the home (list no longer names it):
     assert "myproj-orch" not in hermes._exists
-    # Yet the run reports a leftover to delete BY HAND — the stale-rc claim:
-    assert steps["profile-cleanup"]["status"] == "failed"
-    assert "could not roll back" in steps["profile-cleanup"]["detail"]
+    # LAW: nothing is left behind, so the rollback must not claim a leftover.
+    assert steps["profile-cleanup"]["status"] != "failed", \
+        "rollback claims a leftover for a profile the list shows gone"
+    assert "could not roll back" not in steps["profile-cleanup"]["detail"], \
+        "rollback print tells the operator to hand-delete a deleted profile"
