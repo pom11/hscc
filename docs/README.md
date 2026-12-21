@@ -172,6 +172,10 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   a reproduced xfail(strict) repro in
   `hscc-api/tests/test_audit_ws_cluster_repro_t_f19ac9c9.py`. **record** (t_f19ac9c9)
 
+### 2026-12/
+
+- `docs/audit/2026-12/AUDIT-guards.md` — read-only audit of the public-repo guard family (`address_guard` / `ai_name_guard` / `commit_identity_guard`, the #1032 names-file work, the advisory-wall design question, `.githooks` path integrity): class×gate coverage matrix, live ENFORCE posture, 7 reproduced misses (commit-msg fail-open, names-scan blind to file paths, ACMR-vs-ACMRT staged asymmetry, cwd-scoped `--tracked`, `#`-line strip premise, hatch-tier skip divergence, one-hook posture check) + 2 informational; repros in `scripts/tests/test_audit_guards_repros_t_ccb2b95c.py`. **record** (t_ccb2b95c)
+
 ## template-examples/
 
 - `docs/template-examples/example-colocation.yaml` — annotated example: colocated models on one node (not a shipped layout). **live**
