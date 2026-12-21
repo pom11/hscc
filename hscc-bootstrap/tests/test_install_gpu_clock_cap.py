@@ -161,6 +161,42 @@ def test_doctor_default_transport_refused_in_pytest(tmp_path):
     assert not res["ok"] and "refused inside a pytest" in res["detail"]
 
 
+# ── empty-hosts entry point resolves via doctor.py's ONE reader (t_b297394d) ─
+
+_FAKE_CLUSTER = json.dumps([{"name": "hscc", "default": True, "hosts": [NODE, OTHER]}])
+
+
+def test_doctor_check_empty_hosts_resolves_via_doctor_node_hosts(monkeypatch, tmp_path):
+    """RT-3: callers pass no hosts — the check must RESOLVE, not short-answer.
+    The resolution seam is doctor.py's own ``_run_cluster_list`` (the fake the
+    doctor suite already drives); no live sparkrun, no second transport."""
+    import doctor
+    monkeypatch.setattr(doctor, "_run_cluster_list", lambda: _FAKE_CLUSTER)
+    good = _responder({"state": _state_out()})
+    probed = []
+
+    def factory(host):
+        probed.append(host)
+        return good
+
+    res = gc.doctor_check([], ssh_factory=factory,
+                          config_path=str(tmp_path / "none.json"))
+    assert probed == [NODE, OTHER]
+    assert res["ok"] and "2/2" in res["detail"]
+
+
+def test_doctor_check_empty_hosts_still_named_when_unresolvable(monkeypatch, tmp_path):
+    """``_node_hosts()`` itself returning [] keeps the honest named error —
+    the fix resolves hosts, it never invents them."""
+    import doctor
+    monkeypatch.setattr(doctor, "_run_cluster_list", lambda: "")
+    res = gc.doctor_check([], ssh_factory=lambda _h: pytest.fail(
+        "no ssh may be attempted while no hosts are resolved"),
+        config_path=str(tmp_path / "none.json"))
+    assert not res["ok"] and "no cluster hosts resolved" in res["detail"]
+    assert res["fatal"] is False
+
+
 def test_parse_hosts_splits_bootstrap_csv():
     assert gc.parse_hosts(["--hosts", "192.0.2.1,192.0.2.2", "--bootstrap-lines"]) == [NODE, OTHER]
     assert gc.parse_hosts(["--hosts", "192.0.2.1", "192.0.2.2"]) == [NODE, OTHER]
