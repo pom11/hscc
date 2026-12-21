@@ -75,6 +75,27 @@ class AugmentationConnectionError(Exception):
     """
 
 
+# Bounded retry spool (t_25592174). During the 2026-12-21 proxy outage
+# (07:04-08:52) EVERY turn's extraction failed on a connection error and was
+# dropped: nothing was stored during the outage and nothing was re-attempted
+# after recovery. A connection-shaped failure is recoverable, so the turn is
+# spooled and re-extracted once a later turn reaches the endpoint. The spool
+# is BOUNDED twice over: at most SPOOL_MAX_TURNS turns are held (the oldest
+# are dropped and counted when an outage outlasts the cap), and each held
+# turn is re-attempted at most SPOOL_MAX_ATTEMPTS times, so a spool can
+# neither grow past the cap nor loop forever against a permanently-dead
+# endpoint. process() runs on the SDK augmentation manager's single worker,
+# so the spool needs no lock.
+SPOOL_MAX_TURNS = 20
+SPOOL_MAX_ATTEMPTS = 3
+
+
+@dataclass
+class _SpooledTurn:
+    payload: Any
+    attempts: int = 0
+
+
 def sdk_embed(texts: list[str], model: str) -> list[list[float]]:
     """Embed with the memori SDK's local fastembed model (no network)."""
     from memori.embeddings import embed_texts
@@ -111,6 +132,7 @@ class LocalLLMAugmentation:
         self.config = config or LocalAugmentationConfig()
         self._session: aiohttp.ClientSession | None = None
         self._embed = sdk_embed
+        self._spool: list[_SpooledTurn] = []
 
     async def __aenter__(self) -> "LocalLLMAugmentation":
         self._session = aiohttp.ClientSession()
@@ -126,6 +148,10 @@ class LocalLLMAugmentation:
         
         Modified from SDK's AdvancedAugmentation.process() to call local LLM.
         This method modifies ctx in-place (same pattern as SDK).
+
+        A turn whose extraction fails on a CONNECTION error is spooled for a
+        bounded retry (see SPOOL_MAX_TURNS) instead of dropped, and a turn
+        that reaches the endpoint drains whatever an outage spooled before it.
         """
         if not self._session:
             # Create the aiohttp session lazily, inside the running event loop —
@@ -135,77 +161,144 @@ class LocalLLMAugmentation:
         if not ctx.payload.conversation_messages:
             return
 
+        try:
+            memories = await self._extract_turn(ctx.payload, driver)
+        except AugmentationConnectionError as exc:
+            self._spool_turn(ctx.payload)
+            logger.warning("Turn '%s' spooled for retry: %s",
+                           getattr(ctx.payload, "conversation_id", "?"),
+                           _format_exc(exc))
+            return
+        if memories is not None:
+            # Same contract as before: only a non-empty list enters ctx.data
+            # (the SDK manager reads it downstream).
+            if memories:
+                ctx.data["memories"] = memories
+            # The endpoint just answered — this is the "next successful turn"
+            # moment to re-extract whatever an earlier outage spooled.
+            await self._drain_spool(driver)
+
+    async def _extract_turn(self, payload, driver) -> list[dict[str, Any]] | None:
+        """Extract and persist one turn's facts.
+
+        Returns the parsed memories (possibly empty) once the endpoint
+        answered, None on a non-connection failure, and raises
+        AugmentationConnectionError when the endpoint was unreachable —
+        the caller decides whether the turn is retryable.
+        """
         # Build prompt for fact extraction
         system_prompt = self._build_system_prompt()
-        user_prompt = self._build_user_prompt(ctx)
+        user_prompt = self._build_user_prompt(payload)
 
         # Call local LLM
         response = await self._call_local_llm(system_prompt, user_prompt)
         if not response:
-            return
+            return None
 
         # Parse response into memories
         memories = self._parse_response(response)
-        
-        # Store in context (same as cloud augmentation)
-        if memories:
-            ctx.data["memories"] = memories
+        if not memories:
+            # Same as before: an extraction with no facts writes no rows.
+            return memories
 
-            # Persist captured facts + conversation directly via the driver.
-            #
-            # The SDK's AdvancedAugmentation._schedule_* helpers are a poor fit
-            # here: _schedule_entity_writes takes a `Memories` object (not the
-            # list of plain dicts `_parse_response` returns) and, more
-            # importantly, none of the helpers ever create the conversation or
-            # message rows — and the payload's `conversation_id` is a session
-            # *string*, not the numeric conversation row id those helpers
-            # expect. So we bypass them and write the rows ourselves. This is
-            # what makes capture actually land rows in memori_conversation /
-            # memori_conversation_message / memori_entity_fact.
-            fact_texts = [m["content"] for m in memories]
+        # Persist captured facts + conversation directly via the driver.
+        #
+        # The SDK's AdvancedAugmentation._schedule_* helpers are a poor fit
+        # here: _schedule_entity_writes takes a `Memories` object (not the
+        # list of plain dicts `_parse_response` returns) and, more
+        # importantly, none of the helpers ever create the conversation or
+        # message rows — and the payload's `conversation_id` is a session
+        # *string*, not the numeric conversation row id those helpers
+        # expect. So we bypass them and write the rows ourselves. This is
+        # what makes capture actually land rows in memori_conversation /
+        # memori_conversation_message / memori_entity_fact.
+        fact_texts = [m["content"] for m in memories]
 
-            # 1. Ensure the entity exists (idempotent by external_id).
-            entity_id = driver.entity.create(ctx.payload.entity_id)
+        # 1. Ensure the entity exists (idempotent by external_id).
+        entity_id = driver.entity.create(payload.entity_id)
 
-            # 2. Create/reuse the conversation for this session and write its
-            #    messages. conversation.create returns the numeric row id.
-            conversation_id = None
-            session_id = ctx.payload.conversation_id
-            if session_id:
-                conversation_id = driver.conversation.create(session_id, 30)
-                if conversation_id:
-                    for msg in ctx.payload.conversation_messages or []:
-                        m_role = getattr(msg, "role", None)
-                        m_content = getattr(msg, "content", None)
-                        if m_role and m_content:
-                            driver.conversation.message.create(
-                                conversation_id,
-                                m_role,
-                                getattr(msg, "type", "text") or "text",
-                                m_content,
-                            )
+        # 2. Create/reuse the conversation for this session and write its
+        #    messages. conversation.create returns the numeric row id.
+        conversation_id = None
+        session_id = payload.conversation_id
+        if session_id:
+            conversation_id = driver.conversation.create(session_id, 30)
+            if conversation_id:
+                for msg in payload.conversation_messages or []:
+                    m_role = getattr(msg, "role", None)
+                    m_content = getattr(msg, "content", None)
+                    if m_role and m_content:
+                        driver.conversation.message.create(
+                            conversation_id,
+                            m_role,
+                            getattr(msg, "type", "text") or "text",
+                            m_content,
+                        )
 
-            # 3. Embed the facts, then write them linked to the conversation via
-            #    mentions. A fact stored without an embedding is not just
-            #    unfindable: memori.recall refuses the whole query
-            #    (missing_embedding_data), so an embedding failure writes no facts.
-            fact_embeddings = None
-            if fact_texts:
-                try:
-                    fact_embeddings = self._embed(fact_texts, self.config.embed_model)
-                except Exception as exc:
-                    logger.error("Fact embedding failed; %d facts not stored: %s",
-                                 len(fact_texts), _format_exc(exc))
-                if fact_embeddings is not None and (
-                        len(fact_embeddings) != len(fact_texts) or not all(fact_embeddings)):
-                    logger.error("Fact embedding returned an empty or short result; facts not stored")
-                    fact_embeddings = None
-            if entity_id and fact_texts and conversation_id and fact_embeddings:
-                driver.entity_fact.create(
-                    entity_id, fact_texts, fact_embeddings, conversation_id
-                )
+        # 3. Embed the facts, then write them linked to the conversation via
+        #    mentions. A fact stored without an embedding is not just
+        #    unfindable: memori.recall refuses the whole query
+        #    (missing_embedding_data), so an embedding failure writes no facts.
+        fact_embeddings = None
+        if fact_texts:
+            try:
+                fact_embeddings = self._embed(fact_texts, self.config.embed_model)
+            except Exception as exc:
+                logger.error("Fact embedding failed; %d facts not stored: %s",
+                             len(fact_texts), _format_exc(exc))
+            if fact_embeddings is not None and (
+                    len(fact_embeddings) != len(fact_texts) or not all(fact_embeddings)):
+                logger.error("Fact embedding returned an empty or short result; facts not stored")
+                fact_embeddings = None
+        if entity_id and fact_texts and conversation_id and fact_embeddings:
+            driver.entity_fact.create(
+                entity_id, fact_texts, fact_embeddings, conversation_id
+            )
 
-            logger.info(f"Local augmentation extracted {len(memories)} facts")
+        logger.info(f"Local augmentation extracted {len(memories)} facts")
+        return memories
+
+    def _spool_turn(self, payload: Any) -> None:
+        """Hold a connection-failed turn for retry — bounded, oldest first out."""
+        self._spool.append(_SpooledTurn(payload=payload))
+        overflow = len(self._spool) - SPOOL_MAX_TURNS
+        if overflow > 0:
+            del self._spool[:overflow]
+            logger.warning(
+                "Augmentation spool full (%d turns); dropped %d oldest "
+                "un-extracted turns", SPOOL_MAX_TURNS, overflow)
+
+    async def _drain_spool(self, driver) -> None:
+        """Re-extract spooled turns, newest kept on a renewed failure.
+
+        Stops at the first connection error — the endpoint that just flaked
+        is unlikely to answer for the rest of the drain. Every re-attempt
+        costs an attempt, so an entry that never recovers is dropped after
+        SPOOL_MAX_ATTEMPTS and cannot loop.
+        """
+        if not self._spool:
+            return
+        pending = self._spool
+        self._spool = []
+        drained = 0
+        for idx, entry in enumerate(pending):
+            if entry.attempts >= SPOOL_MAX_ATTEMPTS:
+                logger.warning("Dropping spooled turn '%s' after %d retry attempts",
+                               getattr(entry.payload, "conversation_id", "?"),
+                               entry.attempts)
+                continue
+            entry.attempts += 1
+            try:
+                await self._extract_turn(entry.payload, driver)
+            except AugmentationConnectionError as exc:
+                logger.warning(
+                    "Spool drain hit a connection error; %d turns stay spooled: %s",
+                    len(pending) - idx, _format_exc(exc))
+                self._spool = pending[idx:]
+                return
+            drained += 1
+        if drained:
+            logger.info("Augmentation spool drained %d spooled turns", drained)
 
     def _build_system_prompt(self) -> str:
         return """You are a knowledge extraction engine. Given a conversation between a user and assistant, extract all persistent facts worth remembering.
@@ -231,9 +324,8 @@ Example output:
 
 CRITICAL: Return ONLY the JSON array, nothing else. No markdown, no explanation."""
 
-    def _build_user_prompt(self, ctx) -> str:
+    def _build_user_prompt(self, payload) -> str:
         # Format conversation
-        payload = ctx.payload
         msgs = []
         for msg in payload.conversation_messages:
             role = getattr(msg, "role", "unknown")
@@ -284,6 +376,15 @@ CRITICAL: Return ONLY the JSON array, nothing else. No markdown, no explanation.
                 # Use reasoning when content is empty (Qwen3-Coder behavior)
                 return content or reasoning
 
+        except (aiohttp.ClientConnectionError, TimeoutError) as exc:
+            # Connection-shaped failure (refused/reset/disconnected/timeout —
+            # ServerTimeoutError subclasses both). These str() to '' or near-
+            # nothing often enough that the class name goes into the message
+            # via _format_exc; then the classification is RE-RAISED so
+            # process() spools the turn instead of losing it.
+            logger.warning("Local LLM augmentation unreachable: %s",
+                           _format_exc(exc))
+            raise AugmentationConnectionError(_format_exc(exc)) from exc
         except Exception as exc:
             logger.error("Local LLM augmentation failed: %s", _format_exc(exc),
                          exc_info=True)

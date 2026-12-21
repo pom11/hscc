@@ -24,6 +24,7 @@ import os
 import sys
 from typing import Any
 
+import aiohttp
 import pytest
 
 import memori_byodb.local_augmentation as la
@@ -471,6 +472,147 @@ def test_embedding_failure_log_line_names_the_exception(caplog):
              if "Fact embedding failed" in r.getMessage()]
     assert lines, caplog.text
     assert "_SilentError" in lines[0]
+
+
+def _ctx_turn(session_id: str) -> _Ctx:
+    return _Ctx(_Payload(
+        conversation_id=session_id,
+        entity_id="entity-1",
+        process_id="process-1",
+        conversation_messages=[_Msg("user", f"u-{session_id}"),
+                               _Msg("assistant", f"a-{session_id}")],
+    ))
+
+
+def _drive(aug: LocalLLMAugmentation, ctx: _Ctx, driver: _Driver) -> None:
+    """One process() call as the SDK worker would make it.
+
+    ``_session`` gets a sentinel, not a real ClientSession: every LLM seam
+    below is stubbed, so the session is never touched — and a real session
+    bound to one asyncio.run loop would leak across the next turn's loop.
+    """
+    aug._session = object()
+
+    async def go():
+        await aug.process(ctx, driver)
+
+    _run(go())
+
+
+_REPLY = ('[{"subject": "user", "predicate": "prefers", "object": "coffee", '
+          '"confidence": 0.9}]')
+
+
+@pytest.mark.parametrize("exc", [
+    aiohttp.ClientConnectionError(),
+    # The hostile one: str() and repr() raise AttributeError off its absent
+    # connection key — _format_exc must not choke on the way to classifying.
+    aiohttp.ClientConnectorError(None, OSError("refused")),
+    aiohttp.ServerDisconnectedError(),
+    aiohttp.ServerTimeoutError(),
+    TimeoutError(),
+])
+def test_connection_shaped_errors_raise_the_retryable_marker(exc):
+    class _Down:
+        def post(self, url, **kwargs):
+            raise exc
+
+    aug = LocalLLMAugmentation()
+    aug._session = _Down()  # sentinel: only .post is exercised
+    with pytest.raises(la.AugmentationConnectionError):
+        _run(aug._call_local_llm("sys", "user"))
+
+
+def test_non_connection_error_is_not_spooled():
+    """A ValueError from the call is NOT retryable-shaped: the turn is not
+    spooled (only connection errors are) and the failure stays swallowed."""
+
+    class _Bad:
+        def post(self, url, **kwargs):
+            raise ValueError("bad json")
+
+    aug = LocalLLMAugmentation()
+    aug._session = _Bad()
+    driver = _Driver()
+    _drive(aug, _ctx_turn("s1"), driver)
+    assert aug._spool == []
+    assert driver.conversation_creates == []
+    assert driver.fact_creates == []
+
+
+def test_failed_turn_spools_survives_outage_and_drains_on_recovery():
+    """One full failure cycle, measured shape of the 2026-12-21 outage:
+    two turns fail on a connection error, the third reaches the endpoint —
+    and the two spooled turns must land, not just the third."""
+    aug = LocalLLMAugmentation()
+    calls = {"n": 0}
+
+    async def llm(system_prompt, user_prompt):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise la.AugmentationConnectionError("TimeoutError:")
+        return _REPLY
+
+    aug._call_local_llm = llm
+    aug._embed = lambda texts, model: [[0.1, 0.2] for _ in texts]
+    driver = _Driver()
+
+    _drive(aug, _ctx_turn("s1"), driver)
+    _drive(aug, _ctx_turn("s2"), driver)
+    assert driver.conversation_creates == []
+    assert driver.fact_creates == []
+    assert [e.payload.conversation_id for e in aug._spool] == ["s1", "s2"]
+
+    _drive(aug, _ctx_turn("s3"), driver)
+
+    # Current turn extracts first, then the spool drains in FIFO order.
+    assert driver.conversation_creates == [("s3", 30), ("s1", 30), ("s2", 30)]
+    assert len(driver.fact_creates) == 3
+    assert all(f[1] == ["user prefers coffee"] for f in driver.fact_creates)
+    assert aug._spool == []
+    assert calls["n"] == 5  # 2 failed + 1 current + 2 drain replays
+
+
+def test_spool_drain_retries_are_attempt_capped_and_bounded():
+    """An entry whose endpoint never recovers is dropped after
+    SPOOL_MAX_ATTEMPTS drain tries — the spool cannot loop forever."""
+    aug = LocalLLMAugmentation()
+    outcomes = ["F", "S", "F", "S", "F", "S", "F", "S"]
+
+    async def llm(system_prompt, user_prompt):
+        outcome = outcomes.pop(0)
+        if outcome == "F":
+            raise la.AugmentationConnectionError("TimeoutError:")
+        return _REPLY
+
+    aug._call_local_llm = llm
+    aug._embed = lambda texts, model: [[0.1, 0.2] for _ in texts]
+    driver = _Driver()
+
+    for i in range(1, 6):
+        _drive(aug, _ctx_turn(f"s{i}"), driver)
+
+    # t1 fails (spool). t2-t4 succeed, each draining once onto a dead
+    # endpoint (attempts 1, 2, 3). t5's drain sees attempts == MAX and drops
+    # the entry WITHOUT consuming an LLM call — the 8-outcome list drains
+    # exactly and the spool never loops a ninth time.
+    assert outcomes == [], outcomes
+    assert aug._spool == []
+    assert [c[0] for c in driver.conversation_creates] == ["s2", "s3", "s4", "s5"]
+
+
+def test_spool_cap_drops_oldest(monkeypatch):
+    monkeypatch.setattr(la, "SPOOL_MAX_TURNS", 2)
+    aug = LocalLLMAugmentation()
+
+    async def dead(system_prompt, user_prompt):
+        raise la.AugmentationConnectionError("ClientConnectorError: refused")
+
+    aug._call_local_llm = dead
+    for i in range(4):
+        _drive(aug, _ctx_turn(f"s{i}"), _Driver())
+
+    assert [e.payload.conversation_id for e in aug._spool] == ["s2", "s3"]
 
 
 class TestAugmentEndpointDefaults:
