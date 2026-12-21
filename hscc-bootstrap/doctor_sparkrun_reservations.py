@@ -1,4 +1,5 @@
-"""Doctor coverage for stale sparkrun reservations (t_7dd19947, t_5f419e01).
+"""Doctor coverage for stale sparkrun reservations (t_7dd19947, t_5f419e01,
+t_1df8accd).
 
 The defect this row exists for: a killed sparkrun client leaves a reservation
 row in sparkrun's operations ledger whose owner pid is dead, and the NEXT
@@ -8,48 +9,44 @@ orchestrator launch during the template switch). Nothing in hscc could see
 those reservations, so a stale one read as real contention and the only
 recovery was operator archaeology.
 
-TWO RULES DECIDE THIS FILE
+ONE RULE DECIDES THIS FILE
 --------------------------
 **Ask liveness where the OWNER PROCESS LIVES — and a ledger is only readable
-from the machine that owns it.** There is no single "fleet" place to ask:
-there are as many ledgers as there are machines running a sparkrun client,
-and each one is judged by the process table of ITS own host.
+from the machine that owns it.** RT-4 (t_1df8accd) states where that actually
+is: by fleet design the sparkrun CLIENT runs on the CONTROL HOST. Nodes are
+targets of sparkrun's remote execution, not sparkrun clients — they install
+no ``sparkrun`` CLI and hold no ``operations.sqlite3``. The earlier shape of
+this row probed each node anyway (v1 node-only, v2 node+local), and
+production answered it: all four DGX nodes returned
+``sparkrun CLI not found on this node``, every doctor run, forever. That is
+not a fault to retry around — it is the row asking a question the node has no
+way to answer, and an UNVERIFIABLE row that can never verify is noise that
+trains the operator to ignore the row.
 
-  * A NODE's ledger is asked ON the node, under the node's OWN sparkrun venv
-    python (resolved from the node's ``sparkrun`` CLI shebang, the same shape
-    ``hscc_daemon/health.py``'s ``_SPARKRUN_STATUS_SCRIPT`` resolves locally).
-    A local pid probe of a node's ledger is false-empty — the processes are
-    on the node — and a false-empty reads as "no reservations", worse than an
-    error because it clears the way for a launch that then fails.
-  * THIS machine's ledger is asked HERE, under hscc's own sparkrun venv
-    python (``hscc_daemon.sparkrun_bin``, the interpreter hscc already
-    resolves for local sparkrun work). That ledger is not an oddity — it is
-    where a ``hscc apply`` that spawns its sparkrun client LOCALLY leaves its
-    own claims, and it is exactly where the row that blocked the orchestrator
-    launch lived: ``process {"pid": 71357, "platform": "darwin"}``, a darwin
-    identity, in ``~/.config/sparkrun/operations.sqlite3`` on the gateway Mac.
-    Probing it from a node would be worse than false-empty: it would be
-    FALSE-DEAD. ``process_identity`` compares an identity dict field by
-    field, so a ``platform: "darwin"`` row compared against a node's
-    ``/proc`` identity can never be equal — a LIVE local owner would read as
-    dead, and the only action that follows from "dead" is a delete.
+So the probe reads reservations WHERE THEY LIVE: here, on the control host,
+under hscc's own sparkrun venv python (``hscc_daemon.sparkrun_bin``, the
+interpreter hscc already resolves for local sparkrun work — the
+``hscc_daemon/health.py`` ``_SPARKRUN_STATUS_SCRIPT`` pattern of "run the
+script under sparkrun's own interpreter"). That is not a convenience target:
+it is where every claim in this fleet is actually recorded, including the
+incident's own row — ``process {"pid": 71357, "platform": "darwin"}`` in
+``~/.config/sparkrun/operations.sqlite3`` on the gateway Mac. A row's
+``resource`` may name a cluster node (``host:…``) while the LEDGER holding
+the claim — and the owner process — are right here.
 
-t_5f419e01 is the correction of the first version's premise, which said "the
-ledger and the owner process both live on the node" and shipped only the
-remote half. That premise is what let a node-only probe look like full
-coverage while reporting the incident's own host clean.
+The node leg is REMOVED, not merely demoted. Keeping a probe that is
+UNVERIFIABLE by construction would keep reporting "nodes NOT verified" over
+state that does not exist to verify, and would leave a second transport
+(clusterlib's ssh door) imported for a leg that can never answer.
 
-**The ledger is sparkrun's.** hscc never opens ``operations.sqlite3``, on
-either leg. It calls the two documented sparkrun functions — the SAME two,
-the same embedded payload, just run there vs run here; the remote half
-through sparkrun's own remote-execution bridge (``clusterlib.ssh_cmd`` ->
-``sparkrun_bridge.remote_cmd`` -> sparkrun's ``run_remote_script``):
+**The ledger is sparkrun's.** hscc never opens ``operations.sqlite3``. It
+calls the two documented sparkrun functions — the same payload
+``health.py``-style execution already proves out:
 
 * ``sparkrun.core.coordination.reservations(root)`` — every claim, each with
   ``{owner, resource, process, alive}``. ``alive`` is sparkrun's OWN verdict
-  (``process_identity.alive``, a ``/proc`` identity compare on Linux), made by
-  the node about its own processes — which is exactly why the query must run
-  there and not here.
+  (``process_identity.alive``), made by this host about this host's
+  processes — which is exactly the pairing the delete-guard needs.
 * ``sparkrun.core.coordination.reconcile_reservation(root, owner,
   acknowledge_effects=True)`` — releases ONE owner's claims and REFUSES
   (``ResourceBusy``) if that owner turns out alive; it re-checks liveness
@@ -60,30 +57,21 @@ through sparkrun's own remote-execution bridge (``clusterlib.ssh_cmd`` ->
 operator asked for the release with their own command line; the probe mode
 writes nothing at all.
 
-TRANSPORT: two doors, each the sanctioned one for its leg. The REMOTE leg
-resolves the sibling ``hscc-cluster/clusterlib`` (install_autoreboot's
-precedent) and never hand-rolls ssh. The LOCAL leg is not a second transport
-at all — it is ``subprocess`` exec'ing the resolved sparkrun venv interpreter
-with the SAME payload, the ``health.py`` ``_SPARKRUN_STATUS_SCRIPT`` shape
-("run a script under sparkrun's own interpreter"), differing only in that the
-interpreter and the ledger are already here.
+TRANSPORT: one door — ``subprocess`` exec'ing the resolved sparkrun venv
+interpreter with the payload, on this machine. Resolution is the ONE
+resolver (``resolve_local_python``) at EXEC time.
 
-Inside a pytest process BOTH doors REFUSE to exist — a suite that forgot to
-inject its transport gets an honest UNVERIFIABLE row, never a live ssh and
-never a subprocess reading the OPERATOR'S OWN ledger. Tests inject fakes at
-``ssh_factory``/``hosts`` (remote) and ``local_runner`` (local); no test ever
-opens a socket, spawns a process, or names a real ledger path.
-
-Address discipline: fixtures use the documented placeholders (192.0.2.x for a
-LAN node); no real host string appears in this file or its tests.
+Inside a pytest process the door REFUSES to exist — a suite that forgot to
+inject ``local_runner`` gets an honest UNVERIFIABLE row, never a subprocess
+reading the OPERATOR'S OWN ledger. No test ever spawns a process or names a
+real ledger path.
 """
 
 from __future__ import annotations
 
-import base64
 import json
 import os
-import subprocess  # the LOCAL leg only: exec sparkrun's own interpreter, here
+import subprocess  # the only door: exec sparkrun's own interpreter, here
 import sys
 from typing import Any, Callable, Dict, List, Optional
 
@@ -93,42 +81,20 @@ import doctor_rows  # flat sibling, next to this module (hscc-bootstrap/)
 
 CHECK_NAME = "sparkrun reservations (stale execution claims)"
 
-#: Per-host verdicts. Deliberately keep "answered, nothing stale" apart from
+#: Verdicts. Deliberately keep "answered, nothing stale" apart from
 #: "never answered" — the second is never ok=True.
 V_OK = "ok"              # answered: no dead-owner claim anywhere
 V_STALE = "stale"        # answered: >=1 reservation whose owner is DEAD
 V_LIVE = "live"          # answered: only reservations with LIVE owners
-V_ERROR = "error"        # cannot tell: transport/script failure (never ok)
+V_ERROR = "error"        # cannot tell: runner/script failure (never ok)
 
 PROBE_MODE = "probe"
 RECONCILE_MODE = "reconcile"
 
-#: One bash script shipped to the node (itself base64'd through the
-#: transport, the install_notifier_mask convention, so it is byte-exact on
-#: arrival). It resolves the node's own sparkrun venv python from the node's
-#: own ``sparkrun`` CLI shebang and runs ONE of sparkrun's documented calls.
-#:
-#: ``$4`` is the embedded python, ALREADY base64-encoded: the payload needs
-#: no shell quoting at all, and mode/owner stay ordinary single-quoted argv.
-#:
-#: Exit-code discipline is what lets the caller tell "sparkrun answered a
-#: typed refusal" (exit 0 + a JSON ``error`` field) from "the script itself
-#: broke" (exit 3 + no JSON — an ENVIRONMENT fault, never a data fact).
-_REMOTE_TEMPLATE = (
-    "set -u\n"
-    "cli=\"$(command -v sparkrun || true)\"\n"
-    "[ -n \"$cli\" ] || cli=\"$HOME/.local/bin/sparkrun\"\n"
-    "[ -x \"$cli\" ] || { echo \"sparkrun CLI not found on this node\" >&2; exit 3; }\n"
-    "py=\"$(head -1 \"$cli\" | sed -e 's|^#!||' -e 's/[[:space:]]*$//')\"\n"
-    "[ -x \"$py\" ] || { echo \"sparkrun venv python not executable\" >&2; exit 3; }\n"
-    "payload=\"$(printf '%s' \"$4\" | base64 -d)\"\n"
-    "\"$py\" -c \"$payload\" \"$1\" \"$2\"\n"
-)
-
-#: Runs under sparkrun's own venv python — the node's there, hscc's own here.
-#: argv: mode, owner. Only the two documented coordination calls are named
-#: here; the sqlite schema is never touched, and never needs to be, because
-#: sparkrun answers ``alive`` for us wherever the payload runs.
+#: Runs under sparkrun's own venv python — hscc's own, HERE. argv: mode,
+#: owner. Only the two documented coordination calls are named here; the
+#: sqlite schema is never touched, and never needs to be, because sparkrun
+#: answers ``alive`` for us wherever the payload runs.
 _PROBE_PY = (
     "import json,sys\n"
     "from sparkrun.core.config import SparkrunConfig\n"
@@ -151,27 +117,20 @@ _PROBE_PY = (
     "    raise SystemExit('unknown mode')\n"
 )
 
-#: Base64 of the embedded python, computed once at import. Traveling encoded
-#: is what removes the quoting problem entirely — it is a plain
-#: ``[A-Za-z0-9+/=]`` token and nothing on the command line can reinterpret
-#: it as shell. (The REMOTE leg needs this; the local leg passes ``_PROBE_PY``
-#: as an ordinary argv element and needs no encoding at all.)
-_PROBE_PY_B64 = base64.b64encode(_PROBE_PY.encode()).decode()
-
-#: Label for the local leg in every report and every detail line. It is a
-#: TARGET NAME, not a host: the row's ``resource`` may well name a cluster
-#: node while the LEDGER holding the claim — and the owner process — are
-#: right here. "local" is what an operator reads in the doctor output.
+#: Label for the control-host ledger. It is a TARGET NAME, not a host: the
+#: row's ``resource`` may well name a cluster node while the LEDGER holding
+#: the claim — and the owner process — are right here. "local" is what an
+#: operator reads in the doctor output.
 LOCAL_TARGET = "local"
 
 
 def _checked_mode_owner(mode: str, owner: str) -> None:
     """The ONE validation gate every command builder passes through.
 
-    Mode is a closed set; an owner is a bare hex token. Both legs interpolate
-    these into an executed command (the remote one into a shell string), so
-    there is no general string path into either command — a bad value raises
-    here, before anything is built, let alone run.
+    Mode is a closed set; an owner is a bare hex token. Both are
+    interpolated into an executed command, so there is no general string
+    path into it — a bad value raises here, before anything is built, let
+    alone run.
     """
     if mode not in (PROBE_MODE, RECONCILE_MODE):
         raise ValueError(f"unknown mode {mode!r}")
@@ -179,31 +138,11 @@ def _checked_mode_owner(mode: str, owner: str) -> None:
         raise ValueError(f"refusing to interpolate a non-hex owner {owner!r}")
 
 
-def remote_command(mode: str, owner: str = "") -> str:
-    """The exact remote command for *mode*: the script, piped to bash.
-
-    Positional args to the remote bash: ``$1`` = mode, ``$2`` = owner,
-    ``$4`` = the base64'd embedded python. ``owner`` is only meaningful for
-    ``reconcile``; the probe passes ``""``.
-
-    Mode and owner are the ONLY interpolated values, and each is validated
-    against a closed set/pattern FIRST — there is no general string path
-    into the command at all.
-    """
-    _checked_mode_owner(mode, owner)
-    args = f"'{mode}' '{owner}' '' '{_PROBE_PY_B64}'"
-    script = _REMOTE_TEMPLATE + " " + args + "\n"
-    b64 = base64.b64encode(script.encode()).decode()
-    return f"printf '%s' '{b64}' | base64 -d | bash -s"
-
-
 def local_argv(mode: str, owner: str = "") -> List[str]:
-    """The exact local payload argv for *mode*: the SAME embedded python, run
-    HERE.
+    """The exact payload argv for *mode*: the embedded python, run HERE.
 
     No shell and no base64 — a ``subprocess`` exec takes an argv list, so the
-    payload needs no quoting at all. Same validation as the remote builder:
-    one gate, both doors.
+    payload needs no quoting at all.
 
     The interpreter is deliberately ABSENT. "Which python can
     ``import sparkrun``" is a machine fact, and it is resolved by exactly one
@@ -215,51 +154,10 @@ def local_argv(mode: str, owner: str = "") -> List[str]:
     return ["-c", _PROBE_PY, mode, owner]
 
 
-def _default_ssh_factory() -> Callable[[str], Callable[[str, int], Dict[str, Any]]]:
-    """Production transport: sparkrun's own remote execution, bound per node.
-
-    Resolves the sibling ``hscc-cluster`` dir (``install_autoreboot._default_ssh``
-    precedent) and routes clusterlib -> sparkrun_bridge -> sparkrun's
-    ``run_remote_script``. NO hand-rolled ssh anywhere.
-
-    Refused outright inside a pytest process: a suite that forgot to inject its
-    transport must fail loudly rather than reach the live fleet — and on this
-    surface "reaching" could mean deleting a serving launch's reservation.
-    """
-    if doctor_rows.under_pytest():
-        def refused_in_suite(_host: str):
-            return _refused_transport("production transport refused inside a "
-                                      "pytest process — inject ssh_factory")
-        return refused_in_suite
-
-    def factory(host: str) -> Callable[[str, int], Dict[str, Any]]:
-        def run(command: str, timeout: int) -> Dict[str, Any]:
-            try:
-                # Path handling: the sibling hscc-cluster dir is appended,
-                # never prepended (doctor_node_recovery._cluster_dir
-                # reasoning — bootstrap owns same-named modules like
-                # ``_theme``). clusterlib.ssh_cmd is the ONE sanctioned
-                # fleet door.
-                here = os.path.dirname(os.path.abspath(__file__))
-                cluster_dir = os.path.abspath(os.path.join(
-                    os.path.dirname(here), "hscc-cluster"))
-                if cluster_dir not in sys.path:
-                    sys.path.append(cluster_dir)
-                import clusterlib  # noqa: PLC0415 - path set just above
-            except ImportError as e:
-                return {"ok": False, "stdout": "", "code": 127,
-                        "stderr": f"clusterlib unavailable ({e}); sparkrun "
-                                  f"bridge unreachable"}
-            return clusterlib.ssh_cmd(host, command, timeout=timeout)
-        return run
-    return factory
-
-
 def _refused_transport(reason: str) -> Callable[[Any, int], Dict[str, Any]]:
-    """A transport that only ever reports the fault — never an ok.
+    """A runner that only ever reports the fault — never an ok.
 
-    Command-agnostic on purpose: the remote door hands it a shell string and
-    the local door an argv list, and a refusal answers either the same way.
+    Command-agnostic on purpose: the refusal answers any argv the same way.
     """
     def run(_command: Any, _timeout: int) -> Dict[str, Any]:
         return {"ok": False, "stdout": "", "code": None, "stderr": reason}
@@ -267,7 +165,7 @@ def _refused_transport(reason: str) -> Callable[[Any, int], Dict[str, Any]]:
 
 
 def _normalize(res: Any) -> Dict[str, Any]:
-    """Coerce whatever a fake transport returned into the dict contract."""
+    """Coerce whatever a fake runner returned into the dict contract."""
     if not isinstance(res, dict):
         return {"ok": False, "stdout": "", "stderr": "", "code": None}
     return {"ok": bool(res.get("ok")), "stdout": res.get("stdout") or "",
@@ -275,9 +173,9 @@ def _normalize(res: Any) -> Dict[str, Any]:
 
 
 def _last_json(stdout: str) -> Optional[dict]:
-    """The JSON document the remote python printed (last JSON line wins).
+    """The JSON document the payload python printed (last JSON line wins).
 
-    Remote motd/banner lines ride along on some shells; only a line that
+    Interpreter banner lines ride along on some setups; only a line that
     PARSES is considered, and the LAST such line is the script's answer.
     Nothing parseable -> None, which the caller must report as an error —
     never as "no reservations".
@@ -294,32 +192,7 @@ def _last_json(stdout: str) -> Optional[dict]:
     return None
 
 
-def _resolve_factory(ssh_factory) -> Callable[[str], Callable[[str, int], Dict[str, Any]]]:
-    """Accept a host-bound factory (the repo contract, ``doctor_node_recovery``'s
-    ``(host) -> (command, timeout) -> dict``), a host-keyed dict of runners, or
-    None (= production).
-
-    A host-keyed dict is additionally accepted so a test can give each fake
-    node its own ledger without writing a factory. Nothing else: a
-    zero-arg factory is NOT probed — a suite's fake must state its shape, not
-    be guessed at.
-    """
-    if ssh_factory is None:
-        return _default_ssh_factory()
-    if isinstance(ssh_factory, dict):
-        table = ssh_factory
-
-        def from_table(host: str):
-            return table.get(host, _refused_transport(
-                f"no fake transport for host {host}"))
-        return from_table
-    if callable(ssh_factory):
-        return ssh_factory
-    raise TypeError(f"ssh_factory must be callable/dict/None, got "
-                    f"{type(ssh_factory).__name__}")
-
-
-# ── the LOCAL leg: the same two calls, run here (t_5f419e01) ───────────────
+# ── the control-host leg ───────────────────────────────────────────────────
 
 def _load_sparkrun_bin():
     """Import ``hscc_daemon/sparkrun_bin.py`` — the ONE interpreter resolver
@@ -327,12 +200,12 @@ def _load_sparkrun_bin():
 
     Deferred + guarded, the ``doctor._load_hermes_python`` / ``_theme.theme``
     precedent: a bootstrap-only install without hscc_daemon gets None, and the
-    caller reports the local ledger UNVERIFIABLE rather than hand-rolling a
+    caller reports the ledger UNVERIFIABLE rather than hand-rolling a
     second resolver. A second resolver is a second source of drift — and this
     one would be a PATH guess, the exact ``shutil.which`` mistake
     ``sparkrun_bin`` exists to remove (t_b543e530: a supervised PATH has no
     ``~/.local/bin``, so a PATH guess is None, and None here would read as
-    "no local reservations").
+    "no reservations").
     """
     try:
         from hscc_daemon import sparkrun_bin
@@ -367,29 +240,28 @@ def resolve_local_python() -> Optional[str]:
 
 def _default_local_runner(resolve_local: Optional[Callable[[], Optional[str]]] = None
                           ) -> Callable[[List[str], int], Dict[str, Any]]:
-    """Production local runner: exec the payload HERE, under hscc's OWN
-    sparkrun venv python — the ``health.py`` ``_SPARKRUN_STATUS_SCRIPT``
-    shape ("run the script under sparkrun's own interpreter"), with the
-    interpreter and the ledger already on this machine.
+    """Production runner: exec the payload HERE, under hscc's OWN sparkrun
+    venv python — the ``health.py`` ``_SPARKRUN_STATUS_SCRIPT`` shape ("run
+    the script under sparkrun's own interpreter"), with the interpreter and
+    the ledger on this machine.
 
     Resolution happens per CALL, never at import: ``sparkrun_bin`` is
     filesystem-based and caches the resolved CLI on purpose (a CLI move is a
     deploy event), so re-asking is cheap and stays correct across a
     mid-process install.
 
-    Refused outright inside a pytest process, exactly like
-    ``_default_ssh_factory`` — but this door is the more dangerous one to
-    leave open, because "here" is the operator's own machine: an unfenced
-    suite would run ``reservations()`` against the REAL
-    ``~/.config/sparkrun/operations.sqlite3``, and on the ``--fix`` half it
-    would be one step from ``reconcile_reservation`` against it. A suite that
-    forgets to inject ``local_runner`` gets an error for every command.
+    Refused outright inside a pytest process — this door opens onto the
+    operator's own machine: an unfenced suite would run ``reservations()``
+    against the REAL ``~/.config/sparkrun/operations.sqlite3``, and on the
+    ``--fix`` half it would be one step from ``reconcile_reservation``
+    against it. A suite that forgets to inject ``local_runner`` gets an
+    error for every command.
 
-    ``resolve_local`` is the resolver seam (a test pins the unresolvable-venv
-    path without installing a fake sparkrun).
+    ``resolve_local`` is the resolver seam (a test pins the
+    unresolvable-venv path without installing a fake sparkrun).
     """
     if doctor_rows.under_pytest():
-        return _refused_transport("production local runner refused inside a "
+        return _refused_transport("production runner refused inside a "
                                   "pytest process — inject local_runner")
 
     resolve = resolve_local or resolve_local_python
@@ -419,18 +291,19 @@ def _default_local_runner(resolve_local: Optional[Callable[[], Optional[str]]] =
 
 
 def check_local(*, run=None, timeout: int = 30) -> Dict[str, Any]:
-    """THIS machine's reservation report: ``{verdict, stale, live, error}``.
+    """The control host's reservation report: ``{verdict, stale, live,
+    error}``.
 
-    The same two documented sparkrun calls as the node leg, run under hscc's
-    own sparkrun venv python — so ``alive`` is sparkrun's own
-    ``process_identity`` verdict made HERE, against the process table that
-    actually holds these owner pids. That is the whole point of this leg: a
-    ``platform: "darwin"`` identity is only comparable on a darwin host.
+    The two documented sparkrun calls, run under hscc's own sparkrun venv
+    python — so ``alive`` is sparkrun's own ``process_identity`` verdict made
+    HERE, against the process table that actually holds these owner pids.
+    That pairing is the whole point of the row: a ``platform: "darwin"``
+    identity is only comparable on a darwin host, and reading the ledger
+    anywhere else reads a LIVE owner as dead.
 
-    ``run`` is the local runner seam (``(payload_argv, timeout) -> dict``;
+    ``run`` is the runner seam (``(payload_argv, timeout) -> dict``;
     production = ``subprocess``, which refuses to exist in-suite). A fake
-    answers rows whose ``alive`` is judged against THIS host's pids — the
-    same contract the node fake has, read on the other side of the wire.
+    answers rows whose ``alive`` is judged against THIS host's pids.
     """
     runner = run if run is not None else _default_local_runner()
     return _report_from(runner(local_argv(PROBE_MODE), timeout),
@@ -438,14 +311,12 @@ def check_local(*, run=None, timeout: int = 30) -> Dict[str, Any]:
 
 
 def _report_from(answer: Any, *, what: str) -> Dict[str, Any]:
-    """The ONE classification of an answered probe — shared by BOTH legs.
+    """The ONE classification of an answered probe.
 
-    Shared deliberately: two copies of this is how one leg ends up reporting
-    the other's rows with the other's rules. ANY answer we cannot trust —
-    transport failure, no JSON, a non-list payload, an unreadable liveness
-    field — is ``error``, which renders ok=False. An empty list is the only
-    answer that means "no reservations", and it requires the probe to have
-    actually answered.
+    ANY answer we cannot trust — runner failure, no JSON, a non-list
+    payload, an unreadable liveness field — is ``error``, which renders
+    ok=False. An empty list is the only answer that means "no
+    reservations", and it requires the probe to have actually answered.
     """
     res = _normalize(answer)
     if not res["ok"]:
@@ -469,8 +340,8 @@ def _report_from(answer: Any, *, what: str) -> Dict[str, Any]:
         pid = identity.get("pid", "?") if isinstance(identity, dict) else "?"
         entry = {"owner": owner, "resource": resource, "pid": pid}
         # The identity's platform rides along ONLY when sparkrun answered one,
-        # so a row from a local (darwin) ledger reads differently from a node
-        # row in the handoff — which is exactly the distinction this card is.
+        # so a row from a darwin ledger reads with its platform in the
+        # handoff — the identity kind that actually lives in this ledger.
         if isinstance(identity, dict) and identity.get("platform"):
             entry["platform"] = identity["platform"]
         if row.get("alive") is True:
@@ -492,89 +363,50 @@ def _report_from(answer: Any, *, what: str) -> Dict[str, Any]:
     return {"verdict": verdict, "stale": stale, "live": live, "error": None}
 
 
-def check_host(host: str, *, run: Callable[[str, int], Dict[str, Any]],
-               timeout: int = 30) -> Dict[str, Any]:
-    """One node's reservation report: ``{verdict, stale, live, error}``.
+def check(*, local_runner=None, timeout: int = 30) -> Dict[str, Any]:
+    """The doctor row: the CONTROL HOST's reservation ledger, read here.
 
-    ``run`` is the host-bound transport (``(command, timeout) -> dict``).
-    Classification is the shared ``_report_from`` — the node leg and the local
-    leg differ ONLY in which machine answers, never in what an answer means.
-    """
-    return _report_from(run(remote_command(PROBE_MODE), timeout),
-                        what="node probe")
-
-
-def check(hosts: Optional[List[str]], *, ssh_factory=None,
-          local_runner=None, timeout: int = 30) -> Dict[str, Any]:
-    """The doctor row: the LOCAL ledger plus every cluster node's ledger.
-
-    Two legs, always both. The local leg is NOT a convenience — a locally
-    spawned sparkrun client holds its claims in THIS machine's ledger, and a
-    node-only probe reports the incident's own host clean (t_5f419e01).
+    There is exactly one ledger in this fleet — the sparkrun client runs on
+    the control host, and the nodes have nothing to answer (t_1df8accd: the
+    old node leg reported UNVERIFIABLE on all four nodes, every run, forever
+    — ``sparkrun CLI not found on this node`` is not a fault, it is the
+    absence of a client). No cluster hosts list is taken, and none is
+    needed: the answer does not depend on the fleet being resolvable.
 
     Never fatal — a stale reservation blocks a launch, it does not condemn an
     install, and a FATAL row here would hard-stop bootstrap over state the
-    operator releases deliberately. An empty/unresolvable host list is an
-    honest error for the NODE leg and never a vacuous pass; it does NOT
-    suppress the local answer, which stands on its own.
+    operator releases deliberately.
     """
-    hosts = list(hosts or [])
-    targets = [{"target": LOCAL_TARGET,
-                **check_local(run=local_runner, timeout=timeout)}]
-    if hosts:
-        factory = _resolve_factory(ssh_factory)
-        for host in hosts:
-            targets.append({"target": host,
-                            **check_host(host, run=factory(host),
-                                         timeout=timeout)})
-    else:
-        # The node leg went unanswered — but "unanswered" is a VERDICT about
-        # the nodes, not a licence to skip them, and never a "clean".
-        targets.append({"target": "nodes", "verdict": V_ERROR, "stale": [],
-                        "live": [],
-                        "error": "cluster hosts unresolvable — node ledgers "
-                                 "NOT verified"})
+    rep = check_local(run=local_runner, timeout=timeout)
+    stale_all = [{**s, "target": LOCAL_TARGET} for s in rep["stale"]]
+    live_all = [{**l, "target": LOCAL_TARGET} for l in rep["live"]]
+    extra = {"stale": stale_all, "live": live_all}
 
-    stale_all, live_all, errors = [], [], []
-    for t in targets:
-        for s in t["stale"]:
-            stale_all.append({**s, "target": t["target"]})
-        live_all.extend({**l, "target": t["target"]} for l in t["live"])
-        if t["verdict"] == V_ERROR:
-            errors.append(f"{t['target']}: {t['error']}")
-
-    extra = {"targets": targets, "stale": stale_all, "live": live_all,
-             "errors": errors}
-    if stale_all:
-        # A CONFIRMED stale row outranks an unanswered neighbour: naming a
-        # dead owner is the whole point of the row, and hiding it behind a
-        # node we could not reach would re-create the miss this card is about.
+    if rep["verdict"] == V_STALE:
         named = ", ".join(_named(s) for s in stale_all)
-        detail = (f"{len(stale_all)} stale reservation(s) — owner pid dead: "
-                  f"{named}")
-        if errors:
-            detail += (" — AND " + str(len(errors)) + " target(s) UNVERIFIABLE: "
-                       + ", ".join(errors) + " (state there NOT verified)")
-        return _verdict(False, detail,
-                        fix="Release them with `python3 doctor.py --fix` "
-                            "(runs sparkrun's own reconcile_reservation per "
-                            "dead owner, on the machine that owns that "
-                            "ledger; live owners are never touched).",
-                        fatal=False, **extra)
-    if errors:
-        return _verdict(False,
-                        "UNVERIFIABLE on " + ", ".join(errors)
-                        + " (state unknown, NOT verified)",
-                        fix="Restore reachability to the named target(s); "
-                            "this row never deletes on an unanswered probe.",
-                        fatal=False, **extra)
+        return _verdict(
+            False,
+            f"{len(stale_all)} stale reservation(s) — owner pid dead: {named}",
+            fix="Release them with `python3 doctor.py --fix` (runs sparkrun's "
+                "own reconcile_reservation per dead owner, HERE, where the "
+                "ledger and the owner pids live; live owners are never "
+                "touched).",
+            fatal=False, **extra)
+    if rep["verdict"] == V_ERROR:
+        return _verdict(
+            False,
+            f"UNVERIFIABLE — {rep['error']} (state unknown, NOT verified)",
+            fix="Resolve hscc's sparkrun venv python on this host "
+                "(hscc_daemon.sparkrun_bin); this row never deletes on an "
+                "unanswered probe.",
+            fatal=False, **extra)
     if live_all:
         return _verdict(True,
                         f"{len(live_all)} reservation(s) live — owners "
-                        f"verified where they live",
+                        f"verified on the control host, where they run",
                         fatal=False, **extra)
-    return _verdict(True, "no reservations outstanding — local ledger and "
-                          "every node answered clean", fatal=False, **extra)
+    return _verdict(True, "no reservations outstanding — control-host ledger "
+                          "answered clean", fatal=False, **extra)
 
 
 def _named(row: Dict[str, Any]) -> str:
@@ -592,41 +424,26 @@ def _verdict(ok: bool, detail: str, *, fix: str = "", fatal: bool = False,
     return out
 
 
-def release_stale(hosts: List[str], *, ssh_factory=None,
-                  local_runner=None, timeout: int = 30) -> List[str]:
+def release_stale(*, local_runner=None, timeout: int = 30) -> List[str]:
     """``--fix`` half: reconcile ONLY dead-owner reservations. Returns
     human-readable fix lines (empty when there is nothing to release).
 
     Order is deliberate: PROBE first (fresh verdict, this call), then release
-    exactly the dead owners, one ``reconcile_reservation`` per owner, ON THE
-    MACHINE THAT OWNS THAT LEDGER. sparkrun re-checks liveness inside its own
-    transaction and raises ``ResourceBusy`` if the owner came back alive —
-    such an owner is reported as left alone, never forced. Nothing here
-    deletes an alive reservation, a whole table, or anything on a machine
-    whose probe did not answer.
-
-    Local and remote obey the SAME fail-closed rule: an unanswered probe is
-    never a licence to delete, on either half. The local half is the one this
-    card adds, and it is the half that must be released HERE — a
-    ``platform: "darwin"`` owner cannot be liveness-checked on a node.
+    exactly the dead owners, one ``reconcile_reservation`` per owner, HERE —
+    the machine that owns the ledger and the owner pids. sparkrun re-checks
+    liveness inside its own transaction and raises ``ResourceBusy`` if the
+    owner came back alive — such an owner is reported as left alone, never
+    forced. Nothing here deletes an alive reservation, a whole table, or
+    anything on an unanswered probe: "we could not look" never licenses a
+    delete.
     """
     lines: List[str] = []
     lrun = local_runner if local_runner is not None else _default_local_runner()
     rep = _report_from(lrun(local_argv(PROBE_MODE), timeout),
                        what="local probe")
-    lines.extend(_release_target(LOCAL_TARGET, rep, lrun,
-                                 lambda owner: local_argv(RECONCILE_MODE,
-                                                          owner),
-                                 timeout))
-
-    factory = _resolve_factory(ssh_factory)
-    for host in list(hosts or []):
-        rep = check_host(host, run=factory(host), timeout=timeout)
-        lines.extend(_release_target(host, rep, factory(host),
-                                     lambda owner: remote_command(
-                                         RECONCILE_MODE, owner),
-                                     timeout))
-    return lines
+    return _release_target(LOCAL_TARGET, rep, lrun,
+                           lambda owner: local_argv(RECONCILE_MODE, owner),
+                           timeout)
 
 
 def _release_target(target: str, rep: Dict[str, Any],
@@ -635,10 +452,9 @@ def _release_target(target: str, rep: Dict[str, Any],
                     timeout: int) -> List[str]:
     """Release ONE target's dead owners, fail-closed, one call per owner.
 
-    Shared by both legs so the local ledger can never inherit a weaker rule
-    than a node's: an errored probe returns a NOT touched line and issues no
-    reconcile, an unreconcilable answer is reported UNVERIFIED rather than
-    assumed released, and a sparkrun refusal is reported as LEFT.
+    An errored probe returns a NOT touched line and issues no reconcile; an
+    unreconcilable answer is reported UNVERIFIED rather than assumed
+    released; a sparkrun refusal is reported as LEFT.
     """
     if rep["verdict"] == V_ERROR:
         return [f"{target}: NOT touched — probe failed ({rep['error']})"]

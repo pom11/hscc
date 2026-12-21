@@ -3107,22 +3107,21 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
         else:
             checks.append(Check(install_gpu_clock_cap.CHECK_NAME, True,
                                 detail="skipped (fleet checks off)", fatal=False))
-    # sparkrun execution reservations (t_7dd19947, t_5f419e01) — same
-    # self-contained shape as the notifier / GPU-clock blocks: own module, own
-    # check, and BOTH of its transports refuse to exist inside pytest. A
+    # sparkrun execution reservations (t_7dd19947, t_5f419e01, t_1df8accd) —
+    # same self-contained shape as the notifier / GPU-clock blocks: own
+    # module, own check, and its transport refuses to exist inside pytest. A
     # dead-owner reservation row in sparkrun's operations ledger blocks the
     # NEXT launch with "resources busy or require reconciliation"; this row is
     # the visibility half (WARN, never fatal), doctor --fix is the release
     # half (see run_doctor_fix).
     #
-    # Liveness is asked WHERE THE OWNER PROCESS LIVES, which is two places,
-    # not one: each node answers for its own ledger, and THIS machine answers
-    # for its own. The second half is the one that mattered in the incident —
-    # a locally-spawned sparkrun client holds its claims in the gateway's own
-    # ledger, and a node-only probe reports this host clean while the launch
-    # under it is blocked. A row probed on the wrong host is worse than
-    # missing: a platform-mismatched identity compare reads a LIVE owner as
-    # dead, and "dead" is the only thing that licenses a delete.
+    # Liveness is asked WHERE THE OWNER PROCESS LIVES, and RT-4
+    # (t_1df8accd) states where that is: the sparkrun client runs on the
+    # CONTROL HOST, so the only ledger — and the only owner pids — are HERE.
+    # The old per-node leg answered "sparkrun CLI not found on this node"
+    # from all four DGX nodes, every run, forever: an UNVERIFIABLE row that
+    # can never verify is noise, not coverage. The node leg is removed; the
+    # row reads the control-host ledger only.
     #
     # The row runs whenever fleet checks run, WITHOUT the --fix flag: probe
     # mode calls sparkrun's read-only ``reservations()`` and writes nothing.
@@ -3141,8 +3140,7 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
                             fatal=False))
     else:
         if fleet_checks:
-            sr = _dsr.check(_node_hosts(_cluster_runner),
-                            ssh_factory=_dsr._default_ssh_factory())
+            sr = _dsr.check()
             checks.append(Check(name=sr["name"], ok=sr["ok"],
                                 detail=sr["detail"], fix=sr["fix"],
                                 fatal=sr["fatal"]))
@@ -3427,7 +3425,7 @@ def _write_yaml(config_path, cfg):
 def run_doctor_fix(config_path: Optional[str] = None,
                    hermes_home: Optional[str] = None,
                    *, _cluster_runner=None, _http_get=None,
-                   ssh_factory=None, local_runner=None) -> dict:
+                   local_runner=None) -> dict:
     """Run doctor + fix all non-fatal HSCC config drift.
 
     Reads the current config, runs checks, then calls enable_plugins.enable()
@@ -3439,15 +3437,15 @@ def run_doctor_fix(config_path: Optional[str] = None,
     (mirrors ``_check_models_served``) so the endpoint probe never needs the
     real network in the test suite.
 
-    ``ssh_factory`` and ``local_runner`` are the sparkrun-reservation release
-    seams (t_7dd19947, t_5f419e01): the ONLY mutating fleet action ``--fix``
-    takes. Default None means the feature module's production transport —
-    which refuses to exist inside a pytest process, so a suite can never
-    release against the live cluster, or against the operator's own local
-    ledger, by forgetting to inject. Release calls sparkrun's own
-    ``reconcile_reservation`` per dead owner, ON THE MACHINE THAT OWNS THAT
-    OWNER — a node's ledger on that node, and this machine's own ledger HERE
-    (t_5f419e01: the row that blocked the orch launch was a local one).
+    ``local_runner`` is the sparkrun-reservation release seam (t_7dd19947,
+    t_5f419e01, t_1df8accd): the ONLY mutating fleet action ``--fix`` takes.
+    Default None means the feature module's production runner — which refuses
+    to exist inside a pytest process, so a suite can never release against
+    the operator's own ledger by forgetting to inject. Release calls
+    sparkrun's own ``reconcile_reservation`` per dead owner, HERE — the
+    sparkrun client runs on the control host, so this is the only ledger and
+    the only owner-pid table in the fleet (t_1df8accd removed the node leg:
+    nodes hold no sparkrun ledger to release against).
     """
     checks_result = run_doctor(hermes_home, _cluster_runner=_cluster_runner,
                                _http_get=_http_get)
@@ -3539,21 +3537,18 @@ def run_doctor_fix(config_path: Optional[str] = None,
     # half of the doctor row. THIS is the explicit flag the defect demands:
     # nothing is deleted on a plain doctor run, and even here the only rows
     # released are dead-owner claims, one sparkrun ``reconcile_reservation``
-    # per owner, executed on the machine that owns that owner's ledger — a
-    # node through sparkrun's own bridge, this machine under its own sparkrun
-    # venv python. sparkrun re-checks liveness inside its transaction, so an
-    # owner that came back alive is LEFT and named. A target whose probe fails
-    # is NOT touched — "we could not look" never licenses a delete, local
-    # included.
+    # per owner, executed HERE — the sparkrun client runs on the control
+    # host, so this is the only ledger and the only owner-pid table
+    # (t_1df8accd). sparkrun re-checks liveness inside its transaction, so
+    # an owner that came back alive is LEFT and named. An unanswered probe
+    # is NOT touched — "we could not look" never licenses a delete.
     try:
         import doctor_sparkrun_reservations as _dsr
     except ImportError:
         fixes_applied.append("doctor_sparkrun_reservations.py missing — "
                              "stale reservations could not be reconciled")
     else:
-        fixes_applied.extend(_dsr.release_stale(
-            _node_hosts(_cluster_runner), ssh_factory=ssh_factory,
-            local_runner=local_runner))
+        fixes_applied.extend(_dsr.release_stale(local_runner=local_runner))
 
     return {**checks_result, "fixes_applied": fixes_applied,
             "alias_conversion_refused": alias_conversion_refused}
