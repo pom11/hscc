@@ -152,6 +152,14 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
   under a profile session) and a severity-ranked list of the unfixed members.
   Report-only companion to the `hscc_daemon.hermes_python` venv ladder. **live**
+- `docs/audit/2026-12/AUDIT-daemon-streams.md` — 2026-12 read-only audit of the
+  daemon periodic streams / health-verdict machinery (`PERIODIC_INTERVALS` SOT,
+  daemon.log producers, verdict correctness, stream liveness): F1
+  `check_heartbeat` claims ok=True with unreadable fleet data, F2 the
+  recovery thread is unobservable, F3 missing-file blindness, F4 cadence prose
+  drift — the silent-stall class (per-minute ERROR lines while status reads
+  OK). 4 findings (1 HIGH, 2 MEDIUM, 1 LOW), 3 reproduced, no fixes made.
+  **record** (t_266ac644)
 
 ## template-examples/
 
