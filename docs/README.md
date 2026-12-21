@@ -152,6 +152,11 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
   under a profile session) and a severity-ranked list of the unfixed members.
   Report-only companion to the `hscc_daemon.hermes_python` venv ladder. **live**
+- `docs/audit/2026-12/AUDIT-project-provisioning.md` — AUDIT t_6bd1b1b1: project
+  new/remove/purge + orch profile rendering (F1 failed ROADMAP commit reports ok
+  yet blocks the purge guard — reproduced; F2 W2-5 purge leaves board-keyed waker
+  fail state behind — reproduced; F3 create_project rollback still trusts the
+  delete rc the way #1022 proved it can't be trusted — reproduced). **record**
 
 ## template-examples/
 
