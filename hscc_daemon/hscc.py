@@ -479,6 +479,16 @@ def _get_help_text():
                 "Run the HSCC installer from any layout (repo, plugins, brew)",
                 ["flags pass through: --yes --dry-run --force --no-backup",
                  "--skip-{skills,roles,daemon,patches,cli} (see `hscc help bootstrap`)"]),
+        # doctor (RT-2 t_5fb4db31): dispatched, in COMMAND_HELP and in
+        # TOP_LEVEL_COMMANDS, so the primary surface names it too (the F5
+        # surface-honesty rule). The interpreter note is on the surface
+        # because the two kanban rows go UNCHECKED under any other python —
+        # an operator must learn that BEFORE reading a doctor report.
+        *_entry("doctor [flags]",
+                "Run the preflight doctor, Hermes venv python, no installer",
+                ["flags pass through to doctor.py: --home <path> --json",
+                 "--fix (one-time alias migration) | --skills (JSON fast)",
+                 "refuses to run when no Hermes venv python resolves"]),
         *_entry("update --check",
                 "Check GitHub releases for a newer version (read-only)"),
         # clean (t_fc9296a7 + the cache tiers t_701e22fc): dispatched, in
@@ -561,6 +571,17 @@ COMMAND_HELP = {
               "  holds that host the post is refused and nothing is stored.\n"
               "  list prints newest first. The API must be up (hscc api\n"
               "  start).",
+    # doctor (RT-2 t_5fb4db31): preflight verb. Every line authored <=76 so
+    # the (B) gate's 78 budget holds at both mandated widths (only the FIRST
+    # line receives _handle_help's 2-space prefix).
+    "doctor": "Run the bootstrap preflight doctor without running the\n"
+              "  installer, under the Hermes venv python. The two kanban rows\n"
+              "  read hermes' kanban lib, which only that venv carries —\n"
+              "  under any other python they print UNCHECKED (an invocation\n"
+              "  artifact, not fleet state), so the verb refuses to run\n"
+              "  without it. Flags pass through to doctor.py:\n"
+              "  [--home <path>] [--json] [--fix] [--skills].\n"
+              "  Usage: hscc doctor [flags]",
     # bootstrap (card t_bc5a3fee): installer verb. Every line authored <=76 so
     # the (B) gate's 78 budget holds at both mandated widths (only the FIRST
     # line receives _handle_help's 2-space prefix).
@@ -820,7 +841,7 @@ TEMPLATE_SUBCOMMANDS = {"list", "status", "preview", "validate", "apply"}
 # be the F5 dead-command finding pointed the other way).
 TOP_LEVEL_COMMANDS = (
     "start", "stop", "status", "check", "watch", "triggers", "notify",
-    "plist", "install", "uninstall", "log", "bootstrap", "update",
+    "plist", "install", "uninstall", "log", "bootstrap", "doctor", "update",
     "cluster", "template", "profiles", "project", "api", "autodown",
     "kanban", "cards", "orchpad", "orch", "main", "node", "verify", "stats",
     "throughput", "autoscale", "escalate", "start-daemon", "heal-clear",
@@ -1237,6 +1258,62 @@ def _handle_bootstrap():
         argv = ["bash"] + argv
     # env inherited verbatim: HERMES_HOME/HSCC_DIR sandboxing must survive.
     return subprocess.run(argv, env=os.environ).returncode
+
+
+def _handle_doctor(tail=None):
+    """``hscc doctor [flags...]`` — run the bootstrap preflight doctor as its
+    own verb (RT-2 t_5fb4db31), WITHOUT running the installer.
+
+    Two deliberate choices, each one a defect this verb exists to kill:
+
+    1. **The child runs under the Hermes venv python**, resolved through
+       :func:`hscc_daemon.hermes_python.hermes_venv_python` — never a PATH
+       ``python3`` and never a hardcoded machine path. Two doctor rows
+       (the board-visibility row and the notify+wake subscription row) read
+       Hermes' kanban library through ``autodown.board_db_paths``; that
+       import needs Hermes' own deps, so under e.g. a brew python it fails,
+       ``board_db_paths`` fails CLOSED to ``{}``, and the two rows print
+       UNCHECKED — an INVOCATION ARTIFACT, not fleet state. bootstrap.sh
+       solved the same problem with its own PYBIN ladder; this verb reuses
+       the Python-side resolver instead of a second shell copy.
+    2. **Fail closed** when no Hermes venv python resolves: name where it
+       looked (:func:`describe_search`) and exit 1. Falling back to
+       ``sys.executable`` would re-introduce exactly the UNCHECKED rows this
+       verb was added to fix, dressed up as a successful run — the same
+       posture :mod:`hscc_daemon.hermes_python` documents for its callers.
+
+    ``tail`` passes verbatim to doctor.py (``--home``, ``--json``, ``--fix``,
+    ``--skills``); defaults to ``sys.argv[2:]``, mirroring
+    :func:`_handle_bootstrap`. Env is inherited so HERMES_HOME/HSCC_DIR
+    sandboxing survives the hop.
+    """
+    script = _resolve_bootstrap_script()
+    if script is None:
+        print("Error: hscc-bootstrap not found relative to this install "
+              f"({Path(__file__).resolve().parent}). Searched the repo "
+              "sibling, libexec/hscc-*/, and $HERMES_HOME/plugins — or set "
+              "HSCC_BOOTSTRAP_SH.", file=sys.stderr)
+        return 1
+    doctor_py = script.parent / "doctor.py"
+    if not doctor_py.is_file():
+        print(f"Error: doctor.py not found next to bootstrap.sh at "
+              f"{script.parent}", file=sys.stderr)
+        return 1
+    from hscc_daemon import hermes_python
+    pybin = hermes_python.hermes_venv_python()
+    if pybin is None:
+        print("Error: no Hermes venv python found — refusing to run the "
+              "doctor under another interpreter. Under a non-Hermes python "
+              "the two kanban rows read UNCHECKED "
+              "(autodown.board_db_paths fails closed), which is an "
+              "invocation artifact, not fleet state. Searched: "
+              + hermes_python.describe_search(), file=sys.stderr)
+        return 1
+    if tail is None:
+        tail = [a for a in sys.argv[2:]]
+    # env inherited verbatim, same as _handle_bootstrap.
+    return subprocess.run([pybin, str(doctor_py), *tail],
+                          env=os.environ).returncode
 
 
 def _load_cluster_engine():
@@ -3236,8 +3313,11 @@ DAEMON_COMMANDS = {
     # `clean` is a member so `hscc clean --help` / `-h` print COMMAND_HELP and
     # exit 0 BEFORE the dispatch: the audit's invariant D probes every member
     # with sandboxed-HOME write diffs and port canaries, and a --help that
-    # reached plan_clean would be a red gate, not a nit.
-    "clean",
+    # reached plan_clean would be a red gate, not a nit. `doctor` (RT-2
+    # t_5fb4db31) joined for the same reason: its dispatch SPAWNS doctor.py,
+    # whose live rows probe the fleet CLI, the service manager and the
+    # profile trees — a stray `-h` in the tail must never reach that spawn.
+    "clean", "doctor",
 }
 
 
@@ -3382,6 +3462,18 @@ def main():
     # execs the installer; reaching here means a real run.
     if cmd == "bootstrap":
         rc = _handle_bootstrap()
+        sys.exit(rc)
+
+    # 'doctor' verb (RT-2 t_5fb4db31) — the preflight over the SAME
+    # locate-the-bootstrap-dir machinery, spawned under the Hermes venv
+    # python (see _handle_doctor for why the interpreter IS the verb). MUST
+    # sit after the DAEMON_COMMANDS help intercept above (`doctor` is a
+    # member, like `clean`): `hscc doctor -h` / `doctor --json -h` print
+    # COMMAND_HELP and exit 0 there, so a help token can never spawn the
+    # doctor — whose live rows probe the fleet, the service manager and the
+    # profile trees.
+    if cmd == "doctor":
+        rc = _handle_doctor(args[1:])
         sys.exit(rc)
 
     # 'clean' verb (t_fc9296a7) — the kanban workspace hygiene over the

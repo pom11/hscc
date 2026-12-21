@@ -235,6 +235,11 @@ The background watcher that does the checking and the healing.
   widget shows; hscc sends no push notifications.
 - `hscc bootstrap` — the installer, runnable from a repo checkout, a plugin tree
   or a Homebrew install; it creates the main orchestrator and its board.
+- `hscc doctor` — the bootstrap preflight checks without running the installer,
+  under the Hermes venv python. The kanban rows read hermes' kanban lib, which
+  only that venv carries, so the verb refuses to run when no Hermes venv python
+  resolves rather than print UNCHECKED rows. Flags pass through to doctor.py:
+  `[--home <path>] [--json] [--fix] [--skills]`.
 - `hscc update --check` — ask GitHub whether a newer release exists. Reads only;
   it never installs anything.
 - `hscc clean` — archive then remove finished cards' workspaces, and prune
