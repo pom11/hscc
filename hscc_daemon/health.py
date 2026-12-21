@@ -1684,6 +1684,64 @@ def _proxy_tcc_verify_recovery(model=None, expected_aliases=None, wait_s=None,
         sleep(PROXY_TCC_VERIFY_POLL_S)
 
 
+def _proxy_tcc_relaunch(start_hosts):
+    """The TCC repair action: STOP first, then a plain start — never --restart.
+
+    WHY not `proxy start --restart` (t_f92fc770, third outage 2026-12-21):
+    a TCC-denied proxy is RUNNING, and --restart SIGTERMs only the PID
+    sparkrun's state file tracks, then rewrites that record. Measured: the
+    restart FAILED and left state.yaml holding the dead pid 33193, so every
+    later plain start — the detached replays — refused 'Proxy is already
+    running' against the corpse and :4000 stayed down 1h40. Here the order
+    is deliberate:
+
+      1. :func:`_proxy_stop_and_verify` — `proxy stop`, believed only when
+         the RECORDED PIDs are measurably gone (lying-stop escalation
+         included, recorded PIDs only);
+      2. :func:`_proxy_clear_stale_state_before_replay` — the t_9c8528df
+         deadlock break for a dead-but-recorded state (exactly tonight's
+         corpse-pid shape);
+      3. a PLAIN `proxy start` — after 1+2 nothing stands between the port
+         and a start, so --restart has no job left, and passing it is what
+         produced the corpse record tonight.
+
+    Still the GRANT-KEEPING path: the caller issues this from the daemon's
+    own (com.hermes.hscc-daemon LaunchAgent) context, never a replay of
+    foreign-provenance argv (t_15be1560 stays law). rc-0 is not recovery —
+    the caller's :func:`_proxy_tcc_verify_recovery` completion owns that
+    verdict.
+    """
+    tracked = _proxy_tracked_pid()
+    recorded = _proxy_recorded_gateway_pids(tracked)
+    _archive_proxy_log_before_restart("TCC relaunch")
+    stopv = _proxy_stop_and_verify(recorded)
+    if not stopv["recorded_gone"]:
+        log(f"proxy TCC relaunch on :{PROXY_PORT}: `proxy stop` left "
+            f"sparkrun's recorded PIDs {stopv['still_alive']} alive even "
+            "after TERM->KILL escalation — starting anyway; the completion "
+            "verification owns the final verdict", "ERROR")
+    elif stopv["escalated"]:
+        log(f"proxy TCC relaunch on :{PROXY_PORT}: `proxy stop` printed its "
+            f"success line but was NOT honoured until forced: escalated "
+            f"TERM{', then KILL on ' + str(stopv['killed']) if stopv['killed'] else ''} "
+            f"on the recorded PIDs {stopv['escalated']} — all released now",
+            "WARN")
+    stale = _proxy_clear_stale_state_before_replay()
+    if stale["attempted"] and not stale["cleared"]:
+        log(f"proxy TCC relaunch on :{PROXY_PORT}: the stale-state break "
+            f"did not succeed ({stale['reason']}) — the plain start may "
+            "refuse; the next tick re-tries", "WARN")
+    args = ["proxy", "start", "--cluster", serving.HSCC_CLUSTER,
+            "--hosts", ",".join(start_hosts), "--port", str(PROXY_PORT)]
+    start_argv = sparkrun_bin.argv(*args)
+    r = run_cmd(start_argv, timeout=90, env=_proxy_launch_env())
+    if r.get("ok"):
+        # This start is what a future replay must reproduce (t_e2f9a9ad);
+        # a failed attempt must not overwrite the last good record.
+        record_proxy_launch_argv(start_argv)
+    return r
+
+
 # ── per-unit alias coverage (t_be4b94ca operator addendum, 2026-10-22) ──────
 #
 # WHY this lives at UNIT granularity when the proxy check above exists: the
@@ -4596,27 +4654,41 @@ def check_proxy(pause_directory=None):
                             # com.hermes.hscc_daemon LaunchAgent's child =
                             # the grant-keeping context), not a replay of a
                             # foreign-provenance argv (t_15be1560).
+                            # t_f92fc770: and the ACTION is
+                            # stop-then-start, never --restart at a running
+                            # proxy — the restart-on-running is what left
+                            # the corpse pid in state.yaml tonight.
                             log("proxy TCC blackout: relaunching from the "
                                 "daemon's own LaunchAgent context "
-                                "(grant-keeping path)", "WARN")
-                        # A start is a launch, and a launch truncates
-                        # litellm.log — also when the proxy is already DOWN,
-                        # where the outgoing log is the only record of why
-                        # (t_9713c765, audit §3.4).
-                        _archive_proxy_log_before_restart("relaunch")
-                        args = ["proxy", "start", "--cluster", serving.HSCC_CLUSTER,
-                                "--hosts", ",".join(start_hosts), "--port", str(PROXY_PORT)]
-                        if restart:
-                            args.append("--restart")
-                        start_argv = sparkrun_bin.argv(*args)
-                        r = run_cmd(start_argv, timeout=90,
-                                    env=_proxy_launch_env())
-                        if r.get("ok"):
-                            # This is a START path, so its EXACT argv becomes
-                            # the replay seed (t_e2f9a9ad). A failed attempt
-                            # must not overwrite the last good record.
-                            record_proxy_launch_argv(start_argv)
-                        message = "relaunched" if r.get("ok") else "relaunch failed"
+                                "(grant-keeping path) — stop first, then a "
+                                "plain start; never --restart on a running "
+                                "proxy", "WARN")
+                            r = _proxy_tcc_relaunch(start_hosts)
+                            message = ("relaunched (stop+start)"
+                                       if r.get("ok") else "relaunch failed")
+                        else:
+                            # A start is a launch, and a launch truncates
+                            # litellm.log — also when the proxy is already
+                            # DOWN, where the outgoing log is the only
+                            # record of why (t_9713c765, audit §3.4).
+                            _archive_proxy_log_before_restart("relaunch")
+                            args = ["proxy", "start", "--cluster",
+                                    serving.HSCC_CLUSTER,
+                                    "--hosts", ",".join(start_hosts),
+                                    "--port", str(PROXY_PORT)]
+                            if restart:
+                                args.append("--restart")
+                            start_argv = sparkrun_bin.argv(*args)
+                            r = run_cmd(start_argv, timeout=90,
+                                        env=_proxy_launch_env())
+                            if r.get("ok"):
+                                # This is a START path, so its EXACT argv
+                                # becomes the replay seed (t_e2f9a9ad). A
+                                # failed attempt must not overwrite the
+                                # last good record.
+                                record_proxy_launch_argv(start_argv)
+                            message = ("relaunched" if r.get("ok")
+                                       else "relaunch failed")
                         if tcc and r.get("ok"):
                             # PORT-UP IS NOT RECOVERY (card 3(b)/4(c)).
                             # A TCC-blind orphan binds :4000 exactly as
