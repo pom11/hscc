@@ -15,6 +15,7 @@ worktree root is on sys.path).
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import Any
 
 from memori_byodb.local_augmentation import LocalLLMAugmentation
@@ -152,6 +153,117 @@ def test_parse_response_finds_the_list_after_reasoning_or_in_an_open_fence():
 
 def _run(coro):
     return asyncio.run(coro)
+
+
+# ── Truncated fact lists (MT-1 write-loss salvage) ─────────────────────────
+# Real shape from the gateway log, ~/.hermes/logs/errors.log 2026-12-20 19:04
+# / 22:27 and 2026-12-21 09:27: the reply BEGINS as a valid JSON array and the
+# recorded tail stops mid-token (the logger's own [:200] cut mirrors the
+# max_tokens cut these replies died at). Node references scrubbed; shape kept.
+REAL_TRUNCATED = (
+    '[   {"subject": "user", "predicate": "role", "object": '
+    '"reviewer/operator who reviews DRAFT PRs and triages findings", '
+    '"confidence": 0.98},   {"subject": "user", "predicate": "prefers '
+    'workflow", "obje'
+)
+# Same log source, 2026-12-20 22:27 — cut mid-KEY, so even the first object
+# is incomplete and nothing may be salvaged.
+REAL_TRUNCATED_HEAD_CUT = (
+    '[   {"subject": "issue #546", "predicate": "original premise was", '
+    '"object": "WRONG — it was not a \'commit-then-400\' from BC; the 400 '
+    'was the app\'s own AL guard blocking a duplicate press", "confidenc'
+)
+
+
+def test_truncated_fixture_shape_is_what_the_salvage_faces():
+    # The fixtures above must stay "valid prefix, unterminated tail": a
+    # wholesale json.loads of either must fail, else the tests below prove
+    # nothing about the salvage path.
+    import json
+
+    for fixture in (REAL_TRUNCATED, REAL_TRUNCATED_HEAD_CUT):
+        try:
+            json.loads(fixture)
+        except json.JSONDecodeError:
+            continue
+        raise AssertionError(f"fixture unexpectedly parses whole: {fixture[:60]}")
+
+
+def test_parse_response_salvages_complete_objects_from_real_truncated_reply():
+    aug = LocalLLMAugmentation()
+    parsed = aug._parse_response(REAL_TRUNCATED)
+    # The one complete object is stored; the unterminated tail is dropped —
+    # exactly the write-loss this card measured (18 discards over 12-20/21).
+    assert len(parsed) == 1
+    assert parsed[0]["content"] == (
+        "user role reviewer/operator who reviews DRAFT PRs and triages findings"
+    )
+    assert parsed[0]["metadata"]["confidence"] == 0.98
+
+
+def test_salvage_drops_a_head_incomplete_reply_entirely():
+    aug = LocalLLMAugmentation()
+    # Object 1 is cut mid-key: no complete object exists, so nothing stores
+    # (the same nothing as before — never a half-fact).
+    assert aug._parse_response(REAL_TRUNCATED_HEAD_CUT) == []
+
+
+def test_salvage_cuts_at_every_truncation_face():
+    aug = LocalLLMAugmentation()
+    done = '{"subject": "s%d", "predicate": "p", "object": "o%d", "confidence": 1.0}'
+    tail = ", {\"subject\": \"cut"
+    faces = {
+        "mid-value": done % (1, 1) + ', {"subject": "a", "object": "tru',
+        "mid-key": done % (1, 1) + ', {"subje',
+        "after-comma": done % (1, 1) + ", ",
+        "after-object": done % (1, 1),
+        "trailing-newline": done % (1, 1) + ",\n  {\"subject\"",
+        "many-then-tail": ",".join(done % (i, i) for i in range(12)) + tail,
+    }
+    for name, body in faces.items():
+        parsed = aug._parse_response("[" + body)  # head-cut: no closer arrives
+        expected = 12 if name == "many-then-tail" else 1
+        assert len(parsed) == expected, (name, len(parsed))
+        assert all("subject" in m["metadata"] and m["content"] for m in parsed), name
+
+
+def test_salvage_works_inside_an_open_fence_and_after_reasoning():
+    aug = LocalLLMAugmentation()
+    head = ('[{"subject": "hscc", "predicate": "uses", "object": "kanban", '
+            '"confidence": 0.9}, {"subject": "trunc',)
+    assert [m["content"] for m in aug._parse_response(f"```json\n{head}")] == \
+        ["hscc uses kanban"]
+    assert [m["content"] for m in aug._parse_response(
+        f"Extracting facts now:\n{head}")] == ["hscc uses kanban"]
+
+
+def test_salvage_never_invents_a_fact_from_prose():
+    aug = LocalLLMAugmentation()
+    assert aug._parse_response("I could not extract any facts.") == []
+    assert aug._parse_response("[not json at all") == []
+    assert aug._parse_response('[{"subject": "unclosed') == []
+
+
+def test_extraction_budget_defaults_clear_the_measured_truncation():
+    # max_tokens=2048 is what truncated the 18 logged replies; the default now
+    # carries headroom, and the timeout rises with it (augmentation is a
+    # background write — a generous ceiling is cheap, a short one loses facts).
+    from memori_byodb.local_augmentation import LocalAugmentationConfig
+
+    cfg = LocalAugmentationConfig()
+    assert cfg.max_tokens == 8192
+    assert cfg.timeout_seconds == 300
+
+
+def test_plugins_dir_stays_off_the_test_sys_path():
+    # Reviewer-measured: ~/.hermes/plugins/google is a REGULAR package, and a
+    # plugins root on sys.path shadows the installed google.protobuf (which the
+    # memori SDK's import chain needs). The suite's conftest puts only the
+    # plugin dir itself on sys.path; this pins that no runner grew the plugins
+    # root onto the path behind our back.
+    import os
+
+    assert os.path.expanduser("~/.hermes/plugins") not in sys.path
 
 
 def test_process_writes_conversation_messages_and_facts():
