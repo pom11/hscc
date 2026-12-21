@@ -582,10 +582,22 @@ def test_run_doctor_row_answers_without_any_cluster_seams(tmp_path,
                                              dead, alive=False)])
     _patch_transport(monkeypatch, local=local.answer)
     home = _base_env(tmp_path, monkeypatch)
+    # RT-10 second face of the same missing-stub class: the GPU-clock-cap
+    # row resolves node hosts through the proven module seam
+    # doctor._run_cluster_list, which this case left live (-> `sparkrun
+    # cluster list --json` at the host's real CLI). Pin it like test_doctor
+    # does; empty is a legitimate answer for this row.
+    monkeypatch.setattr(doctor, "_run_cluster_list", lambda: "[]")
     res = doctor.run_doctor(
         str(home), _cluster_runner=lambda: "[]", fleet_checks=True,
         hscc_dir="/nonexistent",
         _cluster_default_runner=lambda: "[]",
+        # RT-10 (t_d3567f87): this seam was silently UNSTUBBED — the case
+        # reached `sparkrun status --cluster hscc --json` at the host's real
+        # CLI (on main it exec'd and the row tolerated the answer; the
+        # spawn guard now makes the missing stub loud). Sibling cases stub
+        # it to ""/a payload; match that.
+        _status_runner=lambda cl: "",
         _serving_raw=json.dumps({"units": []}),
         _venv_python="/home/hscc-fixture/.venvs/sparkrun/bin/python",
         _lan_probe=lambda i, n: None)
