@@ -146,15 +146,18 @@ def _row(name, status, verified_at=None, reason=None):
 
 class TestEvaluate:
     def test_n_threshold_boundary(self):
+        # RT-1c count law: three COUNTED passes means three distinct
+        # blind stamps (three daemon cycles) — re-feeding the same stamp
+        # counts once. The boundary itself is what this case pins.
         from hscc_daemon import report_audit as ra
-        rows = [_row("nas", ra.STALE, "2026-12-21T10:00:00", "old stamp")]
         counters = {}
-        for i in (1, 2):
+        for i in (1, 2, 3):
+            rows = [_row("nas", ra.STALE, f"2026-12-21T10:00:{i:02d}",
+                         "old stamp")]
             findings, counters = ra.evaluate(rows, counters, threshold=3,
                                              now=NOW)
-            assert findings == [], f"pass {i} must stay below N"
-        findings, counters = ra.evaluate(rows, counters, threshold=3,
-                                         now=NOW)
+            if i < 3:
+                assert findings == [], f"pass {i} must stay below N"
         assert len(findings) == 1
         assert findings[0]["misses"] == 3
 
@@ -181,11 +184,17 @@ class TestEvaluate:
         assert counters["gateway"]["misses"] == 1
 
     def test_reset_on_verify(self):
+        # Each COUNTED blind pass carries a NEW blind stamp (RT-1c count
+        # law: one count per new stamp, not per call).
         from hscc_daemon import report_audit as ra
-        blind = [_row("proxy", ra.UNVERIFIABLE, "2026-12-21T11:00:00", "x")]
+
+        def blind(sec):
+            return [_row("proxy", ra.UNVERIFIABLE,
+                         f"2026-12-21T11:00:{sec:02d}", "x")]
+
         clean = [_row("proxy", ra.VERIFIED, "2026-12-21T11:59:00", None)]
-        findings, counters = ra.evaluate(blind, {}, threshold=3, now=NOW)
-        findings, counters = ra.evaluate(blind, counters, threshold=3,
+        findings, counters = ra.evaluate(blind(0), {}, threshold=3, now=NOW)
+        findings, counters = ra.evaluate(blind(1), counters, threshold=3,
                                          now=NOW)
         assert findings == []
         findings, counters = ra.evaluate(clean, counters, threshold=3,
@@ -193,13 +202,13 @@ class TestEvaluate:
         # The verified pass DELETES the entry — the two blind passes before
         # it are history, and the next two after it must stay silent too.
         assert "proxy" not in counters
-        findings, counters = ra.evaluate(blind, counters, threshold=3,
+        findings, counters = ra.evaluate(blind(2), counters, threshold=3,
                                          now=NOW)
         assert findings == []
-        findings, counters = ra.evaluate(blind, counters, threshold=3,
+        findings, counters = ra.evaluate(blind(3), counters, threshold=3,
                                          now=NOW)
         assert findings == []  # still only 2 < 3 — the old 2 did NOT ride along
-        findings, counters = ra.evaluate(blind, counters, threshold=3,
+        findings, counters = ra.evaluate(blind(4), counters, threshold=3,
                                          now=NOW)
         assert len(findings) == 1  # the 3rd fresh blind pass names it
 
@@ -429,11 +438,26 @@ class TestStatusSurface:
         return (datetime.now(timezone.utc)
                 - timedelta(hours=hours)).isoformat()[:19]
 
-    def test_finding_appears_on_the_third_pass_not_before(self, monkeypatch,
-                                                         tmp_path):
-        # One stale stream + every other cadence stream seeded fresh, so
-        # only the stale one can be named at N=3. Fresh = the current
-        # process now; stale = 48h back (nas limit is 1890s).
+    @staticmethod
+    def _backdate_last_counted():
+        """Simulate a daemon-cycle-plus of wall-clock passage between
+        status reads (RT-1c count law: a same-stamp blind row advances at
+        most once per cadence cycle). Every cadence interval is ≤ 24h."""
+        from hscc_daemon import report_audit as ra
+        counters = ra.load_counters()
+        back = (datetime.now(timezone.utc)
+                - timedelta(hours=24)).isoformat()
+        for entry in counters.values():
+            if isinstance(entry, dict) and "last_counted" in entry:
+                entry["last_counted"] = back
+        assert ra.save_counters(counters) is True
+
+    def test_same_stamp_rereads_never_name_it(self, monkeypatch, tmp_path):
+        # RT-1c count law, direction (a): a stale row is ONE blind
+        # observation no matter how often the surface re-renders it —
+        # three quick reads of the same stamp are one count, not three.
+        # (The counting direction — three blind daemon cycles naming it
+        # — is pinned in test_report_audit_per_stamp_count_t_f6a159f8.py.)
         fresh = datetime.now(timezone.utc).isoformat()
         stale = self._hours_ago(48)
         from hscc_daemon.daemon_ops import PERIODIC_INTERVALS
@@ -441,13 +465,11 @@ class TestStatusSurface:
             self._seed(tmp_path, name, {"timestamp": fresh, "ok": True})
         self._seed(tmp_path, "nas", {"timestamp": stale, "ok": True})
 
-        out1 = self._run(monkeypatch, tmp_path)
-        assert "has not verified anything" not in out1
-        out2 = self._run(monkeypatch, tmp_path)
-        assert "has not verified anything" not in out2
-        out3 = self._run(monkeypatch, tmp_path)
-        assert f"row nas has not verified anything since {stale}" in out3
-        assert out3.count("! row ") == 1  # only nas named
+        from hscc_daemon import report_audit as ra
+        for i in range(3):
+            out = self._run(monkeypatch, tmp_path)
+            assert "has not verified anything" not in out, f"read {i + 1}"
+        assert ra.load_counters()["nas"]["misses"] == 1
 
     def test_reset_on_verify_clears_the_finding(self, monkeypatch, tmp_path):
         from hscc_daemon.daemon_ops import PERIODIC_INTERVALS
@@ -456,23 +478,33 @@ class TestStatusSurface:
             self._seed(tmp_path, name, {"timestamp": fresh, "ok": True})
         self._seed(tmp_path, "nas",
                    {"timestamp": self._hours_ago(48), "ok": True})
-        self._run(monkeypatch, tmp_path)
-        self._run(monkeypatch, tmp_path)
+        self._run(monkeypatch, tmp_path)          # count 1
+        self._backdate_last_counted()
+        self._run(monkeypatch, tmp_path)          # count 2
+        self._backdate_last_counted()
+        out = self._run(monkeypatch, tmp_path)    # count 3 = N: named
+        assert "row nas has not verified anything" in out
         # nas comes back healthy and fresh — a full reset.
         self._seed(tmp_path, "nas",
-                   {"timestamp": datetime.now(timezone.utc).isoformat(),
-                    "ok": True})
+                   {
+            "timestamp": datetime.now(timezone.utc).isoformat(), "ok": True})
         for _ in range(3):
+            self._backdate_last_counted()
             out = self._run(monkeypatch, tmp_path)
             assert "row nas" not in out
 
     def test_never_stamped_rows_are_named_too(self, monkeypatch, tmp_path):
-        # No state at all: after 3 passes the surface names the never-
-        # stamped rows — "no state data yet" must not read as clean.
+        # No state at all: the stamp identity can never change, so the
+        # cadence-cycle gate is what matures these rows (RT-1c). Two
+        # quick reads stay at one count; spaced cycles carry it to N=3.
         import re
         for _ in range(2):
             out = self._run(monkeypatch, tmp_path)
             assert "has not verified anything" not in out
+        self._backdate_last_counted()
+        out = self._run(monkeypatch, tmp_path)  # count 2 — still below N
+        assert "has not verified anything" not in out
+        self._backdate_last_counted()           # count 3 = N
         out = self._run(monkeypatch, tmp_path)
         assert "No state data yet" in out
         # Rich wraps at the console width — tolerate a word break anywhere

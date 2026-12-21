@@ -32,6 +32,20 @@ Verdict law:
 * stamp older than the stream's staleness limit — STALE, whatever it
   says: a stamp nobody refreshed proves nothing.
 
+Count law (RT-1c, t_f6a159f8): a blind row advances its counter ONCE
+PER NEW STAMP — the observed stamp is the row's identity, and a new one
+means the daemon ran again and stayed blind, i.e. a real pass. Three
+quick ``hscc status`` reads of the SAME blind state are ONE observation,
+never three: reading speed must not manufacture a finding. Rows whose
+identity can NEVER change (never-stamped; stale with a frozen stamp)
+advance once per elapsed cadence cycle instead (the row's interval from
+the cadence map, :data:`_DEFAULT_CYCLE_S` for rows without one) — an
+unwatched blind daemon cannot otherwise mature at all. Each increment
+persists ``stamp`` + ``last_counted`` in the ledger entry; a legacy
+entry without them counts at most once more, then pins. Rendering is
+decoupled from counting: once ``misses >= N`` the finding is shown on
+EVERY pass, advanced or not — an unread status cannot hide one.
+
 Staleness limit is verify's per-stream rule, ONE formula:
 ``max(600, 2*interval + 90)`` (``verify.check_daemon_streams`` is the SOT
 of that shape; the same constants exist there as function-locals —
@@ -75,6 +89,11 @@ BLIND_STATUSES = (UNVERIFIABLE, UNCHECKED, UNKNOWN, STALE)
 _STALE_FLOOR_S = 600
 _EXTRA_CYCLES = 2
 _JITTER_S = 90
+
+#: Count-law floor: a row with no cadence interval (an ad-hoc
+#: ``rows_from_checks`` surface, a classify one-off) still advances at
+#: most once per this many seconds when its stamp identity cannot move.
+_DEFAULT_CYCLE_S = 600
 
 
 def _resolve(path):
@@ -139,41 +158,43 @@ def _blind_detail(state):
     return None
 
 
-def classify(state, *, stream, now, stale_after_s=None):
+def classify(state, *, stream, now, stale_after_s=None, cycle_s=None):
     """One stream-state dict (or None when no stamp exists) → one audit row.
 
     ``stale_after_s`` is this stream's staleness limit; None means the
     caller has no cadence for it and the flat :data:`_STALE_FLOOR_S`
     applies (verify's fallback for streams outside the cadence map).
-    Never raises: a malformed stamp is a blind row, never a crash.
+    ``cycle_s`` is the stream's cadence interval — pure count-law
+    metadata (RT-1c): how often a NEW blind stamp is legitimate, hence
+    the minimum spacing between advances for a row whose identity
+    cannot move. Never raises: a malformed stamp is a blind row, never
+    a crash.
     """
     now = now or datetime.now(timezone.utc)
     name = str(stream)
+
+    def row(status, verified_at, reason):
+        return {"name": name, "status": status, "verified_at": verified_at,
+                "reason": reason, "cycle_s": cycle_s}
+
     if not isinstance(state, dict):
-        return {"name": name, "status": UNCHECKED, "verified_at": None,
-                "reason": "no stamp has ever been written"}
+        return row(UNCHECKED, None, "no stamp has ever been written")
     ts = _parse_ts(state.get("timestamp"))
     if ts is None:
-        return {"name": name, "status": UNCHECKED, "verified_at": None,
-                "reason": "stamp carries no readable timestamp"}
+        return row(UNCHECKED, None, "stamp carries no readable timestamp")
     limit = stale_after_s if stale_after_s else _STALE_FLOOR_S
     age = (now - ts).total_seconds()
     if age > limit:
-        return {"name": name, "status": STALE,
-                "verified_at": _stamp_display(ts),
-                "reason": f"stamp is {int(age)}s old (limit {int(limit)}s)"}
+        return row(STALE, _stamp_display(ts),
+                   f"stamp is {int(age)}s old (limit {int(limit)}s)")
     ok = state.get("ok")
     if ok is True or ok is False:
-        return {"name": name, "status": VERIFIED,
-                "verified_at": _stamp_display(ts),
-                "reason": None}
+        return row(VERIFIED, _stamp_display(ts), None)
     if ok is None:
         reason = _blind_detail(state) or "last check reported ok=None (could not verify)"
-        return {"name": name, "status": UNVERIFIABLE,
-                "verified_at": _stamp_display(ts), "reason": reason}
-    return {"name": name, "status": UNKNOWN,
-            "verified_at": _stamp_display(ts),
-            "reason": f"ok={ok!r} is not a recognised verdict"}
+        return row(UNVERIFIABLE, _stamp_display(ts), reason)
+    return row(UNKNOWN, _stamp_display(ts),
+               f"ok={ok!r} is not a recognised verdict")
 
 
 def rows_from_states(states, *, now=None, intervals=None):
@@ -202,10 +223,14 @@ def rows_from_states(states, *, now=None, intervals=None):
     for name in sorted(intervals):
         limit = None
         interval = intervals.get(name)
-        if isinstance(interval, (int, float)) and interval > 0:
+        has_interval = (isinstance(interval, (int, float))
+                        and not isinstance(interval, bool)
+                        and interval > 0)
+        if has_interval:
             limit = max(_STALE_FLOOR_S, _EXTRA_CYCLES * interval + _JITTER_S)
         rows.append(classify(states.get(name), stream=name, now=now,
-                             stale_after_s=limit))
+                             stale_after_s=limit,
+                             cycle_s=interval if has_interval else None))
     return rows
 
 
@@ -236,6 +261,9 @@ def rows_from_checks(checks, *, surface):
             status = UNKNOWN
         rows.append({"name": f"{surface}/{name}", "status": status,
                      "verified_at": None,
+                     # No cadence for an ad-hoc check run: the count-law
+                     # gate falls back to _DEFAULT_CYCLE_S (RT-1c).
+                     "cycle_s": None,
                      "reason": reason or (
                          "check could not verify" if status == UNVERIFIABLE
                          else f"ok={ok!r} is not a recognised verdict")})
@@ -244,21 +272,48 @@ def rows_from_checks(checks, *, surface):
 
 # ── the audit itself ──────────────────────────────────────────────────
 
+def _row_stamp(row):
+    """The row's identity for the count law: its observed stamp, or None
+    when none exists (never-stamped / unreadable / fresh check runs)."""
+    stamp = row.get("verified_at")
+    return stamp if isinstance(stamp, str) and stamp else None
+
+
+def _advance_gate_s(row):
+    """Minimum seconds between advances for a row whose identity can't
+    move: its cadence interval, else the documented 600 s floor."""
+    cycle = row.get("cycle_s")
+    if isinstance(cycle, bool):
+        return _DEFAULT_CYCLE_S
+    if isinstance(cycle, (int, float)) and cycle == cycle and cycle > 0:
+        return float(cycle)
+    return _DEFAULT_CYCLE_S
+
+
 def evaluate(rows, counters, *, threshold, now=None):
     """One audit pass: advance the blind counters, return the findings.
 
     ``counters`` maps row name → ``{"misses": int, "since": str,
-    "reason": str}`` from the previous pass. A VERIFIED row DELETES its
-    entry (reset-on-verify). A blind row increments its miss count and
-    keeps the FIRST ``since`` it was caught with — the finding says
-    "since", so it names when the row last produced a real verdict, not
-    when the audit first noticed. A row becomes a named finding once its
-    count reaches ``threshold``, and keeps re-finding on every pass
-    after that until it verifies. Returns ``(findings, counters_next)``
-    — the caller renders the findings and persists the counters. Never
-    raises on junk rows: an unusable row is skipped, not trusted.
+    "reason": str, "stamp": str|None, "last_counted": str}`` from the
+    previous pass. A VERIFIED row DELETES its entry (reset-on-verify).
+    A blind row ADVANCES (count law, module docstring) only when its
+    observed stamp differs from the last-counted one — a genuinely new
+    blind pass — or a full cadence cycle has elapsed since its last
+    advance (the arm for identity-frozen rows: never-stamped, stale).
+    An advanced row keeps the FIRST ``since`` it was caught with — the
+    finding says "since", so it names when the row last produced a real
+    verdict, not when the audit first noticed — and re-stamps
+    ``stamp``/``last_counted``. A row whose count sits at ``threshold``
+    or above is a named finding on EVERY pass, advanced or not:
+    rendering is decoupled from counting, so a quick re-read neither
+    manufactures a count nor hides a matured finding. Returns
+    ``(findings, counters_next)`` — the caller renders the findings and
+    persists the counters. Never raises on junk rows: an unusable row
+    is skipped, not trusted.
     """
     now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:  # stored stamps are tz-aware; keep the
+        now = now.replace(tzinfo=timezone.utc)   # subtraction honest
     counters = counters if isinstance(counters, dict) else {}
     # Entries for rows NOT in this pass carry over untouched: "the caller
     # stopped showing me this row" is not evidence of a verified row, and
@@ -267,6 +322,7 @@ def evaluate(rows, counters, *, threshold, now=None):
     counters_next = {k: v for k, v in counters.items()
                      if isinstance(v, dict)}
     findings = []
+    limit = max(_THRESHOLD_FLOOR, int(threshold))
     for row in rows or []:
         if not isinstance(row, dict):
             continue
@@ -292,14 +348,30 @@ def evaluate(rows, counters, *, threshold, now=None):
             prev_since = prev.get("since")
             if not isinstance(prev_since, str):
                 prev_since = None
+        row_stamp = _row_stamp(row)
+        if isinstance(prev, dict) and not _counts(prev, row_stamp, now, row):
+            # Same identity, inside the gate: NO advance — but a matured
+            # finding still renders off the untouched entry.
+            if prev_misses >= limit:
+                since = prev_since or "never"
+                reason = str(prev.get("reason") or status)
+                findings.append({
+                    "name": name, "misses": prev_misses,
+                    "since": since, "reason": reason,
+                    "text": (f"row {name} has not verified anything since "
+                             f"{since}: {reason}"),
+                })
+            continue
         since = prev_since or row.get("verified_at") or "never"
         misses = prev_misses + 1
         counters_next[name] = {
             "misses": misses,
             "since": since,
             "reason": str(row.get("reason") or status),
+            "stamp": row_stamp,
+            "last_counted": now.isoformat(),
         }
-        if misses >= max(_THRESHOLD_FLOOR, int(threshold)):
+        if misses >= limit:
             entry = counters_next[name]
             findings.append({
                 "name": name, "misses": misses,
@@ -309,6 +381,29 @@ def evaluate(rows, counters, *, threshold, now=None):
             })
     findings.sort(key=lambda f: f["name"])
     return findings, counters_next
+
+
+def _counts(prev, row_stamp, now, row):
+    """May this blind observation ADVANCE the counter?
+
+    * prev stamp differs from the observed one → a NEW blind pass (the
+      daemon ran again blind). Counts.
+    * prev carries no ``stamp``/``last_counted`` at all (an entry the
+      pre-RT-1c code wrote) → counts EXACTLY once more; this very pass
+      persists the keys, so the gate bites from here on.
+    * identity unchanged → counts only after a full cadence cycle has
+      elapsed since the last advance (identity-frozen rows —
+      never-stamped, stale — mature no faster and no slower).
+    """
+    def as_stamp(value):
+        return value if isinstance(value, str) and value else None
+
+    if as_stamp(prev.get("stamp")) != row_stamp:
+        return True
+    prev_last = _parse_ts(prev.get("last_counted"))
+    if prev_last is None:
+        return True  # legacy entry: converge once, then pin
+    return (now - prev_last).total_seconds() >= _advance_gate_s(row)
 
 
 # ── counter persistence ───────────────────────────────────────────────
