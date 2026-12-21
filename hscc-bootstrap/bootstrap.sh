@@ -843,6 +843,29 @@ else
   warn "plugin/toolset enable reported issues"
 fi
 
+hdr "Assert: memori fleet posture per orch profile (MEMORI-TRUTH 4/6)"
+# WIRING (#935, above) makes memori true; ASSERTING it is what notices when a
+# link broke anyway. assert_memori_fleet.py checks, per <project>-orch
+# profile: memory.provider names the fleet provider (foreign provider =
+# operator statement -> WARN, hands off), and the profile's memori_byodb
+# plugin copy is byte-identical to the root's; then, globally: the memori
+# SDK imports + a BYODB client initialises in every live managed env
+# (throwaway db), and ONE recall probe round-trips a stored fact back out of
+# the live db — whose FILE is only ever opened mode=ro (the SDK's recall
+# writes an attribution row, so it runs on a temp online snapshot). Every
+# hard failure is one named "[ASSERT-FAIL] profile=… assert=…" line. Like
+# the memori SDK step, a failure only warns: memory degraded must not abort
+# the rest of the install.
+if $DRY_RUN; then
+  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME"
+elif ASSERT_OUT=$("$PYBIN" "$BOOT_DIR/assert_memori_fleet.py" \
+                    --hermes-home "$HERMES_HOME" 2>&1); then
+  ok "memori fleet posture holds on every orch profile"
+else
+  warn "memori assert failures:"
+  printf '%s\n' "$ASSERT_OUT" | grep -E '^\[ASSERT-FAIL\]' || printf '%s\n' "$ASSERT_OUT"
+fi
+
 hdr "Install: gateway plist HSCC env (preserve, never clobber)"
 # The gateway plist carries the hscc-owned EnvironmentVariables block (dispatch
 # caps + memori augmentation route + pinned venv). RELEASE-PLAN §7e measured
