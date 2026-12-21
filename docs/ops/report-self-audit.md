@@ -55,18 +55,22 @@ row advances its counter only when:
 
 So three quick reads of the SAME blind state are ONE count — reading
 speed never manufactures a finding — while an unwatched blind daemon
-still matures one, one cycle at a time. Each advance persists the
-last-counted `stamp` and `last_counted` time in the ledger entry;
+still matures one, one cycle at a time. Each DAEMON-cycle advance
+persists the last-counted `stamp` and `last_counted` time in the ledger
+entry (observer renders advance the same law in memory only — 1061);
 rendering is decoupled from counting: once a row sits at N, its finding
 shows on EVERY render, advanced or not — an unread status cannot hide
 one.
 
 ## Files
 
-- `~/.hscc/report-audit-counters.json` — the per-row blind-run counters,
-  written by `hscc status` and `hscc verify` at every render (atomic
-  tmp+replace). A surface record, deliberately NOT under `state/`
-  (which `verify.check_daemon_streams` sweeps as streams).
+- `~/.hscc/report-audit-counters.json` — the per-row blind-run counters.
+  Its ONLY writer is `report_audit.persist_pass`, run by the daemon at
+  heartbeat cadence (atomic tmp+replace) — SEND-BACK 1061, RT-1c taken
+  to its logical end: an observer's read must not mutate the audit
+  ledger, so `hscc status` and `hscc verify` render from it, advancing
+  counts in memory only. A surface record, deliberately NOT under
+  `state/` (which `verify.check_daemon_streams` sweeps as streams).
 - `~/.hscc/report-audit.json` — the operator's N config (read-only to
   the audit).
 
@@ -90,5 +94,7 @@ never a new red). Surface rules:
 - Findings render after the overall line on the human view. `--json`
   stdout stays an exact raw dump — the audit never touches it; a
   broken audit still names itself, on stderr only.
-- Every battery run persists counters, in either render mode: one
-  observation is one observation regardless of how it was displayed.
+- A battery run advances counts IN MEMORY only and never writes the
+  ledger (1061): a fresh blind pass NAMES a finding only when the
+  threshold is 1, or when a prior WRITER left the row below N — the
+  sealed-home promise is that `hscc verify` touches nothing in `$HOME`.
