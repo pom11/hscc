@@ -468,18 +468,13 @@ fi
 LEG_FILES_LIST="${HSCC_LEG_FILE_LIST:-}"
 LEG_FILES_FOR=""
 LEG_FILES_TARGETS=""
-hscc_leg_targets() {
-  # The target(s) one leg's pytest is handed: the whole `<dir>/tests`, or the
-  # armed file list when THIS leg is the one HSCC_LEG_FILE_LIST narrowed.
-  # Word-expansion of the returned list is deliberate and safe ONLY because
-  # the guard below admits no whitespace or glob characters — loosen that
-  # guard and this expansion is the first thing that rots.
-  if [ -n "$LEG_FILES_FOR" ] && [ "$1" = "$LEG_FILES_FOR" ]; then
-    printf '%s' "$LEG_FILES_TARGETS"
-    return
-  fi
-  printf '%s/%s/tests' "$ROOT" "$1"
-}
+# The target(s) a leg's pytest is handed are resolved INLINE in the leg loops,
+# not from a preamble function: test_run_tests_leg_duration.py extracts and
+# EXECUTES the shipped serial loop verbatim, and a call into a function that
+# lives outside that fragment fails at runtime in a way `set -e` never sees —
+# the target expands empty, the stub pytest exits 0, and a red leg reports ALL
+# GREEN with exit 0. Inline + `${VAR:-}` defaults is what keeps the loop
+# executable on its own and the loop's rc contract honest.
 if [ -n "$LEG_FILES_LIST" ]; then
   if [ "${#LEGS[@]}" -ne 1 ]; then
     echo "run_tests.sh: HSCC_LEG_FILE_LIST is set but ${#LEGS[@]} legs are selected — a file list narrows exactly ONE leg" >&2
@@ -1045,8 +1040,17 @@ for d in "${LEGS[@]}"; do
     env "${ENV_UNSET_ARGS[@]}" \
       "$PY" "$ROOT/scripts/loadstress_leg.py" "$@"
   else
+    # Target resolution is inline and self-contained (see the preamble note):
+    # the `${VAR:-}` defaults make an un-armed environment the FULL-leg posture,
+    # so the loop stays executable without the preamble. `$(printf)` word-
+    # expands the armed list without re-globbing it — safe ONLY because the
+    # HSCC_LEG_FILE_LIST guard admits no whitespace or glob characters.
+    leg_targets="$ROOT/$d/tests"
+    if [ -n "${LEG_FILES_FOR:-}" ] && [ "$d" = "${LEG_FILES_FOR}" ]; then
+      leg_targets="$LEG_FILES_TARGETS"
+    fi
     env "${ENV_UNSET_ARGS[@]}" \
-      "$PY" -m pytest -q -rs -rf $(hscc_leg_targets "$d") -p no:cacheprovider \
+      "$PY" -m pytest -q -rs -rf $(printf '%s' "$leg_targets") -p no:cacheprovider \
       -m "not loadstress" "$@"
   fi
   code=$?
@@ -1197,8 +1201,14 @@ else
           env "${ENV_UNSET_ARGS[@]}" \
             "$PY" "$ROOT/scripts/loadstress_leg.py" "$@"
         else
+          # Mirrors the serial branch flag for flag and target-for-target —
+          # the two postures must run one and the same argv.
+          leg_targets="$ROOT/$d/tests"
+          if [ -n "${LEG_FILES_FOR:-}" ] && [ "$d" = "${LEG_FILES_FOR}" ]; then
+            leg_targets="$LEG_FILES_TARGETS"
+          fi
           env "${ENV_UNSET_ARGS[@]}" \
-            "$PY" -m pytest -q -rs -rf $(hscc_leg_targets "$d") -p no:cacheprovider \
+            "$PY" -m pytest -q -rs -rf $(printf '%s' "$leg_targets") -p no:cacheprovider \
             -m "not loadstress" "$@"
         fi
         rc_inner=$?
