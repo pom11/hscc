@@ -1,10 +1,13 @@
-# Reporting self-audit (`hscc status`)
+# Reporting self-audit (`hscc status`, `hscc verify`)
 
 RT-1 (t_b6345dfc, REPORTING-TRUTH family): **a check that cannot see must
 never be read as a clean result.** `hscc status` runs a self-audit over
 every daemon stream — every name in
 `hscc_daemon/daemon_ops.PERIODIC_INTERVALS`, which is wider than the
-table it displays — and any row that stays blind gets NAMED.
+table it displays — and any row that stays blind gets NAMED. Since
+RT-1b (t_7c31ea22) the fleet-check surface `hscc verify` audits **its
+own checks** with the same core, one shared ledger (see the
+fleet-check section below).
 
 ## What counts as blind
 
@@ -61,9 +64,9 @@ one.
 ## Files
 
 - `~/.hscc/report-audit-counters.json` — the per-row blind-run counters,
-  written by `hscc status` at every render (atomic tmp+replace). A
-  surface record, deliberately NOT under `state/` (which
-  `verify.check_daemon_streams` sweeps as streams).
+  written by `hscc status` and `hscc verify` at every render (atomic
+  tmp+replace). A surface record, deliberately NOT under `state/`
+  (which `verify.check_daemon_streams` sweeps as streams).
 - `~/.hscc/report-audit.json` — the operator's N config (read-only to
   the audit).
 
@@ -71,5 +74,21 @@ A self-audit that cannot run says so — `! self-audit unavailable:
 <reason>` — because a silent self-audit is the exact defect this family
 exists to kill.
 
-Fleet-check/doctor-row wiring of the same core (`report_audit.
-rows_from_checks`) is tracked as a follow-up card.
+## The fleet-check surface (`hscc verify`, RT-1b t_7c31ea22)
+
+`hscc verify` runs the battery once and feeds its native per-check
+dicts (`{name, ok, detail}`) through the SAME core — no re-run, no
+extra latency, exit code unchanged (a blind check stays a warn line,
+never a new red). Surface rules:
+
+- Rows are namespaced `verify/<check>` in the shared ledger, so a
+  verify check named like a daemon stream (e.g. `proxy`) can never
+  share that stream's blind-run budget.
+- `ok: false` is VERIFIED there (a seen failure is not blind);
+  `ok: null` is the UNVERIFIABLE feed — verify's own documented
+  vocabulary.
+- Findings render after the overall line on the human view. `--json`
+  stdout stays an exact raw dump — the audit never touches it; a
+  broken audit still names itself, on stderr only.
+- Every battery run persists counters, in either render mode: one
+  observation is one observation regardless of how it was displayed.

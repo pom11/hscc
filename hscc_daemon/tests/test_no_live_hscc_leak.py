@@ -258,6 +258,12 @@ def test_suite_never_writes_live_hscc(tmp_path):
         # report_audit.COUNTERS_PATH seal shows up as a new file (or a
         # rewrite) in the planted tree.
         "test_report_audit_t_b6345dfc.py",
+        # RT-1b (t_7c31ea22): the SAME two files on the SECOND surface —
+        # these tests drive the real _handle_verify (hscc verify), whose
+        # audit persists the shared ledger and reads the N config on
+        # every battery run, in BOTH render modes. Same seal-bite proof:
+        # a dropped path seal lands as a new/rewritten plant.
+        "test_verify_self_audit_t_7c31ea22.py",
     ]
     paths = [os.path.join(tests_dir, t) for t in targets]
 
