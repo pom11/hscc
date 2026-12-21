@@ -61,6 +61,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/INVESTIGATION-bot-mode-relevance.md` — whether hermes "Bot Mode" (v2026.8.16.2 era) fits HSCC's headless deployment. **record**
 - `docs/INVESTIGATION-flightdeck-port.md` — design record of porting flightdeck into hscc (hscc became the single tool; the port shipped). **record**
 - `docs/INVESTIGATION-per-project-profiles.md` — per-project Hermes profiles ("bots") vs project-linking for the EcoFire family. **record**
+- `docs/audit/2026-12/AUDIT-ws-bridge.md` — t_dc2cb205: HSCC-AUDIT-2026-12 — ws-bridge + chat reconnect handling and message-loss windows (9 findings, 10 repros, 1 CRITICAL reproduced). **record**
 - `docs/bootstrap-audit-1-install-audit.md` — bootstrap audit 1/3: install_payload / install_scripts / install_soul / apply_patches correctness + silent-failure hunt. **record**
 - `docs/bootstrap-audit-2-correctness.md` — bootstrap audit 2/3: detect / doctor / enable_plugins / ensure_review_feature. **record**
 - `docs/bootstrap-audit-3-preserve-serve-template.md` — bootstrap audit 3/3: preserve_autodown / serving_gen / suggest_template / install_triggers. **record**
