@@ -2538,8 +2538,11 @@ def _handle_verify():
     # verify check that cannot see is never read as a clean result here
     # either. Rows are namespaced under surface "verify", so a check
     # named like a daemon stream can never share that stream's blind-run
-    # budget, and the ledger stays the shared
-    # ~/.hscc/report-audit-counters.json — OUTSIDE state/ (health_cache
+    # budget. The render is READ-ONLY on the shared
+    # ~/.hscc/report-audit-counters.json (SEND-BACK 1061): counts advance
+    # in memory for this render only; the daemon's
+    # report_audit.persist_pass is the ledger's only writer.
+    # The ledger stays OUTSIDE state/ (health_cache
     # doctrine: a verify verdict must never be published into the
     # daemon's periodic-streams dir, or verify would feed its own row).
     # No re-run of the battery happens here: the audit is pure over the
@@ -2624,20 +2627,21 @@ def _run_verify_audit(checks):
 
     Returns ``(findings, problems)``; never raises — the
     broken-audit-must-name-itself law turns any exception into a problem
-    string the caller renders. Persisting the counters is part of the
-    pass: every battery run is an observation, in either render mode.
+    string the caller renders. Persisting is NOT part of the pass
+    (SEND-BACK 1061, RT-1c taken to its logical end): an observer's read
+    must not mutate the audit ledger, so a sealed-home ``hscc verify``
+    writes NOTHING into the home and still renders matured findings —
+    the run advances counts in memory for this render only, and the
+    daemon's :func:`report_audit.persist_pass` is the ledger's only
+    writer.
     """
     try:
         from hscc_daemon import report_audit
         rows = report_audit.rows_from_checks(checks, surface="verify")
-        findings, counters_next = report_audit.evaluate(
+        findings, _counters_next = report_audit.evaluate(
             rows, report_audit.load_counters(),
             threshold=report_audit.load_config())
-        problems = []
-        if not report_audit.save_counters(counters_next):
-            problems.append("self-audit: blind-run counters could not be "
-                            "persisted; counts restart next pass")
-        return findings, problems
+        return findings, []
     except Exception as exc:
         return [], [f"self-audit unavailable: {exc}"]
 

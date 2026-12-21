@@ -7,12 +7,16 @@ NAMED finding of its own::
 
     row <name> has not verified anything since <ts>: <reason>
 
-This module is the audit CORE: it is pure with respect to sources. A
-caller (``hscc status`` today; the fleet-check wiring is a follow-up card)
-turns its own inputs into rows via :func:`rows_from_states` /
-:func:`rows_from_checks`, feeds them to :func:`evaluate` with the
-counters persisted from the previous pass, renders the findings, and
-saves the counters back. The counter file lives OUTSIDE
+This module is the audit CORE: it is pure with respect to sources. An
+OBSERVER surface (``hscc status``, ``hscc verify``) turns its own inputs
+into rows via :func:`rows_from_states` / :func:`rows_from_checks`, feeds
+them to :func:`evaluate` with the counters persisted from the previous
+WRITER's pass, renders the findings, and DISCARDS ``counters_next`` — an
+observer's read never mutates the ledger (SEND-BACK 1061: the RT-1c law
+taken to its logical end; a sealed-home verify that wrote
+``report-audit-counters.json`` is the red this law retired). The ONLY
+writer is :func:`persist_pass`, run by the daemon cycle. The counter
+file lives OUTSIDE
 ``~/.hscc/state/`` on purpose: it is a surface-local record, not a
 periodic stream, and ``verify.check_daemon_streams`` sweeps ``state/``
 by listing it (see the ``hscc-new-state-file`` doctrine).
@@ -423,6 +427,30 @@ def load_counters(path=None) -> dict:
     except (OSError, ValueError):
         return {}
     return doc if isinstance(doc, dict) else {}
+
+
+def persist_pass(states, *, now=None) -> bool:
+    """One DAEMON-cycle audit pass: advance the ledger for these stream
+    states, persist it, report whether the write landed.
+
+    THE ONLY WRITER of the counters file (SEND-BACK 1061 law, module
+    docstring): the daemon is the one process that both WITNESSES the
+    streams — it writes their stamps — and may therefore count the blind
+    passes. Observer surfaces (``hscc status`` / ``hscc verify``)
+    evaluate the same core IN MEMORY and render without saving, so a
+    matured finding still renders from the persisted ledger unchanged
+    (rendering is decoupled from counting in :func:`evaluate`).
+
+    ``states`` is the ``read_all_states()`` mapping; the daemon loop and
+    the tests own that read (one read path, the state SOT). Returns the
+    :func:`save_counters` bool — a False means counts restart next
+    pass, which the daemon loop names on its own log; never raises
+    (``evaluate``/``load_*`` are swallow-by-contract).
+    """
+    rows = rows_from_states(states, now=now)
+    _, counters_next = evaluate(rows, load_counters(),
+                                threshold=load_config(), now=now)
+    return save_counters(counters_next)
 
 
 def save_counters(counters, path=None) -> bool:
