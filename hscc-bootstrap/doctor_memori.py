@@ -230,8 +230,6 @@ def scan_augmentation_logs(logs_dir: str | os.PathLike,
                             counts["sample_failed"] = line.strip()[-240:]
         except OSError:
             counts["unreadable"] += 1
-    if seen_ts and not counts["sample_failed"]:
-        pass  # nothing to do; keeps the branch explicit for readers
     return counts
 
 
