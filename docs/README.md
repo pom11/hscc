@@ -152,6 +152,21 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
   under a profile session) and a severity-ranked list of the unfixed members.
   Report-only companion to the `hscc_daemon.hermes_python` venv ladder. **live**
+- `docs/audit/2026-12/AUDIT-gateway-leak.md` — 2026-12 read-only audit of the
+  gateway_leak guard (PR 1033 as merged, plus fix-in-flight PR 1035): F1 a
+  host with NO swap configured reads as swap-exhausted → no-drain restart of a
+  healthy gateway every rate window; F2 the host-pressure stamp puts the
+  string "WARN" in a boolean-contract field and 2 of 3 consumers then report
+  that episode HEALTHY; F3 a no-swap host still indicts a 4–8 GB gateway into
+  a no-drain restart; F4 a second episode's plan-persist clobbers a KEPT
+  (unreleased) trail — a daemon kill mid-episode-2 strands episode-1 cards
+  forever; F5 a legitimate full drain overshoots verify's 600 s staleness
+  limit, so the guard reports itself STALE while performing its one designed
+  action; F6 the drain's "no new dispatch" promise misses cards that become
+  READY during the ≤600 s grace; F7 a future `last_restart_at` (clock
+  step-back) stretches the rate-limit lockout. 7 findings + 3 observations,
+  6 reproduced (fenced HOME-sealed rigs, zero argv reaching real binaries).
+  No fixes made. **record** (t_f73d5f21)
 
 ## template-examples/
 
