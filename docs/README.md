@@ -166,6 +166,11 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   plugin-copy assert's blind spot, curation `.bak-*` accumulation, the
   compact-over-cap dead path at 47k facts, the dead cloud-fallback branch,
   unbounded sync-capture threads. Read-only; live DB via mode=ro only. **record**
+- `docs/audit/2026-12/AUDIT-hscc-api.md` — 2026-12 read-only audit of the
+  hscc-api surface + `repl_inject` (auth boundaries re-verified green,
+  injection paths, error propagation): 5 findings, none critical, each with
+  a reproduced xfail(strict) repro in
+  `hscc-api/tests/test_audit_ws_cluster_repro_t_f19ac9c9.py`. **record** (t_f19ac9c9)
 
 ## template-examples/
 
