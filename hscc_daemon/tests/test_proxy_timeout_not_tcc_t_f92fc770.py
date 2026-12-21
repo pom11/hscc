@@ -121,6 +121,16 @@ def _rig(tmp_hfcc_dir, monkeypatch, *, completion=None, backend=None,
         health, "run_cmd",
         lambda argv, **kw: calls.append(list(argv)) or
         {"ok": True, "output": "relaunched (stub)"})
+    # Hard guard (t_f92fc770 review r1): a rig may never signal a real
+    # PID on the operator's host (conftest law: no os.kill against pids
+    # here). Every honest-stop leg models liveness itself, so nothing in
+    # this file escalates — a future rig default that reaches the
+    # escalation must fail HERE, loudly, not SIGTERM a stranger.
+    def _no_real_signal(pid, sig):
+        raise AssertionError(
+            f"test guard: real _proxy_signal called for pid {pid} sig {sig} "
+            "— stub liveness like the other rigs do")
+    monkeypatch.setattr(health, "_proxy_signal", _no_real_signal)
     health.reset_proxy_verdict_memory()
     return {"logs": logs, "run_cmd": calls}
 
@@ -297,6 +307,12 @@ class TestDenialStillNamesTcc:
              completion=DENIAL_65,
              backend={"ok": True, "backends": {_HP}},
              healthy_units={_HP}, fleet_hp={_HP})
+        # Honest stop, same model as pin (c): the TCC leg stops first,
+        # and liveness is a FAKE here — without this the recorded
+        # tracked pid from the rig is probed (and at runtime, signalled)
+        # for real via os.kill on the operator's host (review r1
+        # blocker).
+        monkeypatch.setattr(health, "_proc_alive", lambda pid: False)
         assert health.check_proxy() is False
         st = state_mod.read_state("proxy") or {}
         assert st["tcc_blackout"] is True
