@@ -43,6 +43,38 @@ DEFAULT_MODEL = os.environ.get("HSCC_MEMORI_AUGMENT_MODEL", "worker-model")
 DEFAULT_EMBED_MODEL = os.environ.get("HSCC_MEMORI_EMBED_MODEL", "all-MiniLM-L6-v2")
 
 
+def _format_exc(exc: BaseException) -> str:
+    """``Class: message`` — and never an empty tail.
+
+    Measured (t_25592174, 2026-12-21 proxy outage): ``f"...failed: {exc}"``
+    logged the header with NOTHING after the colon, all morning — several
+    aiohttp connection errors have ``str() == ''`` (and at least one,
+    ClientConnectorError, can raise from its own ``__str__`` when its
+    connection key is absent). The class name alone separates
+    'ServerTimeoutError' from 'ServerDisconnectedError' from 'TimeoutError'
+    in the log, which is exactly the distinction the outage triage needed.
+    """
+    try:
+        text = str(exc)
+    except Exception:
+        text = ""
+    if text:
+        return f"{type(exc).__name__}: {text}"
+    try:
+        return f"{type(exc).__name__}: {exc!r}"
+    except Exception:
+        return f"{type(exc).__name__}: <unprintable>"
+
+
+class AugmentationConnectionError(Exception):
+    """The augmentation endpoint was unreachable/timed out.
+
+    Retryable: the same prompt extracts fine once the endpoint is back,
+    which is why a failed turn is spooled rather than dropped. Everything
+    else (bad response, non-200) is a real failure and is NOT retried.
+    """
+
+
 def sdk_embed(texts: list[str], model: str) -> list[list[float]]:
     """Embed with the memori SDK's local fastembed model (no network)."""
     from memori.embeddings import embed_texts
@@ -162,7 +194,8 @@ class LocalLLMAugmentation:
                 try:
                     fact_embeddings = self._embed(fact_texts, self.config.embed_model)
                 except Exception as exc:
-                    logger.error(f"Fact embedding failed; {len(fact_texts)} facts not stored: {exc}")
+                    logger.error("Fact embedding failed; %d facts not stored: %s",
+                                 len(fact_texts), _format_exc(exc))
                 if fact_embeddings is not None and (
                         len(fact_embeddings) != len(fact_texts) or not all(fact_embeddings)):
                     logger.error("Fact embedding returned an empty or short result; facts not stored")
@@ -252,7 +285,8 @@ CRITICAL: Return ONLY the JSON array, nothing else. No markdown, no explanation.
                 return content or reasoning
 
         except Exception as exc:
-            logger.error(f"Local LLM augmentation failed: {exc}", exc_info=True)
+            logger.error("Local LLM augmentation failed: %s", _format_exc(exc),
+                         exc_info=True)
             return None
 
     def _parse_response(self, response: str) -> list[dict[str, Any]]:
