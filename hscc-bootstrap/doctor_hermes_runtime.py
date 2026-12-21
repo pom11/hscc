@@ -33,7 +33,6 @@ from __future__ import annotations
 import json
 import os
 import plistlib
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -105,29 +104,14 @@ def _run(argv: list) -> "subprocess.CompletedProcess":
 def _patch_subjects(patches_dir: Path) -> list:
     """The ``Subject:`` line of every carrier patch, prefix stripped.
 
-    ``git am`` keeps a patch's subject as the commit subject verbatim, so these
-    strings are exactly what ``git log --format=%s`` must show above the pin.
+    DERIVATION MOVED to ``apply_patches.patch_subjects`` (RT-6, t_d5c598c1):
+    the writer now decides "already applied, skip" with this exact predicate,
+    and the row decides green/red with it — one derivation or the two drift
+    (a drift = the writer skips a patch this row still calls missing).
+    The name stays so callers and the derivation tests keep their seam.
     """
-    subjects = []
-    for patch in sorted(patches_dir.glob("*.patch")):
-        lines = patch.read_text(errors="replace").splitlines()
-        try:
-            i = next(i for i, line in enumerate(lines)
-                     if line.startswith("Subject:"))
-        except StopIteration:
-            continue
-        # mail headers fold: the subject continues on indented lines until the
-        # first non-indented one.
-        parts = [lines[i][len("Subject:"):].strip()]
-        j = i + 1
-        while j < len(lines) and lines[j][:1] in (" ", "\t"):
-            parts.append(lines[j].strip())
-            j += 1
-        subject = " ".join(p for p in parts if p)
-        # strip() FIRST: the \s* of the prefix pattern has to eat the space
-        # after "Subject:" before the optional [PATCH…] group can match.
-        subjects.append(re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip())
-    return subjects
+    import apply_patches
+    return apply_patches.patch_subjects(Path(patches_dir))
 
 
 def _read_runtime_pin(runtime_versions_path: Path, dep_key: str) -> Optional[str]:

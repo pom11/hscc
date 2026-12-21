@@ -111,3 +111,136 @@ def test_missing_patch_dir_is_fault_not_quiet_success(tmp_path, monkeypatch):
     # NOT the quiet-success shape bootstrap.sh greps for ('"ok": true') → it
     # must be a hard fault, so a fresh checkout is never silently left unpatched.
     assert "error" in res
+
+
+# ── RT-6 (t_d5c598c1): the carrier set must be RE-appliable ──────────────────
+# A once-patched runtime used to fail --check on the first already-applied
+# patch (ok:false), bootstrap.sh read that as "upstream drifted", skipped the
+# apply stage, and no NEW carrier patch could ever land again — that is how
+# 0014 stayed missing from the live runtime while sitting in this set since
+# #1028. These tests pin the skip-already-applied rule and the 0014 pin the
+# card demands.
+
+
+def _make_series(tmp_path, subjects):
+    """Roll N sequential commits (independent files) as N format-patch files."""
+    src = tmp_path / "src"
+    _init_repo(src)
+    out = tmp_path / "carrier"
+    out.mkdir()
+    for i, subj in enumerate(subjects):
+        (src / f"g{i}.txt").write_text(f"content {i}\n")
+        _git(src, "add", "-A")
+        _git(src, "commit", "-qm", subj)
+    _git(src, "format-patch", f"-{len(subjects)}", "-o", str(out))
+    return sorted(out.glob("*.patch"))
+
+
+def test_carrier_apply_set_includes_0014():
+    """RT-6 pin: 0014 (worker startup fatal books named reason) is IN the
+    hermes apply set. The set is a glob over patches/hermes, so this fails
+    the moment the artifact is dropped or renamed off the 0014 prefix."""
+    patches = apply_patches.list_patches("hermes")
+    n0014 = [p for p in patches if p.name.startswith("0014-")]
+    assert n0014, f"0014 missing from {set(apply_patches.list_patches('hermes'))!r}"
+    subject = apply_patches.patch_subject(n0014[0])
+    assert subject and "named reason" in subject, subject
+
+
+def test_carrier_files_and_manifest_rows_agree():
+    """Every carrier patch file has a MANIFEST row and vice-versa — 0014's
+    row (#1028) and its file may never drift apart again."""
+    import re
+    manifest = (apply_patches.REPO_ROOT / "patches" / "MANIFEST.md").read_text()
+    rows = set(re.findall(r"^\|\s*(0\d{3})\s*\|", manifest, re.M))
+    files = {p.name[:4] for p in apply_patches.list_patches("hermes")}
+    assert rows == files
+
+
+def test_check_green_when_set_already_applied(tmp_path, monkeypatch):
+    """Regression (RT-6): a fully-patched checkout must --check ok:true with
+    each patch marked already. Pre-fix, git apply --check of the applied 0001
+    failed and bootstrap.sh's '\"ok\": true' gate skipped the whole stage."""
+    series = _make_series(tmp_path, ["rt6 carrier one", "rt6 carrier two"])
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+    target = tmp_path / "target"
+    _init_repo(target)
+    assert apply_patches.apply_set("carrier", target, check=False)["ok"] is True
+
+    res = apply_patches.apply_set("carrier", target, check=True)
+    assert res["ok"] is True, res
+    assert all(x.get("already") is True for x in res["patches"]), res["patches"]
+
+
+def test_apply_skips_applied_and_lands_the_new_patch(tmp_path, monkeypatch):
+    """The RT-6 story in miniature: runtime already carries carrier one; a
+    re-bootstrap with the grown set (one + two) must SKIP one and LAND two."""
+    series = _make_series(tmp_path, ["rt6 carrier one", "rt6 carrier two"])
+    first = tmp_path / "first"
+    first.mkdir()
+    (first / series[0].name).write_text(series[0].read_text())
+    monkeypatch.setitem(apply_patches.SETS, "carrier", first)
+    target = tmp_path / "target"
+    _init_repo(target)
+    apply_patches.apply_set("carrier", target, check=False)  # one only
+
+    # Grow the set in place (a #1028-style carry), then re-run it.
+    grown = tmp_path / "grown"
+    grown.mkdir()
+    for p in series:
+        (grown / p.name).write_text(p.read_text())
+    monkeypatch.setitem(apply_patches.SETS, "carrier", grown)
+    res = apply_patches.apply_set("carrier", target, check=False)
+    assert res["ok"] is True, res
+    assert res["applied_count"] == 1, res  # only the missing patch was committed
+    assert res["patches"][0].get("skipped") == "already in history"
+    assert res["patches"][1]["applied"] is True and "skipped" not in res["patches"][1]
+    assert (target / "g0.txt").exists() and (target / "g1.txt").exists()
+
+
+def test_apply_is_idempotent_second_pass_is_a_noop(tmp_path, monkeypatch):
+    """Two consecutive full applies leave the tree and history identical."""
+    series = _make_series(tmp_path, ["rt6 idem a", "rt6 idem b"])
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+    target = tmp_path / "target"
+    _init_repo(target)
+    assert apply_patches.apply_set("carrier", target, check=False)["ok"] is True
+    before = _git(target, "rev-parse", "HEAD").stdout
+
+    res = apply_patches.apply_set("carrier", target, check=False)
+    assert res["ok"] is True and res["applied_count"] == 0, res
+    assert _git(target, "rev-parse", "HEAD").stdout == before
+
+
+def test_drift_still_fails_loud_beside_applied_sibling(tmp_path, monkeypatch):
+    """The skip rule must never mask real drift: an applied sibling plus an
+    unapplicable patch is still ok:false, failed_on the drifting one."""
+    series = _make_series(tmp_path, ["rt6 drift a", "rt6 drift b"])
+    first = tmp_path / "first"
+    first.mkdir()
+    (first / series[0].name).write_text(series[0].read_text())
+    monkeypatch.setitem(apply_patches.SETS, "carrier", first)
+    target = tmp_path / "target"
+    _init_repo(target)
+    apply_patches.apply_set("carrier", target, check=False)  # a lands
+    # Upstream moves g1 out from under patch b.
+    (target / "g1.txt").write_text("conflicting upstream content\n")
+    _git(target, "commit", "-aqm", "upstream moved g1")
+
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+    res = apply_patches.apply_set("carrier", target, check=False)
+    assert res["ok"] is False and res["failed_on"] == series[1].name, res
+    # a was skipped, not re-am'd: exactly the two legit commits + the move
+    subs = _git(target, "log", "--format=%s").stdout
+    assert subs.count("rt6 drift a") == 1
+
+
+def test_apply_history_unreadable_fails_loud(tmp_path, monkeypatch):
+    """'cannot read history' must not read as 'nothing applied'."""
+    series = _make_series(tmp_path, ["rt6 hist a"])
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+    target = tmp_path / "target"
+    _init_repo(target)
+    monkeypatch.setattr(apply_patches, "_history_subjects", lambda t: None)
+    res = apply_patches.apply_set("carrier", target, check=False)
+    assert res["ok"] is False and "history" in res["error"], res
