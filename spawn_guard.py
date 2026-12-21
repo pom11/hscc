@@ -17,14 +17,13 @@ BEFORE anything forks, when the argv would exec a forbidden program:
   * ``launchctl``            — any verb; reads belong behind a stub too
                                (bootout/kickstart are how the fleet's
                                daemons actually die).
-  * ``sparkrun``             — when it resolves to the host's LIVE CLI
-                               (bare names resolve through PATH, exactly as
-                               the exec would). A test's own fake under its
-                               tmp dir resolves elsewhere and passes — the
-                               sanctioned fake-canary idiom
-                               (test_serving_lazy_topology et al.) stays
-                               green; a fake that could reach the real CLI
-                               is what this guard exists to stop.
+  * ``sparkrun``             — by NAME, fail-closed and host-independent:
+                               a bare ``sparkrun`` argv is blocked whether
+                               or not this host has the CLI installed (the
+                               missing stub must be LOUD on CI too). The
+                               one exemption is an argv[0] that is an
+                               EXISTING path other than the host's live
+                               CLI — a test's own fake under its tmp dir.
   * a hermes-GATEWAY argv    — the hermes CLI (wrapper name ``hermes`` or
                                module form ``-m hermes_cli.main``) naming
                                the ``gateway`` subcommand. ``run``/``serve``/
@@ -99,21 +98,20 @@ def blocked_reason(argv):
                     "server behind a python argv[0]; stub the seam")
 
     if prog == "sparkrun":
-        live = _live_sparkrun()
         resolved = _resolve(toks[0])
-        # Decides the way the EXEC itself would, then blocks only what could
-        # actually reach the operator's CLI:
-        #   * resolves to the live CLI (bare name through PATH — exactly the
-        #     12:47 incident —, absolute path, or symlink)  -> blocked
-        #   * resolves somewhere else (a test's fake under tmp_path, the
-        #     sanctioned fake-canary idiom)                -> free
-        #   * resolves NOWHERE (bare name with no sparkrun installed, or a
-        #     nonexistent absolute path)                    -> free: exec
-        #     raises [Errno 2]; a dead argv is not an incident.
-        if live is not None and resolved == live:
-            return _why(f"sparkrun argv resolving to the host's LIVE CLI "
-                        f"({live}) — argv {list(toks)!r}; stub the seam or "
-                        "point the test at a fake under tmp_path")
+        # Blocked UNCONDITIONALLY on the name — never a host-conditional
+        # decision (a CI runner without sparkrun installed still fails the
+        # missing stub LOUD instead of letting a FileNotFoundError surface
+        # from production code, t_d3567f87 CI measured it). The ONE
+        # exemption is argv[0] as an EXISTING path that is NOT the host's
+        # live CLI: a test's own fake under its tmp dir (the sanctioned
+        # fake-canary idiom). A bare name (live or not resolvable), or an
+        # absolute path that IS the live CLI, is the operator's control
+        # plane.
+        if resolved is None or resolved == "MISSING" or resolved == _live_sparkrun():
+            return _why("sparkrun argv — a test never needs the sparkrun "
+                        f"CLI (resolved to {resolved!r}); stub the seam or "
+                        "point the test at a fake script under tmp_path")
     return None
 
 

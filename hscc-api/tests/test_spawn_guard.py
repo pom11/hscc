@@ -102,12 +102,17 @@ class TestDetectionPredicateIsArgvBased:
         reason = sg.blocked_reason([str(live), "proxy", "start", "--restart"])
         assert reason and "sparkrun" in reason
 
-    def test_nonexistent_absolute_path_is_free(self, spawn_guard):
-        # Exec-faithful: an absolute argv[0] that does not exist dies at the
-        # fork with [Errno 2] — a dead argv is not an incident.
+    def test_nonexistent_absolute_path_is_named(self, spawn_guard):
+        # Fail-CLOSED on the name: an absolute argv[0] that does not exist
+        # would raise [Errno 2] from production code — but a test that
+        # NAMED sparkrun has a missing stub, and the guard's whole job is
+        # making that LOUD. A host without sparkrun installed (e.g. CI)
+        # gets the SAME verdict as one with it — no host-conditional
+        # posture (measured on t_d3567f87 CI).
         sg = _guard(spawn_guard)
-        assert sg.blocked_reason(["/nonexistent-prefix/sparkrun", "proxy",
-                                  "stop"]) is None
+        reason = sg.blocked_reason(["/nonexistent-prefix/sparkrun", "proxy",
+                                    "stop"])
+        assert reason and "sparkrun" in reason
 
     def test_launchctl_absolute_path_is_named(self, spawn_guard):
         sg = _guard(spawn_guard)
