@@ -2445,6 +2445,51 @@ _HERMES_RUNTIME_PIN_CHECK_NAME = "hermes runtime pin (pinned tag + carrier patch
 _MEMORI_ENVS_CHECK_NAME = "memori SDK in every env (managed installs + runtime venv)"
 _GATEWAY_PLIST_ENV_CHECK_NAME = "gateway plist HSCC env block (caps + memori augment)"
 
+#: Fallback for the MT-5 row name when its feature module cannot be imported
+#: (t_b4d646e7). Must stay equal to ``doctor_memori.CHECK_NAME`` — pinned by
+#: tests/test_doctor_memori_t_b4d646e7.py (same equality-pin convention as
+#: _PROCESS_POSTURE_CHECK_NAME).
+_MEMORI_CHECK_NAME = "memori (capture, augmentation, prefetch, last 24h)"
+
+
+def _load_doctor_memori():
+    """Import the memori-truth row module (t_b4d646e7).
+
+    The verdict lives with the reader: ``doctor_memori.py`` owns which log
+    lines count as an augmentation ok/no-list/failed, which state.db files
+    carry the prefetch denominator, and which threshold each named finding
+    cites. Returns None when the module is not deployed next to bootstrap —
+    the row then reports itself UNVERIFIABLE rather than vanishing.
+    """
+    try:
+        import doctor_memori
+        return doctor_memori
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        return None
+
+
+def _refused_memori_check() -> dict:
+    """In-suite stand-in for the memori row when no seam was injected.
+
+    Its real inputs are the operator's live state.db files, the shared memori
+    DB, and the gateway agent log — reading them inside a suite would let the
+    live fleet decide the suite's assertions (and pay a scan of hundreds of
+    thousands of message rows). An ERROR naming the seam, never a silent pass.
+    """
+    mod = _load_doctor_memori()
+    refused_hook = getattr(mod, "refused", None)
+    if callable(refused_hook):
+        verdict = refused_hook()
+        if isinstance(verdict, dict):
+            return verdict
+    return {"name": _MEMORI_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "memori row refused inside a pytest process — inject "
+                      "_memori_check",
+            "fix": "Pass _memori_check=lambda: {...}, or call "
+                   "doctor_memori.doctor_check(root=<tmp fixture>) against a "
+                   "fixture home; a suite must never open the operator's "
+                   "live state.db, memori DB or gateway log."}
+
 
 def _load_doctor_hermes_runtime():
     """Import ``hscc-bootstrap/doctor_hermes_runtime.py`` for the t_ca46414d rows.
@@ -2871,6 +2916,30 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
         missing_detail="hscc-bootstrap/doctor_hermes_runtime.py not importable "
                        "— whether the gateway plist still carries the HSCC "
                        "env block cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # MT-5 (t_b4d646e7): is memori's capture/augmentation/prefetch pipeline
+    # actually producing? Three measurements over a 24 h window — facts written
+    # (memori_entity_fact), augmentation ok/no-list/failed (the gateway agent
+    # log's local_augmentation lines), and the prefetch hit-rate (user turns
+    # whose api_content carries the auto-recall marker, the reviewer's
+    # counting). Every missed threshold is a NAMED finding; a zero-denominator
+    # hit-rate is UNCHECKED, never 100%. The 2026-06-13 capture cutoff and the
+    # "hit-rate UNVERIFIABLE" review finding are the two incident classes this
+    # row retires. Reads are READ-ONLY mode=ro URIs throughout (card rule).
+    # hermes_home ONLY, no hscc_dir: nothing here reads ~/.hscc — the memori
+    # config/DB, the logs and the state.db files all live under the home the
+    # gateway/hermes were launched with (budget_hook precedent: a handed root
+    # IS a root those writers reach).
+    doctor_rows.FeatureCheckRow(
+        key="memori", seam_kwarg="_memori_check",
+        row_kwargs=("hermes_home",),
+        loader="_load_doctor_memori",
+        refusal="_refused_memori_check",
+        fallback_name="_MEMORI_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_memori.py not importable — "
+                       "whether memori capture, augmentation and prefetch are "
+                       "producing cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
 ]
