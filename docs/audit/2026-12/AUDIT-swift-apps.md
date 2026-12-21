@@ -139,8 +139,8 @@ are capped at High and labeled CONFIRMED (code path deterministic, cited) or UNV
 
 ## Method / coverage statement
 
-- Path-registry cross-check executed and green:
-  `hscc-api/tests/_swift_clients_route_crosscheck_t_569e927f.py` parses every
+- Path-registry cross-check executed and green, as a COLLECTED test:
+  `hscc-api/tests/test_swift_clients_route_crosscheck_t_569e927f.py` parses every
   `ROUTES.append((...))` server registration (inline, named-constant and
   table-loop forms — 101 patterns) and all 60 client call sites
   (`HSCCClient.get/post` literals incl. interpolation fills, plus the

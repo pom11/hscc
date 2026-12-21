@@ -1,18 +1,25 @@
-"""AUDIT t_569e927f probe (NOT a collected test — underscore prefix).
+"""AUDIT t_569e927f crosscheck gate (collected test).
 
 Cross-checks the Swift apps' path literals against the server's own
 ``ROUTES.append(("METHOD", re.compile(r"…"), handler))`` registrations, purely by
 parsing files: no module is imported, no subprocess is spawned, no env or HOME
 state is read (audit safety directive of 12:5x/13:1x).
 
-Why this probe exists: ``test_contract_swift_routes.py`` gates client call sites
-against two HAND-MAINTAINED tables, and nothing in the suite checks the other
-direction — that every path a Swift client can actually send is a route the
+Why this gate exists: ``test_contract_swift_routes.py`` gates client call sites
+against two HAND-MAINTAINED tables, and nothing else in the suite checks the
+other direction — that every path a Swift client can actually send is a route the
 server registers at all. A client calling a removed/renamed route ships silently
 and fails at runtime on the phone (with the F-1 finding, a 404 there is also
 pinned as a working host).
 
-Usage:  python3 hscc-api/tests/_swift_clients_route_crosscheck_t_569e927f.py
+This is a GREEN regression gate, not an AUDIT repro: it asserts correct
+behaviour and passes today (measured: 101 server patterns, 60 client sites,
+0 unmatched), so it carries no xfail marker — a strict xfail on a passing test
+would only invert the gate (XPASS = failure) and let drift ship unfelt. The
+xfail-strict convention applies to bug repros; a gate that holds should stay
+red-on-break.
+
+Usage:  python3 hscc-api/tests/test_swift_clients_route_crosscheck_t_569e927f.py
 Exit 0 = every client path resolves to a registered (method, pattern) pair.
 """
 import re
@@ -136,19 +143,16 @@ def widget_paths():
     return out
 
 
-def main():
+def crosscheck():
+    """Return (n_server_routes, n_client_calls, [(method, path, where), ...])."""
     routes = server_routes()
-    compiled = []
-    for method, pat, src in routes:
-        try:
-            compiled.append((method, re.compile(pat), f"{src}:{pat}"))
-        except re.error:
-            print(f"!! server pattern fails to compile: {src}: {pat}")
-    print(f"server: {len(routes)} ROUTES.append patterns parsed")
+    # a server pattern that fails to compile can never match a client path;
+    # it is dropped from `compiled`, so any client call depending on it shows
+    # up in `bad` rather than being silently skipped
+    compiled = [(m, re.compile(p), s) for m, p, s in routes if _compiles(p)]
 
     calls = client_calls() + widget_paths()
-    print(f"client: {len(calls)} call sites / widget paths parsed")
-    bad = 0
+    bad = []
     for method, path, where in calls:
         # concrete fill: replace interpolation groups with a sample segment
         filled = SWIFT_INTERP.sub("t_sample123", path)
@@ -158,9 +162,41 @@ def main():
                 ok = True
                 break
         if not ok:
-            bad += 1
-            print(f"NO ROUTE: {method} {path}  <- {where}")
-    print(f"unmatched: {bad}")
+            bad.append((method, path, where))
+    return len(routes), len(calls), bad
+
+
+def _compiles(pat: str) -> bool:
+    try:
+        re.compile(pat)
+        return True
+    except re.error:
+        return False
+
+
+def test_swift_client_paths_resolve_to_registered_routes():
+    """Every Swift client path literal matches a server-registered route.
+
+    Correct behaviour asserted: no client call site (or widget path) points at
+    a (method, path) the hscc-api server never registers. Red means drift:
+    a route was removed/renamed server-side while a client still calls it, or
+    a new client path was added with no route behind it.
+    """
+    n_routes, n_calls, bad = crosscheck()
+    assert n_routes > 0, "server route parser found nothing — regex drifted"
+    assert n_calls > 0, "client call parser found nothing — regex drifted"
+    assert not bad, "Swift client paths with no registered server route:\n" + "\n".join(
+        f"  {method} {path}  <- {where}" for method, path, where in bad
+    )
+
+
+def main():
+    n_routes, n_calls, bad = crosscheck()
+    print(f"server: {n_routes} ROUTES.append patterns parsed")
+    print(f"client: {n_calls} call sites / widget paths parsed")
+    for method, path, where in bad:
+        print(f"NO ROUTE: {method} {path}  <- {where}")
+    print(f"unmatched: {len(bad)}")
     return 1 if bad else 0
 
 
