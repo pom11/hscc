@@ -55,9 +55,16 @@ class LocalAugmentationConfig:
     """Configuration for local LLM-based augmentation."""
     api_url: str = DEFAULT_API_URL
     model: str = DEFAULT_MODEL
-    max_tokens: int = 2048
+    # 2048 truncated whole fact lists at max_tokens: 18 gateway-logged
+    # "No fact list in LLM response" failures over 12-20/21 against 29
+    # successes, each logged reply a valid list whose tail was cut mid-value.
+    # A 20-message conversation extracts 15-20 facts, comfortably past 2048
+    # tokens. 8192 costs nothing unspent. The timeout rises with it: a longer
+    # completion needs longer to generate, and augmentation is a background
+    # capture write, so a generous ceiling is cheap and a short one loses facts.
+    max_tokens: int = 8192
     temperature: float = 0.3
-    timeout_seconds: int = 120
+    timeout_seconds: int = 300
     embed_model: str = DEFAULT_EMBED_MODEL
 
 
@@ -307,4 +314,46 @@ CRITICAL: Return ONLY the JSON array, nothing else. No markdown, no explanation.
                 continue
             if isinstance(value, list):
                 return value
+        # No candidate parses whole. If a list STARTS, salvage its complete
+        # leading objects instead of discarding the reply: a truncation at
+        # max_tokens kills only the object cut mid-way, and every object
+        # before it was generated complete and valid. (Measured 2026-12-20/21:
+        # 18 such replies were thrown away whole.)
+        start = text.find("[")
+        if start != -1:
+            salvaged = LocalLLMAugmentation._salvage_complete_objects(text[start:])
+            if salvaged:
+                logger.warning(
+                    "Fact list truncated mid-tail; salvaged %d complete object(s), "
+                    "dropped the rest", len(salvaged))
+                return salvaged
         return None
+
+    @staticmethod
+    def _salvage_complete_objects(text: str) -> list | None:
+        """Every complete JSON object at the head of a truncated ``[...]`` list.
+
+        Walks the array from the first ``{`` with ``raw_decode`` and stops at
+        the first object that does not parse whole — the tail. The tail object
+        is never included, so a truncated fragment can never be stored as a
+        half-fact. Returns None when not one complete object survives (an
+        empty salvage is the same nothing as no salvage, and the caller's
+        warning then names the unparseable reply).
+        """
+        if not text.startswith("["):
+            return None
+        decoder = json.JSONDecoder()
+        objects: list = []
+        idx, n = 1, len(text)
+        while True:
+            while idx < n and text[idx] in " \t\r\n,":
+                idx += 1
+            if idx >= n or text[idx] != "{":
+                break
+            try:
+                obj, end = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                break  # tail cut mid-object — drop it and stop
+            objects.append(obj)
+            idx = end
+        return objects or None
