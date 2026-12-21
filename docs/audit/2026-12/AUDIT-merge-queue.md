@@ -33,7 +33,7 @@ Code under audit (pinned):
 
 ## Findings
 
-### F1. The merge-step draft-guard hold drops the `pre_push_sha` it has in hand — the one field the #778 lag-fix needs — on the direct (post-push) call path — **MEDIUM, CONFIRMED-by-read, UNVERIFIED end-to-end**
+### F1. The merge-step draft-guard hold drops the `pre_push_sha` it has in hand — the one field the #778 lag-fix needs — on the direct (post-push) call path — **MEDIUM, CONFIRMED**
 
 - **Where**: `hscc_daemon/merge_queue.py:4868-4880` (the draft-guard read-failed
   hold) vs the function parameter `pre_push_sha` at `:4684`; every OTHER
@@ -67,10 +67,23 @@ Code under audit (pinned):
   every other hold.
 - **Severity rationale**: MEDIUM, not CRITICAL — no wrong code can land; the
   failure is a false release + re-gate, and it needs two coincidences
-  (guard read fails AND next-tick head read still lags). Not reproduced
-  end-to-end: forcing a lagged re-read past `pr_view_settled` requires
-  driving the whole post-push sequence with a per-call views queue (the
-  `views=` fixture), and the misclassification sits one resume later.
+  (guard read fails AND a later head read still lags).
+- **Repro (GREEN, this card)**:
+  `hscc_daemon/tests/test_merge_queue_draft_guard_lag_sha_t_a104d8ee.py`
+  (4 passed, 2.1 s, fakes + a LOCAL git pair only — the gh-fake assertion
+  and the run's `SPARKRUN FENCE` / `GH PROBE FENCE` lines print in-suite):
+  1. `test_guard_hold_on_the_direct_path_records_no_lag_sha` — one FULL
+     tick from a fresh FIFO entry drives the direct path to the guard hold
+     (the push really moves the local origin); the resulting
+     `in_flight` claim carries `pushed_sha` but has **no `pre_push_sha`
+     field**.
+  2. `test_lagged_read_after_that_hold_false_releases_the_claim` — next
+     tick, a head read still serving the pre-push sha: the validated
+     claim is RELEASED (`result == "waiting"`, log
+     "head moved from the pushed …") — the false foreign-push release.
+  3. CONTROL `test_control_same_reads_with_the_field_hold` — the
+     identical physical reads against the claim with the field recorded
+     (what every other hold writes) classify `"stale"` and HOLD.
 - **Minimal fix shape (NOT applied — read-only card)**: pass the
   `pre_push_sha` parameter at `:4875-4876` instead of the entry field.
 
@@ -91,14 +104,53 @@ Code under audit (pinned):
   prescribes a fix that cannot flip readiness, since `_pr_ready` `:1821`
   refuses drafts, so a re-added draft re-enters the wait list
   (`process_entry:3426`) and re-expires on the next budget.
-- **Repro (read-level, this card)**: the sequence is pure ledger + one
-  `_waiting_reason` classification — a draft waiting entry with
-  `enqueued_at` past budget reaches `:4385` with `info.get("isDraft")`
-  True. No branch prevents it. (A fenced pytest is offered as the fix-card's
-  RED test; driving `_drain_waiting` with a `FakeGh` draft view + a stale
-  `enqueued_at` needs ~20 lines against the existing fixtures.)
+- **Repro (GREEN, this card)**: a fenced pytest lives in the
+  `test_draft_waiting_entry_expires_with_a_misdiagnosing_comment` test
+  below-F1's (same file) — driving `_drain_waiting` with a
+  `FakeGh` draft view + a stale `enqueued_at`, asserting the drop and the
+  misdiagnosing comment body verbatim.
 - **Severity**: LOW — one comment per 24 h per PR, no lost merge
-  correctness; the entry leaves the queue either way.
+  correctness; the entry leaves the queue either way. **CONFIRMED** (the
+  fenced test above passes on this card: 4 passed, 2.1 s).
+
+### F3. A ci-pending RELEASE leaves the claim's `stage`/`pushed_sha`/`ci_since` on the WAITING entry, and the next claim promotes them verbatim into `in_flight` — a restart in the claim→grade window resumes from the STALE pushed head instead of re-grading — **LOW-MEDIUM, CONFIRMED-by-read**
+
+- **Where**: every ci-pending release calls
+  `_requeue_waiting(state_path, project, entry)` with the CLAIM dict as
+  `entry` — `:4703`, `:4737`, `:4754`, `:4772`, `:4804`, `:4822`, `:4834`,
+  `:4854`, `:4881`; `_requeue_waiting` (`:3697-3712`) appends that dict
+  WITHOUT stripping any flight field. The tick's recovery block keys a
+  live claim purely on `stage == CI_PENDING_STAGE` (`:5521-5527`) and the
+  resume block on the same (`:5702-5707`); the claim step promotes the
+  full entry verbatim (`:5829-5830`, and `_claim_entry` `:5145-5158`).
+  `enqueued_at` is likewise never re-stamped between wait-list and FIFO
+  (`add_to_queue` is the only writer, `:585`/`:5679-5686`) — the 24 h
+  budget is TOTAL queue time, which the expiry comment states honestly
+  ("It entered the queue at…") but `waiting_budget_s`'s docstring
+  ("seconds an entry may stay in project's wait list", `:4193`) does not.
+- **Business logic (what SHOULD happen)**: a released wait-list entry is
+  no longer a pushed-head claim — its validation belongs to a head that
+  may no longer exist. Until a fresh grade runs, nothing may treat it as
+  a validated claim. Today it carries `stage="ci-pending"` + the old
+  `pushed_sha`/`ci_since`, and a daemon restart in the window between
+  the claim write (`:5830`) and the grade path's first
+  `_update_flight(stage="rebasing")` (`:3437`) makes the next daemon's
+  recovery read `stage="ci-pending"` — "NOT a dead run" — and the resume
+  path then decides on the STALE `pushed_sha`: a head that still equals
+  it merges without a fresh draft guard re-auth question being due (the
+  merge's own read covers that, `:4868`), and a head that moved
+  false-releases again with "head moved from the pushed …" (same harm as
+  F1.2, from an even older reference).
+- **Why not reproduced (yet)**: the window between claim and
+  stage-stamp is one `gh pr view` wide; killing the tick inside it needs
+  a runner hook (the existing `_fake_subprocess` machinery hooks the
+  GATE, not this gap). A fix-card can force it by claiming a planted
+  poisoned FIFO entry and raising from a `pr_view_settled` stub on the
+  first read, then re-running `tick()` — the claim's stage is asserted to
+  still be `ci-pending` at that point, which is the whole defect; every
+  field trace above is line-pinned here.
+- **Severity**: LOW-MEDIUM — needs a restart inside a sub-second window;
+  the merge authority's own re-reads keep wrong code from landing.
 
 ## Verified-clean seams
 
@@ -147,14 +199,38 @@ Reading so far (code read at `b2330ebd25`, listed for coverage):
   never pushed on a conflict (push only runs on the ok path, `:3486` /
   `:3667`).
 
-## Open threads (in progress)
+## Open threads, closed (each read to the end, no further finding)
 
-- Where `enqueued_at` is (re)stamped across `waiting → FIFO → waiting` —
-  whether the 24 h clock is per-wait or total-queue (drain comment at
-  `:4329` claims original wait-list order + `enqueued_at` ranking).
-- Stale in-flight fields (`stage`, `pushed_sha`, `ci_since`) riding a released
-  claim back through waiting → FIFO → next claim: which surfaces read them
-  early (`tick`'s recovery at `:5521-5527` and the resume check at
-  `:5702-5707` key on `stage == "ci-pending"`).
-- `_prepare_head` / `ensure_worktree` reset discipline between grade
-  attempts.
+- **Where `enqueued_at` is stamped** — only `add_to_queue` (`:585`) and the
+  auto-enqueue writer (`:5684`) stamp it; no wait-list round re-stamps, so
+  the 24 h budget is TOTAL queue time (folded into F3 as the docstring
+  divergence — the user-facing comment itself is honest).
+- **Stale in-flight fields across a release** — became **F3**.
+- **`ensure_worktree` / `_prepare_head` (`:2001-2044`)** — CLEAN: the queue
+  worktree is FETCH-origin-pruned every grade attempt and
+  `_prepare_head` checks out `--detach --force FETCH_HEAD`, so every
+  attempt re-begins from the CURRENT remote head; no stale local branch can
+  be pushed by a later attempt.
+- **Batch claim/release mechanics (`:5113-5158`, `:5161+`)** — reviewed;
+  members are released/re-claimed whole, the batch record is one claim,
+  the per-PR phase reuses the single path (`_single` → `_claim_entry`);
+  no new lease or expiry semantics introduced.
+- **`_retry_or_drop` (`:4511-4541`)** — bounded at
+  `MAX_ERROR_ATTEMPTS = 3`, claim-revalidated under the lock before
+  re-queuing; an expired attempt count lands a terminal `error` `last`
+  row rather than an endless retry loop. Clean.
+- **Auto-enqueue vs waiting (`:5672-5678`)** — a waiting PR that went
+  green is MOVED to the FIFO, never duplicated; a `remove`d PR's
+  re-discovery is gated by `_auto_enqueue_suppressed` (`:3091`) reviewed.
+  Clean.
+
+## Repro / evidence
+
+    cd <this worktree>
+    HSCC_STATE_DIR=$(mktemp -d) \
+      ~/.hermes/hermes-agent/venv/bin/python -m pytest -q \
+      hscc_daemon/tests/test_merge_queue_draft_guard_lag_sha_t_a104d8ee.py
+    # 4 passed — SPARKRUN FENCE + GH PROBE FENCE both print 0-live.
+
+F3's repro is deliberately NOT attempted this card (needs a kill-timing
+runner hook; the window and every field trace are line-pinned above).
