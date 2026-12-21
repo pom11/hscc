@@ -38,6 +38,26 @@ an absent/unreadable/junk file resolves to the default. The count
 resets the moment the row verifies anything (reset-on-verify), so a row
 that flickers blind-verified-blind never matures a finding.
 
+## What counts as ONE pass (RT-1c count law)
+
+A pass is a NEW blind observation, not a call to `hscc status`. A blind
+row advances its counter only when:
+
+- its observed **stamp changes** — the daemon ran again and stayed
+  blind, i.e. a real cycle happened; or
+- a full **cadence cycle** (the stream's interval, 600 s floor for rows
+  without one) has elapsed since its last advance — the arm for rows
+  whose identity can never move (never-stamped; stale with a frozen
+  stamp).
+
+So three quick reads of the SAME blind state are ONE count — reading
+speed never manufactures a finding — while an unwatched blind daemon
+still matures one, one cycle at a time. Each advance persists the
+last-counted `stamp` and `last_counted` time in the ledger entry;
+rendering is decoupled from counting: once a row sits at N, its finding
+shows on EVERY render, advanced or not — an unread status cannot hide
+one.
+
 ## Files
 
 - `~/.hscc/report-audit-counters.json` — the per-row blind-run counters,
