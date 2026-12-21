@@ -10,7 +10,10 @@ the DESIGN ("Mutating without --apply is refused with the plan printed").
 Commands:
     new     <name>  wire repo + board + roadmap + registry (idempotent)
     list            name, repo, board, topic, health (read-only)
-    remove  <name>  registry entry only — NEVER deletes the repo or the topic
+    remove  <name>  registry entry only by default — NEVER deletes the repo
+                    or the topic; ``--purge`` is the real retirement verb
+                    (W2-5, t_cfd0d762): board -> orch profile -> waker map ->
+                    queue entry -> registry entry LAST
     repair  <name>  same as re-running `new` on an existing (possibly partial)
                     project — fills only what is missing
     pull/push       safe fast-forward pull / gated branch push of registered repos
@@ -221,35 +224,122 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# remove — registry entry only, never the repo or the topic
+# remove — registry entry only by default; --purge is the full retirement (W2-5)
 # --------------------------------------------------------------------------- #
 
 def cmd_remove(args: argparse.Namespace) -> int:
     name = args.name
+    purge = bool(getattr(args, "purge", False))
 
-    plan_lines = [
-        f"flightdeck project remove {esc(name)}",
-        "  this removes the REGISTRY ENTRY only.",
-        "  it does NOT delete the git repo.",
-        "  (the registry 'topic' field is cleared too — Telegram is removed.)",
-    ]
-    if not args.apply:
-        plan_lines.append("")
-        plan_lines.append("plan printed; nothing performed.")
-        plan_lines.append("pass --apply to remove the registry entry.")
-        make_console().print(panel("project remove — plan", "\n".join(plan_lines)))
+    if not purge:
+        plan_lines = [
+            f"flightdeck project remove {esc(name)}",
+            "  this removes the REGISTRY ENTRY only.",
+            "  it does NOT delete the git repo.",
+            "  (the registry 'topic' field is cleared too — Telegram is removed.)",
+            "  to retire the project for real (board, orch profile, waker map,",
+            "  queue entry too): add --purge.",
+        ]
+        if not args.apply:
+            plan_lines.append("")
+            plan_lines.append("plan printed; nothing performed.")
+            plan_lines.append("pass --apply to remove the registry entry.")
+            make_console().print(panel("project remove — plan", "\n".join(plan_lines)))
+            return 0
+
+        try:
+            registry.remove_project(name, path=args.registry)
+        except registry.ProjectNotFoundError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        make_console().print(status_panel(
+            f"removed registry entry for {esc(repr(name))}. The repo and topic are untouched.",
+            status="ok", title="project remove"))
         return 0
 
+    return _cmd_remove_purge(args, name)
+
+
+def _cmd_remove_purge(args: argparse.Namespace, name: str) -> int:
+    """`project remove --purge` — retire every artifact `new` created, except
+    the repo (survives by design). Registry entry goes LAST so a mid-way crash
+    leaves a repairable state, never an orphan (t_cfd0d762 / W2-5)."""
     try:
-        registry.remove_project(name, path=args.registry)
+        proj = registry.get_project(name, path=args.registry)
     except registry.ProjectNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
+    board = proj.board or name
+
+    # Guard: the 'default' board is hermes' own — never purge a project that
+    # claims it (same refusal hermes' remove_board makes, made before the
+    # other steps so nothing else is touched first).
+    if board == "default":
+        print("error: refusing to purge — the project's board is 'default', "
+              "which cannot be removed.", file=sys.stderr)
+        return 2
+
+    # Guard (apply only — a dry run must always print its plan): the repo
+    # must be clean/committed before anything is deleted.
+    if args.apply:
+        dirty_note = _purge_repo_guard(proj.repo, getattr(args, "run", None))
+        if dirty_note:
+            print(f"error: refusing to purge {name!r}: {dirty_note}",
+                  file=sys.stderr)
+            return 2
+
+    steps = project_lifecycle.purge_project(
+        name,
+        board=board,
+        registry_path=args.registry,
+        _run=getattr(args, "run", None),
+        _kanban=getattr(args, "kanban", None),
+        waker_path=getattr(args, "waker_path", None),
+        queue_path=getattr(args, "queue_path", None),
+        dry_run=not args.apply,
+    )
+
+    lines = [f"flightdeck project remove --purge {esc(name)}", ""]
+    failed = False
+    for st in steps:
+        rc = st["status"]
+        failed = failed or rc == "failed"
+        note = f"  — {esc(st['note'])}" if st.get("note") else ""
+        lines.append(f"  {st['step']:<22} {esc(rc)}{note}")
+    if not args.apply:
+        lines += ["", "plan printed; nothing performed.",
+                  "pass --apply to purge the project."]
+        make_console().print(panel("project remove --purge — plan",
+                                   "\n".join(lines)))
+        return 0
+
     make_console().print(status_panel(
-        f"removed registry entry for {esc(repr(name))}. The repo and topic are untouched.",
-        status="ok", title="project remove"))
+        "\n".join(lines),
+        status="error" if failed else "ok",
+        title="project remove --purge"))
+    if failed:
+        print("purge completed with failures — re-run `project remove "
+              "--purge --apply` after fixing the reported step (every step "
+              "is idempotent).", file=sys.stderr)
+        return 1
     return 0
+
+
+def _purge_repo_guard(repo, _run) -> str | None:
+    """Return a refusal reason when the repo is NOT clean/committed; None when
+    safe (a missing repo has nothing to lose)."""
+    from ..core import git_state
+    if not repo or not os.path.isdir(repo):
+        return None
+    if not git_state.is_repo(repo, _run=_run):
+        return None
+    dirty = git_state.uncommitted_files(repo, _run=_run)
+    if dirty:
+        shown = ", ".join(dirty[:5]) + (" …" if len(dirty) > 5 else "")
+        return f"repo {repo} has uncommitted changes ({shown})"
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -1169,9 +1259,22 @@ def build_subparser(sub: argparse._SubParsersAction) -> None:
                            epilog="example: hscc project list")
     sp.set_defaults(func=cmd_list)
 
-    sp = subsub.add_parser("remove", help="remove a REGISTRY entry (never the repo/topic)",
-                           epilog="example: hscc project remove ecofire-bc --apply")
+    sp = subsub.add_parser("remove",
+                           help="remove a REGISTRY entry; --purge also retires "
+                                "board/profile/waker-map/queue (never the repo)",
+                           epilog="example: hscc project remove ecofire-bc --apply\n"
+                                  "         hscc project remove ecofire-bc --purge --apply")
     sp.add_argument("name", help="project name in the registry")
+    sp.add_argument("--purge", action="store_true",
+                    help="retire EVERYTHING `new` created (except the repo): "
+                         "archive the board, delete the <name>-orch profile, "
+                         "drop the waker orch_map entry, drop the merge-queue "
+                         "entry, then the registry entry LAST. Refused while "
+                         "the repo has uncommitted changes.")
+    sp.add_argument("--waker-path", dest="waker_path", default=None,
+                    help=argparse.SUPPRESS)  # hidden seam for purge tests
+    sp.add_argument("--queue-path", dest="queue_path", default=None,
+                    help=argparse.SUPPRESS)  # hidden seam for purge tests
     _add_apply(sp)
     sp.set_defaults(func=cmd_remove)
 
