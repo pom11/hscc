@@ -1,5 +1,13 @@
 """t_f92fc770 — a TimeoutError through :4000 is SLOW, never a TCC verdict.
 
+SEND-BACK r2 (this file's second half): ONE slow tick stays green, but
+consecutive timeouts COUNT in the proxy stream state file; at N (default 3,
+env HSCC_PROXY_COMPLETION_HUNG_STREAK) the verdict becomes a NAMED `HUNG` —
+never TCC — the status row goes non-OK, and the remedy is the verified
+stop -> stale-clear -> plain start, never --restart. Any non-timeout answer
+resets the streak; the bookkeeping is durable by design (state file, not
+memory) and a single slow completion must never fire it.
+
 The third proxy outage of 2026-12-21 (reviewer-measured, 1h40, fixed by hand):
 a completion probe through :4000 hit TimeoutError at 18:01:08 UTC, the
 classifier named it "proxy lost Local Network permission (TCC)", the TCC path
@@ -398,3 +406,141 @@ class TestTccStopThenStart:
                 f"the TCC stop-first leg leaked into a generic tick: {c}")
         st = state_mod.read_state("proxy") or {}
         assert "tcc_blackout" not in st
+
+
+# ── SEND-BACK r2: consecutive timeouts are COUNTED, and at N they are HUNG ──
+#
+# Reviewer law (PR comment, pin list d-g): a timeout stays green for the
+# tick, BUT consecutive timeouts count in the proxy stream STATE FILE (not
+# memory — daemon restarts must not reset it); at N consecutive (default 3,
+# env-tunable) the verdict becomes a NAMED `HUNG` (never TCC): unhealthy,
+# status row non-OK, remedy = the same verified stop -> stale-clear ->
+# plain start, never --restart. Any non-timeout answer resets the streak.
+# Measured normal 0.7-16 s through :4000 — a single slow completion must
+# never fire it (that is pins (d)/(f)'s green half).
+
+import importlib  # noqa: E402  (pin (g) reloads the state module)
+
+
+def _honest_relaunch(health_mod, monkeypatch, calls):
+    """Model the honest stop used by the pin-(c) rig: the recorded pid
+    exits when `proxy stop` runs, so nothing escalates and no real PID is
+    ever signalled (the file-wide `_proxy_signal` guard stays armed)."""
+    stopped = {"v": False}
+    monkeypatch.setattr(health_mod, "_proc_alive",
+                        lambda pid: not stopped["v"])
+
+    def run(argv, **kw):
+        calls.append(list(argv))
+        if argv[1:3] == ["proxy", "stop"]:
+            stopped["v"] = True
+        return {"ok": True, "output": "stub"}
+    monkeypatch.setattr(health_mod, "run_cmd", run)
+    return calls
+
+
+class TestTimeoutStreak:
+    """(PINS d-g) the durable timeout streak + the NAMED HUNG verdict."""
+
+    STREAK = "completion_timeout_streak"
+
+    def test_two_timeouts_stay_green_and_count_streak_two(
+            self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
+        """(PIN d) two slow ticks: both green, no command — but the state
+        file already says 2. This is the 'must not fire on one slow
+        completion' half of the law, plus the counting half."""
+        rig = _rig(tmp_hfcc_dir, monkeypatch, completion=TIMEOUT_SLOW)
+        assert health.check_proxy() is True
+        st = state_mod.read_state("proxy") or {}
+        assert st.get(self.STREAK) == 1, (
+            f"first timeout must be counted durably, got row {st}")
+        assert rig["run_cmd"] == []
+        assert health.check_proxy() is True
+        st = state_mod.read_state("proxy") or {}
+        assert st.get(self.STREAK) == 2
+        assert rig["run_cmd"] == []
+        assert st["ok"] is True
+
+    def test_third_timeout_names_hung_stops_before_starts_and_never_restarts(
+            self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
+        """(PIN e) the 3rd consecutive timeout: NAMED HUNG, non-OK row,
+        the verified stop -> stale-clear -> plain start remedy, and NO TCC
+        wording anywhere — a never-answer is its own named condition."""
+        _log_fixture(tmp_hfcc_dir, monkeypatch, line=BENIGN_LINE)
+        rig = _rig(tmp_hfcc_dir, monkeypatch, completion=TIMEOUT_SLOW)
+        assert health.check_proxy() is True   # streak 1
+        assert health.check_proxy() is True   # streak 2
+        calls = _honest_relaunch(health, monkeypatch, [])
+        assert health.check_proxy() is False, (
+            "the 3rd consecutive timeout must go non-OK")
+        st = state_mod.read_state("proxy") or {}
+        assert st["ok"] is False
+        assert st.get(self.STREAK) == 3
+        assert "HUNG" in st["reason"], (
+            f"the verdict must be NAMED: {st['reason']}")
+        assert health.PROXY_TCC_ALARM not in st["reason"]
+        assert "tcc_blackout" not in st
+        stops = [i for i, c in enumerate(calls) if c[1:3] == ["proxy", "stop"]]
+        starts = [i for i, c in enumerate(calls) if c[1:3] == ["proxy", "start"]]
+        assert stops and starts, f"HUNG remedy is stop-then-start: {calls}"
+        assert min(stops) < min(starts), (
+            f"the stop must PRECEDE the start, got {calls}")
+        for c in calls:
+            assert "--restart" not in c, (
+                f"the HUNG remedy may never pass --restart: {c}")
+        joined = " ".join(m for _l, m in rig["logs"])
+        assert "HUNG" in joined
+        assert health.PROXY_TCC_ALARM not in joined
+
+    def test_a_200_between_timeouts_resets_the_streak(
+            self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
+        """(PIN f) timeout, 200, timeout: the answer resets the count —
+        the third tick is streak 1 and green, not HUNG."""
+        seq = {"n": 0}
+
+        def completion(url=None, model=None, timeout=None):
+            seq["n"] += 1
+            return dict(COMPLETION_200 if seq["n"] == 2 else TIMEOUT_SLOW)
+        rig = _rig(tmp_hfcc_dir, monkeypatch)
+        monkeypatch.setattr(health, "_proxy_completion_probe", completion)
+        assert health.check_proxy() is True
+        assert (state_mod.read_state("proxy") or {}).get(self.STREAK) == 1
+        assert health.check_proxy() is True
+        st = state_mod.read_state("proxy") or {}
+        assert not st.get(self.STREAK), (
+            f"a non-timeout answer must reset the streak, got {st}")
+        assert health.check_proxy() is True
+        st = state_mod.read_state("proxy") or {}
+        assert st.get(self.STREAK) == 1
+        assert rig["run_cmd"] == []
+
+    def test_streak_survives_a_state_module_reload(
+            self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
+        """(PIN g) the bookkeeping is the STATE FILE, not memory: reload
+        the state module between ticks 2 and 3 (a daemon-restart proxy)
+        and the 3rd timeout still sees 2 and still fires HUNG."""
+        _rig(tmp_hfcc_dir, monkeypatch, completion=TIMEOUT_SLOW)
+        assert health.check_proxy() is True   # streak 1
+        assert health.check_proxy() is True   # streak 2
+        state_dir = tmp_hfcc_dir / "state"
+        importlib.reload(state_mod)
+        monkeypatch.setattr(state_mod, "STATE_DIR", str(state_dir))
+        assert (state_mod.read_state("proxy") or {}).get(self.STREAK) == 2, (
+            "the streak must live in the state file, not the module")
+        calls = _honest_relaunch(health, monkeypatch, [])
+        assert health.check_proxy() is False, (
+            "the 3rd timeout after a state-module reload must still count 3")
+        st = state_mod.read_state("proxy") or {}
+        assert st.get(self.STREAK) == 3
+        assert "HUNG" in st["reason"]
+
+    def test_hung_threshold_is_tunable(
+            self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
+        """The N is env-tunable — HSCC_PROXY_COMPLETION_HUNG_STREAK at 2
+        must fire HUNG on the 2nd timeout, not the 3rd."""
+        monkeypatch.setattr(health, "PROXY_COMPLETION_HUNG_THRESHOLD", 2)
+        _rig(tmp_hfcc_dir, monkeypatch, completion=TIMEOUT_SLOW)
+        assert health.check_proxy() is True   # streak 1 < 2, green
+        assert health.check_proxy() is False  # streak 2 >= 2, HUNG
+        st = state_mod.read_state("proxy") or {}
+        assert "HUNG" in st["reason"]
