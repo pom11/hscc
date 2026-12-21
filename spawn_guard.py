@@ -101,11 +101,16 @@ def blocked_reason(argv):
     if prog == "sparkrun":
         live = _live_sparkrun()
         resolved = _resolve(toks[0])
-        # No live CLI on this host: a `sparkrun` argv can only be a planted
-        # fake or a [Errno 2] — neither is an incident. With a live CLI,
-        # anything that RESOLVES to it (bare name through PATH, absolute
-        # path, symlink) is the host's own proxy control plane.
-        if live is not None and resolved is not None and resolved == live:
+        # Decides the way the EXEC itself would, then blocks only what could
+        # actually reach the operator's CLI:
+        #   * resolves to the live CLI (bare name through PATH — exactly the
+        #     12:47 incident —, absolute path, or symlink)  -> blocked
+        #   * resolves somewhere else (a test's fake under tmp_path, the
+        #     sanctioned fake-canary idiom)                -> free
+        #   * resolves NOWHERE (bare name with no sparkrun installed, or a
+        #     nonexistent absolute path)                    -> free: exec
+        #     raises [Errno 2]; a dead argv is not an incident.
+        if live is not None and resolved == live:
             return _why(f"sparkrun argv resolving to the host's LIVE CLI "
                         f"({live}) — argv {list(toks)!r}; stub the seam or "
                         "point the test at a fake under tmp_path")

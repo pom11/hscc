@@ -46,7 +46,67 @@ conftest puts its own dir on ``sys.path`` and imports modules bare
 failure mode; it does not make cross-leg runs a supported workflow.
 """
 
+import importlib.util
+from pathlib import Path
+
 import pytest
+
+
+#: The repo-root guard module, loaded once (see _load_spawn_guard).
+_SPAWN_GUARD = None
+
+
+def _load_spawn_guard():
+    """Load the repo-root ``spawn_guard.py`` — one source, one instance.
+
+    ``spawn_guard`` deliberately does NOT live on any sys.path (root would
+    shadow ``scripts``/``tests`` names for every leg), so it is loaded by
+    absolute path. The instance is cached under the SHARED
+    ``sys.modules["hscc_spawn_guard"]`` key — the same key the leg conftest
+    loaders use — because two loads would mean two ``SpawnGuardViolation``
+    classes, and a pin's ``pytest.raises`` would miss the raised one (an
+    inter-instance mismatch measured the day this shipped).
+    """
+    import sys
+
+    if "hscc_spawn_guard" not in sys.modules:
+        import importlib.util
+
+        path = Path(__file__).resolve().parent / "spawn_guard.py"
+        spec = importlib.util.spec_from_file_location("hscc_spawn_guard", path)
+        if spec is None or spec.loader is None:      # cannot happen in-repo
+            raise ImportError(f"spawn_guard.py not loadable at {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["hscc_spawn_guard"] = mod        # first, for self-imports
+        spec.loader.exec_module(mod)
+    return sys.modules["hscc_spawn_guard"]
+
+
+@pytest.fixture(autouse=True)
+def _spawn_guard():
+    """RT-10: fail any test that would exec a forbidden argv (every leg).
+
+    Wraps ``subprocess.Popen`` — the single fork primitive ``run``/``call``/
+    ``check_output``/``check_call`` route through — for the duration of one
+    test and raises ``SpawnGuardViolation`` BEFORE forking when argv names
+    ``launchctl``, the host's LIVE ``sparkrun`` CLI, or a hermes-gateway
+    argv. The block is argv-based, not module-based: no identity-passthrough
+    of any exec-argv resolver survives it, because nothing below this
+    wrapper forks unchecked.
+
+    INCIDENT (2026-12-21, audit repro t_c55dd0fd): a repro stubbed
+    ``health.*`` but left ``_sparkrun_exec_argv`` identity and never stubbed
+    ``subprocess.Popen`` — the daemon's relaunch Popen restarted the LIVE
+    :4000 proxy (down 12:47-12:51, replay healed attempt 2). Tests that
+    legitimately assert spawn calls already stub the seam and intercept
+    BEFORE this wrapper; the guard makes a MISSING stub loud instead of
+    live. See ``spawn_guard.py`` for the full WHY.
+    """
+    unguard = _load_spawn_guard().install()
+    try:
+        yield
+    finally:
+        unguard()
 
 
 @pytest.hookimpl(tryfirst=True)
