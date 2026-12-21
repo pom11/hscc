@@ -2,14 +2,19 @@
 pure functions and a THROWAWAY git repo under tmp_path — no tap, no network,
 no live repo tags, no subprocess to any release binary.
 
-R1: bump_formula's pure rewrite accepts a DOWNGRADE pin without refusal.
-R2: release_apps.sh:96's tag-selection pipeline picks a legacy tag over the
-    actual previous release when the three prefixes coexist.
+Convention (reviewer 18:53): each test asserts the CORRECT behaviour and is
+marked xfail(strict) — the fix PR deletes the marker.
+
+R1 (AUDIT F3): bump_formula's rewrite must refuse a DOWNGRADE pin.
+R2 (AUDIT F1): release_apps.sh:96's tag-selection pipeline must pick the
+    actual previous app release when the three prefixes coexist.
 """
 
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 if str(SCRIPTS) not in sys.path:
@@ -29,18 +34,27 @@ FORMULA_2_22 = (
 )
 
 
-def test_r1_bump_formula_rewrite_accepts_downgrade():
-    """No version-monotonic guard: rewriting a 2.22.0 formula to 2.10.0
-    succeeds and returns changes (a real run would commit + push it)."""
+@pytest.mark.xfail(
+    strict=True,
+    reason="AUDIT t_59350eb0 F3: rewrite_formula has no monotonicity guard — "
+           "a stale/older tag silently downgrades the public formula")
+def test_r1_bump_formula_rewrite_must_refuse_downgrade():
+    """Correct law: a downgrade pin (2.22.0 formula -> 2.10.0) is REFUSED —
+    no changes applied and the pinned version never regresses."""
     new_text, changes = bf.rewrite_formula(
         FORMULA_2_22, "2.10.0", "b" * 64)
-    assert changes, "rewrite applied"
-    assert bf.formula_version(new_text) == "2.10.0"
+    assert not changes, "downgrade must not be applied"
+    assert bf.formula_version(new_text) == "2.22.0"
 
 
-def test_r2_release_apps_prev_tag_sort_picks_legacy_tag(tmp_path):
-    """Exactly the selection of scripts/release_apps.sh:96, against a
-    throwaway repo carrying the SAME three prefixes the live repo has."""
+@pytest.mark.xfail(
+    strict=True,
+    reason="AUDIT t_59350eb0 F1: release_apps.sh:96 --sort=-v:refname ranks "
+           "legacy ios-/macos-widgets- tags above every apps-v* tag")
+def test_r2_release_apps_prev_tag_must_select_previous_app_release(tmp_path):
+    """Correct law: the documented PREV_TAG selection (RELEASING.md:23-25)
+    against a throwaway repo carrying the SAME three prefixes the live repo
+    has must return the previous app release, apps-v1.5.1."""
     repo = tmp_path / "taptags"
     repo.mkdir()
     git = ["git", "-C", str(repo)]
@@ -56,7 +70,5 @@ def test_r2_release_apps_prev_tag_sort_picks_legacy_tag(tmp_path):
                "macos-widgets-v*"],
         capture_output=True, text=True, check=True)
     first = out.stdout.splitlines()[0]
-    # Documented intent (RELEASING.md:23-25): the PREVIOUS app release, i.e.
-    # apps-v1.5.1. The pipeline returns the legacy tag instead:
-    assert first == "macos-widgets-v1.0.0"
-    assert first != "apps-v1.5.1"
+    # Documented intent (RELEASING.md:23-25): the PREVIOUS app release:
+    assert first == "apps-v1.5.1"
