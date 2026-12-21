@@ -78,8 +78,9 @@ def test_broken_fixture_fails_every_rule(oracle):
     broken fixture —
       * BADGE-VERSION  : badge 1.2.3 vs VERSION 7.7.7 (the audit's
         motivating drift, root README badge vs VERSION);
-      * CMD-UNKNOWN    : `hscc frobnicate --now` (the audit X-column
-        `hscc doctor` shape) — a fake command must not wave through;
+      * CMD-UNKNOWN    : `hscc frobnicate --now` — a fake command must not
+        wave through (the audit X-column shape; its historical example,
+        `hscc doctor`, is a wired verb since RT-2);
       * PATH-MISSING   : `python3 scripts/ghost_check.py` — a README
         pointing at a deleted script must not wave through;
       * DOC-UNLISTED   : docs/ghost.md (tracked under the fixture docs/
@@ -139,7 +140,8 @@ def test_broken_fixture_rc_and_clean_fixture_rc(oracle, tmp_path):
 def test_repo_readmes_pass_the_lint(oracle):
     """REPO leg: every tracked README must satisfy both rules — every
     version badge equals VERSION, and every quoted command exists on the
-    real CLI surface (audit X column included: `hscc doctor` is gone).
+    real CLI surface (the audit X column's old entry, `hscc doctor`, is a
+    wired verb since RT-2 — the set has no known-dead quote left).
     This is the leg that depends on the R1–R6 README set landing.
     Rule (4) rides along automatically (it runs whenever docs/README.md
     exists): the docs-index floor below makes a vacuous 0/0 count — the
@@ -309,12 +311,15 @@ def test_docs_index_rule_survives_files_narrowing(oracle, tmp_path):
 
 def test_mutation_dead_command(oracle, tmp_path):
     """A command quoted that IS real today, then removed from the quote set:
-    the oracle is the CLI itself, so `hscc doctor` (deleted from the
-    dispatcher long ago — the audit X column) must FAIL while its live
-    sibling `hscc status` passes. This is the anti-vacuity mechanism for
-    rule (2): the approved set is not a list someone can quietly stale."""
+    the oracle is the CLI itself, so a plausible verb the dispatcher does
+    NOT register — `hscc diagnose` — must FAIL while its live sibling
+    `hscc status` passes. This is the anti-vacuity mechanism for
+    rule (2): the approved set is not a list someone can quietly stale.
+    (`hscc doctor` — the audit X column — was this example until RT-2
+    wired the verb; a probe example going live reddens exactly this pin,
+    which is the mechanism catching its own staleness.)"""
     v_live, _ = _cls("hscc status", oracle)
-    v_dead, payload = _cls("hscc doctor", oracle)
+    v_dead, payload = _cls("hscc diagnose", oracle)
     assert v_live == "pass"
     assert v_dead == "fail" and payload[0] == "CMD-UNKNOWN"
 
