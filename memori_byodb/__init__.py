@@ -22,6 +22,19 @@ layer to fall back to):
 Setting any of the three to 0 (or below) disables prefetch entirely —
 ``prefetch`` returns ``''``.
 
+Two more knobs bound how the turn text becomes the query (the engine
+truncates at ~2000 chars and converges on shared template prefixes, so
+a verbatim card-shaped turn is queried by its scaffolding, not its
+ask):
+
+* ``HSCC_MEMORI_PREFETCH_QUERY_WINDOW`` — Law B: after stripping, a
+  longer query is kept as head + tail within this many characters
+  (the middle of a long turn is boilerplate by construction).
+  Default 2000 — the measured engine edge; 0 queries the full text.
+* ``HSCC_MEMORI_PREFETCH_SANITIZE`` — Law A: 0 restores the verbatim
+  turn text (no stripping of card preamble / routing wrapper /
+  waker envelope). Default 1.
+
 Fail-open contract (absolute): an exception, a timeout, an empty or
 blank query, or an uninitialized SDK all yield ``''``. A turn is never
 blocked or failed by prefetch; a timed-out recall is a daemon thread
@@ -37,6 +50,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -65,10 +79,18 @@ HERMES_PLATFORM = "hermes"
 PREFETCH_K_ENV = "HSCC_MEMORI_PREFETCH_K"
 PREFETCH_MAX_CHARS_ENV = "HSCC_MEMORI_PREFETCH_MAX_CHARS"
 PREFETCH_TIMEOUT_S_ENV = "HSCC_MEMORI_PREFETCH_TIMEOUT_S"
+PREFETCH_QUERY_WINDOW_ENV = "HSCC_MEMORI_PREFETCH_QUERY_WINDOW"
+PREFETCH_SANITIZE_ENV = "HSCC_MEMORI_PREFETCH_SANITIZE"
 
 PREFETCH_K_DEFAULT = 5
 PREFETCH_MAX_CHARS_DEFAULT = 1500
 PREFETCH_TIMEOUT_S_DEFAULT = 1.5
+#: The measured query-edge truncation of the recall engine (MT-3
+#: diagnosis): content past ~2000 chars of the query is invisible.
+#: Law B keeps a longer query INSIDE it by taking head + tail instead
+#: of a plain truncation.
+PREFETCH_QUERY_WINDOW_DEFAULT = 2000.0
+PREFETCH_SANITIZE_DEFAULT = 1.0
 
 #: First line of every prefetch block. Deliberately declarative — the
 #: block is evidence, and this line must add no instruction of its own.
@@ -172,6 +194,14 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         max_chars = int(_prefetch_knob(PREFETCH_MAX_CHARS_ENV, PREFETCH_MAX_CHARS_DEFAULT))
         timeout_s = _prefetch_knob(PREFETCH_TIMEOUT_S_ENV, PREFETCH_TIMEOUT_S_DEFAULT)
         if k <= 0 or max_chars <= 0 or timeout_s <= 0:
+            return ""
+
+        # The turn text is a QUERY, not a quote: recognised injected
+        # scaffolding comes off, and a too-long remainder is kept as
+        # head + tail — the engine truncates at ~2000 chars and shared
+        # template prefixes pull recall toward the template, not the ask.
+        query = _recall_query(query)
+        if not query:
             return ""
 
         params = self._with_project_defaults({"query": query, "limit": k})
@@ -464,6 +494,156 @@ def _prefetch_knob(name: str, default: float) -> float:
     except ValueError:
         return default
     return max(value, 0.0)
+
+
+def _turn_source(text: str) -> str:
+    """Which injected-scaffolding family this turn came from, by its first line.
+
+    Three shapes reach a session with fixed, machine-generated framing, and
+    each puts its own boilerplate in front of the actual ask:
+
+    * ``waker``  — the daemon board nudge (``hscc_daemon/orch_waker.py``
+      ``build_message``), ``[orch-waker] board <b>: <events> … carry on.``;
+    * ``routing`` — an orch-to-orch nudge (``hscc-cluster/orch_message.py``),
+      auto-signed ``[from <sender>] [re: t_xxxx ] <body>``;
+    * ``card`` — a kanban worker's task context, a titled card body followed
+      by a recent-work list and a trailer.
+
+    Everything else is a human turn and stays verbatim: a heuristic that
+    edits a human's words would be a worse recall bug than the one this
+    fixes. Deliberately narrow — see the ``_SCRUB_*`` tables below; an
+    unrecognised shape is left alone, never guessed at.
+    """
+    head = text.lstrip()
+    if head.startswith("[orch-waker]"):
+        return "waker"
+    if head.startswith("[from "):
+        return "routing"
+    if re.match(r"^#\s+Kanban task\b", head):
+        return "card"
+    return ""
+
+
+def _scrub_waker(text: str) -> str:
+    """Drop the nudge's framing, keep its event lines."""
+    text = re.sub(r"^\s*\[orch-waker\]\s*board\s+\S+:\s*", "", text)
+    text = re.sub(
+        r"\s*—\s*review/merge/unblock as needed, then carry on\.?\s*$", "", text
+    )
+    return text.strip()
+
+
+def _scrub_routing(text: str) -> str:
+    """Drop the auto-signature and the card ref, keep the body."""
+    return re.sub(
+        r"^\s*(?:\[from[^\]]*\]\s*)+(?:re:\s+t_[0-9a-f]{6,}[:\s]*)?", "", text
+    ).strip()
+
+
+def _scrub_card(text: str) -> str:
+    """Keep the card's title and body; drop the rest of the context.
+
+    Dropped: the redundant title prefix (``# Kanban task <id>:`` — the title
+    itself is kept), the metadata keys, every section heading, and the whole
+    recent-work block, which is one summary per prior card and the single
+    largest source of same-template overlap.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    in_recent = False
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^#\s+Kanban task\b", stripped):
+            title = re.sub(
+                r"^#\s+Kanban task\b[:\s]*(?:t_[0-9a-f]{6,}\s*[:\s]*)?",
+                "",
+                stripped,
+            ).strip()
+            if title:
+                out.append(title)
+            continue
+        if in_recent:
+            # The recent-work block runs to the next card section (the
+            # trailer line included) — every line in it is a prior card.
+            if re.match(r"^##\s", stripped) or re.match(
+                r"^work kanban task\b", stripped
+            ):
+                in_recent = False
+            else:
+                continue
+        if re.match(r"^##\s", stripped):
+            # Headings are framing; a "Body"/"Description" heading adds no
+            # topic words to the query, and its content is already kept.
+            # The recent-work heading opens a block dropped WHOLE: its
+            # bullets summarize PRIOR cards, so every card of one profile
+            # shares them — the template dominance the MT-3b fix is for.
+            if re.search(r"recent\s+work\b", stripped, re.IGNORECASE):
+                in_recent = True
+            continue
+        if re.match(r"^work kanban task\b", stripped):
+            continue
+        if re.match(r"^(Assignee|Status|Workspace):", stripped):
+            # Fixed-value context keys of the card preamble — no ask in them.
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+_SCRUB_BY_SOURCE = {
+    "waker": _scrub_waker,
+    "routing": _scrub_routing,
+    "card": _scrub_card,
+}
+
+
+def _scrub_turn(text: str) -> str:
+    """Strip a recognised turn's known framing; verbatim otherwise.
+
+    Fail-open by construction: an unrecognised shape is returned
+    unchanged, and a scrub that erases the whole turn returns the
+    original rather than an empty query — a recall on weakly-worded
+    scaffolding beats no recall at all.
+    """
+    source = _turn_source(text)
+    if not source:
+        return text
+    scrubbed = _SCRUB_BY_SOURCE[source](text)
+    return scrubbed or text
+
+
+def _fit_query_window(text: str, window: int) -> str:
+    """Head + tail within ``window`` chars: a long turn's middle is its
+    boilerplate, and the engine only reads the first ~2000 chars anyway.
+
+    The seam is marked with a Unicode ``…`` so a reader of an excerpt log
+    can tell an elided query from a short one.
+    """
+    if window <= 0 or len(text) <= window:
+        return text
+    # Tail gets the smaller share: a turn states its ask before it
+    # elaborates. 1/4 of the non-seam budget (min 1 char) goes to the tail.
+    seam = "\n…\n"
+    tail = max((window - len(seam)) // 4, 1)
+    head = window - len(seam) - tail
+    return text[:head] + seam + text[-tail:]
+
+
+def _recall_query(turn_text: str) -> str:
+    """One turn's text -> the string the recall engine should be asked with.
+
+    The turn text is NOT dropped as-is once it carries machine framing:
+    measured, two turns sharing a long card-template prefix converge on
+    one result set regardless of their asks, and everything past ~2000
+    chars never reaches the engine at all. So: strip the recognised
+    framing (Law A), then keep head + tail within the window (Law B).
+    Knobs, read at call time like the other prefetch knobs.
+    """
+    window = int(
+        _prefetch_knob(PREFETCH_QUERY_WINDOW_ENV, PREFETCH_QUERY_WINDOW_DEFAULT)
+    )
+    sanitize = _prefetch_knob(PREFETCH_SANITIZE_ENV, PREFETCH_SANITIZE_DEFAULT) > 0
+    text = _scrub_turn(turn_text) if sanitize else turn_text
+    return _fit_query_window(text, window)
 
 
 def _recall_entry_text(item: Any) -> str:
