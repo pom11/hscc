@@ -5,6 +5,11 @@ SDK's ``_schedule_entity_writes`` (which expects a ``Memories`` object), so
 every capture raised ``AttributeError: 'list' object has no attribute
 'entity'`` before any conversation / message / fact row was written.
 
+Covers t_25592174: an augmentation failure logged an EMPTY message (several
+aiohttp connection errors have ``str() == ''``), and every failed turn was
+dropped with no retry — a proxy outage stored nothing and re-attempted
+nothing after recovery.
+
 These tests are hermetic: the local LLM endpoint is stubbed (no network) and
 the driver is a fake recording the calls the augmentation would make — so no
 live or scratch SQLite DB is touched, and the SDK's ``memori`` package is NOT
@@ -15,10 +20,27 @@ worktree root is on sys.path).
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from typing import Any
 
+import pytest
+
+import memori_byodb.local_augmentation as la
 from memori_byodb.local_augmentation import LocalLLMAugmentation
+
+
+def test_home_plugins_dir_is_not_on_sys_path():
+    """t_25592174 test-gotcha (reviewer-measured): ``~/.hermes/plugins/google``
+    is a REGULAR package (no ``__init__`` chain into submodules) and shadows
+    ``google.protobuf`` the moment the deployed plugins dir lands on
+    ``sys.path``. The suite imports the provider as ``memori_byodb.*``, which
+    never needs (and must never get) the plugins dir itself."""
+    home_plugins = os.path.expanduser("~/.hermes/plugins")
+    leaked = [p for p in sys.path if p and os.path.abspath(p) == home_plugins]
+    assert not leaked, (
+        f"sys.path entry {home_plugins} shadows google.protobuf via the "
+        "regular package ~/.hermes/plugins/google")
 
 
 class _Msg:
@@ -387,6 +409,68 @@ def test_process_noop_without_conversation_messages():
     assert driver.entity_creates == []
     assert driver.conversation_creates == []
     assert driver.fact_creates == []
+
+
+class _SilentError(Exception):
+    """Mirrors the measured failure shape: str() renders nothing."""
+
+    def __str__(self) -> str:
+        return ""
+
+    def __repr__(self) -> str:
+        return "_SilentError(proxy connection reset)"
+
+
+class _HostileError(Exception):
+    """Mirrors aiohttp.ClientConnectorError: str() itself can raise
+    (AttributeError off a missing connection key)."""
+
+    def __str__(self) -> str:
+        raise AttributeError("_conn_key")
+
+
+def test_format_exc_renders_class_and_repr_when_str_is_empty():
+    assert la._format_exc(_SilentError()) == \
+        "_SilentError: _SilentError(proxy connection reset)"
+
+
+def test_format_exc_keeps_normal_messages_with_class_prefix():
+    assert la._format_exc(ValueError("boom")) == "ValueError: boom"
+
+
+def test_format_exc_survives_a_str_that_raises():
+    rendered = la._format_exc(_HostileError())
+    assert rendered.startswith("_HostileError:")
+    assert rendered != "_HostileError: "
+
+
+def test_augmentation_failure_log_line_names_the_exception(caplog):
+    """The empty-'Local LLM augmentation failed:' lines of the 2026-12-21
+    outage: the log record must carry the exception CLASS even when the
+    exception's own text is empty."""
+
+    class _FakeSession:
+        def post(self, url, **kwargs):
+            raise _SilentError()
+
+    aug = LocalLLMAugmentation()
+    aug._session = _FakeSession()
+    with caplog.at_level("ERROR", logger="memori_byodb.local_augmentation"):
+        assert _run(aug._call_local_llm("sys", "user")) is None
+    lines = [r.getMessage() for r in caplog.records
+             if "Local LLM augmentation failed" in r.getMessage()]
+    assert lines, caplog.text
+    assert "_SilentError" in lines[0]
+
+
+def test_embedding_failure_log_line_names_the_exception(caplog):
+    with caplog.at_level("ERROR", logger="memori_byodb.local_augmentation"):
+        _capture_with_embedder(lambda texts, model: (_ for _ in ()).throw(
+            _SilentError()))
+    lines = [r.getMessage() for r in caplog.records
+             if "Fact embedding failed" in r.getMessage()]
+    assert lines, caplog.text
+    assert "_SilentError" in lines[0]
 
 
 class TestAugmentEndpointDefaults:
