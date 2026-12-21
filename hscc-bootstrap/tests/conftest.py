@@ -207,3 +207,31 @@ def _hermetic_kanban_home(tmp_path_factory):
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+
+# --- RT-10 doctor bare-sparkrun seams (t_d3567f87) --------------------------
+@pytest.fixture(autouse=True)
+def _doctor_seams_default_no_data():
+    """Deterministic no-data defaults for doctor's two BARE-sparkrun seams.
+
+    RT-10 made a bare ``sparkrun`` argv raise at the exec layer on EVERY
+    host, but doctor swallows FileNotFoundError and not a guard refusal —
+    so an unstubbed `_run_cluster_status` / `_run_cluster_list` face was
+    locally invisible (dead argv, swallowed) yet LOUD on CI (a runner-local
+    sparkrun exec'd, or the guard fired). "" / "[]" are the documented
+    no-data answers. Plain setattr here runs BEFORE a test's own
+    monkeypatch fixture, so a test that stubs these seams itself wins.
+    """
+    try:
+        import doctor
+    except ImportError:
+        yield
+        return
+    saved = (doctor._run_cluster_status, doctor._run_cluster_list)
+    doctor._run_cluster_status = lambda cluster: ""
+    doctor._run_cluster_list = lambda: "[]"
+    try:
+        yield
+    finally:
+        doctor._run_cluster_status, doctor._run_cluster_list = saved
+# --- end RT-10 doctor bare-sparkrun seams -----------------------------------
