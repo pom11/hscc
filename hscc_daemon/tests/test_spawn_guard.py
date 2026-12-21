@@ -37,6 +37,7 @@ isolation rule means one process only ever runs one copy, and a leg whose
 root conftest silently stopped applying fails its OWN copy).
 """
 
+import os
 import subprocess
 import sys
 
@@ -229,3 +230,178 @@ class TestStubBypassAndHonestPassThrough:
         with pytest.raises(spawn_guard.SpawnGuardViolation):
             subprocess.run(["launchctl", "kickstart", "-k", "gui/501/x"],
                            timeout=15)
+
+
+class TestOsSpawnSeams:
+    """RT-10 follow-up (t_25bc96f9): Popen is not the only route to exec.
+
+    ``os.execvp`` replaces THIS process; ``os.system``/``os.popen`` go
+    through ``/bin/sh``; ``os.posix_spawn`` is the fast path CPython's own
+    ``Popen._execute_child`` takes as a module global — the exec UNDER
+    the Popen wrapper. A live example already shipped:
+    ``hscc-project/flightdeck/core/tmux_chat.py:235`` (``os.execvp``).
+    Same argv rules, same block-set, same named error — pinned without
+    ever exec'ing a forbidden argv: the canary base sits where the real
+    builtin would.
+    """
+
+    def test_live_os_system_of_launchctl_fails_with_the_named_error(self):
+        # THE CARD'S PIN, end-to-end under the live autouse guard: a test
+        # that calls os.system("launchctl …") inside pytest fails with
+        # the named guard error. Fork-safe two ways: the live guard wraps
+        # os.system and must raise before the shell ever starts — a
+        # nonzero os.system return (rc==32512) would mean sh ran blind.
+        with pytest.raises(Exception) as ei:
+            os.system("launchctl bootout gui/501/com.hscc.daemon")
+        assert GUARD_ERROR in str(ei.value), (
+            "os.system reached the shell unguarded — the os-seam wrapper "
+            f"is not live (raised: {ei.value!r})")
+
+    def test_live_honest_os_system_still_execs(self, tmp_path):
+        # The os wrappers must be as transparent as the Popen one: an
+        # honest command runs for real under the live guard.
+        marker = tmp_path / "os-seam-ran"
+        rc = os.system(f"/usr/bin/touch {marker}")
+        assert rc == 0 and marker.exists(), (
+            f"honest os.system blocked or mis-ran (rc={rc})")
+
+    def test_each_os_seam_blocks_the_same_argv_with_the_same_error(
+            self, spawn_guard):
+        # One table, one rule: every guarded seam raises the SAME
+        # SpawnGuardViolation for the same forbidden program, before the
+        # canary base (the position the real builtin occupies) is reached.
+        sg = _guard(spawn_guard)
+        calls = {
+            "system": ("launchctl kickstart -k gui/501/x",),
+            "popen": ("sparkrun proxy start --restart",),
+            "execlp": ("launchctl", "kickstart", "-k", "gui/501/x"),
+            "execv": ("/bin/launchctl", ["/bin/launchctl", "kickstart", "-k"]),
+            "execvp": ("launchctl", ["launchctl", "kickstart", "-k"]),
+            "execve": ("/bin/launchctl", ["/bin/launchctl", "kickstart"], {}),
+            "execvpe": ("launchctl", ["launchctl", "kickstart"], {}),
+            "spawnl": (os.P_NOWAIT, "/bin/launchctl", "launchctl", "kill"),
+            "spawnlp": (os.P_NOWAIT, "launchctl", "launchctl", "kill"),
+            "spawnv": (os.P_NOWAIT, "/bin/launchctl", ["launchctl"]),
+            "spawnvp": (os.P_NOWAIT, "launchctl", ["launchctl"]),
+            "spawnvpe": (os.P_NOWAIT, "launchctl", ["launchctl"], {}),
+            "posix_spawn": ("/bin/launchctl", ["/bin/launchctl"], {}),
+            "posix_spawnp": ("launchctl", ["launchctl"], {}),
+        }
+        for name, args in calls.items():
+            if not hasattr(os, name):
+                continue            # platform-absent seam stays unguarded by design
+
+            def canary(*a, _n=name):
+                raise AssertionError(f"CANARY REACHED (os-seam): {_n} {a!r}")
+
+            guarded = sg.make_guarded_os(name, canary)
+            with pytest.raises(sg.SpawnGuardViolation) as ei:
+                guarded(*args)
+            assert GUARD_ERROR in str(ei.value), name
+
+    def test_os_seams_pass_honest_argv_through(self, spawn_guard):
+        # Transparency per-shape: the argv check is the ONLY thing the
+        # wrapper adds — an honest call reaches the base with its args
+        # untouched (this is what subprocess's posix_spawn fast path
+        # depends on to keep working under the guard).
+        sg = _guard(spawn_guard)
+        seen = []
+
+        def base(*a):
+            seen.append(a)
+            return "ok"
+
+        assert sg.make_guarded_os("system", base)("echo hi") == "ok"
+        assert sg.make_guarded_os("execvp", base)("/bin/echo", ["x"]) == "ok"
+        assert sg.make_guarded_os("posix_spawn", base)(
+            "/bin/true", ["/bin/true"], {}) == "ok"
+        assert sg.make_guarded_os("spawnv", base)(
+            os.P_NOWAIT, "/bin/true", ["/bin/true"]) == "ok"
+        assert len(seen) == 4
+
+    def test_unreadable_call_shape_fails_loud_not_unguarded(
+            self, spawn_guard):
+        # A guard that cannot read the argv never lets it exec: the
+        # varargs seams demand at least an arg0, the fixed-arity seams
+        # demand their exact arity.
+        sg = _guard(spawn_guard)
+
+        def canary(*a):
+            raise AssertionError(f"CANARY REACHED: {a!r}")
+
+        with pytest.raises(sg.SpawnGuardViolation):
+            sg.make_guarded_os("execlp", canary)("launchctl")     # no arg0
+        with pytest.raises(sg.SpawnGuardViolation):
+            sg.make_guarded_os("execvp", canary)("launchctl")     # missing argv
+        with pytest.raises(sg.SpawnGuardViolation):
+            sg.make_guarded_os("system", canary)(
+                "launchctl x", "extra-arg-that-does-not-belong")
+
+    def test_unknown_seam_name_refuses_to_be_guarded_blind(self, spawn_guard):
+        # A new spawn API must join _OS_ARGV_SHAPES deliberately; an
+        # unrecognised name raises instead of silently passing.
+        sg = _guard(spawn_guard)
+        with pytest.raises(ValueError) as ei:
+            sg.make_guarded_os("os.startfile_that_does_not_exist", print)
+        assert GUARD_ERROR in str(ei.value)
+
+    def test_the_card_s_real_shape_execvp_without_argv0_is_blocked(
+            self, spawn_guard):
+        # tmux_chat.exec_chat calls os.execvp(file, list(argv)) where argv
+        # is what the REPL was ASKED for — ["hermes", "gateway", "run"],
+        # with NO duplicated argv0. The v-form guard reads argv[0], and
+        # blocked_reason strips directories, so both the bare and the
+        # absolute file slot name the same violation.
+        sg = _guard(spawn_guard)
+
+        def canary(*a):
+            raise AssertionError(f"CANARY REACHED: {a!r}")
+
+        guarded = sg.make_guarded_os("execvp", canary)
+        with pytest.raises(sg.SpawnGuardViolation) as ei:
+            guarded("hermes", ["hermes", "gateway", "run"])
+        assert "gateway" in str(ei.value)
+        with pytest.raises(sg.SpawnGuardViolation) as ei:
+            guarded("/usr/local/bin/sparkrun", ["sparkrun", "proxy", "start"])
+        assert "sparkrun" in str(ei.value)
+        # And a chat dispatch to an honest binary passes the check:
+        assert sg.blocked_reason(["/usr/bin/true"]) is None
+
+    def test_install_wraps_and_restores_the_os_seams(self, spawn_guard):
+        # Wiring symmetry: install() over a dummy os_target replaces every
+        # present seam and the undo restores the exact originals — a
+        # half-restored os module would leak the guard past the test.
+        import types
+
+        sg = _guard(spawn_guard)
+        fake = types.SimpleNamespace()
+        sentinel = {}
+        for name in sg._OS_ARGV_SHAPES:
+            if hasattr(os, name):
+                fake_fn = (lambda *a, _n=name: (_n, "original"))
+                sentinel[name] = fake_fn
+                setattr(fake, name, fake_fn)
+        fake.Popen = lambda *a, **kw: "popen-original"
+        subprocess_mod = types.SimpleNamespace(Popen=fake.Popen)
+
+        unguard = sg.install(target=subprocess_mod, os_target=fake)
+        try:
+            for name in sentinel:
+                assert getattr(fake, name) is not sentinel[name], name
+            with pytest.raises(sg.SpawnGuardViolation):
+                fake.execvp("launchctl", ["launchctl"])
+        finally:
+            unguard()
+        for name, fn in sentinel.items():
+            assert getattr(fake, name) is fn, name
+        assert subprocess_mod.Popen is fake.Popen
+
+    def test_the_os_seam_table_covers_every_named_spawn_api(self, spawn_guard):
+        # Completeness pin: the APIs named on the card (execvp, system,
+        # posix_spawn) and their families are IN the table — a seam that
+        # quietly drops off the list reopens the hole the card closed.
+        sg = _guard(spawn_guard)
+        for name in ("execvp", "system", "posix_spawn", "posix_spawnp",
+                     "popen", "execv", "execve", "execvpe", "execlp",
+                     "spawnl", "spawnv", "spawnvp", "spawnvpe"):
+            assert name in sg._OS_ARGV_SHAPES, name

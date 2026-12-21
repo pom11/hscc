@@ -10,8 +10,10 @@ module-seam-based stub was honoured; nothing owned the EXEC layer.
 
 WHAT THIS IS. The exec-layer backstop for the whole suite: an autouse
 fixture (installed by each leg's ``tests/conftest.py``) wraps
-``subprocess.Popen`` — the single fork primitive that ``run`` / ``call`` /
-``check_output`` / ``check_call`` all route through — and fails the test,
+``subprocess.Popen`` — the fork primitive that ``run`` / ``call`` /
+``check_output`` / ``check_call`` all route through — AND the direct
+``os``-level spawn seams (``os.system`` / ``os.popen`` / the ``os.exec*``
+family / ``os.spawn*`` / ``os.posix_spawn*``), and fails the test,
 BEFORE anything forks, when the argv would exec a forbidden program:
 
   * ``launchctl``            — any verb; reads belong behind a stub too
@@ -37,6 +39,20 @@ ARGV-BASED, not module-based: the guard does not care WHOSE subprocess this
 is or which module made the call — only what the argv would exec. An
 identity-passthrough of any exec-argv resolver is exactly the hole this
 closes: whatever reaches Popen with a forbidden argv, it dies HERE.
+
+THE os SEAMS (RT-10 follow-up, t_25bc96f9). ``Popen`` is NOT the only
+route to ``exec``: ``os.execvp`` replaces this very process, ``os.system``
+/ ``os.popen`` go through ``/bin/sh``, and ``os.posix_spawn`` is the fast
+path CPython's ``subprocess`` takes when nothing needs changing —
+``Popen._execute_child`` calls it as a MODULE GLOBAL, so a wrapper on
+``Popen`` alone does not see it. A live example already shipped:
+``hscc-project/flightdeck/core/tmux_chat.py:235`` dispatches the chat via
+``os.execvp``. ``install()`` therefore wraps every fixed-arity spawn seam
+in ``_OS_ARGV_SHAPES`` with the SAME argv rules, the SAME block-set and
+the SAME fail-loud ``SpawnGuardViolation``. ``fork``/``forkpty`` are
+deliberately NOT wrapped: they carry no argv (what the child execs is the
+next spawn call, which this module guards); a ``fork`` that only runs
+in-process work and exits is legitimate test plumbing.
 
 Tests that legitimately assert spawn calls already stub the seam — a test
 that replaces ``subprocess.run``/``Popen`` itself intercepts BEFORE this
@@ -152,23 +168,170 @@ def make_guarded(base):
     return guarded_Popen
 
 
-def install(target=None):
-    """Guard the live ``subprocess`` module. Returns the undo callable.
+#: The os-level spawn seams, each with how its call maps to an argv.
+#: Shape = (argv position, arity, mode-slot). ``mode_slot`` is True for
+#: the os.spawn* family, whose first positional is the P_* mode — the
+#: ``file``/``path`` is then args[1], not args[0]. For the l-family
+#: variants CPython's os.py forwards ``path`` as argv[0]
+#: (``execlp(file, *args)`` → ``execv(file, (file,)+args)``), so the
+#: program identity is the ``file`` slot even though the literal call's
+#: first arg is a verb; ``spawnl`` keeps an EXPLICIT argv0 after the path,
+#: which is the first entry of the forwarded argv. ``_OSV`` arity =
+#: varargs. A call that does not match its shape raises inside the
+#: wrapper instead of exec'ing unguarded (fail-loud: an unrecognised
+#: shape is a guard bug, never a silent pass).
+_OSV = object()  # sentinel: this positional slot carries the argv sequence
+_OS_ARGV_SHAPES = {
+    # name: (argv mode, arity)
+    "system": ("command", 1),         # os.system(command) — shell string
+    "popen": ("command", 1),          # os.popen(cmd) -> /bin/sh -c cmd
+    # v-forms: (path/file, argv[, env]) — args[1] is the FORWARDED argv,
+    # args[0] the path the kernel loads; both name the program.
+    "execv": ("arg", 2),
+    "execvp": ("arg", 2),             # (tmux_chat.py:235 — the live case)
+    "execve": ("arg", 3),
+    "execvpe": ("arg", 3),
+    "posix_spawn": ("arg", 3),        # os.posix_spawn(path, argv, env)
+    "posix_spawnp": ("arg", 3),
+    "spawnv": ("spawnv", 3),          # os.spawnv(mode, path, argv)
+    "spawnvp": ("spawnv", 3),
+    "spawnvpe": ("spawnv", 4),        # os.spawnvpe(mode, file, argv, env)
+    # l-forms: varargs; os.py forwards execv(path, (path,) + tail) for
+    # execlp/execlpe, and execv/spawnv(path, tail-with-explicit-argv0)
+    # shapes for the rest. The `file`/`path` slot is the only entry that
+    # can name a program the EXEC will load, so it is the checked one.
+    "execlp": ("lpath", _OSV),        # os.execlp(file, arg1, ...)
+    "execle": ("lpath", _OSV),        # os.execle(file, arg1, ..., env)
+    "execlpe": ("lpath", _OSV),       # os.execlpe(file, arg1, ..., env)
+    "spawnl": ("lpath", _OSV),        # os.spawnl(mode, path, arg0, ...)
+    "spawnlp": ("lpath", _OSV),
+    "spawnle": ("lpath", _OSV),
+    "spawnlpe": ("lpath", _OSV),
+}
 
-    Only ``Popen`` is replaced: ``run``/``call``/``check_output``/
-    ``check_call`` look ``Popen`` up as a module global at CALL time, so one
-    wrapper covers every entry point — the exec chokepoint stays singular,
-    which is precisely where the 12:47 incident walked past the stubs.
-    ``target`` exists for pins; the suite never passes it.
+#: Where the ``file``/``path`` sits for the varargs l-forms (the exec's
+#: real target): slot 0 for execlp/execle/execlpe, slot 1 for the
+#: spawn*-l family, whose first positional is the P_* mode.
+_LPATH_SLOT = {"execlp": 0, "execle": 0, "execlpe": 0,
+               "spawnl": 1, "spawnlp": 1, "spawnle": 1, "spawnlpe": 1}
+
+
+def _guard_call(name, args, base, shape):
+    """Check one os-seam call's argv, then delegate to the real builtin.
+
+    Detection mirrors what the exec will actually be — the ``file``/``path``
+    CPython hands the kernel, plus the ``argv[0]`` of any FORWARDED argv.
+    ``blocked_reason`` reads ``argv[0]`` only, so every candidate is
+    checked by exactly the Popen rules: same block-set, same named error.
+    """
+    argv_mode, arity = shape
+    if arity is _OSV:
+        if len(args) < 3:   # exec*/spawn* varargs need at least (file, arg):
+            # a call that cannot name a program is also not what these APIs
+            # look like; fail loud rather than exec blind.
+            raise SpawnGuardViolation(
+                _why(f"{name} called with {len(args)} arg(s) — expected "
+                     "(file, arg0, ...) ; the guard cannot read an argv "
+                     "from it (t_25bc96f9)"))
+    elif len(args) != arity:
+        raise SpawnGuardViolation(
+            _why(f"{name} called with {len(args)} positional arg(s), "
+                 f"expected {arity} — the guard fails loud on a shape it "
+                 "cannot read rather than exec'ing unchecked (t_25bc96f9)"))
+
+    candidates = []
+    if argv_mode == "command":
+        candidates.append(args[0])                       # the shell string
+    elif argv_mode == "arg":
+        candidates.append(args[1])                       # forwarded argv
+        candidates.append([args[0]])                     # path exec'd
+    elif argv_mode == "spawnv":
+        candidates.append(args[2])                       # forwarded argv
+        candidates.append([args[1]])                     # path exec'd
+    else:                                                # lpath
+        slot = _LPATH_SLOT[name]
+        # execlp family: os.py's forward makes the FILE argv[0]; the
+        # spawnl family passes an explicit argv0 the caller chose — check
+        # the path AND that explicit argv0.
+        candidates.append([args[slot]])
+        if name.startswith("spawn"):
+            candidates.append(args[2:])
+    for cand in candidates:
+        reason = blocked_reason(cand)
+        if reason is not None:
+            raise SpawnGuardViolation(reason)
+    return base(*args)
+
+
+def _make_guarded_os(name, base, shape):
+    def guarded(*args):
+        return _guard_call(name, args, base, shape)
+
+    guarded.__name__ = name
+    guarded.__qualname__ = name
+    guarded.__module__ = "os"
+    return guarded
+
+
+def make_guarded_os(name, base, shape=None):
+    """Wrap an os-seam-shaped ``base`` with the same argv rules.
+
+    The public seam for the pins: a canary base sits exactly where the
+    real builtin would, so a forbidden argv that reaches it is a guard
+    bug caught without ever exec'ing on a host with a live CLI.
+    ``shape`` defaults to the table entry for ``name``.
+    """
+    if shape is None:
+        try:
+            shape = _OS_ARGV_SHAPES[name]
+        except KeyError:
+            raise ValueError(
+                _why(f"no known argv shape for os seam {name!r} — a new "
+                     "spawn API must be added to _OS_ARGV_SHAPES, never "
+                     "guarded blind (t_25bc96f9)"))
+    return _make_guarded_os(name, base, shape)
+
+
+def install(target=None, os_target=None):
+    """Guard the live ``subprocess`` and ``os`` spawn seams of a suite run.
+
+    Returns the undo callable (restores everything this call replaced).
+
+    ``Popen`` is replaced because ``run``/``call``/``check_output``/
+    ``check_call`` look it up as a module global at CALL time, so one
+    wrapper covers every entry point. The os seams are replaced too
+    because they BYPASS Popen entirely — ``os.execvp`` replaces the
+    process, ``os.system``/``os.popen`` go through ``/bin/sh``, and
+    ``os.posix_spawn`` is what CPython's own ``Popen._execute_child``
+    calls as a module global on the fast path, i.e. the exec under the
+    very wrapper RT-10 first shipped. A seam absent on this platform
+    (``os.startfile`` on POSIX, etc.) cannot execute and is skipped.
+    ``target``/``os_target`` exist for pins; the suite never passes them.
     """
     target = subprocess if target is None else target
+    os_target = os if os_target is None else os_target
     original = target.Popen
 
     def unguard():
         target.Popen = original
 
     target.Popen = make_guarded(original)
-    return unguard
+
+    originals = {}
+    for name, shape in _OS_ARGV_SHAPES.items():
+        original_fn = getattr(os_target, name, None)
+        if original_fn is None:
+            continue                    # absent on this platform — cannot exec
+        originals[name] = original_fn
+        setattr(os_target, name,
+                _make_guarded_os(name, original_fn, shape))
+
+    def unguard_all():
+        unguard()
+        for name, original_fn in originals.items():
+            setattr(os_target, name, original_fn)
+
+    return unguard_all
 
 
 #: Captured ONCE at module import (suite start), not per call: a test that
