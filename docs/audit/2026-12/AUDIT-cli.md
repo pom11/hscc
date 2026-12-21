@@ -1,7 +1,5 @@
 # AUDIT — CLI + argparse (t_95a306d6)
 
-**Status: DRAFT — work in progress.**
-
 Read-only audit of the `hscc` CLI surface: command truth (dispatch tables vs
 `COMMAND_HELP` vs reality), argument handling (hand-rolled dispatch + the
 `flightdeck.cli` argparse lane), and exit codes vs reality. Card:
@@ -150,6 +148,51 @@ contract stated in its docstring.
   behavioral pin.
 - **severity** LOW
 - **CONFIRMED** (misparse) / grep-evidenced static (no-op family)
+
+### F7 — `hscc watch <typo>` watches nothing, silently, forever
+- **file:line** `hscc_daemon/cli.py:906-914` (`cmd_watch` → thin
+  passthrough) → `hscc_daemon/daemon_ops.py:437-477` — with
+  `stream="gatewayy"` line 459 tails exactly that name; line 462 opens
+  the non-existent `STATE_DIR/gatewayy.json`; line 472-473 swallows
+  `FileNotFoundError`; the loop never prints and never exits (Ctrl-C
+  only).
+- **business logic** Same refusal rule as F3/F4: an unknown stream at a
+  watch verb is a usage error, not an infinite silent no-op. An
+  operator told "Watching gatewayy streams" and shown nothing for
+  minutes has no signal that the name is wrong.
+- **repro** code-read, straight-line path above; no behavioral test
+  pinned this card (needs a STATE_DIR sandbox + bounded interval to
+  prove "silent" — a fix card should pin it when refusing).
+- **severity** LOW
+- **CONFIRMED** (code read), UNVERIFIED by test
+
+## Scope NOT covered by this card (LEFT for follow-ups)
+
+Read at orientation level only, no findings claimed either way:
+`notify` (rc *is* propagated via `sys.exit(cmd_notify(...))`,
+`hscc.py:3473-3475`; its arg handling inside `notify_cli` unread), the
+group modules (`api_cli`, `autodown_cli`, `merge_queue_cli`,
+`cards_live`, `orchpad_cli`, `main_cli`, `_handle_orch`, `_handle_node`),
+the flightdeck argparse lane behind `hscc project`
+(`hscc.py:2845-2918` — its only non-argparse seam is the
+`_PROJECT_SUBGROUP_VERBS` promotion, which consults the live parser and
+steps aside on collision, read clean), and
+`scripts/hscc_cli_help_audit.py`'s own probe results (a full walk costs
+135-400 s of CLI spawns and is owned by the `scripts` test leg —
+`hscc_daemon/tests/test_cli_help_surface.py`). The
+TOP_LEVEL_COMMANDS × COMMAND_HELP × dispatch equality surface is gated
+by `test_toplevel_cli_help_f5.py` /
+`test_surface_coverage_gates_t_c13de3cc.py` and showed no gap reachable
+without running the full audit.
+
+## Summary
+
+7 findings, 0 Critical claimed. Highest: **F1** — a mistyped
+`hscc check --repo` gives the *cwd's* guard-posture verdict, exit 0,
+violating the extractor's own stated contract. Fix-shape for the whole
+family is one rule the repo already adopted post-incident (F6 /
+`test_cli_arg_safety.py`): unrecognized argv is a usage error (exit 2),
+never a fallthrough into the executing branch.
 
 ## Findings NOT taken / rejected during verification
 
