@@ -1014,13 +1014,19 @@ def run_daemon_loop():
         from .state import read_all_states
         interval = STREAMS["heartbeat"]
         while not stop_event.is_set():
+            # WAIT FIRST: a cadence tick, not a boot act. A daemon that
+            # persisted before its first heartbeat would also fire one
+            # tick inside every run_daemon_loop boot test that stubs
+            # the module log but cannot stub a NESTED function.
+            stop_event.wait(interval)
+            if stop_event.is_set():
+                break
             try:
                 if not report_audit.persist_pass(read_all_states()):
                     log("self-audit: blind-run counters could not be "
                         "persisted; counts restart next pass", "WARN")
             except Exception as e:
                 log(f"Report-audit persist error: {e}", "ERROR")
-            stop_event.wait(interval)
 
     threads = []
     for stream_name, interval in STREAMS.items():

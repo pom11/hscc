@@ -279,18 +279,24 @@ class TestBrokenAuditNamesItself:
         assert "self-audit" not in out
         assert rc == 0
 
-    def test_save_failure_is_named_and_findings_still_render(
-            self, monkeypatch):
-        # A finding that matured but could not be persisted: BOTH get
-        # said — the finding (this pass already earned it) and the
-        # persistence problem (counts restart next pass).
+    def test_a_render_never_reaches_the_writer(self, monkeypatch):
+        # 1061 (RT-1c's logical end): a save_counters reachable from a
+        # verify render is now a DEFECT, not a warn line — the old
+        # persist-failure warn retired with the write. Stub the writer
+        # to BITE: any touch from the render fails this test outright,
+        # and a matured finding still renders from the in-memory count.
         _set_threshold(1)
         from hscc_daemon import report_audit as ra
-        monkeypatch.setattr(ra, "save_counters", lambda *a, **k: False)
+
+        def _no_write(*a, **k):
+            raise AssertionError(
+                "a verify render reached the ledger writer")
+
+        monkeypatch.setattr(ra, "save_counters", _no_write)
         out, _, rc = _run_verify(monkeypatch, [
             {"name": "streams", "ok": None, "detail": "gone"}])
         assert "row verify/streams has not verified anything" in _flat(out)
-        assert "blind-run counters could not be persisted" in _flat(out)
+        assert "self-audit" not in _flat(out)   # the audit worked: no warn
         assert rc == 0
 
 
@@ -298,9 +304,10 @@ class TestLedgerWriteContract:
     """The core's persistence contract, pinned at the missing-dir edge
     RT-1b hit wiring this surface: save_counters SWALLOWS OSError and
     returns False — it never raises, not even before the tmp file
-    exists (mkstemp on an absent parent). The surface's render path
-    depends on this: a False return names itself as a warn, a raised
-    exception would have been mislabelled 'self-audit unavailable'."""
+    exists (mkstemp on an absent parent). 1061 moved the save off this
+    surface entirely — the writer left is the daemon's persist_pass,
+    and its loop names a False return on its own log; a raised
+    exception there would surface mislabelled."""
 
     def test_missing_parent_directory_returns_false_not_crash(self,
                                                                tmp_path):
