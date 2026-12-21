@@ -337,6 +337,47 @@ class TestOsSpawnSeams:
             sg.make_guarded_os("system", canary)(
                 "launchctl x", "extra-arg-that-does-not-belong")
 
+    def test_os_seams_forward_keyword_arguments_untouched(self, spawn_guard):
+        # CI LAW (measured 2026-12-21, ubuntu/3.13 legs red on the FIRST
+        # os-seam roll): 3.13's ``Popen._execute_child`` fast path calls
+        # ``os.posix_spawn(executable, args, env, file_actions=…,
+        # setsigdef=…)`` under the live guard — a wrapper that swallows
+        # those keywords dies with
+        # ``TypeError: posix_spawn() got an unexpected keyword argument
+        # 'setsigdef'`` inside every honest spawn. The guard therefore
+        # forwards **kwargs verbatim and checks only positionals.
+        sg = _guard(spawn_guard)
+        seen = {}
+
+        def base(*a, **k):
+            seen["args"], seen["kwargs"] = a, k
+            return "ok"
+
+        guarded = sg.make_guarded_os("posix_spawn", base)
+        assert guarded("/bin/true", ["/bin/true"], {},
+                       file_actions=[("close", 7)], setsigdef=None) == "ok"
+        assert seen["args"] == ("/bin/true", ["/bin/true"], {})
+        assert seen["kwargs"] == {"file_actions": [("close", 7)],
+                                  "setsigdef": None}
+
+    def test_forbidden_argv_in_keyword_form_still_raises(self, spawn_guard):
+        # The fold: argv may arrive as NAMED slots (the argv never rides
+        # in an unknown keyword), and a forbidden program must raise
+        # before the canary base — keywords or no keywords.
+        sg = _guard(spawn_guard)
+
+        def canary(*a, **k):
+            raise AssertionError(f"CANARY REACHED: {a!r} {k!r}")
+
+        with pytest.raises(sg.SpawnGuardViolation) as ei:
+            sg.make_guarded_os("posix_spawn", canary)(
+                path="/bin/launchctl", argv=["/bin/launchctl"], env={},
+                file_actions=[])
+        assert GUARD_ERROR in str(ei.value)
+        with pytest.raises(sg.SpawnGuardViolation):
+            sg.make_guarded_os("execlp", canary)(file="launchctl",
+                                                 arg0="bootout")
+
     def test_unknown_seam_name_refuses_to_be_guarded_blind(self, spawn_guard):
         # A new spawn API must join _OS_ARGV_SHAPES deliberately; an
         # unrecognised name raises instead of silently passing.

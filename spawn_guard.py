@@ -213,18 +213,80 @@ _OS_ARGV_SHAPES = {
 #: real target): slot 0 for execlp/execle/execlpe, slot 1 for the
 #: spawn*-l family, whose first positional is the P_* mode.
 _LPATH_SLOT = {"execlp": 0, "execle": 0, "execlpe": 0,
-               "spawnl": 1, "spawnlp": 1, "spawnle": 1, "spawnlpe": 1}
+               "spawnl": 1, "spawnlp": 1, "spawnle": 1,
+               "spawnlpe": 1}
+
+#: Full named-positional slots per os builtin (index = positional
+#: position). A superset of _OS_ARGV_SHAPES (execl/spawnve exist only for
+#: slot-naming completeness). Complete on purpose: a keyword-only call
+#: must fold to a COMPLETE positional tuple, and a slot supplied NEITHER
+#: way stays missing so the checks below fail loud, never exec blind.
+#: Keys here are the documented CPython slot names; an unrecognised
+#: leftover key (file_actions, setsigdef, …) carries no argv and rides
+#: through to the base.
+_KW_SLOTS = {
+    "system": {"command": 0},
+    "popen": {"command": 0},
+    "execv": {"path": 0, "argv": 1},
+    "execve": {"path": 0, "argv": 1, "env": 2},
+    "execvp": {"file": 0, "argv": 1},
+    "execvpe": {"file": 0, "argv": 1, "env": 2},
+    "posix_spawn": {"path": 0, "argv": 1, "env": 2},
+    "posix_spawnp": {"path": 0, "argv": 1, "env": 2},
+    "spawnv": {"mode": 0, "path": 1, "argv": 2},
+    "spawnve": {"mode": 0, "path": 1, "argv": 2, "env": 3},
+    "spawnvp": {"mode": 0, "file": 1, "argv": 2},
+    "spawnvpe": {"mode": 0, "file": 1, "argv": 2, "env": 3},
+    "execl": {"path": 0, "env": _OSV},
+    "execle": {"path": 0, "env": _OSV},          # env is the LAST arg
+    "execlp": {"file": 0},
+    "execlpe": {"file": 0, "env": _OSV},
+    "spawnl": {"mode": 0, "path": 1, "env": _OSV},
+    "spawnle": {"mode": 0, "path": 1, "env": _OSV},
+    "spawnlp": {"mode": 0, "file": 1, "env": _OSV},
+    "spawnlpe": {"mode": 0, "file": 1, "env": _OSV},
+}
 
 
-def _guard_call(name, args, base, shape):
+def _guard_call(name, args, base, shape, kwargs=None):
     """Check one os-seam call's argv, then delegate to the real builtin.
 
     Detection mirrors what the exec will actually be — the ``file``/``path``
     CPython hands the kernel, plus the ``argv[0]`` of any FORWARDED argv.
     ``blocked_reason`` reads ``argv[0]`` only, so every candidate is
     checked by exactly the Popen rules: same block-set, same named error.
+
+    ``kwargs`` ride through UNTOUCHED to the base: they carry no argv, and
+    CPython's own ``Popen._execute_child`` calls ``os.posix_spawn(path,
+    argv, env, file_actions=…, setsigdef=…)`` on the Linux fast path
+    (subprocess.py 3.13, the ``os.posix_spawn(executable, args, env,
+    **kwargs)`` line — measured RED on CI's ubuntu/3.13 legs, green on
+    macOS where the fast path never runs). Stripping them would break
+    every honest spawn; the guard reads positional argv only.
     """
     argv_mode, arity = shape
+    if kwargs:
+        # Keyword-form calls are legal on every os spawn builtin, and the
+        # argv CAN arrive as a named positional slot (execlp(file=…),
+        # posix_spawn(argv=…)). Fold every recognized slot-name into its
+        # positional index before the checks; the leftover keys —
+        # file_actions, setsigdef, and friends — carry no argv and ride
+        # through to the base UNCHECKED, BY DESIGN (transparency: 3.13's
+        # subprocess fast path passes exactly those).
+        slot = _KW_SLOTS[name]
+        for kwname, idx in slot.items():
+            if idx is _OSV:
+                continue        # trailing env / varargs slot: no fold map,
+                                # argv0 checks below are unaffected
+            if kwname in kwargs:
+                if idx < len(args):
+                    raise SpawnGuardViolation(
+                        _why(f"{name} got {kwname!r} both positionally and "
+                             "as a keyword — refuse to guess which argv the "
+                             "exec takes (t_25bc96f9)"))
+                args = args + (None,) * (idx - len(args)) + (kwargs[kwname],)
+        # a slot never supplied positionally OR by keyword stays absent;
+        # the arity / len checks below then fail loud, never exec blind.
     if arity is _OSV:
         if len(args) < 3:   # exec*/spawn* varargs need at least (file, arg):
             # a call that cannot name a program is also not what these APIs
@@ -260,12 +322,17 @@ def _guard_call(name, args, base, shape):
         reason = blocked_reason(cand)
         if reason is not None:
             raise SpawnGuardViolation(reason)
-    return base(*args)
+    return base(*args, **(kwargs or {}))
 
 
 def _make_guarded_os(name, base, shape):
-    def guarded(*args):
-        return _guard_call(name, args, base, shape)
+    def guarded(*args, **kwargs):
+        # **kwargs is TRANSPARENCY, not a checked surface: no os spawn
+        # builtin carries an argv in a keyword (the argv is always
+        # positional), while 3.13's subprocess fast path demonstrably
+        # passes file_actions/setsigdef keywords. The guard forwards
+        # them verbatim and inspects only positionals.
+        return _guard_call(name, args, base, shape, kwargs)
 
     guarded.__name__ = name
     guarded.__qualname__ = name
