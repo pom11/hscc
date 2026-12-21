@@ -511,6 +511,10 @@ def cmd_status():
 
     if not states:
         console.print("  No state data yet (no checks have run)")
+        # RT-1 self-audit (t_b6345dfc): the no-state path still runs the
+        # audit — "nothing has ever verified" is precisely the UNCHECKED
+        # posture the audit exists to name once it persists N passes.
+        _print_self_audit(console, states)
         return
 
     stream_any = any(name in states for name in _STATUS_STREAMS)
@@ -558,6 +562,45 @@ def cmd_status():
             f"Rules:   {tr_state.get('rules_evaluated', 0)}\n"
             f"Actions: {tr_state.get('actions_fired', 0)}",
         ))
+
+    # RT-1 self-audit (t_b6345dfc): blind rows, rendered after every
+    # pre-existing line so the status surface's shape is unchanged while
+    # nothing persists. Renders nothing on a clean fleet.
+    _print_self_audit(console, states)
+
+
+def _print_self_audit(console, states):
+    """Named findings for rows that have not verified anything for N passes.
+
+    RT-1 (t_b6345dfc, REPORTING-TRUTH): a check that cannot see must never
+    be read as a clean result. Streams whose stamp is stale, absent, or a
+    non-verdict (``ok`` neither True nor False) count as blind passes;
+    after ``threshold_runs`` (``~/.hscc/report-audit.json``, default 3 —
+    see :mod:`hscc_daemon.report_audit`) consecutive blind passes the row
+    is named on its own line:
+
+    ``row <name> has not verified anything since <ts>: <reason>``
+
+    Unlike ``_print_update_notice``, a FAILURE HERE IS NOT SILENCE: this
+    surface's whole purpose is to report blindness, and a self-audit that
+    goes quietly blind is the exact defect the REPORTING-TRUTH family
+    exists to kill. A broken audit prints one warn line naming why.
+    """
+    try:
+        from . import report_audit
+        threshold = report_audit.load_config()
+        rows = report_audit.rows_from_states(states)
+        findings, counters_next = report_audit.evaluate(
+            rows, report_audit.load_counters(), threshold=threshold)
+        if not report_audit.save_counters(counters_next):
+            console.print("[warn]  ! self-audit: blind-run counters could "
+                          "not be persisted; counts restart next pass[/warn]")
+    except Exception as exc:
+        console.print(f"[warn]  ! self-audit unavailable: {esc(exc)}[/warn]")
+        return
+    for finding in findings:
+        # Row name/reason come from state files on disk — DATA.
+        console.print(f"[warn]  ! {esc(finding['text'])}[/warn]")
 
 
 def _print_update_notice(console):
