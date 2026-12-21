@@ -112,8 +112,10 @@ def test_s1_dead_tracked_pid_stops_before_the_replay(seams, monkeypatch):
     assert "proxy" in stops[0] and "stop" in stops[0]
     assert starts, "the replay must still be issued"
     # ORDER IS THE ENTIRE FIX: stop strictly before the replayed start.
-    i_stop = kinds.index(stops[0])
-    i_start = kinds.index(starts[0])
+    # (identity, not value equality — equivalent lists on a recording
+    # floor are never .index()-findable by value)
+    i_stop = next(i for i, k in enumerate(kinds) if k[1] is stops[0])
+    i_start = next(i for i, k in enumerate(kinds) if k[1] is starts[0])
     assert i_stop < i_start
     # The stop came through the run_cmd seam (bounded subprocess), the
     # start through the detached-spawn seam — the two documented paths.

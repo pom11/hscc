@@ -2761,11 +2761,12 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
     # DEADLOCK BREAK FIRST (t_9c8528df): a sparkrun state record whose pid
     # is provably dead makes EVERY plain start refuse "already running" —
     # clear it via `sparkrun proxy stop` before spawning (see
-    # :func:`_proxy_clear_stale_state_before_replay` for the guards). The
-    # replay's own verify loop shares the listener seam so detection and
-    # verdict read the same port truth.
+    # :func:`_proxy_clear_stale_state_before_replay` for the guards). NOT
+    # given this call's listener_fn: that argument steers the post-spawn
+    # VERDICT loop; the stale-detection must always read the same
+    # _proxy_listener surface the whole watchdog uses (tests pin it there).
     if deadlock_fn is None:
-        _proxy_clear_stale_state_before_replay(listener_fn=listener_fn)
+        _proxy_clear_stale_state_before_replay()
     else:
         deadlock_fn()
     spawn = _proxy_spawn_detached(argv, popen=popen)

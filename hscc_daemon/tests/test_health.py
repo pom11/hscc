@@ -3346,6 +3346,13 @@ class TestProxyLivenessReplay:
             serving_data={"version": 2, "units": []},
             listener=listener, tracked=tracked)
         state_dir = tmp_hfcc_dir / "state"
+        # t_9c8528df deadlock-break leg: with the suite's autouse
+        # _proc_alive=False and a fake tracked pid, the stale-state clear
+        # fires inside every replay here — keep it on a recording fake so
+        # no sparkrun argv can reach an exec (its own behaviour is pinned
+        # in test_proxy_replay_stale_state_t_9c8528df.py).
+        monkeypatch.setattr(health, "run_cmd",
+                            lambda *a, **k: {"ok": True, "output": ""})
         monkeypatch.setattr(health, "log", lambda *a, **kw: None)
         monkeypatch.setattr(health, "_archive_proxy_log_before_restart",
                             lambda reason: None)
@@ -3641,7 +3648,12 @@ class TestProxyLivenessReplay:
         self._popen(health, monkeypatch, calls)
 
         assert health.check_proxy() is False
-        assert asked == [bare], "replay did not resolve the RECORDED argv"
+        # t_9c8528df: the stale-state clear may ALSO ask for the stop argv
+        # (built through sparkrun_bin at the replay) — the ONLY allowed
+        # extra. The RECORDED replay argv must still be resolved verbatim.
+        assert asked == [bare, ["sparkrun", "proxy", "stop"]], \
+            "replay did not resolve the RECORDED argv (or the stop leg " \
+            "asked for something other than `proxy stop`)"
         assert calls[0][0] == resolved
         assert calls[0][0][1:] == bare[1:], \
             "resolving argv[0] changed a recorded argument"

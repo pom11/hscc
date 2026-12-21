@@ -52,6 +52,21 @@ Branch: `fix/rt9-proxy-status-row-t_9c8528df` off origin/main `baaf6a23c4`.
 ## Status
 
 - [x] orientation + design
-- [ ] RED-before evidence for each pin
-- [ ] implementation green
+- [x] RED-before evidence for each pin
+      - p1/p2/p3: 3 failed pre-implementation (proxy row absent from the
+        table; no alarm naming).
+      - s1: failed pre-implementation (`no stop before replay`).
+      - s2–s5 are guard-pins: green before AND verified meaningful —
+        s3 went RED when the first wiring forwarded the replay's
+        `listener_fn` into detection (real bug the guard caught).
+- [x] implementation green — focused:
+      `test_status_proxy_row_t_9c8528df.py +
+      test_proxy_replay_stale_state_t_9c8528df.py +
+      test_proxy_replay_bind_wait_stop_verify_t_352abf50.py +
+      test_health.py::TestProxyLivenessReplay + ::TestCheckProxy +
+      test_proxy_tcc_blackout + test_cli.py` = **121 passed, 0 failed**
+      (after neutral deadlock-fakes wired into the two pre-existing
+      hermetic suites + the bare-name ask-assertion pinned to allow only
+      the `proxy stop` extra).
+- [ ] full `hscc_daemon/tests` leg
 - [ ] DRAFT PR + digits-only PR comment on card
