@@ -4,6 +4,18 @@ Pins, per the card's DoD: the N-threshold, the naming, both faces of the
 verdict law, reset-on-verify, the config knob, the counter persistence,
 and the ``hscc status`` surface (findings appear only after N
 consecutive passes; a clean row never appears).
+
+fixture-clock: this file answers to TWO explicitly-stated clocks, one per
+case class, never mixed inside a case. (1) The pure core cases
+(classify / rows_from_states / evaluate) take an explicit ``now=NOW``
+(2026-12-21T12:00:00Z) literal — no wall clock is read at all, so the
+literal is a pure input, shift-invariant. (2) The ``hscc status``
+surface cases run on the PROCESS WALL CLOCK end to end: every seed
+(fresh AND stale) is written relative to ``datetime.now()`` and the
+rendered audit defaults its own ``now`` to the same wall clock, so the
+wall shift (wallclock_shift, ±400d) moves seeds and judgement together —
+a fixed "stale" instant would become a FUTURE stamp under a backward
+shift, which is the two-clock bug this rule exists to catch.
 """
 import io
 import json
@@ -410,35 +422,40 @@ class TestStatusSurface:
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / f"{stream}.json").write_text(json.dumps(doc))
 
+    @staticmethod
+    def _hours_ago(hours):
+        """Wall-clock-relative stamp — this case class answers to the
+        process clock end to end (see the fixture-clock header)."""
+        return (datetime.now(timezone.utc)
+                - timedelta(hours=hours)).isoformat()[:19]
+
     def test_finding_appears_on_the_third_pass_not_before(self, monkeypatch,
                                                          tmp_path):
         # One stale stream + every other cadence stream seeded fresh, so
-        # only the stale one can be named at N=3.
+        # only the stale one can be named at N=3. Fresh = the current
+        # process now; stale = 48h back (nas limit is 1890s).
+        fresh = datetime.now(timezone.utc).isoformat()
+        stale = self._hours_ago(48)
         from hscc_daemon.daemon_ops import PERIODIC_INTERVALS
         for name in PERIODIC_INTERVALS:
-            self._seed(tmp_path, name,
-                       {"timestamp": datetime.now(timezone.utc).isoformat(),
-                        "ok": True})
-        self._seed(tmp_path, "nas",
-                   {"timestamp": "2026-06-09T12:00:00+00:00", "ok": True})
+            self._seed(tmp_path, name, {"timestamp": fresh, "ok": True})
+        self._seed(tmp_path, "nas", {"timestamp": stale, "ok": True})
 
         out1 = self._run(monkeypatch, tmp_path)
         assert "has not verified anything" not in out1
         out2 = self._run(monkeypatch, tmp_path)
         assert "has not verified anything" not in out2
         out3 = self._run(monkeypatch, tmp_path)
-        assert "row nas has not verified anything since 2026-06-09T12:00:00" \
-            in out3
+        assert f"row nas has not verified anything since {stale}" in out3
         assert out3.count("! row ") == 1  # only nas named
 
     def test_reset_on_verify_clears_the_finding(self, monkeypatch, tmp_path):
         from hscc_daemon.daemon_ops import PERIODIC_INTERVALS
+        fresh = datetime.now(timezone.utc).isoformat()
         for name in PERIODIC_INTERVALS:
-            self._seed(tmp_path, name,
-                       {"timestamp": datetime.now(timezone.utc).isoformat(),
-                        "ok": True})
+            self._seed(tmp_path, name, {"timestamp": fresh, "ok": True})
         self._seed(tmp_path, "nas",
-                   {"timestamp": "2026-06-09T12:00:00+00:00", "ok": True})
+                   {"timestamp": self._hours_ago(48), "ok": True})
         self._run(monkeypatch, tmp_path)
         self._run(monkeypatch, tmp_path)
         # nas comes back healthy and fresh — a full reset.
