@@ -17,13 +17,16 @@ BEFORE anything forks, when the argv would exec a forbidden program:
   * ``launchctl``            — any verb; reads belong behind a stub too
                                (bootout/kickstart are how the fleet's
                                daemons actually die).
-  * ``sparkrun``             — by NAME, fail-closed and host-independent:
-                               a bare ``sparkrun`` argv is blocked whether
-                               or not this host has the CLI installed (the
-                               missing stub must be LOUD on CI too). The
-                               one exemption is an argv[0] that is an
-                               EXISTING path other than the host's live
-                               CLI — a test's own fake under its tmp dir.
+  * ``sparkrun`` — TWO forms, two rules:
+      - BARE name (``sparkrun …``): blocked UNCONDITIONALLY,
+        host-independent — with the CLI installed it is the 12:47
+        incident verbatim; on a host without it (CI) a missing stub must
+        still fail LOUD rather than surface a FileNotFoundError from
+        production code.
+      - ABSOLUTE path: exec-faithful — blocked exactly when it IS the
+        host's live CLI. A test's own fake under its tmp dir, or a
+        configured-but-absent path (the HSCC_SPARKRUN_BIN-missing idiom),
+        cannot reach the operator and stays free.
   * a hermes-GATEWAY argv    — the hermes CLI (wrapper name ``hermes`` or
                                module form ``-m hermes_cli.main``) naming
                                the ``gateway`` subcommand. ``run``/``serve``/
@@ -99,19 +102,27 @@ def blocked_reason(argv):
 
     if prog == "sparkrun":
         resolved = _resolve(toks[0])
-        # Blocked UNCONDITIONALLY on the name — never a host-conditional
-        # decision (a CI runner without sparkrun installed still fails the
-        # missing stub LOUD instead of letting a FileNotFoundError surface
-        # from production code, t_d3567f87 CI measured it). The ONE
-        # exemption is argv[0] as an EXISTING path that is NOT the host's
-        # live CLI: a test's own fake under its tmp dir (the sanctioned
-        # fake-canary idiom). A bare name (live or not resolvable), or an
-        # absolute path that IS the live CLI, is the operator's control
-        # plane.
-        if resolved is None or resolved == "MISSING" or resolved == _live_sparkrun():
-            return _why("sparkrun argv — a test never needs the sparkrun "
-                        f"CLI (resolved to {resolved!r}); stub the seam or "
-                        "point the test at a fake script under tmp_path")
+        # BARE name: blocked UNCONDITIONALLY, host-independent — with the
+        # CLI installed it is the 12:47 incident verbatim; without it (a CI
+        # runner) a missing stub must still fail LOUD, not degrade to a
+        # FileNotFoundError surfacing from production code (t_d3567f87 CI
+        # measured the host-conditional version of this rule going red).
+        # ABSOLUTE path: exec-faithful — blocked exactly when it IS the
+        # host's live CLI. Anything else cannot reach the operator:
+        #   * a test's fake under tmp_path            -> free (the
+        #     sanctioned fake-canary idiom stays green)
+        #   * a configured-but-absent path (the
+        #     HSCC_SPARKRUN_BIN-missing idiom of
+        #     test_serving_fallback_no_live_cli)      -> free: exec dies
+        #     with [Errno 2]; a dead path is not an incident.
+        if "/" not in toks[0]:
+            return _why("bare sparkrun argv — a test never needs the "
+                        f"sparkrun CLI (resolved to {resolved!r}); stub the "
+                        "seam or point the test at a fake under tmp_path")
+        if resolved == _live_sparkrun():
+            return _why(f"sparkrun argv resolving to the host's LIVE CLI — "
+                        f"argv {list(toks)!r}; stub the seam or point the "
+                        "test at a fake under tmp_path")
     return None
 
 
