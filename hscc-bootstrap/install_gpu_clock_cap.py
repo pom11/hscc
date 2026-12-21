@@ -419,13 +419,36 @@ def bootstrap_lines(summary: Dict[str, Any]) -> List[str]:
 CHECK_NAME = "GPU clock cap (node-recovery)"
 
 
+def _resolve_node_hosts() -> List[str]:
+    """Resolve the cluster hosts through doctor.py's ONE ``_node_hosts()``.
+
+    An empty-hosts caller does not know the topology — doctor.py does, and it
+    resolves the same way for its own row
+    (``install_gpu_clock_cap.doctor_check(_node_hosts(...))``). Reuse that
+    reader; no second transport (t_b297394d). Lazy import: doctor.py imports
+    this module, so a module-level import would be circular. Tests drive it
+    offline through the proven seam ``doctor._run_cluster_list``.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import doctor  # noqa: PLC0415 - lazy: doctor.py imports this module
+    return doctor._node_hosts()
+
+
 def doctor_check(hosts: List[str], *, ssh_factory: Optional[Callable[[str], Runners]] = None,
                  config_path: Optional[str] = None, timeout: int = 30) -> Dict[str, Any]:
-    """Check-shaped dict (name/ok/detail/fix/fatal). Non-fatal; read-only."""
+    """Check-shaped dict (name/ok/detail/fix/fatal). Non-fatal; read-only.
+
+    ``hosts`` empty is not an answer — resolve via ``_resolve_node_hosts()``
+    first; only a genuinely unresolvable cluster reports the named error.
+    """
     cfg = clock_cap_config(config_path)
     if not cfg["enabled"]:
         return {"name": CHECK_NAME, "ok": True, "fatal": False, "fix": "",
                 "detail": f"opted out ({NODE_RECOVERY_KEY}.{CAP_SUBKEY}=false)"}
+    if not hosts:
+        hosts = _resolve_node_hosts()
     if not hosts:
         return {"name": CHECK_NAME, "ok": False, "fatal": False,
                 "detail": "no cluster hosts resolved — cap cannot be verified",
