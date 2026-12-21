@@ -1286,6 +1286,14 @@ def _proxy_models_healthy(probe, expected_aliases):
 
 PROXY_COMPLETION_PROBE_TIMEOUT = float(
     os.environ.get("HSCC_PROXY_COMPLETION_PROBE_TIMEOUT", "10"))
+#: errno values meaning "connection DENIED while the host is reachable" —
+#: the TCC shape (t_f92fc770). macOS spells EHOSTUNREACH 65, EHOSTDOWN 64,
+#: ENETUNREACH 51; Linux spells the same conditions 113/112/101.
+#: ECONNREFUSED (61/111) is deliberately NOT here: "nothing listens" is
+#: the dead-port story owned by the liveness probe, not a Local Network
+#: denial. A TIMEOUT is likewise not in this set — a slow answer is not a
+#: denied one (see :func:`_proxy_completion_healthy`).
+PROXY_COMPLETION_DENIAL_ERRNOS = frozenset({65, 64, 51, 113, 112, 101})
 # ONE token. The probe pays for the upstream round trip, not for generation —
 # the HTTP status IS the whole signal here (unlike the engine-wedge probe, which
 # asks for 40 tokens because it must SEE text). A smaller request is also a
@@ -1355,6 +1363,7 @@ def _proxy_completion_probe(url=None, model=None,
         url, data=body,
         headers={"Content-Type": "application/json"},
         method="POST")
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read()
@@ -1367,23 +1376,62 @@ def _proxy_completion_probe(url=None, model=None,
         # distinguishing "the proxy answered with a bad code" from "nothing
         # answered" is the whole verdict, so the code — not the exception type
         # — is what gets surfaced.
+        #
+        # t_f92fc770: the handler also classifies WHY nothing answered,
+        # because on 2026-12-21 a TimeoutError and an errno-65 denial
+        # reached the TCC classifier indistinguishable — a SLOW proxy got
+        # a 'lost Local Network permission' verdict and a --restart at a
+        # running gateway. `kind` is one of "timeout" | "denial" |
+        # "transport" (plus "http"/"ok" for answers) and `errno` carries
+        # the raw number when the OS provided one; the duration rides
+        # along so the SLOW log line is greppable for trend.
+        elapsed = time.monotonic() - started
         code = getattr(e, "code", None)
         if isinstance(code, int):
             return {"ok": False, "status": code, "skipped": False,
-                    "error": f"HTTP {code}"}
+                    "error": f"HTTP {code}", "kind": "http",
+                    "errno": None, "elapsed_s": elapsed}
+        errno_ = getattr(e, "errno", None)
+        if isinstance(e, TimeoutError):
+            kind = "timeout"
+        elif isinstance(errno_, int) and \
+                errno_ in PROXY_COMPLETION_DENIAL_ERRNOS:
+            kind = "denial"
+        else:
+            kind = "transport"
         return {"ok": False, "status": None, "skipped": False,
-                "error": f"{type(e).__name__}: {e}"}
-    return {"ok": status < 500, "status": status, "skipped": False, "error": ""}
+                "error": f"{type(e).__name__}: {e}", "kind": kind,
+                "errno": errno_ if isinstance(errno_, int) else None,
+                "elapsed_s": elapsed}
+    return {"ok": status < 500, "status": status, "skipped": False,
+            "error": "", "kind": "ok" if status < 500 else "http",
+            "errno": None, "elapsed_s": time.monotonic() - started}
+
+
+def _proxy_completion_secs(value):
+    """Render a probe duration for the SLOW line; never raises."""
+    try:
+        return f"{float(value):.1f}s"
+    except (TypeError, ValueError):
+        return "?"
 
 
 def _proxy_completion_healthy(probe):
     """(healthy, reason) for a through-proxy completion probe.
 
-    UNHEALTHY on exactly two shapes: NO answer at all (transport error /
-    timeout — the proxy took the request and produced nothing), or an answer of
-    HTTP >= 500 — the proxy answered and its OWN upstream dial failed, which is
-    the 2026-11-22 signature (litellm's `InternalServerError: OpenAIException -
-    Connection error`). Both say "this proxy cannot serve a worker".
+    UNHEALTHY on exactly two shapes: NO answer at all for a reason other
+    than a timeout (transport refusal — the proxy took the request and
+    produced nothing because something denied it), or an answer of
+    HTTP >= 500 — the proxy answered and its OWN upstream dial failed,
+    which is the 2026-11-22 signature (litellm's `InternalServerError:
+    OpenAIException - Connection error`). Both say "this proxy cannot
+    serve a worker".
+
+    A TIMEOUT is the third shape, and since t_f92fc770 it is SLOW, not
+    dead: measured the evening of outage #3, 0.7-16 s through :4000 is
+    NORMAL right after a restart (direct to nodes 0.3-2.8 s). A slow
+    answer used to flip the tick, name TCC and fire --restart at a
+    running proxy; it now closes green with the duration in the log.
 
     Any 4xx is HEALTHY for this probe, deliberately: the proxy answered and
     refused to run the request, which is a catalogue/routing fault the
@@ -1400,6 +1448,12 @@ def _proxy_completion_healthy(probe):
                       f"({probe.get('detail') or 'no model id'})")
     status = probe.get("status")
     if status is None:
+        if probe.get("kind") == "timeout":
+            return True, (f"completion through :{PROXY_PORT} was SLOW, not "
+                          f"dead — {probe.get('error') or 'timeout'} after "
+                          f"{_proxy_completion_secs(probe.get('elapsed_s'))}"
+                          "; a slow answer is never a TCC verdict and never "
+                          "a restart")
         return False, (f"no completion from :{PROXY_PORT} — "
                        f"{probe.get('error') or 'transport error'}")
     try:
@@ -1619,7 +1673,11 @@ def _proxy_tcc_verify_recovery(model=None, expected_aliases=None, wait_s=None,
             return {"ok": False,
                     "detail": f"completion probe raised {type(exc).__name__}"}
         ok, detail = _proxy_completion_healthy(p)
-        if ok and not p.get("skipped"):
+        # A skipped probe is 'could not ask' and a SLOW one is 'not yet' —
+        # neither may close the recovery loop green (t_f92fc770: a
+        # completion that merely hasn't finished answering is not
+        # evidence the denial cleared).
+        if ok and not p.get("skipped") and p.get("kind") != "timeout":
             return {"ok": True, "detail": detail}
         if clock() >= deadline:
             return {"ok": False, "detail": detail}
@@ -4068,13 +4126,12 @@ def check_proxy(pause_directory=None):
     # DETECTION ONLY. A failing completion flips the verdict exactly as drift
     # does and lands in the same state keys; the remediation is the pre-existing
     # cooldown / heal-lease / F5-breaker / relaunch-streak machinery, which
-    # clears the streak the moment a probe goes green again. TRADE-OFF (stated
-    # so it is not discovered the hard way): the timeout is an UNDEBOUNCED
-    # single tick — a proxy that is alive but too busy to answer a 1-token
-    # request inside PROXY_COMPLETION_PROBE_TIMEOUT reads as unhealthy here,
-    # exactly as an unreachable one does. What bounds the false positive is the
-    # machinery below (cooldown, lease, breaker, and the plain start a running
-    # proxy refuses), not this probe.
+    # clears the streak the moment a probe goes green again. t_f92fc770 changed
+    # the timeout's half of this law: a TIMEOUT is no longer an undebounced
+    # fault — 0.7-16 s through :4000 measured NORMAL on 2026-12-21 (direct to
+    # nodes 0.3-2.8 s), and pardoning a slow answer closes green with the
+    # duration logged (below) instead of arming a restart at a running proxy.
+    # A genuine transport refusal or a 5xx still flips the tick.
     completion_ok, completion_detail = True, (
         "completion probe not run (verdict already failed before the probe)")
     if healthy:
@@ -4082,6 +4139,11 @@ def check_proxy(pause_directory=None):
             model=_proxy_completion_model(expected, probe.get("models")),
             timeout=PROXY_COMPLETION_PROBE_TIMEOUT)
         completion_ok, completion_detail = _proxy_completion_healthy(completion)
+        if completion.get("kind") == "timeout":
+            # (PIN a) slow is a grade, not a fault: log it WITH the duration
+            # so a slow trend is greppable, and let the tick close green.
+            log(f"proxy completion probe on :{PROXY_PORT} answered SLOW: "
+                f"{completion_detail}", "WARN")
         if not completion_ok:
             healthy, reason = False, completion_detail
 
@@ -4143,12 +4205,15 @@ def check_proxy(pause_directory=None):
     # The stamp lives in the proxy stream state file, NOT in memory, so a
     # daemon restart cannot reset it.
     restart = _proxy_needs_restart(probe)
-    if tcc:
-        # A TCC-denied proxy is RUNNING (it answers :4000 from its own
-        # memory), so a plain `proxy start` would only refuse — the restart
-        # flag is what actually re-establishes the process, and it is
-        # issued from this daemon's own (granted, launchd-owned) context.
-        restart = True
+    # t_f92fc770: a TCC verdict used to force restart=True right here, which
+    # meant `proxy start --restart` AT A RUNNING proxy — the failed restart
+    # left sparkrun's state.yaml holding the dead pid 33193, and every plain
+    # start after it (the three detached replays) refused 'Proxy is already
+    # running' against that corpse: :4000 stayed down 1h40 with
+    # `hscc status` reading OK. A TCC tick takes the explicit
+    # stop-then-start path (_proxy_tcc_relaunch, the same verified-stop +
+    # t_9c8528df stale-clear order the replay deadlock-break uses) in the
+    # repair branch below — it never carries --restart.
     since = _proxy_relaunch_cooldown_state()
     # The window the LAST attempt asked for: 300 s normally, 60 s when that
     # attempt left the port with no listener (t_90958eb8 — see
