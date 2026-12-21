@@ -147,6 +147,12 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
 
 ## audit/
 
+- `docs/audit/2026-12/AUDIT-bootstrap-doctor.md` — HSCC-AUDIT-2026-12
+  (t_e154cfd7): bootstrap stage ordering/idempotence, apply_patches
+  coverage (the documented-empty sparkrun set as a guaranteed-WARN branch +
+  never-green bare `--check`), doctor row truth beyond REPORTING-TRUTH 2-4
+  (pin-row describe prefix collision, gateway-reload misattribution).
+  BD-1..BD-7, 4 hermetic repros pinned. **record**
 - `docs/audit/hermes-home-joins.md` — the HERMES_HOME join classification: every
   path join on `$HERMES_HOME` in the tree, marked ROOT-intent / PROFILE-intent /
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
