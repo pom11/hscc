@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -43,6 +44,70 @@ def list_patches(set_name: str) -> list[Path]:
     return sorted(d.glob("*.patch"))
 
 
+def patch_subject(patch: Path) -> str | None:
+    """The ``Subject:`` line of one ``git format-patch`` artifact, prefix stripped.
+
+    ``git am`` keeps a patch's subject as the commit subject verbatim, so this
+    string is what ``git log --format=%s`` must show once the patch is applied.
+    Mail headers fold: a long subject continues on indented lines until the
+    first non-indented one, so the continuation lines are joined before the
+    optional ``[PATCH n/N]`` prefix is stripped.
+    """
+    lines = patch.read_text(errors="replace").splitlines()
+    try:
+        i = next(i for i, line in enumerate(lines) if line.startswith("Subject:"))
+    except StopIteration:
+        return None
+    parts = [lines[i][len("Subject:"):].strip()]
+    j = i + 1
+    while j < len(lines) and lines[j][:1] in (" ", "\t"):
+        parts.append(lines[j].strip())
+        j += 1
+    subject = " ".join(p for p in parts if p)
+    # strip() FIRST: the \s* of the prefix pattern has to eat the space
+    # after "Subject:" before the optional [PATCH…] group can match.
+    return re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip()
+
+
+def patch_subjects(patches_dir: Path) -> list[str]:
+    """The derived subject of every carrier patch in a directory (None dropped).
+
+    ONE derivation shared with the verifying side:
+    ``doctor_hermes_runtime.check_runtime_pin`` decides the ``hermes runtime
+    pin`` row is green by matching these subjects in the runtime history, and
+    :func:`apply_set` below decides "already applied, skip" by the SAME
+    predicate. Two derivations would drift, and a drift means the writer
+    skips a patch the verifier still calls missing (or the reverse).
+    """
+    return [s for s in (patch_subject(p) for p in sorted(patches_dir.glob("*.patch")))
+            if s]
+
+
+def _history_subjects(target: Path) -> list[str] | None:
+    """Every commit subject in the target checkout, or None if git refused.
+
+    None is a fault, never an empty list: 'cannot read history' must not read
+    as 'nothing applied' — the caller then fails loud instead of re-am-ing a
+    stack onto a tree that already carries it.
+    """
+    r = _git(target, "log", "--format=%s")
+    if r.returncode != 0:
+        return None
+    return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+
+
+def _already_applied(subject: str | None, present: list[str]) -> bool:
+    """Prefix match, the doctor row's rule verbatim.
+
+    ``git am`` re-flows long patch subjects when it writes the commit, so
+    equality is not stable across wrap width; a prefix match is sound because
+    the carrier subjects are distinct by construction (numbered patch series).
+    """
+    if not subject:
+        return False
+    return any(c.startswith(subject) for c in present)
+
+
 def _git(target: Path, *args, timeout=60) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(target), *args],
                           capture_output=True, text=True, timeout=timeout)
@@ -51,9 +116,26 @@ def _git(target: Path, *args, timeout=60) -> subprocess.CompletedProcess:
 def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
     """Apply (or --check) a patch set onto target. Returns a result dict.
 
-    check=True uses `git apply --check` (no mutation) per patch and reports
-    which would fail. check=False uses `git am` to apply with commit metadata;
-    on failure it aborts the am and reports the offending patch."""
+    A patch whose subject already sits in the target's history is ALREADY
+    APPLIED — it is skipped, in both modes. This is what makes the carrier
+    set re-appliable at all: before this rule a once-patched checkout failed
+    `git apply --check` on 0001 (the change is already in the tree),
+    bootstrap.sh read the resulting ok:false as "upstream drifted" and
+    skipped the apply stage, and no NEW carrier patch could ever land again
+    — the exact way 0014 stayed missing from the live runtime while sitting
+    in this set since #1028 (RT-6, t_d5c598c1). The skip predicate is
+    :func:`_already_applied`, the same subject-prefix law
+    doctor_hermes_runtime.check_runtime_pin uses to call the row green, so
+    the writer can never skip a patch the verifier still calls missing.
+
+    check=True uses `git apply --check` (no mutation) for the NOT-yet-applied
+    patches and reports which would fail; an already-applied patch counts as
+    ok (``"already": true``) — a fully-patched checkout must report
+    ok:true so bootstrap.sh proceeds (and simply skips everything).
+    check=False commits the missing patches via `git am` (preserves author/
+    message); on failure it aborts the am and reports the offending patch.
+    A patch that is neither in history nor cleanly applicable is real drift
+    and fails loud — the skip rule never masks drift."""
     patch_dir = SETS.get(set_name)
     if not patch_dir:
         return {"ok": False, "set": set_name, "mode": "check",
@@ -74,9 +156,18 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
     if not (target / ".git").exists():
         return {"ok": False, "set": set_name, "error": f"{target} is not a git checkout"}
 
+    present = _history_subjects(target)
+    if present is None:
+        return {"ok": False, "set": set_name,
+                "error": f"cannot read commit history of {target} — refusing to "
+                         "judge 'already applied' blind (git log failed)"}
+
     results = []
     if check:
         for p in patches:
+            if _already_applied(patch_subject(p), present):
+                results.append({"patch": p.name, "applies": True, "already": True})
+                continue
             r = _git(target, "apply", "--check", str(p))
             ok = r.returncode == 0
             results.append({"patch": p.name, "applies": ok,
@@ -85,18 +176,23 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
         return {"ok": all_ok, "set": set_name, "mode": "check", "patches": results}
 
     # apply for real via git am (preserves author/message); abort cleanly on fail
+    applied_count = 0
     for p in patches:
+        if _already_applied(patch_subject(p), present):
+            results.append({"patch": p.name, "applied": True, "skipped": "already in history"})
+            continue
         r = _git(target, "am", str(p))
         if r.returncode != 0:
             _git(target, "am", "--abort")
             results.append({"patch": p.name, "applied": False,
                             "error": (r.stderr or r.stdout).strip()})
             return {"ok": False, "set": set_name, "mode": "apply",
-                    "applied_count": len(results) - 1, "failed_on": p.name,
+                    "applied_count": applied_count, "failed_on": p.name,
                     "patches": results}
+        applied_count += 1
         results.append({"patch": p.name, "applied": True})
     return {"ok": True, "set": set_name, "mode": "apply",
-            "applied_count": len(results), "patches": results}
+            "applied_count": applied_count, "patches": results}
 
 
 def _load_hermes_python():
