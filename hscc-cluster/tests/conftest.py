@@ -3,10 +3,10 @@ import os, sys
 
 # Put the plugin dir on sys.path so `import clusterlib` resolves without
 # importing the plugin package (whose hyphenated dir name isn't importable).
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 # This tests/ dir too, so suites (and other plugins' conftests) can import the
 # shared sparkrun fence by name.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import pytest
 
@@ -27,7 +27,7 @@ import sparkrun_fence
 import importlib.util as _spawn_guard_ilu
 
 _SPAWN_GUARD_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
     "spawn_guard.py")
 
 
@@ -50,6 +50,24 @@ def _load_spawn_guard():
 def spawn_guard():
     """The RT-10 guard module (blocked_reason / make_guarded / install)."""
     return _load_spawn_guard()
+
+
+@pytest.fixture(autouse=True)
+def _spawn_guard_live():
+    """Install the spawn guard for every test on THIS leg.
+
+    The root conftest carries the same autouse; a leg whose top-level
+    ``conftest`` module identity shadows the root's (hscc-project puts the
+    repo root on sys.path; measured on t_d3567f87) otherwise loses the
+    root's registration. Installing twice is HARMLESS — the guard's check
+    is idempotent (a blocked argv raises at the outermost wrapper; an
+    allowed one passes both), and the unguard restores symmetrically.
+    """
+    _unguard = _load_spawn_guard().install()
+    try:
+        yield
+    finally:
+        _unguard()
 # --- end RT-10 spawn guard --------------------------------------------------
 
 
