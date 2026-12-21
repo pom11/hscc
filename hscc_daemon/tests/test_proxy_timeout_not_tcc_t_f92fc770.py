@@ -538,7 +538,7 @@ class TestTimeoutStreak:
             self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
         """The N is env-tunable — HSCC_PROXY_COMPLETION_HUNG_STREAK at 2
         must fire HUNG on the 2nd timeout, not the 3rd."""
-        monkeypatch.setattr(health, "PROXY_COMPLETION_HUNG_THRESHOLD", 2)
+        monkeypatch.setattr(health, "PROXY_COMPLETION_HUNG_STREAK", 2)
         _rig(tmp_hfcc_dir, monkeypatch, completion=TIMEOUT_SLOW)
         assert health.check_proxy() is True   # streak 1 < 2, green
         assert health.check_proxy() is False  # streak 2 >= 2, HUNG
