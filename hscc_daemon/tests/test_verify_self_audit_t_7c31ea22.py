@@ -5,13 +5,20 @@ pins the SECOND surface — ``hscc verify`` (``_handle_verify``) — feeding
 verify's native per-check dicts through ``report_audit.rows_from_checks``
 (surface ``verify``) + ``evaluate`` at the render point.
 
-Pinned per this card's GATE: the N-threshold, the naming, and
-reset-on-verify ON THIS SURFACE — plus the surface-local invariants:
-surface-namespaced ledger isolation (a verify check named like a daemon
-stream never shares its budget), the --json stdout staying an exact raw
-dump while counters still persist, the broken-audit-must-name-itself law
-in both render modes, and exit-code neutrality (a blind check is a
-warn line, never a new red verdict).
+Pins, per this card's GATE and the SEND-BACK 1061 law: the N-threshold,
+the naming, and the SURFACE-LOCAL invariants — surface-namespaced
+budgets, a --json stdout that stays an exact raw dump while the render
+writes NOTHING, the broken-audit-must-name-itself law in both render
+modes, and exit-code neutrality (a blind check is a warn line, never a
+new red verdict).
+
+SEND-BACK 1061 (RT-1c's logical end): ``hscc verify`` is an OBSERVER.
+It evaluates the core IN MEMORY — this battery run counts a blind row
+0→1 for the render, then discards it — and never saves the ledger;
+``report_audit.persist_pass`` (daemon cycle) is the only writer. Tests
+that want a PERSISTED prior state seed the ledger file directly;
+tests that want a fresh blind pass to NAME a finding drive
+``threshold_runs=1``, which names from the in-memory count alone.
 
 fixture-clock: every case here runs on the PROCESS WALL CLOCK end to
 end — the handler never passes an explicit ``now``, the core defaults it
@@ -77,22 +84,22 @@ def _run_verify(monkeypatch, checks, argv_tail=()):
     return out.getvalue(), err.getvalue(), rc
 
 
-def _backdate_last_counted():
-    """A cadence-cycle-plus of real passage between verify runs.
+def _seed_entry(name, misses, reason="blind pass", since="never"):
+    """Seed the PERSISTED ledger exactly as a writer would leave it.
 
-    rows_from_checks rows have NO cadence (cycle_s=None), so the count
-    law gates identity-frozen blind rows at _DEFAULT_CYCLE_S (600 s).
-    Rewriting last_counted 24 h back is one spaced-out battery run —
-    the same device test_report_audit_t_b6345dfc uses for the status
-    surface (its rationale: every cadence interval is ≤ 24 h).
+    1061: the verify surface never writes the ledger, so render tests
+    seed the file directly. ``last_counted`` sits 24 h back — an
+    identity-frozen verify row gates at _DEFAULT_CYCLE_S (600 s), so a
+    blind pass on top of the entry also COUNTS it once in memory
+    (rows_from_checks rows carry no stamp; verify rows are always
+    identity-frozen).
     """
     from hscc_daemon import report_audit as ra
     counters = ra.load_counters()
-    back = (datetime.now(timezone.utc)
-            - timedelta(hours=24)).isoformat()
-    for entry in counters.values():
-        if isinstance(entry, dict) and "last_counted" in entry:
-            entry["last_counted"] = back
+    counters[name] = {"misses": misses, "since": since, "reason": reason,
+                      "stamp": None,
+                      "last_counted": (datetime.now(timezone.utc)
+                                       - timedelta(hours=24)).isoformat()}
     assert ra.save_counters(counters) is True
 
 
@@ -106,17 +113,16 @@ def _set_threshold(n):
 
 class TestFleetCheckSurface:
     def test_blind_check_named_only_at_the_threshold(self, monkeypatch):
-        # Default N=3: two blind battery runs stay silent (count law:
-        # identity frozen, one advance per cycle — proven spaced here),
-        # the third is a NAMED finding on this surface.
+        # Default N=3. A fresh blind battery run counts 0→1 IN MEMORY
+        # and stays silent — one observer pass never names (1061). The
+        # finding fires when this pass COUNTS a row a prior writer left
+        # at N-1: 2 persisted + 1 this pass = 3, named on the render.
         checks = [{"name": "daemon_streams", "ok": None,
                    "detail": "state dir unreadable"}]
         out, _, rc = _run_verify(monkeypatch, checks)
         assert "has not verified anything" not in out
-        _backdate_last_counted()
-        out, _, _ = _run_verify(monkeypatch, checks)
-        assert "has not verified anything" not in out
-        _backdate_last_counted()
+        _seed_entry("verify/daemon_streams", 2,
+                    reason="state dir unreadable")
         out, _, rc3 = _run_verify(monkeypatch, checks)
         assert ("row verify/daemon_streams has not verified anything "
                 "since never: state dir unreadable") in _flat(out)
@@ -124,6 +130,9 @@ class TestFleetCheckSurface:
         # before AND after the finding matures — the audit never reddens
         # a surface whose own verdict says "could not check".
         assert rc == 0 and rc3 == 0
+        # 1061: neither pass wrote — the file still says what was seeded.
+        from hscc_daemon import report_audit as ra
+        assert ra.load_counters()["verify/daemon_streams"]["misses"] == 2
 
     def test_config_threshold_lowers_n(self, monkeypatch):
         _set_threshold(1)
@@ -158,51 +167,48 @@ class TestFleetCheckSurface:
         from hscc_daemon import report_audit as ra
         assert "verify/api_routes" not in ra.load_counters()
 
-    def test_reset_on_verify_clears_the_budget(self, monkeypatch):
-        # N=2: count 1 (silent) → a VERIFIED pass DELETES the entry →
-        # two fresh blind cycles are needed again; a quick blind re-run
-        # after the reset names nothing.
+    def test_observer_reads_never_touch_the_persisted_budget(
+            self, monkeypatch):
+        # 1061: reset-on-verify is a WRITER act; an observer can neither
+        # reset nor advance what is on disk. N=2 with a persisted 1:
+        # a VERIFIED pass resets only in memory — the entry survives —
+        # and a blind pass counts 1→2 IN MEMORY and NAMES, while the
+        # file still says 1.
         _set_threshold(2)
-        blind = [{"name": "waker_panes", "ok": None, "detail": "no panes"}]
-        out, _, _ = _run_verify(monkeypatch, blind)
-        assert "has not verified anything" not in out
+        _seed_entry("verify/waker_panes", 1, reason="no panes")
         out, _, _ = _run_verify(monkeypatch,
                                 [{"name": "waker_panes", "ok": True,
                                   "detail": "panes up"}])
         assert "has not verified anything" not in out
         from hscc_daemon import report_audit as ra
-        assert "verify/waker_panes" not in ra.load_counters()
-        # Re-blind: count restarts at 1 — below N=2, so silent even with
-        # a fresh cycle (without the reset this pass would have named).
-        _backdate_last_counted()
-        out, _, _ = _run_verify(monkeypatch, blind)
-        assert "has not verified anything" not in out
-        _backdate_last_counted()
-        out, _, _ = _run_verify(monkeypatch, blind)
+        assert ra.load_counters()["verify/waker_panes"]["misses"] == 1
+        out, _, _ = _run_verify(monkeypatch,
+                                [{"name": "waker_panes", "ok": None,
+                                  "detail": "no panes"}])
         assert "row verify/waker_panes has not verified anything" in _flat(out)
+        assert ra.load_counters()["verify/waker_panes"]["misses"] == 1
 
     def test_check_cannot_share_a_daemon_stream_budget(self, monkeypatch):
-        # A verify check named "proxy" and the daemon stream "proxy"
-        # keep SEPARATE blind budgets: the surface namespace is the only
-        # key the surface may advance.
+        # A verify check named "proxy" and the daemon stream "proxy" are
+        # DIFFERENT rows in the one shared ledger: a matured stream
+        # entry neither renders on this surface (the battery only
+        # adjudicates its own rows) nor feeds a verify check.
         _set_threshold(3)
         from hscc_daemon import report_audit as ra
-        ra.save_counters({"proxy": {"misses": 2, "since": "never",
-                                    "reason": "stream blind",
-                                    "stamp": None,
-                                    "last_counted": datetime.now(
-                                        timezone.utc).isoformat()}})
+        _seed_entry("proxy", 3, reason="stream blind")
         out, _, _ = _run_verify(monkeypatch, [
             {"name": "proxy", "ok": None, "detail": "no route"}])
         counters = ra.load_counters()
-        assert counters["proxy"]["misses"] == 2       # stream budget untouched
-        assert counters["verify/proxy"]["misses"] == 1  # surface budget fresh
-        assert "has not verified anything" not in out   # nothing matured
+        assert counters["proxy"]["misses"] == 3        # stream row untouched
+        assert "verify/proxy" not in counters          # nothing written here
+        assert "row proxy has not verified anything" not in out
+        assert ("row verify/proxy has not verified anything"
+                " " in out) is False                    # fresh 0→1 < N=3
 
-    def test_counters_persist_in_json_mode_stdout_stays_raw(self, monkeypatch):
-        # Every battery run is an observation: the ledger advances even
-        # when the human findings are not rendered — but the machine
-        # view is still an EXACT raw dump of the run_all result.
+    def test_json_mode_is_raw_and_writes_no_ledger(self, monkeypatch):
+        # 1061: the machine view is an EXACT raw dump AND a sealed-home
+        # promise — a --json render that never persisted would still be
+        # indistinguishable if it wrote, so pin the ABSENT file.
         checks = [{"name": "drift_heal_loop", "ok": None, "detail": "off"}]
         out, err, rc = _run_verify(monkeypatch, checks, argv_tail=["--json"])
         parsed = json.loads(out)          # stdout PARSES — nothing else on it
@@ -211,7 +217,7 @@ class TestFleetCheckSurface:
         assert "self-audit" not in out
         assert rc == 0
         from hscc_daemon import report_audit as ra
-        assert ra.load_counters()["verify/drift_heal_loop"]["misses"] == 1
+        assert ra.load_counters() == {}   # a render leaves NO ledger at all
 
     def test_clean_battery_renders_no_audit_lines(self, monkeypatch):
         _set_threshold(1)
