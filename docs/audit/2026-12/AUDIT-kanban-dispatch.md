@@ -128,3 +128,26 @@ page", `evaluate_stall_tick` docstring :924-926) plus the A1 fleet-cap fix
   `kanban_db_dispatch.py:1358-1374`), systemic-protocol-violation trips at 1
   (`:1287`). No gap identified at read level (not exhaustively exercised).
 
+## Coverage limits (honest scope for the waker and pause lanes)
+
+- **orch_waker** — the supervision path was read end-to-end
+  (`waker_tick`, 2621-2741): enabled-hot-reload, poll gate, GAP-C-1 fail-closed
+  blind-enumeration (a waker that cannot see boards stamps `ok: False`, never a
+  healthy tick), never-raise with visible failure, suppressed/paneless counts
+  stamped so a dedupe that eats everything cannot read as "steady", and the
+  shared-path stamp-merge (stream file == scan-state file) handled via
+  `stamp_entry`. **No defect found at this layer.** The emission/dedupe core
+  (`run_tick`, `gateway_already_delivered` :716, `BoardWakeClaim` :883) was
+  read at helper level (identity, cursors, claim helpers) but NOT exercised —
+  no claim either way, and a full emission-correctness pass is
+  recommendation LEFT-1.
+- **kanban_pause** — read the module contract (`resume` unblocks EXACTLY the
+  cards `pause` blocked; write-side pin-conflict refusal; missing-pane
+  handling). Card-set round-trip under crash-between-ops was NOT exercised —
+  LEFT-2.
+- The hermes dispatcher core (`dispatch_once` lane loops,
+  `_lane_rows` ordering, budget split) was read at the seams used by hscc;
+  it is upstream code — defects there belong upstream, and none was found at
+  the seams audited.
+
+
