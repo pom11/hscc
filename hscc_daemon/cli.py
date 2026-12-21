@@ -392,8 +392,32 @@ def cmd_stop():
 # Streams shown in `hscc status`, in a stable order. Only streams with state on
 # disk (or the ones the daemon knows about) are listed; "heartbeat"/"nas" etc.
 # fall through to a "never" row when the daemon hasn't written them yet.
+# "proxy" joined LAST (t_9c8528df): the 2026-12-21 outage ran 1h44m with
+# :4000 dead while this table showed every stream OK — the proxy verdict
+# stream existed on disk and was simply never rendered here. A management-
+# plane entrypoint outage must never be representable as "all streams OK".
 _STATUS_STREAMS = ["dgx", "gateway", "local", "heartbeat", "nas", "watchdog",
-                   "triggers", "engine_wedge", "dispatcher", "gateway_leak"]
+                   "triggers", "engine_wedge", "dispatcher", "gateway_leak",
+                   "proxy"]
+
+
+def _open_proxy_alarm(proxy_state):
+    """The raised-at stamp of an OPEN proxy stall alarm, or None (t_9c8528df).
+
+    ``stall_alerted_at`` is the durable throttle stamp of
+    ``health._proxy_stall_alert``; the healthy recovery write drops it (the
+    healthy branch rewrites the row WITHOUT the stamp — health.py). So a
+    stamp present while ``ok`` is not True is the honest signal that the
+    alarm is still OPEN — service has not been observed healthy since. An
+    absent/unknown ``ok`` counts as OPEN: when in doubt this surface names
+    the alarm, it never buries one.
+    """
+    if not isinstance(proxy_state, dict):
+        return None
+    stamp = proxy_state.get("stall_alerted_at")
+    if stamp and proxy_state.get("ok") is not True:
+        return stamp
+    return None
 
 
 def _status_for(state):
@@ -532,7 +556,13 @@ def cmd_status():
                 continue
             ts = state.get("timestamp", "?")[:19]
             status_str, ok_char = _status_for(state)
-            if status_str == "FAIL":
+            # An OPEN proxy stall alarm NAMED on its own row (t_9c8528df):
+            # the table's FAIL alone buried the 2026-12-21 outage for 1h44m.
+            alarm = (_open_proxy_alarm(state)
+                     if stream_name == "proxy" else None)
+            if alarm:
+                row_status = "[error]FAIL (stall alarm)[/error]"
+            elif status_str == "FAIL":
                 row_status = f"[error]{status_str}[/error]"
             elif status_str == "BLOCKED":
                 row_status = f"[warn]{status_str}[/warn]"
@@ -541,6 +571,22 @@ def cmd_status():
             # stream_name / timestamp come from files on disk — DATA.
             table.add_row(esc(stream_name), row_status, esc(ts), esc(ok_char))
         console.print(table)
+
+        # OPEN proxy stall alarm: its own loud line, never just a table row
+        # (t_9c8528df — the outage logged a stall alarm EVERY MINUTE while
+        # no rendered surface named it). Carries the raised-at stamp and the
+        # measured recovery order.
+        alarm = _open_proxy_alarm(states.get("proxy"))
+        if alarm:
+            port = (states.get("proxy") or {}).get("port")
+            console.print(
+                f"[error]  ! proxy{f' :{esc(str(port))}' if port else ''}: "
+                "OPEN stall alarm (raised "
+                f"{esc(str(alarm))}) — the worker entrypoint is unhealthy and "
+                "repair has not restored it. If sparkrun's state is stale "
+                "(tracked PID dead), the measured recovery is "
+                "`sparkrun proxy stop` then `sparkrun proxy start` with the "
+                "fleet hosts.[/error]")
         console.print()
 
     wd_state = states.get("watchdog")

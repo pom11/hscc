@@ -2677,8 +2677,71 @@ def _proxy_spawn_detached(argv, popen=None):
             "log": log_path}
 
 
+def _proxy_clear_stale_state_before_replay(runner=None, tracked_fn=None,
+                                           alive_fn=None, listener_fn=None):
+    """Break the replay deadlock BEFORE a detached `proxy start` (t_9c8528df).
+
+    MEASURED 2026-12-21 (:4000 down 1h44m): after a failed `--restart`, THREE
+    detached replays of the recorded argv each died on ``Proxy is already
+    running (PID 75257)`` — sparkrun's proxy state still carried the DEAD pid
+    75257 with ``stop_requested: true``. After a failed restart, replay can
+    NEVER succeed: stale state says "already running", reality says dead. The
+    reviewer's recovery was manual: ``sparkrun proxy stop`` (cleared the
+    stale state) -> start -> 200 in 10 s. This function automates exactly
+    that order.
+
+    DETECTION rides sparkrun's own CLI surface — :func:`_proxy_tracked_pid`
+    (``proxy status --json``) — never a hand-parse of state.yaml, and
+    LIVENESS of the tracked pid decides (:func:`_proc_alive`, an os-level
+    0-signal probe), NEVER a ``stop_requested`` field: the incident proves
+    the state's own liveness bookkeeping is the thing that lied. Only a
+    record we can PROVE dead is stale.
+
+    SAFETY — refuse when a LIVE listener owns the port: a dead record with a
+    serving :4000 is the orphan shape owned by :func:`_proxy_repair_orphan`'s
+    cmdline-vetted reap, and a blind `proxy stop` there would take a working
+    proxy down. And a FAILED stop does not abort the replay: a refusal just
+    spends one streak tick — strictly better than stalling the only
+    recovery path. Returns a report dict; raises nothing, writes no state.
+    """
+    tracked = (tracked_fn or _proxy_tracked_pid)()
+    if tracked is None:
+        return {"attempted": False, "cleared": False,
+                "reason": "sparkrun tracks no proxy state — nothing stale "
+                          "to clear"}
+    if (alive_fn or _proc_alive)(tracked):
+        return {"attempted": False, "cleared": False,
+                "reason": f"tracked pid {tracked} is alive — not a stale "
+                          "record, never stop a live proxy from here"}
+    listener, _cmd = (listener_fn or _proxy_listener)()
+    if listener is not None:
+        return {"attempted": False, "cleared": False,
+                "reason": f"tracked pid {tracked} is dead but :{PROXY_PORT} "
+                          f"is owned by PID {listener} — that is the "
+                          "cmdline-vetted orphan-repair shape, not this "
+                          "path's stop"}
+    res = (runner or run_cmd)(sparkrun_bin.argv("proxy", "stop"), timeout=30)
+    cleared = bool(res.get("ok"))
+    if cleared:
+        log(f"proxy replay deadlock-break (t_9c8528df): sparkrun's tracked "
+            f"pid {tracked} is NOT alive — `sparkrun proxy stop` cleared the "
+            "stale state before the replay", "WARN")
+    else:
+        log(f"proxy replay deadlock-break (t_9c8528df): sparkrun's tracked "
+            f"pid {tracked} is NOT alive — `sparkrun proxy stop` FAILED: "
+            f"{(res.get('output') or res.get('stderr') or '')[:200]}",
+            "ERROR")
+    return {"attempted": True, "cleared": cleared,
+            "reason": (f"stale tracked pid {tracked} cleared via `proxy "
+                       f"stop`" if cleared else
+                       f"`proxy stop` failed to clear stale pid {tracked} — "
+                       "replaying anyway (a refusal spends one streak tick; "
+                       "stalling has no upside)")}
+
+
 def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
-                             sleep_fn=None, popen=None, time_fn=None):
+                             sleep_fn=None, popen=None, time_fn=None,
+                             deadlock_fn=None):
     """Replay the recorded argv detached, then OBSERVE the port again.
 
     Success is only ``verified`` when a listener is visible on :4000 after the
@@ -2695,6 +2758,17 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
     drive the deadline deterministically; production reads ``time.time``).
     """
     argv = list(argv or [])
+    # DEADLOCK BREAK FIRST (t_9c8528df): a sparkrun state record whose pid
+    # is provably dead makes EVERY plain start refuse "already running" —
+    # clear it via `sparkrun proxy stop` before spawning (see
+    # :func:`_proxy_clear_stale_state_before_replay` for the guards). NOT
+    # given this call's listener_fn: that argument steers the post-spawn
+    # VERDICT loop; the stale-detection must always read the same
+    # _proxy_listener surface the whole watchdog uses (tests pin it there).
+    if deadlock_fn is None:
+        _proxy_clear_stale_state_before_replay()
+    else:
+        deadlock_fn()
     spawn = _proxy_spawn_detached(argv, popen=popen)
     result = {"ok": False, "healthy": False, "verified": False,
               "proxy_down": True, "argv": argv,

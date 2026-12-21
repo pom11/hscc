@@ -88,6 +88,18 @@ class _Spawned:
     pid = 9100
 
 
+def _no_deadlock():
+    """Neutral deadlock leg.
+
+    t_352abf50 pins replay TIMING/stop-verification only; the
+    stale-state-break behaviour (dead tracked pid -> `proxy stop` first)
+    is pinned in test_proxy_replay_stale_state_t_9c8528df.py. Left to its
+    default the t_9c8528df leg would run the real _proxy_tracked_pid
+    (a sparkrun-shaped run_cmd) in THIS no-subprocess suite.
+    """
+    return {"attempted": False, "cleared": False}
+
+
 @pytest.fixture
 def fake_spawn(monkeypatch, tmp_state):
     """Detach seam: no child is ever created; the log dir exists."""
@@ -134,7 +146,7 @@ def test_a2_binder_at_t_plus_50s_old_window_reddens_default_succeeds(
     # window is a FAILED verdict over a proxy that was still coming up.
     pre = health._proxy_replay_and_verify(
         ["sparkrun", "proxy", "start"], wait_s=20, listener_fn=listener,
-        sleep_fn=clock.advance, time_fn=clock.now)
+        sleep_fn=clock.advance, time_fn=clock.now, deadlock_fn=_no_deadlock)
     assert pre["verified"] is False and pre["ok"] is False
     assert clock.now() - start == 20  # the old window gave up at 20 s, at t+50 still fine
 
@@ -149,7 +161,8 @@ def test_a2_binder_at_t_plus_50s_old_window_reddens_default_succeeds(
 
     res = health._proxy_replay_and_verify(
         ["sparkrun", "proxy", "start"], listener_fn=listener2,
-        sleep_fn=clock2.advance, time_fn=clock2.now)
+        sleep_fn=clock2.advance, time_fn=clock2.now,
+        deadlock_fn=_no_deadlock)
     assert res["verified"] is True and res["ok"] is True
     assert res["proxy_down"] is False
     # (a2 cont.) a verified replay row is the row that zeroes the streak —
@@ -164,7 +177,7 @@ def test_a3_never_binder_fails_only_at_the_deadline_and_stays_bounded(
     start = clock.t
     res = health._proxy_replay_and_verify(
         ["sparkrun", "proxy", "start"], listener_fn=lambda: (None, None),
-        sleep_fn=clock.advance, time_fn=clock.now)
+        sleep_fn=clock.advance, time_fn=clock.now, deadlock_fn=_no_deadlock)
     assert res["verified"] is False and res["ok"] is False
     assert res["proxy_down"] is True
     # BOUNDED poll: gave up AT the deadline, not before (pre-fix: 20 s) and
