@@ -8,7 +8,7 @@ producers, verdict correctness, stream liveness, silent-stall classes
 NO fixes in this card. Every finding: file:line | business-logic statement |
 concrete repro or failing test | severity | CONFIRMED/UNVERIFIED.
 
-Status: IN PROGRESS — findings appended as confirmed.
+Status: COMPLETE (see bottom for findings tally).
 
 ## Method
 
@@ -184,3 +184,31 @@ SOT is `heartbeat: 300` (`daemon_ops.py:33`). See F4 for the class.
   `write_state`/`write_state(STREAM…)` call site in its module (grep table
   in workspace); the "stamps on every path" per-stream claims were spot-
   checked, not exhaustively path-proven.
+- Gateway liveness is fail-closed: `_gateway_job_alive()` returns None on
+  UNVERIFIED and logs the ERROR (`health.py:946-958`), and per its own
+  docstring `check_gateway()` treats None as NOT healthy — the per-minute
+  ERROR + green-row class explicitly does NOT apply to this probe.
+- `_check_multiplex_profiles()` (`health.py:964-979`) returns ok=True on
+  every skip path with an explanatory message — a declared skip, matching
+  the codebase's ok=True-with-reason convention; borderline for the RT
+  self-audit class (RT-1 already lanes blind-but-green rows), not claimed
+  as a finding here.
+- The two visibility-by-design streams (proxy_stall, stream_silence —
+  "tick always reports ok=True", `daemon_ops.py:98-104`) are an explicit,
+  documented contract, and stream_silence additionally has its own
+  informational verify row (`verify.py:966`
+  `check_stream_silence_visibility`, excluded from pass/fail by design).
+  Not findings; noted because their per-tick WARN/ERROR log lines are
+  deliberately NOT verdict-bearing.
+
+## Method — commands actually run
+
+- `git worktree add … -b audit/daemon-streams-t_266ac644 origin/main`
+  (base baaf6a23c4).
+- Reads: daemon_ops.py (full), verify.py 590-1050 + 2847-2942, health.py
+  2086-2195, 4794-4883, 915-979, grep sweeps for `write_state` / stream
+  constants / `"ERROR"` sites / cadence prose.
+- `python3 repro_streams.py` (sandbox HOME; full output quoted in F1-F3).
+
+Status: COMPLETE — 4 findings (1 HIGH, 2 MEDIUM, 1 LOW), 3 reproduced
+failures, 0 fixes made.
