@@ -368,6 +368,26 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
             json.dumps(config.to_dict(), indent=2) + "\n", encoding="utf-8"
         )
 
+    # -- Profile lifecycle hooks (hermes_cli/profiles.py fires these on a
+    # freshly loaded instance via notify_memory_provider). --
+
+    def on_profile_created(self, profile_name: str, hermes_home: str) -> None:
+        """Intentional no-op. Hermes calls this when a profile whose config
+        selects this provider is created (hermes_cli/profiles.py:1422). There
+        is no per-profile state to set up: the Memori store is deliberately
+        SHARED fleet-wide — one global ``memori_byodb.json`` and one DB, with
+        the profile-home fallback in :func:`_load_config` doing the routing —
+        and nothing is keyed per remote peer or host. The methods exist only
+        because this provider is duck-typed (it does not subclass
+        ``agent.memory_provider.MemoryProvider``), so the stubs the base class
+        would supply are absent and the call raised AttributeError, once per
+        profile creation (general-profile gateway.error.log, MT-6).
+        ``on_profile_renamed`` (profiles.py:2280) has the same shape: nothing
+        here is keyed by profile name, so a rename has nothing to re-key."""
+
+    def on_profile_renamed(self, old_name: str, new_name: str, hermes_home: str) -> None:
+        """Intentional no-op — see :meth:`on_profile_created`."""
+
     def _project_id_from_agent(self, kwargs: dict[str, Any]) -> str:
         project_id = str(
             kwargs.get("agent_workspace")
