@@ -19,6 +19,13 @@ Read code at pinned refs; every finding cites `file:line` + a business-logic
 statement + a concrete repro command or failing test. Critical severity is only
 claimed where a reproduced failure is shown in this doc.
 
+SAFETY DIRECTIVE 12:5x (operator, live): every repro here runs ONLY from this
+card's worktree with `HSCC_STATE_DIR` pointed at a scratch dir; any repro that
+could reach `subprocess.Popen`/`run` (health.py, sparkrun, relaunch) must
+monkeypatch those AND assert the stub was called — argv must never reach a real
+binary. No repro touches `:4000`, `~/.cache/sparkrun`, live `~/.hscc` state, or
+launchctl. Board DB reads in this audit are `sqlite3 file:…?mode=ro` SELECTs only.
+
 Code under audit (pinned):
 - hscc @ `baaf6a23c4` (origin/main, 2026-12-21)
 - hermes runtime @ `<hermes-install>` (`/Users/<operator>/.hermes/hermes-agent`),
