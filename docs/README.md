@@ -152,6 +152,11 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
   under a profile session) and a severity-ranked list of the unfixed members.
   Report-only companion to the `hscc_daemon.hermes_python` venv ladder. **live**
+- `docs/audit/2026-12/AUDIT-swift-apps.md` — HSCC-AUDIT-2026-12 read-only audit of the
+  Swift app clients (ios-app HSCCClient/WidgetDataClient, macos-app client, state and
+  error paths, served-endpoint assumptions vs the hscc-api ROUTES registry).
+  Report-only; findings carry file:line + severity, no fixes shipped with the doc.
+  **record** (t_569e927f)
 
 ## template-examples/
 
