@@ -64,6 +64,7 @@ def test_config_defaults_are_the_spec():
     assert cfg["footprint_gb_threshold"] == 8.0
     assert cfg["rate_limit_s"] == 21600.0
     assert cfg["swap_free_floor_mb"] == 500.0
+    assert cfg["swap_materiality_ratio"] == 0.5   # 4 GB ceiling bar
 
 
 def test_config_override_and_clamp(tmp_path):
@@ -72,12 +73,14 @@ def test_config_override_and_clamp(tmp_path):
         "threads_threshold": 999,        # legal (> floor 100)
         "footprint_gb_threshold": 0.5,   # below floor 1.0 -> default
         "rate_limit_s": "six hours",     # wrong type -> default
+        "swap_materiality_ratio": 0.01,  # below floor 0.05 -> default
         "unrelated_key": "ignored",
     }))
     cfg = gl.load_config(path=str(f))
     assert cfg["threads_threshold"] == 999
     assert cfg["footprint_gb_threshold"] == 8.0   # clamped to default
     assert cfg["rate_limit_s"] == 21600.0         # junk -> default
+    assert cfg["swap_materiality_ratio"] == 0.5   # clamped to default
     assert "unrelated_key" not in cfg
 
 
@@ -92,7 +95,7 @@ def test_config_corrupt_is_defaults(tmp_path):
 def test_evaluate_healthy():
     ev = gl.evaluate_sample(40, 0.85, 12000.0, _cfg())
     assert ev == {"sampling_ok": True, "breach": False, "ceiling": False,
-                  "reasons": []}
+                  "host_pressure": False, "reasons": []}
 
 
 def test_evaluate_threads_breach():
@@ -107,14 +110,51 @@ def test_evaluate_footprint_breach():
     assert "34.0 GB > 8.0 GB" in ev["reasons"][0]
 
 
-def test_evaluate_ceiling_under_swap_floor():
-    ev = gl.evaluate_sample(20, 1.0, 400.0, _cfg())
+def test_evaluate_ceiling_under_swap_floor_material_gateway():
+    # 5.0 GB >= 0.5 x 8.0 GB materiality bar: the gateway IS a material
+    # contributor, so the swap floor is a HARD ceiling (drain skipped).
+    ev = gl.evaluate_sample(20, 5.0, 400.0, _cfg())
     assert ev["ceiling"] and not ev["breach"]
+    assert not ev["host_pressure"]
+
+
+def test_evaluate_swap_low_non_material_is_host_pressure_not_ceiling():
+    # The 2.22.1 misfire face: a healthy SMALL gateway (1.7 GB, under
+    # the 4 GB bar) never converts low swap into a restart trigger.
+    ev = gl.evaluate_sample(40, 1.7, 303.0, _cfg())
+    assert ev["host_pressure"] and not ev["ceiling"] and not ev["breach"]
+
+
+def test_evaluate_swap_low_unknown_footprint_is_never_ceiling():
+    # UNKNOWN acts on nothing: no materiality EVIDENCE, no drain-skip.
+    ev = gl.evaluate_sample(40, None, 303.0, _cfg())
+    assert ev["host_pressure"] and not ev["ceiling"]
+
+
+def test_evaluate_materiality_bar_follows_the_ratio():
+    cfg = _cfg(swap_materiality_ratio=0.25)     # bar = 2.0 GB
+    assert gl.evaluate_sample(40, 2.0, 303.0, cfg)["ceiling"]
+    ev = gl.evaluate_sample(40, 1.9, 303.0, cfg)
+    assert not ev["ceiling"] and ev["host_pressure"]
+
+
+def test_evaluate_leak_breach_small_with_low_swap_still_drains():
+    # A real leak stays actionable WITH the drain when the gateway is
+    # not material to the swap pressure — the gate demotes the
+    # drain-SKIP, never the restart itself.
+    ev = gl.evaluate_sample(2000, 0.9, 303.0, _cfg())
+    assert ev["breach"] and not ev["ceiling"] and ev["host_pressure"]
+
+
+def test_evaluate_material_leak_under_low_swap_is_ceiling_breach():
+    ev = gl.evaluate_sample(4489, 34.0, 303.0, _cfg())
+    assert ev["breach"] and ev["ceiling"] and not ev["host_pressure"]
 
 
 def test_evaluate_unknowns_never_breach():
     ev = gl.evaluate_sample(None, None, None, _cfg())
-    assert not ev["sampling_ok"] and not ev["breach"] and not ev["ceiling"]
+    assert (not ev["sampling_ok"] and not ev["breach"]
+            and not ev["ceiling"] and not ev["host_pressure"])
 
 
 def test_threshold_is_strictly_greater():
@@ -227,6 +267,92 @@ def test_tick_breach_reports_event_once_per_episode(tmp_path):
     assert fresh is not None
     assert events[0][0] == "gateway_leak_breach"
     assert "4489" in events[0][1]["reason"]
+
+
+# ------------------------------------------- swap-ceiling materiality (2.22.1)
+
+def test_tick_swap_low_material_gateway_still_ceiling_restarts(tmp_path):
+    # FACE (a): low swap + MATERIAL footprint (5 GB >= 4 GB bar) is the
+    # documented ceiling — a drain-SKIPPED restart, as before the fix.
+    calls = []
+
+    def _exec(cfg, rec, reason, now, ceiling):
+        calls.append(ceiling)
+        return {"action": "confirmed-restart", "drain": "skipped-ceiling"}
+
+    ok, st = _tick(tmp_path, footprint=5.0, swap=303.0, executor_fn=_exec)
+    assert calls == [True]          # executor saw ceiling=True
+    assert ok is True and st["status"] == "restarted"
+    assert st["drain"] == "skipped-ceiling"
+
+
+def test_tick_swap_low_small_gateway_warns_never_restarts(tmp_path):
+    # FACE (b): the live misfire sample — 'swap free 304.9 MB < 500 MB'
+    # with a healthy 1.7 GB gateway. NAMED WARN row + one NAMED event,
+    # ZERO restart calls (the executor is never reached, so the rate
+    # window is not even claimed).
+    calls, events = [], []
+    ok, st = _tick(tmp_path, footprint=1.7, swap=303.0,
+                   executor_fn=lambda *a, **k: calls.append(1),
+                   emit_fn=lambda et, payload, **k: events.append(
+                       (et, payload, k)))
+    assert calls == []
+    assert ok is True
+    assert st["ok"] == "WARN" and st["status"] == "host-pressure-swap-low"
+    assert "1.7 GB" in st["host_pressure"]
+    assert "no restart" in st["host_pressure"]
+    assert events[0][0] == "host_swap_pressure"
+    assert events[0][2]["severity"] == "warn"
+
+
+def test_tick_swap_low_unknown_footprint_never_restarts(tmp_path):
+    # UNKNOWN footprint is not materiality EVIDENCE — the guard names
+    # the pressure, it does not bounce a gateway it cannot measure.
+    calls = []
+    ok, st = _tick(tmp_path, footprint=None, swap=303.0,
+                   executor_fn=lambda *a, **k: calls.append(1))
+    assert calls == [] and ok is True
+    assert st["status"] == "host-pressure-swap-low"
+    assert "unknown" in st["host_pressure"]
+
+
+def test_tick_sticky_swap_after_completed_restart_does_not_refire(tmp_path):
+    # FACE (c): the restart COMPLETED and host swap never came back
+    # (macOS never gives swap back). The next rate window has fully
+    # elapsed and the NEW gateway is fresh/small (1.7 GB) — the exact
+    # state the pre-fix ceiling would have killed again, no drain. The
+    # materiality gate holds: executor never reached, named WARN only.
+    calls, events = [], []
+    record = {"last_restart_at": 1000.0,
+              "last_restart_reason": "swap free 303.0 MB < 500.0 MB",
+              "breach_reported_at": 1000.0}
+    ok = gl.check_gateway_leak(
+        pid_fn=lambda: 74857, threads_fn=lambda p: 40,
+        footprint_fn=lambda p: 1.7, swap_free_fn=lambda: 303.0,
+        config_fn=lambda: _cfg(),
+        executor_fn=lambda *a, **k: calls.append(1),
+        write_state_fn=lambda s, d: d,
+        load_record_fn=lambda path=None: dict(record),
+        emit_fn=lambda et, payload, **k: events.append(et),
+        now=1000.0 + 21600.0 + 1.0,          # next window, fully open
+    )
+    assert ok is True and calls == []        # NOT re-fired
+    assert events == ["host_swap_pressure"]  # the WARN is named, once
+
+    # and the WARN event is throttled per window (own record key):
+    record["host_pressure_reported_at"] = 1000.0 + 21600.0 + 1.0
+    ok2 = gl.check_gateway_leak(
+        pid_fn=lambda: 74857, threads_fn=lambda p: 40,
+        footprint_fn=lambda p: 1.7, swap_free_fn=lambda: 303.0,
+        config_fn=lambda: _cfg(),
+        executor_fn=lambda *a, **k: calls.append(1),
+        write_state_fn=lambda s, d: d,
+        load_record_fn=lambda path=None: dict(record),
+        emit_fn=lambda et, payload, **k: events.append(et),
+        now=1000.0 + 21600.0 + 61.0,
+    )
+    assert ok2 is True and calls == []
+    assert events == ["host_swap_pressure"]  # no second event in-window
 
 
 # ---------------------------------------------------------------- restart

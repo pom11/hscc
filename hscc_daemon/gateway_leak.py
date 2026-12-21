@@ -26,10 +26,16 @@ shared with ``dispatcher_wedge`` / ``proxy_stall``:
   * Restart is RATE-LIMITED (default one per 6 h), persisted in the
     daemon's own state dir OUTSIDE ``state/`` (this is a record, not a
     periodic stream — see the hscc-new-state-file rule).
-  * HARD CEILING: when free swap falls below the floor the drain wait is
-    skipped — a host about to lose swap cannot afford to wait for
-    workers — but the rate limit still applies (a crash-loop guard that
-    kickstarts forever just thrashes the gateway faster).
+  * HARD CEILING: when free swap falls below the floor AND the gateway
+    is a MATERIAL contributor (footprint >= ``swap_materiality_ratio``
+    x ``footprint_gb_threshold``) the drain wait is skipped — a host
+    about to lose swap cannot afford to wait for workers — but the rate
+    limit still applies (a crash-loop guard that kickstarts forever just
+    thrashes the gateway faster). Low swap with a NON-material gateway
+    is HOST pressure, not a leak: a NAMED host-pressure WARN is stamped
+    and NO restart happens (2.22.1 misfire — macOS never gives swap
+    back, so bouncing a healthy small gateway fixed nothing and the
+    ceiling would re-fire every rate window).
 
 Stream contract (verify-compatible): stamps
 ``~/.hscc/state/gateway_leak.json`` with ``ok`` + timestamp on EVERY
@@ -82,6 +88,13 @@ CONFIG_DEFAULTS = {
     # Hard ceiling: free swap below this => skip the drain, restart now
     # (still rate-limited).
     "swap_free_floor_mb": 500.0,
+    # Materiality gate on that ceiling: the swap floor only indicts the
+    # gateway when its footprint is at least this fraction of
+    # ``footprint_gb_threshold`` (default 0.5 x 8 GB = a 4 GB bar).
+    # Below the bar the low swap is HOST pressure, not a leaked
+    # gateway — a named WARN is stamped and no restart is attempted.
+    # An UNKNOWN footprint is never material (UNKNOWN acts on nothing).
+    "swap_materiality_ratio": 0.5,
     # How long to wait for the gateway liveness check to go GREEN
     # after kickstart before declaring the restart failed.
     "restart_verify_timeout_s": 60.0,
@@ -98,6 +111,9 @@ _KNOB_FLOOR = {
     "drain_poll_s": 1.0,
     "rate_limit_s": 60.0,
     "swap_free_floor_mb": 0.0,
+    # A near-zero ratio would make every readable footprint "material"
+    # and re-open the 2.22.1 misfire the gate exists to close.
+    "swap_materiality_ratio": 0.05,
     "restart_verify_timeout_s": 5.0,
 }
 
@@ -767,9 +783,18 @@ def _default_running_workers():
 def evaluate_sample(threads, footprint_gb, swap_free_mb, cfg):
     """Decide from one sample. Pure; any None reading is UNKNOWN, not 0.
 
-    Returns {sampling_ok, breach, ceiling, reasons[]} where:
+    Returns {sampling_ok, breach, ceiling, host_pressure, reasons[]} where:
       breach  = a configured threshold is exceeded (drained restart),
-      ceiling = swap_free under the floor (restart WITHOUT drain),
+      ceiling = swap_free under the floor AND the gateway MATERIAL —
+        footprint >= swap_materiality_ratio x footprint_gb_threshold
+        (restart WITHOUT drain),
+      host_pressure = swap_free under the floor with a NON-material (or
+        UNKNOWN — UNKNOWN acts on nothing) footprint. This is a NAMED
+        host-level WARN, never a restart: the low swap is not
+        attributable to this gateway, and macOS never gives swap back
+        after a kickstart, so restarting a small healthy gateway
+        restores nothing and would re-fire every rate window
+        (2.22.1 live misfire).
       sampling_ok = at least one of threads/footprint was readable —
         with NOTHING readable the tick reports degradation and acts on
         nothing.
@@ -783,12 +808,18 @@ def evaluate_sample(threads, footprint_gb, swap_free_mb, cfg):
         breach = True
         reasons.append(f"footprint {footprint_gb:.1f} GB > "
                        f"{cfg['footprint_gb_threshold']} GB")
-    ceiling = (swap_free_mb is not None
-               and swap_free_mb < cfg["swap_free_floor_mb"])
+    swap_low = (swap_free_mb is not None
+                and swap_free_mb < cfg["swap_free_floor_mb"])
+    materiality_gb = (cfg["swap_materiality_ratio"]
+                      * cfg["footprint_gb_threshold"])
+    material = (footprint_gb is not None
+                and footprint_gb >= materiality_gb)
+    ceiling = swap_low and material
     return {
         "sampling_ok": threads is not None or footprint_gb is not None,
         "breach": breach,
         "ceiling": ceiling,
+        "host_pressure": swap_low and not material,
         "reasons": reasons,
     }
 
@@ -1045,7 +1076,8 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
     stamp = {"ok": True, "status": "ok", "thresholds": {
         "threads": cfg["threads_threshold"],
         "footprint_gb": cfg["footprint_gb_threshold"],
-        "swap_free_floor_mb": cfg["swap_free_floor_mb"]}}
+        "swap_free_floor_mb": cfg["swap_free_floor_mb"],
+        "swap_materiality_ratio": cfg["swap_materiality_ratio"]}}
 
     if not cfg["enabled"]:
         stamp["status"] = "disabled"
@@ -1078,6 +1110,49 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
         return True
 
     if not (ev["breach"] or ev["ceiling"]):
+        if ev["host_pressure"]:
+            # NAMED host-pressure WARN (2.22.1): swap is under the
+            # floor but the gateway is not a material contributor —
+            # restarting it cannot restore host swap (macOS never gives
+            # it back) and would bounce a HEALTHY small gateway every
+            # rate window. The row names itself WARN/host-pressure so
+            # operators can tell it apart from a guard breach; the
+            # event row is named host_swap_pressure; NO executor is
+            # reached, so no restart and no rate-limit claim.
+            bar = (cfg["swap_materiality_ratio"]
+                   * cfg["footprint_gb_threshold"])
+            fp_txt = ("unknown" if footprint_gb is None
+                      else f"{stamp['footprint_gb']} GB")
+            stamp["ok"] = "WARN"
+            stamp["status"] = "host-pressure-swap-low"
+            stamp["host_pressure"] = (
+                f"swap free {stamp['swap_free_mb']} MB < "
+                f"{cfg['swap_free_floor_mb']} MB floor; gateway footprint "
+                f"{fp_txt} is below the {bar:.1f} GB materiality bar — "
+                "host pressure, not a gateway leak; no restart")
+            record = load_record_fn()
+            # One event per rate window (own key — a host-pressure
+            # episode must not consume the breach episode's slot).
+            if not record.get("host_pressure_reported_at") or (
+                    now - (record.get("host_pressure_reported_at") or 0)
+                    >= cfg["rate_limit_s"]):
+                try:
+                    emit = emit_fn
+                    if emit is None:
+                        from .desktop import emit_event
+                        emit = emit_event
+                    emit("host_swap_pressure", {
+                        "reason": stamp["host_pressure"], "pid": pid,
+                        "threads": threads, "footprint_gb": footprint_gb,
+                        "swap_free_mb": swap_free_mb,
+                    }, severity="warn")
+                    record["host_pressure_reported_at"] = now
+                    try:
+                        _save_record_throttled(record)
+                    except OSError:
+                        pass
+                except Exception:  # noqa: BLE001 - reporting never blocks
+                    pass
         write_state_fn(STREAM, stamp)
         return True
 
