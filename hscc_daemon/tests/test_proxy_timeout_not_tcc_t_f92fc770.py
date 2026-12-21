@@ -179,6 +179,29 @@ class TestProbeClassification:
         assert out["status"] == 500
         assert out["kind"] == "http"
 
+    def test_connect_phase_urlerror_wrapping_timeout_is_kind_timeout(
+            self, monkeypatch):
+        """t_f92fc770 review r1: a CONNECT-phase timeout surfaces as
+        ``URLError(reason=TimeoutError)`` — ``.errno`` is None and
+        URLError is not a TimeoutError instance — so a stall in connect
+        used to mis-grade "transport", leaving tonight's TCC name one
+        tick away from a merely slow proxy. The reason is classified too:
+        a timeout is a timeout whichever phase raised it."""
+        out = self._drive(monkeypatch, exc=urllib.error.URLError(
+            TimeoutError("timed out")))
+        assert out["ok"] is False
+        assert out["kind"] == "timeout"
+        assert "URLError" in out["error"]
+
+    def test_plain_urlerror_stays_kind_transport(self, monkeypatch):
+        """OPPOSITE CONTROL for the pin above: a URLError whose reason
+        is NOT a timeout stays a fault — the timeout pardon may not
+        swallow every transport failure."""
+        out = self._drive(monkeypatch, exc=urllib.error.URLError(
+            ConnectionRefusedError(61, "Connection refused")))
+        assert out["ok"] is False
+        assert out["kind"] == "transport"
+
     def test_ok_answer_carries_kind_and_duration(self, monkeypatch):
         class _Resp:
             status = 200
