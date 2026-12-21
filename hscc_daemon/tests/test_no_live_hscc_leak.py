@@ -138,6 +138,18 @@ def test_suite_never_writes_live_hscc(tmp_path):
     _plant(ws, "profiles/worker-246/config.yaml",
            "model:\n  provider: custom\n  base_url: http://192.0.2.11:8000/v1\n")
 
+    # ── RT-1 self-audit (t_b6345dfc) ────────────────────────────────────
+    # report-audit-counters.json: the blind-run counter ledger cmd_status
+    # WRITES every pass; report-audit.json: the operator's N config it
+    # READS. Planted realistic so the manifest diff catches both leak
+    # shapes — a test creating the ledger at the live root (a fresh
+    # machine), and one overwriting an operator's accumulated counts or
+    # their tuned threshold.
+    _plant(ws, "report-audit-counters.json",
+           '{"nas": {"misses": 2, "since": "2026-01-01T00:00:00", '
+           '"reason": "stamp is 900s old (limit 600s)"}}\n')
+    _plant(ws, "report-audit.json", '{"threshold_runs": 1}\n')
+
     # ── ~/Library/LaunchAgents (t_35d9f6ea) ─────────────────────────────
     # The launchd plist directory sits OUTSIDE ~/.hscc, so the autouse
     # fixture's ``os.path.expanduser`` rewrite — which only redirects paths
@@ -239,6 +251,13 @@ def test_suite_never_writes_live_hscc(tmp_path):
         # the sandbox so the planted samples above prove the seal load-bearing
         # — a dropped LEDGER_PATH seal writes/overwrites the operator's ledger.
         "test_kanban_live.py",
+        # RT-1 (t_b6345dfc): cmd_status's self-audit WRITES the blind-run
+        # counter ledger every pass and READS the N config. Its surface
+        # tests run cmd_status for real, so they are the code that touches
+        # the two planted report-audit files — a dropped
+        # report_audit.COUNTERS_PATH seal shows up as a new file (or a
+        # rewrite) in the planted tree.
+        "test_report_audit_t_b6345dfc.py",
     ]
     paths = [os.path.join(tests_dir, t) for t in targets]
 

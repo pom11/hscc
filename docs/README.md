@@ -138,6 +138,12 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   hermes home and how to restore one with `tar -xzf`, and the standing note that the
   gateway's weekly `~/bin/clean-mac.sh --apply` crontab line stays until the operator
   moves it. **live**
+- `docs/ops/report-self-audit.md` — RT-1 reporting self-audit (t_b6345dfc):
+  the blind-row law (UNCHECKED / STALE / UNVERIFIABLE / UNKNOWN are blind; a
+  seen failure is not), the `threshold_runs` N knob in
+  `~/.hscc/report-audit.json`, the per-stream stale limit reused from
+  verify, the two files the audit owns, and why a self-audit that cannot
+  run says so instead of going silent. **live**
 
 ## audit/
 
