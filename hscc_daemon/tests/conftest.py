@@ -275,6 +275,7 @@ def _isolate_hscc(tmp_path, monkeypatch):
             heal_breaker, heal_lease,
             hscc, kanban_live, lifecycle, node_pauses,
             proxy_log_archive,
+            report_audit,
             serving, state, trigger, update_check, usage,
         )
         def p(sub):
@@ -328,6 +329,13 @@ def _isolate_hscc(tmp_path, monkeypatch):
             (lifecycle, "WATCHDOG_BLOCK_FILE", p("watchdog-block.json")),
             # state.py (the write_state/read_state funnel)
             (state, "STATE_DIR", p("state")),
+            # report_audit.py (RT-1, t_b6345dfc) — the blind-run counter
+            # ledger + its N-config read. Both files live OUTSIDE state/
+            # (a surface record, not a stream — verify sweeps state/ by
+            # listing it), so each path is sealed individually.
+            (report_audit, "HSCC_DIR", base),
+            (report_audit, "COUNTERS_PATH", p("report-audit-counters.json")),
+            (report_audit, "CONFIG_PATH", p("report-audit.json")),
             # kanban_live.py — the orchestrator token ledger is the ONE write
             # `hscc kanban monitor` performs. Its samples changed SHAPE with the
             # cache-key change (4-element [now, full-prompt in, out, cache_read]);

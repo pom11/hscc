@@ -179,12 +179,16 @@ def classify(state, *, stream, now, stale_after_s=None):
 def rows_from_states(states, *, now=None, intervals=None):
     """Rows for every daemon stream from ``read_all_states()`` output.
 
-    The audited set is the union of the cadence map's streams (the
-    daemon's own SOT, ``daemon_ops.PERIODIC_INTERVALS`` — wider than the
-    table ``hscc status`` displays, because the reporting-truth rule is
-    not scoped to the displayed subset) and any stream that actually has
-    a stamp on disk (an old/retired stream that still reports must not
-    silently escape the audit).
+    The audited set is EXACTLY the cadence map's streams — the daemon's
+    own SOT, ``daemon_ops.PERIODIC_INTERVALS`` (wider than the table
+    ``hscc status`` displays, because the reporting-truth rule is not
+    scoped to the displayed subset). Files that are STAMPED but not in the
+    map are deliberately NOT judged: the state dir is shared with
+    non-stream writers (launch records, token ledgers, cron-watcher
+    stamps — the exact set ``verify._non_stream_state_names`` excludes,
+    per the t_a3636f8f false-red lesson), and a record that never refreshes
+    can only ever answer "stale". Those files belong to other verdicts,
+    not to this audit.
     """
     if intervals is None:
         try:
@@ -195,7 +199,7 @@ def rows_from_states(states, *, now=None, intervals=None):
     now = now or datetime.now(timezone.utc)
     states = states or {}
     rows = []
-    for name in sorted(set(intervals) | set(states)):
+    for name in sorted(intervals):
         limit = None
         interval = intervals.get(name)
         if isinstance(interval, (int, float)) and interval > 0:
@@ -256,7 +260,12 @@ def evaluate(rows, counters, *, threshold, now=None):
     """
     now = now or datetime.now(timezone.utc)
     counters = counters if isinstance(counters, dict) else {}
-    counters_next = {}
+    # Entries for rows NOT in this pass carry over untouched: "the caller
+    # stopped showing me this row" is not evidence of a verified row, and
+    # silently pruning would hand a blind row a fresh budget every time a
+    # surface renders a subset.
+    counters_next = {k: v for k, v in counters.items()
+                     if isinstance(v, dict)}
     findings = []
     for row in rows or []:
         if not isinstance(row, dict):
@@ -266,7 +275,9 @@ def evaluate(rows, counters, *, threshold, now=None):
         if not isinstance(name, str) or not name:
             continue
         if status == VERIFIED:
-            continue  # reset-on-verify: absent from counters_next IS the reset
+            # reset-on-verify: an entry that existed is GONE from this pass.
+            counters_next.pop(name, None)
+            continue
         if status not in BLIND_STATUSES:
             continue  # unrecognised status: not a row we can adjudicate
         prev = counters.get(name)
