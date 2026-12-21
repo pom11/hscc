@@ -86,6 +86,14 @@ class Recorder:
         return {"ok": True, "output": "", "stderr": ""}
 
 
+def is_route_sync(cmd):
+    """Whether one recorded argv is the proxy route sync of t_094756ba: a
+    confirmed pause and a clean resume each add exactly ONE ``proxy sync``
+    command, so lifecycle counts read off the non-sync commands and the
+    sync is asserted for PRESENCE — the call itself is the fix."""
+    return list(cmd)[1:3] == ["proxy", "sync"]
+
+
 @pytest.fixture(autouse=True)
 def _seal_hscc_state(tmp_path, monkeypatch):
     """This suite has no ~/.hscc isolation of its own — seal what these tools
@@ -176,7 +184,12 @@ class TestDryRunDefault:
         """
         out = npt.node_pause({"host": W3, "confirm": True})
         assert out["executed"] is True and out["ok"] is True
-        assert len(fleet.calls) == 2, fleet.calls
+        stops = [c for c in fleet.calls if not is_route_sync(c)]
+        assert len(stops) == 2 and all("stop" in " ".join(c) for c in stops), \
+            fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the pause must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
         entry = node_pauses.paused(W3)
         assert entry is not None and entry["stopped"] is True
         assert entry["units"] == ["w3a", "w3b"]
@@ -277,7 +290,12 @@ class TestResumeTool:
         assert node_pauses.paused(W1) is not None
         out = npt.node_resume({"host": W1, "confirm": True})
         assert out["executed"] is True and out["ok"] is True
-        assert all("--ensure" in " ".join(c) for c in fleet.calls)
+        restarts = [c for c in fleet.calls if not is_route_sync(c)]
+        assert restarts and all("--ensure" in " ".join(c) for c in restarts), \
+            fleet.calls
+        assert sum(is_route_sync(c) for c in fleet.calls) == 1, \
+            "the resume must re-sync the proxy route table exactly once " \
+            "(t_094756ba)"
         assert node_pauses.paused(W1) is None
         assert heal_breaker.strike_count(W1) == 0
 
@@ -549,7 +567,11 @@ class TestBothEntryPointsSayTheSameThing:
             assert out["rc"] == 0 and out["refused"] is False, out["report"]
             assert out["executed"] is True, out["report"]
             assert node_pauses.paused(tool_args["host"]) is not None
-        assert len(pool.calls) == 4, pool.calls
+        # 4 confirmed pauses: 4 stops plus 4 route re-syncs (t_094756ba).
+        assert len([c for c in pool.calls if not is_route_sync(c)]) == 4, \
+            pool.calls
+        assert sum(is_route_sync(c) for c in pool.calls) == 4, \
+            "every confirmed pause re-syncs the route table (t_094756ba)"
 
     def test_the_tool_decides_nothing_about_the_orchestrator_itself(self):
         """Structural pin: this handler delegates and reports. If a guard ever
