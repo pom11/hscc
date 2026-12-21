@@ -431,13 +431,16 @@ def save_counters(counters, path=None) -> bool:
     Swallows ``OSError`` and returns False: these counters are a
     diagnostic budget, not a promise to the operator — the finding text
     was already printed this pass, and status must keep rendering on a
-    read-only or failing disk.
+    read-only or failing disk. That contract starts at the mkstemp: a
+    MISSING parent directory (fresh machine, sealed test home —
+    RT-1b/t_7c31ea22 pinned) is an OSError like any other, not a crash.
     """
     target = _resolve(path or COUNTERS_PATH)
     folder = os.path.dirname(target) or "."
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".report-audit-",
-                               suffix=".tmp")
+    tmp = None
     try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".report-audit-",
+                                   suffix=".tmp")
         with os.fdopen(fd, "w") as f:
             json.dump(counters, f, indent=2, sort_keys=True)
             f.flush()
@@ -445,8 +448,9 @@ def save_counters(counters, path=None) -> bool:
         os.replace(tmp, target)
         return True
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return False
