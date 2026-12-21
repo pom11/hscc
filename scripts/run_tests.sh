@@ -441,6 +441,88 @@ else
   echo "      (HSCC_TEST_LEGS='$SELECTED_LEGS' — this is NOT the full suite)"
 fi
 
+# ━━━ CI leg file subset — HSCC_LEG_FILE_LIST (t_349f4333) ──────────────────
+# WHY. `leg hscc_daemon` passes at 11.8-13.5 min of job wall time and the
+# macos pool reclaims runner leases at ~15 min: measured 2026-12-21, PR 1058
+# run 50816508215 and PR 1063 run 50832782474 both ended `cancelled` at
+# 15m01s with zero steps and no runner — a lease reclaim, NOT the 30-minute
+# timeout-minutes (a real expiry ends `failure`, not `cancelled`). Raising
+# that ceiling cannot move a kill that arrives before it, so CI ships the
+# daemon leg as TWO parallel matrix jobs (see the split table in
+# .github/scripts/leg_split.py) and arms ONE job's file list through this
+# variable. The unit is still a whole file in one pytest process — a
+# part never splits a file, so a file's internal order is untouched, and
+# with this variable unset the full-leg posture is byte-identical to the
+# leg every gate has always run.
+# CONTRACT (pinned by scripts/tests/test_run_tests_leg_file_list.py):
+#   unset or empty -> every selected leg runs its whole dir, exactly today.
+#   set           -> the selection must be exactly ONE leg: a file list
+#                    narrowing an ambiguous leg-set would run one leg
+#                    half-deep and the others full, which is how half a
+#                    roster reports green as a leg. Every line must be a
+#                    real `.py` under `<leg>/` and use only
+#                    [A-Za-z0-9._/-] characters (the targets are
+#                    word-expanded). Any violation exits 64 BEFORE any leg
+#                    runs — the same fail-closed posture as an unknown leg
+#                    name above.
+LEG_FILES_LIST="${HSCC_LEG_FILE_LIST:-}"
+LEG_FILES_FOR=""
+LEG_FILES_TARGETS=""
+hscc_leg_targets() {
+  # The target(s) one leg's pytest is handed: the whole `<dir>/tests`, or the
+  # armed file list when THIS leg is the one HSCC_LEG_FILE_LIST narrowed.
+  # Word-expansion of the returned list is deliberate and safe ONLY because
+  # the guard below admits no whitespace or glob characters — loosen that
+  # guard and this expansion is the first thing that rots.
+  if [ -n "$LEG_FILES_FOR" ] && [ "$1" = "$LEG_FILES_FOR" ]; then
+    printf '%s' "$LEG_FILES_TARGETS"
+    return
+  fi
+  printf '%s/%s/tests' "$ROOT" "$1"
+}
+if [ -n "$LEG_FILES_LIST" ]; then
+  if [ "${#LEGS[@]}" -ne 1 ]; then
+    echo "run_tests.sh: HSCC_LEG_FILE_LIST is set but ${#LEGS[@]} legs are selected — a file list narrows exactly ONE leg" >&2
+    exit 64
+  fi
+  _lff="${LEGS[0]}"
+  if [ "$_lff" = "loadstress" ]; then
+    echo "run_tests.sh: HSCC_LEG_FILE_LIST cannot narrow the loadstress leg (it is not a '<dir>/tests' pytest run)" >&2
+    exit 64
+  fi
+  if [ ! -f "$LEG_FILES_LIST" ]; then
+    echo "run_tests.sh: HSCC_LEG_FILE_LIST='$LEG_FILES_LIST' is not a file" >&2
+    exit 64
+  fi
+  _lfc=0
+  while IFS= read -r _lf; do
+    [ -n "$_lf" ] || continue
+    case "$_lf" in
+      "$_lff/"*.py) ;;
+      *) echo "run_tests.sh: HSCC_LEG_FILE_LIST line '$_lf' is not a .py under '$_lff/'" >&2; exit 64 ;;
+    esac
+    case "$_lf" in
+      *[!A-Za-z0-9._/-]*)
+        echo "run_tests.sh: HSCC_LEG_FILE_LIST line '$_lf' uses a character outside [A-Za-z0-9._/-]" >&2
+        exit 64 ;;
+    esac
+    if [ ! -f "$ROOT/$_lf" ]; then
+      echo "run_tests.sh: HSCC_LEG_FILE_LIST line '$_lf' is not a file on disk" >&2
+      exit 64
+    fi
+    LEG_FILES_TARGETS="$LEG_FILES_TARGETS $ROOT/$_lf"
+    _lfc=$((_lfc + 1))
+  done < "$LEG_FILES_LIST"
+  if [ "$_lfc" -eq 0 ]; then
+    echo "run_tests.sh: HSCC_LEG_FILE_LIST='$LEG_FILES_LIST' named zero files" >&2
+    exit 64
+  fi
+  LEG_FILES_FOR="$_lff"
+  _lftot=$(ls "$ROOT/$_lff/tests"/test_*.py 2>/dev/null | wc -l | tr -d ' ')
+  echo "leg subset: ${_lfc} of ${_lftot} files in ${_lff} (HSCC_LEG_FILE_LIST — this is NOT the full leg)"
+  unset _lfc _lftot _lf
+fi
+
 # ━━━ SIGTERM forensics (t_6bb29d46) ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # RULE: NEVER stop a suite with a name-based sweep — `pkill -f "run_tests.sh"`,
 # `pkill -f pytest`, or any pattern-kill of a generic script name. It matches
@@ -964,7 +1046,7 @@ for d in "${LEGS[@]}"; do
       "$PY" "$ROOT/scripts/loadstress_leg.py" "$@"
   else
     env "${ENV_UNSET_ARGS[@]}" \
-      "$PY" -m pytest -q -rs -rf "$ROOT/$d/tests" -p no:cacheprovider \
+      "$PY" -m pytest -q -rs -rf $(hscc_leg_targets "$d") -p no:cacheprovider \
       -m "not loadstress" "$@"
   fi
   code=$?
@@ -1116,7 +1198,7 @@ else
             "$PY" "$ROOT/scripts/loadstress_leg.py" "$@"
         else
           env "${ENV_UNSET_ARGS[@]}" \
-            "$PY" -m pytest -q -rs -rf "$ROOT/$d/tests" -p no:cacheprovider \
+            "$PY" -m pytest -q -rs -rf $(hscc_leg_targets "$d") -p no:cacheprovider \
             -m "not loadstress" "$@"
         fi
         rc_inner=$?
