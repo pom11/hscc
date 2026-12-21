@@ -189,17 +189,30 @@ def test_envelope_only_turn_falls_back_to_the_raw_text(memori_byodb):
 # ── Law B: head + tail within the window ────────────────────────────────────
 
 def test_long_ask_keeps_head_and_tail_within_the_window(memori_byodb):
-    head = "LEADING ASK about ingest retries at the front of a very long turn."
+    # Law B is a POSITIONAL trim: head + seam + tail that fills the whole
+    # window (head = window - seam - tail = 1498 of 2000 here). It is not a
+    # semantic ask-detector — it cannot know the leading ask stops at 66
+    # chars, so the head share necessarily runs into the filler that follows
+    # it. What it guarantees, and what this pins, is the SHAPE of the trim:
+    # the turn's head is kept, its tail is kept (so it is a head+tail and not
+    # a plain truncation), and content from the deep interior — reachable by
+    # neither the head nor the tail share — is elided at a marked seam.
+    head = "LEADING ASK about ingest retries at the front of a very long turn. "
     tail = "TRAILING ASK about export delivery at the very end of it."
-    middle = "filler boilerplate sentence that the engine would truncate away anyway. " * 60
+    filler = "filler boilerplate sentence that the engine would truncate away anyway. "
+    # The sentinel sits ~2200 chars in: past the 1498-char head share and
+    # ~1700 chars before the 499-char tail share, so only the elided middle
+    # can reach it.
+    middle = filler * 30 + "<<DEEP-MIDDLE-SENTINEL>> " + filler * 30
     assert len(head) + len(middle) + len(tail) > 2000
     q = _query_for(memori_byodb, f"{head}{middle}{tail}")
     assert len(q) <= 2000, "the engine only sees ~2000 chars — the query must fit"
-    assert "LEADING ASK about ingest retries" in q
-    assert "TRAILING ASK about export delivery" in q, (
-        "Law B lost the tail — a plain truncation, not head+tail"
+    assert q.startswith(head), "Law B must keep the turn's head"
+    assert q.endswith(tail), "Law B lost the tail — a plain truncation, not head+tail"
+    assert "<<DEEP-MIDDLE-SENTINEL>>" not in q, (
+        "the deep middle is the part that goes — a head+tail trim elides it"
     )
-    assert "filler boilerplate" not in q, "the middle must be the part that goes"
+    assert "…" in q, "the seam marks the elision (a plain truncation would not)"
 
 
 def test_window_knob_bounds_the_query(memori_byodb, monkeypatch):
