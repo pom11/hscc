@@ -307,7 +307,7 @@ def _default_runner(*args, **kwargs):
 
 
 def verify(hermes_home: Path, *, run: Runner | None = None,
-           envs: list[Path] | None = None,
+           envs: list[str | os.PathLike] | None = None,
            live_db: Path | None = None) -> dict:
     """Run every assert. Hermetic under an injected ``run``/``envs``.
 
@@ -347,14 +347,17 @@ def verify(hermes_home: Path, *, run: Runner | None = None,
     # 3. sdk-init, every live managed environment
     if envs is None:
         import ensure_memori_sdk as ems
-        envs = ems.environments(hermes_home)
+        env_list = [str(p) for p in ems.environments(hermes_home)]
+    else:
+        env_list = [str(p) for p in envs]
     environments: dict[str, dict] = {}
     first_good: str | None = None
-    for python in envs:
-        status, detail = assert_sdk_envs(str(python), run)
-        environments[str(python)] = {"status": status, "detail": detail}
-        if status == "ok" and first_good is None:
-            first_good = str(python)
+    for python in env_list:
+        status, detail = assert_sdk_envs(python, run)
+        environments[python] = {"status": status, "detail": detail}
+        if status == "ok":
+            if first_good is None:
+                first_good = python
         else:
             failures.append(f"env={python} assert=sdk-init: {detail}")
 
