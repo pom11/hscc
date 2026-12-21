@@ -426,6 +426,20 @@ class TestStatusSurface:
         return f.getvalue()
 
     @staticmethod
+    def _cycle():
+        """One DAEMON-CYCLE audit pass — the counting/persisting act.
+
+        SEND-BACK 1061 (RT-1c's logical end): a status render is an
+        OBSERVER — evaluate in memory, render, discard. The ledger's
+        only writer is ``report_audit.persist_pass`` (daemon loop's
+        cadence thread); a test that wants a count to ADVANCE runs a
+        cycle, a test that wants a finding to RENDER reads.
+        """
+        from hscc_daemon import report_audit as ra
+        from hscc_daemon import state as state_mod
+        assert ra.persist_pass(state_mod.read_all_states()) is True
+
+    @staticmethod
     def _seed(tmp_path, stream, doc):
         state_dir = tmp_path / "hscc" / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -466,9 +480,12 @@ class TestStatusSurface:
         self._seed(tmp_path, "nas", {"timestamp": stale, "ok": True})
 
         from hscc_daemon import report_audit as ra
+        self._cycle()                      # one daemon pass: count 1
         for i in range(3):
             out = self._run(monkeypatch, tmp_path)
             assert "has not verified anything" not in out, f"read {i + 1}"
+        # 1061: the three renders wrote NOTHING — the persisted count is
+        # still what the one cycle left (a per-call writer would show 4).
         assert ra.load_counters()["nas"]["misses"] == 1
 
     def test_reset_on_verify_clears_the_finding(self, monkeypatch, tmp_path):
@@ -478,39 +495,77 @@ class TestStatusSurface:
             self._seed(tmp_path, name, {"timestamp": fresh, "ok": True})
         self._seed(tmp_path, "nas",
                    {"timestamp": self._hours_ago(48), "ok": True})
-        self._run(monkeypatch, tmp_path)          # count 1
+        self._cycle()                             # count 1
         self._backdate_last_counted()
-        self._run(monkeypatch, tmp_path)          # count 2
+        self._cycle()                             # count 2
         self._backdate_last_counted()
-        out = self._run(monkeypatch, tmp_path)    # count 3 = N: named
+        self._cycle()                             # count 3 = N (persisted)
+        out = self._run(monkeypatch, tmp_path)    # a render NAMES it
         assert "row nas has not verified anything" in out
-        # nas comes back healthy and fresh — a full reset.
+        # nas comes back healthy and fresh — a full reset. reset-on-verify
+        # is a WRITER act now (1061): the cycle DELETES the entry, a
+        # render alone never would.
         self._seed(tmp_path, "nas",
                    {
             "timestamp": datetime.now(timezone.utc).isoformat(), "ok": True})
         for _ in range(3):
             self._backdate_last_counted()
+            self._cycle()
             out = self._run(monkeypatch, tmp_path)
             assert "row nas" not in out
 
     def test_never_stamped_rows_are_named_too(self, monkeypatch, tmp_path):
         # No state at all: the stamp identity can never change, so the
-        # cadence-cycle gate is what matures these rows (RT-1c). Two
-        # quick reads stay at one count; spaced cycles carry it to N=3.
+        # cadence-cycle gate is what matures these rows (RT-1c). Quick
+        # renders never count (1061 — they are observers); spaced
+        # daemon cycles carry the count to N=3.
         import re
+        self._cycle()                             # count 1
         for _ in range(2):
+            # quick RENDERS: no re-count, no write, no name.
             out = self._run(monkeypatch, tmp_path)
             assert "has not verified anything" not in out
         self._backdate_last_counted()
-        out = self._run(monkeypatch, tmp_path)  # count 2 — still below N
+        self._cycle()                             # count 2 — below N
+        out = self._run(monkeypatch, tmp_path)
         assert "has not verified anything" not in out
-        self._backdate_last_counted()           # count 3 = N
+        self._backdate_last_counted()             # count 3 = N
+        self._cycle()
         out = self._run(monkeypatch, tmp_path)
         assert "No state data yet" in out
         # Rich wraps at the console width — tolerate a word break anywhere
         # inside the long reason.
         assert re.search(
             r"since never: no stamp\s+has\s+ever\s+been\s+written", out)
+
+    def test_a_render_never_reaches_the_writer(self, monkeypatch, tmp_path):
+        """1061 structural pin: the status surface may not call
+        save_counters AT ALL. The writer is armed to self-refuse — any
+        future re-add of a persist into the render path reddens here
+        even though a write would land harmlessly inside the seal."""
+        from hscc_daemon import report_audit as ra
+
+        def _no_write(*a, **k):
+            raise AssertionError(
+                "an observer render must never save the audit ledger")
+        monkeypatch.setattr(ra, "save_counters", _no_write)
+        self._seed(tmp_path, "nas",
+                   {"timestamp": self._hours_ago(48), "ok": True})
+        out = self._run(monkeypatch, tmp_path)   # renders clean, never saves
+        assert "self-audit" not in out
+
+    def test_persist_pass_is_the_writer(self, monkeypatch, tmp_path):
+        """The save, pinned at its NEW home: a daemon-cycle pass
+        advances the persisted count, lands at the sealed
+        COUNTERS_PATH, and the matured finding then renders from the
+        ledger through the UNCHANGED render path."""
+        from hscc_daemon import report_audit as ra
+        self._seed(tmp_path, "nas",
+                   {"timestamp": self._hours_ago(48), "ok": True})
+        self._cycle()
+        assert ra.load_counters()["nas"]["misses"] == 1
+        assert os.path.isfile(str(ra.COUNTERS_PATH)), \
+            "persist_pass must write the sealed-default ledger path"
 
     def test_config_lowers_n(self, monkeypatch, tmp_path):
         cfg = tmp_path / "hscc" / "report-audit.json"
