@@ -1,5 +1,10 @@
 """AUDIT-REPRO t_ceda8908 (AUDIT-kanban-dispatch finding A) — NOT a fix.
 
+Convention (reviewer 18:53): these tests assert the CORRECT behaviour and
+carry @pytest.mark.xfail(strict=True) — they are RED-BY-CONTRACT (reported as
+xfail) until a fix PR lands, and that fix PR deletes the marker. Weakening or
+inverting an assertion back to "assert the bug" is a send-back.
+
 Business logic (what SHOULD happen): hermes enforces kanban.max_in_progress
 FLEET-wide, so the wedge detector must never call a board roomy while the
 fleet is (possibly) at capacity. A board whose rows cannot be READ has an
@@ -9,14 +14,14 @@ no detection) when the kanban lib is wholesale unreachable
 (dispatcher_wedge.py:1064-1074); a per-board read error must not flip that
 posture to fail-CRITICAL.
 
-Repro (fakes only — in-memory sqlite, no subprocess, no live state):
+Scenario (fakes only — in-memory sqlite, no subprocess, no live state):
 two boards, global cap 2, fleet genuinely AT capacity (board-a holds the
 2 running tasks); board-b holds spawnable ready work. While a reads
 clean, the fleet is judged at_capacity and no stall accumulates. Drop
 board-a's tasks table (a per-board read error — WAL busy, mid-archival,
 backup, permissions all do this in production) and the SAME physical
-state (2 workers still running) now declares a GENUINE STALL, the state
-that drives gateway-restart recovery.
+state (2 workers still running) must stay fail-safe: an unknowable
+capacity state is NOT a GENUINE STALL.
 
 Run:
   HSCC_STATE_DIR=$(mktemp -d) python -m pytest -q \
@@ -71,14 +76,18 @@ def _capture(fake):
                               max_per_profile=None, review_capable=False)
 
 
-def test_unreadable_board_masks_fleet_capacity_and_declares_stall(monkeypatch):
+@pytest.mark.xfail(strict=True, reason=(
+    "AUDIT t_ceda8908 F1: per-board read error drops that board's running "
+    "tasks from the fleet total and a false GENUINE STALL is declared"))
+def test_unreadable_board_must_not_declare_a_stall(monkeypatch):
     monkeypatch.setattr(dw, "DISPATCHER_DETECT_TICKS", 2)
     fake = FakeKanban({
         "a": [("running", "x"), ("running", "x")],   # fleet fills the cap here
         "b": [("ready", "y")],                       # spawnable work lives here
     })
 
-    # Tick 1 — everything readable, fleet genuinely AT capacity.
+    # Tick 1 — everything readable, fleet genuinely AT capacity. These are
+    # the healthy-throttled expectations; correct and green today.
     cap1 = _capture(fake)
     st = {}
     dw.evaluate_stall_tick(cap1, st, 1000, hold_info=None)
@@ -90,26 +99,35 @@ def test_unreadable_board_masks_fleet_capacity_and_declares_stall(monkeypatch):
     # Production fault: board a becomes unreadable mid-run (busy/locked).
     fake._conns["a"].execute("DROP TABLE tasks")
 
-    # Ticks 2..3 — NOTHING ELSE CHANGED (both workers still running), yet:
+    # Ticks 2..3 — NOTHING ELSE CHANGED (both workers still running).
     cap2 = _capture(fake)
     assert cap2["errors"], "the read error is captured on the board"
-    change1, _ = dw.evaluate_stall_tick(cap2, st, 1060, hold_info=None)
+    dw.evaluate_stall_tick(cap2, st, 1060, hold_info=None)
     change2, stall = dw.evaluate_stall_tick(cap2, st, 1120, hold_info=None)
 
-    # The failing expectation = the defect: a stall is DECLARED on a fleet
-    # whose capacity state is unknowable, purely because the errored board's
-    # 2 running tasks vanished from the fleet total.
-    assert cap2["total_running"] == 0
-    assert stall is True
-    assert change2 == 1
-    assert cap2["roomy_spawnable"] == ["b"]
+    # Correct behaviour: board a's running count is UNKNOWN, so the fleet
+    # capacity state is unknowable — the detector must fail SAFE exactly as
+    # it does for a wholesale-unreachable kanban lib: the unknowable ticks
+    # do not count, and NO stall is declared on a fleet that is (possibly)
+    # legitimately at capacity.
+    assert st["stall_ticks"] == 0, (
+        "a tick whose capacity state is unknowable must not count toward "
+        "the stall streak")
+    assert change2 == 0, "nothing may be newly DECLARED off an errored read"
+    assert stall is False, (
+        "false GENUINE STALL declared while an errored board's 2 running "
+        "tasks silently left the fleet total")
+    assert st["declared"] is False
 
 
-def test_capture_exposes_errors_but_predicate_never_reads_them():
-    """Companion pin: `errors` reaches the stream, but grep-visible proof it
-    is absent from every gate of evaluate_stall_tick / the roomy decision."""
+@pytest.mark.xfail(strict=True, reason=(
+    "AUDIT t_ceda8908 F1: the stall gate never consults capture['errors']"))
+def test_read_errors_must_be_consulted_by_the_stall_gate():
+    """Companion pin: `errors` reaches the stream AND the stall gate must
+    read it — a per-board read error is exactly the state the fail-safe
+    posture exists for."""
     import inspect
     src_eval = inspect.getsource(dw.evaluate_stall_tick)
     src_cap = inspect.getsource(dw._capture_kanban)
-    assert '"errors"' in src_cap          # captured
-    assert "errors" not in src_eval       # ...and never consulted by the gate
+    assert '"errors"' in src_cap          # captured (green today)
+    assert "errors" in src_eval           # consulted by the gate (red today)
