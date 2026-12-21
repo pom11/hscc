@@ -1,9 +1,18 @@
-"""AUDIT repros — ws-bridge reconnect handling / message-loss windows (t_dc2cb205).
+"""AUDIT REPROS — ws-bridge reconnect handling / message-loss windows (t_dc2cb205).
 
-READ-ONLY AUDIT artifacts (docs/audit/2026-12/AUDIT-ws-bridge.md). These tests
-demonstrate defects AS-IS — several of them ASSERT THE BUGGY BEHAVIOUR as the
-finding; none of them should be read as pinning intended contract. A fix card
-must re-write these to the corrected contract.
+Audit doc: docs/audit/2026-12/AUDIT-ws-bridge.md (findings are the reviewer's;
+this file only holds the repros).
+
+CONVENTION (reviewer 18:53): each repro asserts the CORRECT behaviour (the
+law) and carries @pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205
+F<n>: ..."). They are red-by-design against today's code — the fix PR
+deletes the marker. Premises and controls that are already correct law
+(the direct instance send, the store's own eviction/replay semantics, the
+101 handshake, 1005 as a PARSED value) stay asserted; each test is ordered
+so --runxfail stops at the inverted bug assertion.
+
+F9 (blocking work on the socket thread) is UNVERIFIED by design — the
+audit ships no timing repro for it, so none exists here either.
 
 SAFETY (12:5x directive + 13:1x law): everything here is hermetic. The
 autouse ``subprocess_tripwire`` replaces subprocess.Popen/run with a stub that
@@ -16,6 +25,7 @@ this location (file lives under the repo's tests tree per the 13:1x law).
 Each test cites its finding F1..F8 and its file:line evidence.
 """
 
+import dataclasses
 import json
 import socket
 import struct
@@ -136,31 +146,42 @@ def _stop(*drivers):
 
 
 # --------------------------------------------------------------------------- #
-# F1 — cross-project send swallow (CRITICAL). gateway_driver.py:1276-1286
+# F1 — a send for ANY living project must reach its own driver, and a refused
+# send must never be accepted-and-discarded (gateway_driver.py:1276-1286
 # installs the per-project relay closure into ONE global slot;
-# routes_ws.py:556 is that slot; routes_ws.py:221 discards its return value.
+# routes_ws.py:556 is that slot; routes_ws.py:221 discards its return value).
 # --------------------------------------------------------------------------- #
 
-def test_f1_last_mounted_driver_swallows_other_projects(monkeypatch):
-    """App-message for a LIVING driver's project is dropped because a
-    different project was mounted later."""
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F1: a live project's "
+                   "app send is silently swallowed once another project mounts "
+                   "later — the relay hook is ONE global slot "
+                   "(routes_ws.py:556, gateway_driver.py:1276-1286)")
+def test_f1_relay_must_reach_a_living_non_last_mounted_driver(monkeypatch):
+    """LAW: an app-message for a LIVING driver's project is relayed even when
+    a different project was mounted later."""
     a = _make_driver("alpha", monkeypatch)
     b = _make_driver("beta", monkeypatch)
     try:
         a.start()
         b.start()                       # b's hook overwrites a's global slot
-        # alpha's own pty is alive — sending THROUGH the instance works:
+        # Premise (correct law, asserted first): alpha's own pty is alive —
+        # sending THROUGH the instance works:
         assert a.send_user_message("direct") is True
-        # but the app's path is the GLOBAL hook, and it now belongs to beta:
-        assert routes_ws.relay_user_message("alpha", "hello") is False
+        # LAW: the app's path is the global hook — and it must reach EVERY
+        # living driver, not just the last-mounted one:
+        assert routes_ws.relay_user_message("alpha", "hello") is True
     finally:
         _stop(a, b)
 
 
-def test_f1_dropped_send_leaves_no_error_in_transcript(monkeypatch):
-    """The swallow is SILENT on the operator's transcript: the message is
-    echoed and a 'working' frame claims the turn, yet nothing is relayed and
-    no error frame is ever appended (routes_ws.py:221 ignores the False)."""
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F1: a swallowed send "
+                   "leaves NO error frame in the transcript — echo + 'working' "
+                   "land, the refused relay is silent (routes_ws.py:221 "
+                   "discards the False)")
+def test_f1_dropped_send_must_surface_an_error_in_transcript(monkeypatch):
+    """LAW: a user action must never be accepted and discarded without a
+    word — the transcript must say the relay was refused (the law
+    _default_relay's own docstring, routes_ws.py:421-435, states)."""
     a = _make_driver("alpha", monkeypatch)
     b = _make_driver("beta", monkeypatch)
     monkeypatch.setattr(routes_ws, "_tmux_pane_for", lambda p: (None, None))
@@ -174,21 +195,23 @@ def test_f1_dropped_send_leaves_no_error_in_transcript(monkeypatch):
         routes_ws._handle_client_send(
             object(), "alpha", {"kind": "send", "text": "hello"})   # sync path
         evs = get_store("alpha").history()["events"]
-        kinds = [(e["type"], e["payload"]) for e in evs]
-        # 1. user echo landed (app shows the message), 2. a 'working' frame
-        # claims the turn — 3. and NOTHING says the relay was refused:
-        assert kinds[0][0] == TYPE_MESSAGE
-        assert kinds[0][1]["role"] == "user"
-        assert kinds[1][0] == TYPE_SYSTEM and kinds[1][1]["kind"] == "working"
-        assert not any(e["type"] == "error" for e in evs)   # BUG reproduced
+        # LAW (ordered first — --runxfail stops here): a refused send must
+        # append an error frame; today nothing does:
+        assert any(e["type"] == "error" for e in evs), \
+            "swallowed send left the transcript silent"
+        # Premise (correct law, asserted after): the user echo lands — the
+        # app shows the message the operator typed:
+        assert any(e["type"] == TYPE_MESSAGE
+                   and e["payload"].get("role") == "user" for e in evs)
     finally:
         _stop(a, b)
 
 
 # --------------------------------------------------------------------------- #
-# F2 — dead feeds still claim native_attached; the mount is never repaired
+# F2 — dead feeds must release the mount: readers that lose both upstreams
+# clear the attach state so a healthy-serve ensure_mounted() can repair it
 # (gateway_driver.py:1413-1455 readers exit on ConnectionError without
-# reconnect and without clearing _pty/_events; gateway_bridge.py:578-585
+# reconnect and without clearing _pty/_events/_alive; gateway_bridge.py:578-585
 # reuse-check therefore passes forever).
 # --------------------------------------------------------------------------- #
 
@@ -203,23 +226,30 @@ class _DeadWS:
         pass
 
 
-def test_f2_dead_feeds_still_attach_and_block_repair(monkeypatch):
-    """Both upstreams die → threads exit, but native_attached() stays True and
-    ensure_mounted() with a healthy serve still refuses to remount."""
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F2: both feeds dead, "
+                   "native_attached() still True, so ensure_mounted with a "
+                   "healthy serve never repairs the mount "
+                   "(gateway_driver.py:1152-1157 / 1413-1455)")
+def test_f2_dead_feeds_must_release_the_mount_for_repair(monkeypatch):
+    """LAW: when both upstreams die, the driver must stop claiming
+    native_attached() so ensure_mounted() remounts a healthy driver."""
     drv = _make_driver("alpha", monkeypatch)
     monkeypatch.setattr(drv, "_connect_upstreams",
                         lambda: (_DeadWS(), _DeadWS()))
     drv.start()
-    # The two READER loops exit on their ConnectionError; the store-tail
-    # poller (by design) keeps running — so join only the readers:
+    # Drain: let the two READER loops observe their ConnectionError (the
+    # store-tail poller keeps running by design). Whether a fixed reader
+    # exits or reconnects is the fix card's call — no assertion here:
     for t in drv._threads:
         if t.name in ("gateway-events", "gateway-pty"):
             t.join(timeout=2.0)
-            assert not t.is_alive()
-    # BUG: with both feeds dead, the driver still reports itself attached:
-    assert drv._alive is True
-    assert drv.native_attached() is True
-    # And the bridge, with a serve considered healthy, will NOT repair it:
+    # LAW (ordered first — --runxfail stops here): with both feeds dead the
+    # driver must not claim attached (today native_attached() stays True:
+    # '_alive and _pty/_events is not None', and the sockets/flag are never
+    # cleared on reader exit):
+    assert drv.native_attached() is False
+    # And a healthy-serve ensure_mounted() must REPAIR the stale mount —
+    # _boom proves the repair path actually attempts a remount:
     bridge._serve_up = True
     bridge._serve_token = "t"
     bridge._serve_port = 9119
@@ -229,16 +259,17 @@ def test_f2_dead_feeds_still_attach_and_block_repair(monkeypatch):
         raise AssertionError("remount attempted")
 
     monkeypatch.setattr(bridge, "GatewayDriver", _boom)
-    bridge.ensure_mounted("alpha")            # early-return — stale mount wins
-    assert bridge._drivers["alpha"] is drv    # BUG: never replaced
+    with pytest.raises(AssertionError, match="remount attempted"):
+        bridge.ensure_mounted("alpha")
     _stop(drv)
 
 
 def test_f2_no_serve_respawn_path_exists():
-    """start_serve is called exactly once, at API boot (hscc_daemon/api_cli.py
-    serve_main); nothing ever re-invokes it. Static evidence: the module-global
-    _serve_up flips True only inside start_serve and back to False only in
-    shutdown(); no health loop re-probes a serve that died at runtime."""
+    """Static evidence for the audit's grep-pinned half of F2: the serve
+    lifecycle flag is one-way between boots. These assertions are correct
+    behaviour as-is (start leaves it False; shutdown() clears it) — the
+    finding is the ABSENCE of any re-invocation of start_serve, which no
+    assertion can pin. Stays green, unmarked, by design."""
     assert bridge._serve_up is False
     # shutdown() clears the flag but cannot restore it — assert that reset is
     # one-way for the module's own consumers between boots:
@@ -248,12 +279,19 @@ def test_f2_no_serve_respawn_path_exists():
 
 
 # --------------------------------------------------------------------------- #
-# F3 — re-backfill is a FULL re-translate, not incremental: any remount after
-# the store advanced duplicates the whole transcript
-# (gateway_driver.py:979-1009 + 996-998: get_messages() with no after_id).
+# F3 — a remount backfill must be incremental (or skip): it may never
+# re-translate rows the store already holds (gateway_driver.py:979-1009 +
+# 996-998: get_messages() with no after_id).
 # --------------------------------------------------------------------------- #
 
-def test_f3_remount_backfill_duplicates_history_after_store_advance(monkeypatch):
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F3: remount backfill "
+                   "re-translates the FULL history once the store advanced — "
+                   "duplicate transcript, and duplicates consume the ring "
+                   "(get_messages() with no after_id, gateway_driver.py:996-998)")
+def test_f3_remount_backfill_must_not_duplicate_history_after_store_advance(
+        monkeypatch):
+    """LAW: a second backfill after ANY store movement re-seeds nothing the
+    store already holds."""
     import routes_orchestrator as ro
     rows = [{"id": 1, "role": "user", "content": "first prompt",
              "timestamp": 1700000000},
@@ -276,77 +314,103 @@ def test_f3_remount_backfill_duplicates_history_after_store_advance(monkeypatch)
         lambda prof, read_only=False: _DB())
 
     r1 = gateway_driver.backfill_named_session("alpha")
+    # Premise (correct law, asserted first): the first backfill seeds both:
     assert r1["backfilled"] == 2
 
     # Anything may advance the store between mounts — here, a tail frame
     # (the 2s poller) is the ordinary case:
     get_store("alpha").append(TYPE_SYSTEM, SystemPayload(kind="working"))
 
-    r2 = gateway_driver.backfill_named_session("alpha")
-    # BUG: idempotency is (session, store_next_seq)-keyed, so the advance
-    # breaks the skip and the FULL history is re-translated:
-    assert r2.get("skipped") is None          # no skip — re-seeded
+    gateway_driver.backfill_named_session("alpha")
+    # LAW (ordered first of the bug face — --runxfail stops here): whatever
+    # the fixed backfill reports (skip, or an incremental 0-row seed), the
+    # store must hold each row EXACTLY once. Today the idempotency key is
+    # (session, store_next_seq): the advance breaks the skip and the FULL
+    # history is re-translated — both rows land a second time:
     texts = [e["payload"].get("delta")
              for e in get_store("alpha").history()["events"]
              if e["type"] == TYPE_MESSAGE]
-    assert texts.count("first prompt") == 2   # BUG reproduced: duplicate
-    assert texts.count("first reply") == 2
+    assert texts.count("first prompt") == 1
+    assert texts.count("first reply") == 1
 
 
 # --------------------------------------------------------------------------- #
-# F4 — the WS replay gap behind ring eviction is unannounced
-# (session_event.py:79 EVENT_STORE_CAPACITY=2000; hello carries only
-# next_seq — session_event.py:88-96).
+# F4 — the replay gap behind ring eviction must be ANNOUNCED: the hello
+# handshake carries the eviction boundary (session_event.py:79
+# EVENT_STORE_CAPACITY=2000; HelloPayload 88-96 carries only next_seq).
 # --------------------------------------------------------------------------- #
 
-def test_f4_evicted_events_leave_silent_replay_gap():
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F4: hello carries no "
+                   "oldest_seq — a client reconnecting behind an eviction gap "
+                   "cannot tell 'evicted' from 'never existed' "
+                   "(session_event.py:88-96; the store exposes oldest_seq at "
+                   "383-387 but it never reaches the wire)")
+def test_f4_hello_must_be_able_to_announce_the_eviction_gap():
+    """LAW: the handshake payload can carry the gap boundary — the audit's
+    fix direction is one extra oldest_seq field on the existing hello."""
     st = SessionEventStore(capacity=3)
     for i in range(5):
         st.append(TYPE_MESSAGE,
                   MessagePayload(role="assistant", delta="m%d" % i, done=True))
+    # Premises (correct store law, asserted first): eviction happened and
+    # replay holds exactly what survived:
     assert st.oldest_seq == 3                       # 1, 2 evicted
     boundary, replay, _q = st.snapshot_and_subscribe(after=0)
-    assert [e.seq for e in replay] == [3, 4, 5]     # 1, 2 silently absent
-    # The only handshake a reconnecting client gets: no oldest_seq, no
-    # gap marker — a client that asked for after=0 cannot tell 1, 2 are
-    # gone vs. never existed:
-    hello = HelloPayload(next_seq=boundary).to_json()
-    assert "oldest_seq" not in hello
-    assert min(e.seq for e in replay) > 1
+    assert [e.seq for e in replay] == [3, 4, 5]     # 1, 2 absent
+    # LAW (fails here under --runxfail): HelloPayload must OWN a gap field
+    # so the connect path can put the eviction boundary on the wire — today
+    # the handshake carries ONLY next_seq and the client cannot tell
+    # 'evicted' from 'never existed':
+    hello_fields = {f.name for f in dataclasses.fields(HelloPayload)}
+    assert "oldest_seq" in hello_fields
 
 
 # --------------------------------------------------------------------------- #
-# F5 — a rebuilt store reuses seq values, breaking the module's own
-# never-reuse invariant (session_event.py:20-21 vs :33-36, in-process ring).
+# F5 — the seq space may never reuse a consumed value, across store rebuilds
+# too (session_event.py:20-21 "never reuses a value" vs :33-36, in-process
+# ring rebuilt from _first_seq = 1).
 # --------------------------------------------------------------------------- #
 
-def test_f5_seq_space_restarts_after_store_rebuild():
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F5: a rebuilt store "
+                   "restarts seq at 1 and reuses consumed values — the module's "
+                   "own never-reuse invariant is false across a bounce, with no "
+                   "epoch/reset frame (session_event.py:20-21 vs :33-36, "
+                   "451-468)")
+def test_f5_fresh_store_must_not_reuse_consumed_seq():
+    """LAW: after an api-server bounce the new store's seq never reuses a
+    value a client has already consumed, and a reconnect replays the new
+    frames to that client."""
     first = get_store("alpha")
     for i in range(5):
         first.append(TYPE_MESSAGE,
                      MessagePayload(role="assistant", delta="x%d" % i,
                                     done=True))
     client_cursor = first.next_seq - 1      # a client has rendered up to 5
-    assert client_cursor == 5
+    assert client_cursor == 5               # premise (arithmetic, correct)
 
     reset_stores()                          # api-server bounce
     fresh = get_store("alpha")              # backfill then re-seeds this
     reused = fresh.append(TYPE_MESSAGE,
                           MessagePayload(role="assistant", delta="live",
                                          done=True))
-    assert reused <= client_cursor          # BUG: seq REUSE — a client
-    # honouring 'render strictly seq > cursor' silently never renders this.
+    # LAW 1 (ordered first — --runxfail stops here): the never-reuse
+    # invariant (session_event.py:20-21) must hold across rebuilds. Today
+    # the rebuilt ring restarts at 1, so reused == 1 <= 5 — a client
+    # honouring 'render strictly seq > cursor' silently never renders this:
+    assert reused > client_cursor
+    # LAW 2 (after it): a client honouring that contract and reconnecting
+    # with its stale cursor must GET the new live frame — today replay ==
+    # [] and hello says next_seq < the client's own 5, with no epoch/reset
+    # frame anywhere to explain the fresh seq space:
     boundary, replay, _q = fresh.snapshot_and_subscribe(after=client_cursor)
-    assert boundary == 2 and replay == []   # reconnect replays NOTHING;
-    # hello says next_seq=2 < the client's own 5 — no epoch/reset frame
-    # exists to tell the client its seq space was rebuilt.
+    assert [e.seq for e in replay] == [reused]
 
 
 # --------------------------------------------------------------------------- #
-# F6 — a tmux-delivered turn is unstoppable over WS, and the stop ack lies
-# (routes_ws.py:179-182 never registers a _ChatJob; the degraded driver's
-# interrupt() — the hook mounted for exactly these projects — returns False
-# at gateway_driver.py:1497-1498 because degraded mounts have no pty).
+# F6 — a stop frame must stop a tmux-delivered turn (routes_ws.py:179-182
+# never registers a _ChatJob; the degraded driver's interrupt() — the hook
+# mounted for exactly these projects — returns False at
+# gateway_driver.py:1497-1498 because degraded mounts have no pty).
 # --------------------------------------------------------------------------- #
 
 class _CaptureSock:
@@ -382,10 +446,15 @@ def _wait_for(predicate, timeout=2.0):
     return False
 
 
-def test_f6_tmux_turn_stop_acks_nothing_in_flight(monkeypatch):
-    """Deliver a real turn over the tmux path (degraded driver mounted, as
-    the bridge does for exactly this shape), then stop it: the ack claims
-    there is no turn in flight, and nothing is interrupted."""
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F6: a tmux-delivered "
+                   "turn can never be stopped over WS and the stop ack lies "
+                   "'No chat turn in flight' — no _ChatJob on the tmux path "
+                   "(routes_ws.py:179-182), degraded interrupt() is False "
+                   "(gateway_driver.py:1497-1498)")
+def test_f6_stop_must_interrupt_a_tmux_delivered_turn(monkeypatch):
+    """LAW: a turn displayed as running must be interruptible via the stop
+    frame, and the ack must report what actually happened (the
+    honest-signals law the audit cites for this finding)."""
     import repl_inject
     monkeypatch.setattr(routes_ws, "_tmux_pane_for",
                         lambda p: ({"id": "%1"}, None))
@@ -406,38 +475,46 @@ def test_f6_tmux_turn_stop_acks_nothing_in_flight(monkeypatch):
         drv._threads[:] = []                # (degraded: threads self-exit)
         routes_ws._handle_client_send(
             _CaptureSock(), "alpha", {"kind": "send", "text": "go"})
+        # Premise (correct law, asserted first): the turn IS delivered and
+        # shown as running (working/via=tmux lands in the store):
         assert _wait_for(lambda: any(
             e["type"] == TYPE_SYSTEM
             and (e["payload"].get("details") or {}).get("via") == "tmux"
             for e in get_store("alpha").history()["events"])), \
             "working/via=tmux frame never landed"
 
+        # LAW (fails here under --runxfail): a turn IS in flight — the stop
+        # must interrupt it and the ack must say so. Today there is no job
+        # to cancel and no pty to Ctrl-C, so the ack renders
+        # stopped=False "No chat turn in flight to stop."
+        # (routes_ws.py:612-630) — a false statement to the operator:
         sock = _CaptureSock()
         routes_ws._handle_client_stop(sock, "alpha", {})
         ack = _ack_payload(sock.frames[0])
-        # BUG reproduced: a turn IS displayed as running, the stop claims
-        # there is nothing to stop, and no interrupt was delivered:
-        assert ack["payload"]["stopped"] is False
-        assert "No chat turn in flight" in ack["payload"]["message"]
+        assert ack["payload"]["stopped"] is True
     finally:
         _stop(drv)
 
 
 # --------------------------------------------------------------------------- #
-# F7 — an in-session failure escapes into the HTTP error path:
-# a bad client frame aborts the upgraded connection with NO WS close
-# handshake and logs a full server traceback per frame (routes_ws
-# _drain_socket lets WSProtocolError propagate → api_server.py:865-867
-# _route's generic except → _send_json(500) attempted on a
-# protocol-switched socket).
+# F7 — an in-session failure must stay INSIDE the WS protocol: a bad frame
+# ends the session with a 1002 close handshake — never an HTTP error on the
+# upgraded stream, never the generic 500 handler (routes_ws _drain_socket
+# lets WSProtocolError propagate → api_server.py:865-867 _route's generic
+# except → _send_json(500) attempted on a protocol-switched socket).
 # --------------------------------------------------------------------------- #
 
-def test_f7_bad_client_frame_no_close_handshake_http_error_log(
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F7: a bad client "
+                   "frame escapes _drain_socket into the generic HTTP 500 "
+                   "handler — 'HTTP/1.1 500' lands inside the upgraded "
+                   "stream, an 'unhandled error' traceback logs per frame, "
+                   "and no 1002 close is ever sent (routes_ws.py:786)")
+def test_f7_bad_client_frame_must_close_with_1002_not_an_http_error(
         tmp_path, caplog, monkeypatch):
     """Raw-socket drive: after 101, one unmasked client frame (an RFC 6455
-    violation the decoder rejects) kills the session with a bare TCP close —
-    no 1002 close frame — and the server logs an 'unhandled error' 500 path
-    for an upgraded connection."""
+    violation the decoder rejects) must end the session with a WS 1002
+    close handshake — the client's stream must never carry an HTTP status
+    line, and the generic HTTP error path must never fire."""
     import types as _t
 
     import api_server
@@ -468,11 +545,12 @@ def test_f7_bad_client_frame_no_close_handshake_http_error_log(
             chunk = s.recv(4096)
             assert chunk, "no 101"
             head += chunk
+        # Premise (correct law, asserted first): the upgrade completes:
         assert b" 101 " in head.split(b"\r\n", 1)[0]
 
         # One UNMASKED text frame — decoder must reject (protocol error):
         s.sendall(ws_frame.encode_frame(ws_frame.OP_TEXT, b"x"))  # unmasked
-        # The connection must die WITHOUT a WS close handshake:
+        # Drain whatever the server sends after the bad frame, until EOF:
         s.settimeout(3.0)
         tail = b""
         try:
@@ -483,30 +561,50 @@ def test_f7_bad_client_frame_no_close_handshake_http_error_log(
                 tail += b
         except socket.timeout:
             pytest.fail("connection stayed open on a protocol error")
-        # Two observed shapes (the HTTP write races the socket close):
-        #  (a) the raw HTTP 500 response lands on the WIRE of the upgraded
-        #      socket, interleaved after the valid hello frame — the client's
-        #      WS stream carries an HTTP status line; or
-        #  (b) the close wins the race and the client just sees EOF.
-        # Never a WS 1002 close frame. ('H' of "HTTP" has low nibble 0x8 ==
-        # OP_CLOSE, so a naive frame parse would misread it as one.)
-        if tail:
-            assert b"HTTP/1.1 500" in tail
+        # LAW 1 (fails here under --runxfail): the session must end with a
+        # proper WS close handshake carrying 1002 (protocol error) —
+        # constructed with the module's own encoder, a code a sender MAY
+        # use (§7.4). Today the connection dies by bare EOF / HTTP 500
+        # (shapes (a) raw b'HTTP/1.1 500…' interleaved after the valid
+        # hello frame, (b) the close wins the race and the client just sees
+        # EOF) — never a 1002 frame. ('H' of "HTTP" has low nibble 0x8 ==
+        # OP_CLOSE, so a naive frame parse would misread an HTTP line as a
+        # close frame — a strict search for a well-formed 1002 frame
+        # cannot.)
+        assert ws_frame.make_close_frame(1002) in tail, \
+            "no WS 1002 close frame on the stream"
+        # LAW 2 (after it): an HTTP status line never belongs on an
+        # upgraded stream — the 500 response must not reach the client's
+        # frame byte-stream at all:
+        assert b"HTTP/1.1 500" not in tail
+        # LAW 3: an in-session protocol error is WS session state, not an
+        # HTTP-layer failure — the generic 500 handler must never fire for
+        # a protocol-switched connection (no traceback per bad frame):
         err = [r for r in caplog.records if "unhandled error" in r.getMessage()]
-        assert err, ("expected the _route generic 500 handler to fire for a "
-                     "protocol-switched connection")
+        assert not err
     finally:
         srv.close()
 
 
 # --------------------------------------------------------------------------- #
-# F8 — the close handshake answers a status-less close with 1005, which
-# RFC 6455 §7.4 says an endpoint MUST NOT send
-# (ws_frame.py:238-244 default 1005; routes_ws.py:800-808 echoes it).
+# F8 — the close handshake may never SEND 1005 (RFC 6455 §7.4):
+# parse_close_frame's 1005 is correct as a PARSED sentinel, but
+# ws_frame.py:238-244's value flows through routes_ws.py:800-808's
+# make_close_frame echo onto the wire.
 # --------------------------------------------------------------------------- #
 
-def test_f8_close_answer_echoes_forbidden_1005():
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F8: a status-less "
+                   "close is answered with 1005 ON THE WIRE, which RFC 6455 "
+                   "§7.4 says an endpoint MUST NOT send "
+                   "(ws_frame.py:238-244 → routes_ws.py:803-805)")
+def test_f8_status_less_close_must_not_put_1005_on_the_wire():
+    """LAW: 1005 is a valid PARSED value for 'no status received', but the
+    answer this server PUTS ON THE WIRE for such a close must carry a
+    sendable code (§7.4; the audit's fix direction: 1005 → 1000 /
+    never-on-wire mapping in the echo path)."""
     code = ws_frame.parse_close_frame(b"")           # §5.5.1: no status
+    # Premise (correct law, asserted first): the parsed sentinel is 1005:
     assert code == 1005
-    wire = ws_frame.make_close_frame(code)           # what the server sends
-    assert struct.unpack("!H", wire[2:4])[0] == 1005  # forbidden on the wire
+    # LAW (fails here under --runxfail): what the server sends:
+    wire = ws_frame.make_close_frame(code)
+    assert struct.unpack("!H", wire[2:4])[0] != 1005
