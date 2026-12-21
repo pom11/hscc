@@ -1392,7 +1392,14 @@ def _proxy_completion_probe(url=None, model=None,
                     "error": f"HTTP {code}", "kind": "http",
                     "errno": None, "elapsed_s": elapsed}
         errno_ = getattr(e, "errno", None)
-        if isinstance(e, TimeoutError):
+        # A connect-phase timeout arrives as URLError(reason=TimeoutError):
+        # .errno is None and URLError is NOT a TimeoutError instance, so
+        # checking only `e` would mis-grade a stalled connect as
+        # "transport" — t_f92fc770 review r1, tonight's misfire class via
+        # the other timeout shape. A timeout is a timeout whichever
+        # phase raised it.
+        reason = getattr(e, "reason", None)
+        if isinstance(e, TimeoutError) or isinstance(reason, TimeoutError):
             kind = "timeout"
         elif isinstance(errno_, int) and \
                 errno_ in PROXY_COMPLETION_DENIAL_ERRNOS:
@@ -4644,8 +4651,14 @@ def check_proxy(pause_directory=None):
                         message = _proxy_repair_verdict(
                             r, "escalated repair", "escalated repair")
                     else:
+                        # t_f92fc770 review r1: a TCC tick may carry
+                        # restart=True from _proxy_needs_restart(), yet the
+                        # TCC path below can never pass --restart — printing
+                        # the flag's reason at a tick that will not use it
+                        # is how the 10-14 incident line read as a restart
+                        # verdict. Name it only when it is actually taken.
                         log(f"relaunching with {start_hosts}"
-                            f"{' (--restart: running proxy serves nothing)' if restart else ''}"
+                            f"{' (--restart: running proxy serves nothing)' if restart and not tcc else ''}"
                             f" (attempt {prev_streak + 1} of "
                             f"{PROXY_RELAUNCH_MAX_CONSECUTIVE} before stall alarm)", "WARN")
                         if tcc:
