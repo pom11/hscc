@@ -90,7 +90,17 @@ curl -s http://127.0.0.1:4000/v1/models                    # proxy up
 Green → merge #991 (human reviewer). Red → rollback commands in
 `~/.hscc/_recovery-pr991-20261222-192544/recovery-manifest.txt` §4.
 
-## Baseline leg results (pre-bump, appended as runs complete)
+## Baseline leg results (pre-bump, on the v1.0.2 runtime — the known-good the post-bump run must match)
 
-(TBD — baseline 6-leg run against the v1.0.2 runtime was in flight at commit time;
-result appended to this section + PR #991 comment.)
+`LEGS_EXIT=0`, 20.6 min wall (parallel=2). 10,051 passed / 4 skipped / 0 failed:
+
+| leg | result |
+|---|---|
+| hscc-bootstrap | 1829 passed (4:07) rc=0 |
+| hscc-commands | 121 passed (0.45s) rc=0 |
+| hscc-roles | 636 passed (8.40s) rc=0 |
+| hscc-cluster | 1430 passed, 3 skipped (54s) rc=0 |
+| hscc_daemon | 5988 passed, 1 skipped, 9 deselected (9:41) rc=0 |
+| sparkrun-hermes | 47 passed (4.13s) rc=0 |
+
+Log: `$TMPDIR/pr991-baseline-legs.log` (leg sub-logs `/tmp/hscc-legs-*`).
