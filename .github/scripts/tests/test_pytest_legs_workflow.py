@@ -129,6 +129,37 @@ def test_the_runner_is_invoked_with_the_matrix_leg_only():
     assert "HSCC_TEST_PY:" in text, "the cached venv must be the interpreter the leg runs under"
 
 
+def test_the_split_leg_is_named_by_leg_and_part():
+    """t_349f4333: the split rows must read `leg <name> <i/n>`, not silently
+    share one name — two jobs called `leg hscc_daemon` would make a check
+    list ambiguous. Pinning the name expression's parts, not the whole
+    GitHub expression."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
+    name_line = next(ln for ln in leg_job.splitlines() if ln.startswith("    name: "))
+    assert "matrix.leg" in name_line and "matrix.split" in name_line, name_line
+
+
+def test_the_split_tables_are_verified_before_the_matrix_runs():
+    """Fail-closed on drift: the select job runs leg_split.py --check, so a
+    new test file that is not in the split table reddens the gate instead of
+    being silently un-collected by a stale part list."""
+    text = _text()
+    select_job = text[text.index("  select:\n") : text.index("\n  leg:\n")]
+    assert "leg_split.py --check" in select_job
+
+
+def test_a_split_row_arms_the_runner_file_list_from_the_table():
+    """The half a split job runs is RESOLVED from the table at the run's own
+    sha (never a committed path list), and a failed resolve exits 1 before
+    the runner starts — a leg that cannot name its files reports nothing."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
+    assert "leg_split.py --leg" in leg_job
+    assert 'export HSCC_LEG_FILE_LIST=' in leg_job
+    assert leg_job.index("--out") < leg_job.index("bash scripts/run_tests.sh")
+
+
 def test_enforcement_is_a_repository_variable_with_a_per_run_override():
     text = _text()
     assert "${{ vars.HSCC_TESTS_ENFORCE }}" in text, (

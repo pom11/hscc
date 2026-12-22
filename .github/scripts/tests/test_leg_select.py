@@ -41,6 +41,15 @@ assert _spec is not None and _spec.loader is not None
 leg_select = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(leg_select)
 
+# t_349f4333: the matrix now consults the split table; load it the same way
+# (NOT via sys.path — this dir is deliberately not on it).
+_SPLIT_SPEC = importlib.util.spec_from_file_location(
+    "leg_split_under_test", CI_SCRIPTS / "leg_split.py"
+)
+assert _SPLIT_SPEC is not None and _SPLIT_SPEC.loader is not None
+leg_split = importlib.util.module_from_spec(_SPLIT_SPEC)
+_SPLIT_SPEC.loader.exec_module(leg_split)
+
 
 def _roster_from_runner() -> list[str]:
     """Independent parse of the runner's DIRS array (a copy of the selector's
@@ -253,12 +262,28 @@ def test_cli_all_refuses_to_be_combined_with_paths(tmp_path):
 
 def test_matrix_gives_the_daemon_macos_and_everything_else_ubuntu():
     """The runner image is part of the posture, not an optimisation detail: the
-    first ubuntu run died collecting hscc_daemon on `select.kqueue`."""
+    first ubuntu run died collecting hscc_daemon on `select.kqueue`.
+
+    Re-pinned for t_349f4333: a leg with a split table (hscc_daemon today)
+    ships one ROW PER PART sharing its name + a `split` key; the 1:1 leg/row
+    equality this used to assert is now 1:N exactly for split legs, 1:1 for
+    every other leg — and the collection is untouched either way (pinned by
+    test_leg_split.py)."""
     matrix = json.loads(leg_select.legs_json(leg_select.roster()))
-    assert [row["leg"] for row in matrix] == leg_select.roster()
-    by_leg = {row["leg"]: row["os"] for row in matrix}
-    assert by_leg.pop("hscc_daemon") == "macos-latest"
+    expected_legs = [
+        leg
+        for leg in leg_select.roster()
+        for _ in range(max(1, leg_split.n_parts(leg)))
+    ]
+    assert [row["leg"] for row in matrix] == expected_legs, matrix
+    daemon_rows = [row for row in matrix if row["leg"] == "hscc_daemon"]
+    assert len(daemon_rows) == leg_split.n_parts("hscc_daemon")
+    assert {row["split"] for row in daemon_rows} == {"1/2", "2/2"}
+    assert {row["os"] for row in daemon_rows} == {"macos-latest"}
+    by_leg = {row["leg"]: row["os"] for row in matrix if "split" not in row}
+    assert "hscc_daemon" not in by_leg
     assert set(by_leg.values()) == {"ubuntu-latest"}, by_leg
+    assert all("split" not in row for row in matrix if row["leg"] != "hscc_daemon")
 
 
 def test_cli_reports_a_widening_in_the_log(tmp_path):
