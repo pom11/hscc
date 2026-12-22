@@ -1286,6 +1286,14 @@ def _proxy_models_healthy(probe, expected_aliases):
 
 PROXY_COMPLETION_PROBE_TIMEOUT = float(
     os.environ.get("HSCC_PROXY_COMPLETION_PROBE_TIMEOUT", "10"))
+#: errno values meaning "connection DENIED while the host is reachable" —
+#: the TCC shape (t_f92fc770). macOS spells EHOSTUNREACH 65, EHOSTDOWN 64,
+#: ENETUNREACH 51; Linux spells the same conditions 113/112/101.
+#: ECONNREFUSED (61/111) is deliberately NOT here: "nothing listens" is
+#: the dead-port story owned by the liveness probe, not a Local Network
+#: denial. A TIMEOUT is likewise not in this set — a slow answer is not a
+#: denied one (see :func:`_proxy_completion_healthy`).
+PROXY_COMPLETION_DENIAL_ERRNOS = frozenset({65, 64, 51, 113, 112, 101})
 # ONE token. The probe pays for the upstream round trip, not for generation —
 # the HTTP status IS the whole signal here (unlike the engine-wedge probe, which
 # asks for 40 tokens because it must SEE text). A smaller request is also a
@@ -1355,6 +1363,7 @@ def _proxy_completion_probe(url=None, model=None,
         url, data=body,
         headers={"Content-Type": "application/json"},
         method="POST")
+    started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             resp.read()
@@ -1367,23 +1376,69 @@ def _proxy_completion_probe(url=None, model=None,
         # distinguishing "the proxy answered with a bad code" from "nothing
         # answered" is the whole verdict, so the code — not the exception type
         # — is what gets surfaced.
+        #
+        # t_f92fc770: the handler also classifies WHY nothing answered,
+        # because on 2026-12-21 a TimeoutError and an errno-65 denial
+        # reached the TCC classifier indistinguishable — a SLOW proxy got
+        # a 'lost Local Network permission' verdict and a --restart at a
+        # running gateway. `kind` is one of "timeout" | "denial" |
+        # "transport" (plus "http"/"ok" for answers) and `errno` carries
+        # the raw number when the OS provided one; the duration rides
+        # along so the SLOW log line is greppable for trend.
+        elapsed = time.monotonic() - started
         code = getattr(e, "code", None)
         if isinstance(code, int):
             return {"ok": False, "status": code, "skipped": False,
-                    "error": f"HTTP {code}"}
+                    "error": f"HTTP {code}", "kind": "http",
+                    "errno": None, "elapsed_s": elapsed}
+        errno_ = getattr(e, "errno", None)
+        # A connect-phase timeout arrives as URLError(reason=TimeoutError):
+        # .errno is None and URLError is NOT a TimeoutError instance, so
+        # checking only `e` would mis-grade a stalled connect as
+        # "transport" — t_f92fc770 review r1, tonight's misfire class via
+        # the other timeout shape. A timeout is a timeout whichever
+        # phase raised it.
+        reason = getattr(e, "reason", None)
+        if isinstance(e, TimeoutError) or isinstance(reason, TimeoutError):
+            kind = "timeout"
+        elif isinstance(errno_, int) and \
+                errno_ in PROXY_COMPLETION_DENIAL_ERRNOS:
+            kind = "denial"
+        else:
+            kind = "transport"
         return {"ok": False, "status": None, "skipped": False,
-                "error": f"{type(e).__name__}: {e}"}
-    return {"ok": status < 500, "status": status, "skipped": False, "error": ""}
+                "error": f"{type(e).__name__}: {e}", "kind": kind,
+                "errno": errno_ if isinstance(errno_, int) else None,
+                "elapsed_s": elapsed}
+    return {"ok": status < 500, "status": status, "skipped": False,
+            "error": "", "kind": "ok" if status < 500 else "http",
+            "errno": None, "elapsed_s": time.monotonic() - started}
+
+
+def _proxy_completion_secs(value):
+    """Render a probe duration for the SLOW line; never raises."""
+    try:
+        return f"{float(value):.1f}s"
+    except (TypeError, ValueError):
+        return "?"
 
 
 def _proxy_completion_healthy(probe):
     """(healthy, reason) for a through-proxy completion probe.
 
-    UNHEALTHY on exactly two shapes: NO answer at all (transport error /
-    timeout — the proxy took the request and produced nothing), or an answer of
-    HTTP >= 500 — the proxy answered and its OWN upstream dial failed, which is
-    the 2026-11-22 signature (litellm's `InternalServerError: OpenAIException -
-    Connection error`). Both say "this proxy cannot serve a worker".
+    UNHEALTHY on exactly two shapes: NO answer at all for a reason other
+    than a timeout (transport refusal — the proxy took the request and
+    produced nothing because something denied it), or an answer of
+    HTTP >= 500 — the proxy answered and its OWN upstream dial failed,
+    which is the 2026-11-22 signature (litellm's `InternalServerError:
+    OpenAIException - Connection error`). Both say "this proxy cannot
+    serve a worker".
+
+    A TIMEOUT is the third shape, and since t_f92fc770 it is SLOW, not
+    dead: measured the evening of outage #3, 0.7-16 s through :4000 is
+    NORMAL right after a restart (direct to nodes 0.3-2.8 s). A slow
+    answer used to flip the tick, name TCC and fire --restart at a
+    running proxy; it now closes green with the duration in the log.
 
     Any 4xx is HEALTHY for this probe, deliberately: the proxy answered and
     refused to run the request, which is a catalogue/routing fault the
@@ -1400,6 +1455,12 @@ def _proxy_completion_healthy(probe):
                       f"({probe.get('detail') or 'no model id'})")
     status = probe.get("status")
     if status is None:
+        if probe.get("kind") == "timeout":
+            return True, (f"completion through :{PROXY_PORT} was SLOW, not "
+                          f"dead — {probe.get('error') or 'timeout'} after "
+                          f"{_proxy_completion_secs(probe.get('elapsed_s'))}"
+                          "; a slow answer is never a TCC verdict and never "
+                          "a restart")
         return False, (f"no completion from :{PROXY_PORT} — "
                        f"{probe.get('error') or 'transport error'}")
     try:
@@ -1411,6 +1472,74 @@ def _proxy_completion_healthy(probe):
         return False, (f"completion through :{PROXY_PORT} returned HTTP {status} "
                        f"(proxy answered, upstream dial failed)")
     return True, f"completion through :{PROXY_PORT} answered HTTP {status}"
+
+
+# ── HUNG: consecutive completion timeouts (t_f92fc770 SEND-BACK r2) ────────
+#
+# WHY COUNT AT ALL. t_f92fc770 pardoned the slow answer — right for ONE
+# slow tick (measured 0.7-16 s through :4000 is NORMAL right after a
+# restart) — but a blanket pardon makes a proxy that ACCEPTS the socket and
+# NEVER answers green forever: the hung-liteellm shape of 2026-12-15. That
+# is "status says OK while :4000 serves nothing" again through a different
+# door, so the never-answer gets its own NAMED verdict: HUNG. It is never
+# TCC — a timeout produced no denial, and naming one is exactly the
+# misfire this PR exists to end.
+#
+# WHY THE STATE FILE (pin g). The count lives in the proxy stream state,
+# the same durability rule as `relaunch_streak` / `last_relaunch` / the
+# verdict block: an in-memory counter resets on daemon restart, and the
+# outage a streak counter exists to catch is precisely the one that
+# outlives restarts.
+PROXY_COMPLETION_HUNG_STREAK = int(
+    os.environ.get("HSCC_PROXY_COMPLETION_HUNG_STREAK", "3"))
+#: Key inside the proxy stream state file holding the consecutive-timeout
+#: count. 0/absent reads as "no streak"; every proxy-state write must
+#: carry it (:func:`_proxy_completion_streak_carry`), because `write_state`
+#: replaces the whole file.
+PROXY_COMPLETION_STREAK_KEY = ("completion" "_timeout" "_streak")
+#: The NAMED verdict. Deliberately no TCC wording anywhere near it (pin e):
+#: three outages died mis-named; a fourth dies only if we let it.
+PROXY_HUNG_ALARM = "proxy HUNG"
+
+
+def _proxy_completion_streak():
+    """Consecutive timeout ticks, read DURABLY from the stream state."""
+    from .state import read_state
+    prev = read_state("proxy")
+    if not isinstance(prev, dict):
+        return 0
+    try:
+        return max(0, int(prev.get(PROXY_COMPLETION_STREAK_KEY) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _proxy_completion_hung_detail(streak):
+    """The HUNG reason — named, counted, and it names its own remedy."""
+    return (f"{PROXY_HUNG_ALARM} — {streak} consecutive completion timeouts "
+            f"through :{PROXY_PORT} (threshold "
+            f"{PROXY_COMPLETION_HUNG_STREAK}, env "
+            "HSCC_PROXY_COMPLETION_HUNG_STREAK): a slow answer is SLOW, a "
+            "never-answer is HUNG. Not a TCC denial — the remedy is the "
+            "verified stop -> stale-state clear -> plain start, never "
+            "--restart on a running proxy.")
+
+
+def _proxy_completion_streak_carry(data, streak=None):
+    """Attach this tick's timeout-streak count to a proxy state write.
+
+    ``streak=None`` means "this tick never reached the completion probe —
+    carry the count already in the file verbatim". A tick that DROPPED the
+    key would silently reset the count (`write_state` replaces the file
+    wholesale) — the same never-push-the-memory-out rule as
+    :func:`_proxy_verdict_carry`. Streak 0 is a reset and needs no key:
+    absence reads as 0.
+    """
+    if streak is None:
+        streak = _proxy_completion_streak()
+    if streak > 0:
+        data[PROXY_COMPLETION_STREAK_KEY] = streak
+    return data
 
 
 # ── TCC proxy blackout (t_15be1560, 4th sighting of the class) ──────────────
@@ -1619,11 +1748,74 @@ def _proxy_tcc_verify_recovery(model=None, expected_aliases=None, wait_s=None,
             return {"ok": False,
                     "detail": f"completion probe raised {type(exc).__name__}"}
         ok, detail = _proxy_completion_healthy(p)
-        if ok and not p.get("skipped"):
+        # A skipped probe is 'could not ask' and a SLOW one is 'not yet' —
+        # neither may close the recovery loop green (t_f92fc770: a
+        # completion that merely hasn't finished answering is not
+        # evidence the denial cleared).
+        if ok and not p.get("skipped") and p.get("kind") != "timeout":
             return {"ok": True, "detail": detail}
         if clock() >= deadline:
             return {"ok": False, "detail": detail}
         sleep(PROXY_TCC_VERIFY_POLL_S)
+
+
+def _proxy_tcc_relaunch(start_hosts, label="TCC"):
+    """STOP first, then a plain start — never --restart (the shared
+    stop->clear->start remedy: label="TCC" or "HUNG").
+
+    WHY not `proxy start --restart` (t_f92fc770, third outage 2026-12-21):
+    a TCC-denied proxy is RUNNING, and --restart SIGTERMs only the PID
+    sparkrun's state file tracks, then rewrites that record. Measured: the
+    restart FAILED and left state.yaml holding the dead pid 33193, so every
+    later plain start — the detached replays — refused 'Proxy is already
+    running' against the corpse and :4000 stayed down 1h40. Here the order
+    is deliberate:
+
+      1. :func:`_proxy_stop_and_verify` — `proxy stop`, believed only when
+         the RECORDED PIDs are measurably gone (lying-stop escalation
+         included, recorded PIDs only);
+      2. :func:`_proxy_clear_stale_state_before_replay` — the t_9c8528df
+         deadlock break for a dead-but-recorded state (exactly tonight's
+         corpse-pid shape);
+      3. a PLAIN `proxy start` — after 1+2 nothing stands between the port
+         and a start, so --restart has no job left, and passing it is what
+         produced the corpse record tonight.
+
+    Still the GRANT-KEEPING path: the caller issues this from the daemon's
+    own (com.hermes.hscc-daemon LaunchAgent) context, never a replay of
+    foreign-provenance argv (t_15be1560 stays law). rc-0 is not recovery —
+    the caller's :func:`_proxy_tcc_verify_recovery` completion owns that
+    verdict.
+    """
+    tracked = _proxy_tracked_pid()
+    recorded = _proxy_recorded_gateway_pids(tracked)
+    _archive_proxy_log_before_restart("TCC relaunch")
+    stopv = _proxy_stop_and_verify(recorded)
+    if not stopv["recorded_gone"]:
+        log(f"proxy {label} relaunch on :{PROXY_PORT}: `proxy stop` left "
+            f"sparkrun's recorded PIDs {stopv['still_alive']} alive even "
+            "after TERM->KILL escalation — starting anyway; the completion "
+            "verification owns the final verdict", "ERROR")
+    elif stopv["escalated"]:
+        log(f"proxy {label} relaunch on :{PROXY_PORT}: `proxy stop` printed its "
+            f"success line but was NOT honoured until forced: escalated "
+            f"TERM{', then KILL on ' + str(stopv['killed']) if stopv['killed'] else ''} "
+            f"on the recorded PIDs {stopv['escalated']} — all released now",
+            "WARN")
+    stale = _proxy_clear_stale_state_before_replay()
+    if stale["attempted"] and not stale["cleared"]:
+        log(f"proxy {label} relaunch on :{PROXY_PORT}: the stale-state break "
+            f"did not succeed ({stale['reason']}) — the plain start may "
+            "refuse; the next tick re-tries", "WARN")
+    args = ["proxy", "start", "--cluster", serving.HSCC_CLUSTER,
+            "--hosts", ",".join(start_hosts), "--port", str(PROXY_PORT)]
+    start_argv = sparkrun_bin.argv(*args)
+    r = run_cmd(start_argv, timeout=90, env=_proxy_launch_env())
+    if r.get("ok"):
+        # This start is what a future replay must reproduce (t_e2f9a9ad);
+        # a failed attempt must not overwrite the last good record.
+        record_proxy_launch_argv(start_argv)
+    return r
 
 
 # ── per-unit alias coverage (t_be4b94ca operator addendum, 2026-10-22) ──────
@@ -3918,19 +4110,21 @@ def check_proxy(pause_directory=None):
         _reason = _down.get("reason") or "unspecified"
         log(f"fleet deliberately down — not relaunching (proxy; "
             f"reason: {_reason})")
-        write_state("proxy", _proxy_verdict_carry({
-            "ok": True, "port": PROXY_PORT, "last_check": now_iso(),
-            "intentional": "operator_down",
-            "message": f"fleet deliberately down — not relaunching "
-                       f"(proxy; reason: {_reason})"}))
+        write_state("proxy", _proxy_completion_streak_carry(
+            _proxy_verdict_carry({
+                "ok": True, "port": PROXY_PORT, "last_check": now_iso(),
+                "intentional": "operator_down",
+                "message": f"fleet deliberately down — not relaunching "
+                           f"(proxy; reason: {_reason})"})))
         return True
 
     log("Running proxy check")
     nodes = sorted(serving.KEEPALIVE_NODES)
     if not nodes:
-        write_state("proxy", _proxy_verdict_carry(
-            {"ok": True, "message": "no workers — proxy not needed",
-             "last_check": now_iso()}))
+        write_state("proxy", _proxy_completion_streak_carry(
+            _proxy_verdict_carry(
+                {"ok": True, "message": "no workers — proxy not needed",
+                 "last_check": now_iso()})))
         return True
 
     serving_data = serving.load_serving()
@@ -4068,20 +4262,52 @@ def check_proxy(pause_directory=None):
     # DETECTION ONLY. A failing completion flips the verdict exactly as drift
     # does and lands in the same state keys; the remediation is the pre-existing
     # cooldown / heal-lease / F5-breaker / relaunch-streak machinery, which
-    # clears the streak the moment a probe goes green again. TRADE-OFF (stated
-    # so it is not discovered the hard way): the timeout is an UNDEBOUNCED
-    # single tick — a proxy that is alive but too busy to answer a 1-token
-    # request inside PROXY_COMPLETION_PROBE_TIMEOUT reads as unhealthy here,
-    # exactly as an unreachable one does. What bounds the false positive is the
-    # machinery below (cooldown, lease, breaker, and the plain start a running
-    # proxy refuses), not this probe.
+    # clears the streak the moment a probe goes green again. t_f92fc770 changed
+    # the timeout's half of this law: a TIMEOUT is no longer an undebounced
+    # fault — 0.7-16 s through :4000 measured NORMAL on 2026-12-21 (direct to
+    # nodes 0.3-2.8 s), and pardoning a slow answer closes green with the
+    # duration logged (below) instead of arming a restart at a running proxy.
+    # A genuine transport refusal or a 5xx still flips the tick.
     completion_ok, completion_detail = True, (
         "completion probe not run (verdict already failed before the probe)")
+    # None = "this tick never reached the completion probe" — the state
+    # writes then CARRY the durable count verbatim (see
+    # :func:`_proxy_completion_streak_carry`).
+    completion_streak = None
+    hung = False
     if healthy:
         completion = _proxy_completion_probe(
             model=_proxy_completion_model(expected, probe.get("models")),
             timeout=PROXY_COMPLETION_PROBE_TIMEOUT)
         completion_ok, completion_detail = _proxy_completion_healthy(completion)
+        if completion.get("kind") == "timeout":
+            # (PIN a) slow is a grade, not a fault: log it WITH the duration
+            # so a slow trend is greppable, and let the tick close green.
+            # Since SEND-BACK r2 every timeout ALSO COUNTS: one slow tick
+            # is normal, a NEVER-answer (the hung-liteellm shape) is its
+            # own named condition once the streak proves it.
+            completion_streak = _proxy_completion_streak() + 1
+            log(f"proxy completion probe on :{PROXY_PORT} answered SLOW "
+                f"(timeout streak {completion_streak}/"
+                f"{PROXY_COMPLETION_HUNG_STREAK}): {completion_detail}",
+                "WARN")
+            if completion_streak >= PROXY_COMPLETION_HUNG_STREAK:
+                # (PIN e) N consecutive never-answers is no longer SLOW.
+                # The verdict is the NAMED HUNG — never TCC: a timeout
+                # produced no denial, and the repair it needs is
+                # stop->clear->start, taken in the repair branch below.
+                hung = True
+                completion_ok = False
+                completion_detail = _proxy_completion_hung_detail(
+                    completion_streak)
+        elif completion.get("skipped"):
+            # "could not ask" is neither a timeout nor an answer — the
+            # count rides through unchanged, same no-evidence rule as
+            # the recovery-verify loop.
+            completion_streak = _proxy_completion_streak()
+        else:
+            # (PIN f) any non-timeout answer RESETS the streak.
+            completion_streak = 0
         if not completion_ok:
             healthy, reason = False, completion_detail
 
@@ -4096,8 +4322,14 @@ def check_proxy(pause_directory=None):
     # outages of this class died generically red.
     tcc, tcc_detail = False, ""
     if not healthy:
+        # A HUNG tick contributes NO completion-failure evidence to the TCC
+        # classifier — a timeout is not a denial, and feeding one in is
+        # tonight's misfire through the back door (SEND-BACK r2: the HUNG
+        # verdict is never TCC). The classifier's other half — a live
+        # Errno-65 line in litellm.log — is evidence the timeout did not
+        # produce and still stands.
         tcc, tcc_detail = _proxy_tcc_detect(
-            completion_failed=not completion_ok,
+            completion_failed=not completion_ok and not hung,
             backends_all_healthy=backends_all_healthy)
         if tcc:
             reason = f"{tcc_detail} — was: {reason}"
@@ -4110,15 +4342,17 @@ def check_proxy(pause_directory=None):
     # are the check's own values and the return value below is untouched by it.
     verdict_block = _proxy_verdict_tick(healthy, reason)
     if healthy:
-        write_state("proxy", {"ok": True, "port": PROXY_PORT,
-                              "last_check": now_iso(), "message": reason,
-                              "router_drift": drift["detail"],
-                              "router_drift_warn": bool(drift["warn"]),
-                              "unit_alias_warn": unit_alias_warn,
-                              PROXY_VERDICT_STATE_KEY: verdict_block,
-                              "completion_ok": completion_ok,
-                              "completion": completion_detail,
-                              "models": sorted(probe.get("models") or [])})
+        write_state("proxy", _proxy_completion_streak_carry({
+            "ok": True, "port": PROXY_PORT,
+            "last_check": now_iso(), "message": reason,
+            "router_drift": drift["detail"],
+            "router_drift_warn": bool(drift["warn"]),
+            "unit_alias_warn": unit_alias_warn,
+            PROXY_VERDICT_STATE_KEY: verdict_block,
+            "completion_ok": completion_ok,
+            "completion": completion_detail,
+            "models": sorted(probe.get("models") or [])},
+            completion_streak))
         if drift["warn"]:
             log(f"proxy router drift ({drift['detail']})", "WARN")
         return True
@@ -4143,12 +4377,15 @@ def check_proxy(pause_directory=None):
     # The stamp lives in the proxy stream state file, NOT in memory, so a
     # daemon restart cannot reset it.
     restart = _proxy_needs_restart(probe)
-    if tcc:
-        # A TCC-denied proxy is RUNNING (it answers :4000 from its own
-        # memory), so a plain `proxy start` would only refuse — the restart
-        # flag is what actually re-establishes the process, and it is
-        # issued from this daemon's own (granted, launchd-owned) context.
-        restart = True
+    # t_f92fc770: a TCC verdict used to force restart=True right here, which
+    # meant `proxy start --restart` AT A RUNNING proxy — the failed restart
+    # left sparkrun's state.yaml holding the dead pid 33193, and every plain
+    # start after it (the three detached replays) refused 'Proxy is already
+    # running' against that corpse: :4000 stayed down 1h40 with
+    # `hscc status` reading OK. A TCC tick takes the explicit
+    # stop-then-start path (_proxy_tcc_relaunch, the same verified-stop +
+    # t_9c8528df stale-clear order the replay deadlock-break uses) in the
+    # repair branch below — it never carries --restart.
     since = _proxy_relaunch_cooldown_state()
     # The window the LAST attempt asked for: 300 s normally, 60 s when that
     # attempt left the port with no listener (t_90958eb8 — see
@@ -4382,6 +4619,11 @@ def check_proxy(pause_directory=None):
                         prev_alert = _proxy_stall_stamp()
                         if prev_alert:
                             issued_row["stall_alerted_at"] = prev_alert
+                        # This tick never reached the completion probe
+                        # (liveness was already dead), so the timeout
+                        # streak rides through verbatim — dropping it here
+                        # would silently reset the count mid-repair.
+                        _proxy_completion_streak_carry(issued_row)
                         write_state("proxy", issued_row)
                         _archive_proxy_log_before_restart("detached replay")
                         replay = _proxy_replay_and_verify(replay_argv)
@@ -4521,8 +4763,14 @@ def check_proxy(pause_directory=None):
                         message = _proxy_repair_verdict(
                             r, "escalated repair", "escalated repair")
                     else:
+                        # t_f92fc770 review r1: a TCC tick may carry
+                        # restart=True from _proxy_needs_restart(), yet the
+                        # TCC path below can never pass --restart — printing
+                        # the flag's reason at a tick that will not use it
+                        # is how the 10-14 incident line read as a restart
+                        # verdict. Name it only when it is actually taken.
                         log(f"relaunching with {start_hosts}"
-                            f"{' (--restart: running proxy serves nothing)' if restart else ''}"
+                            f"{' (--restart: running proxy serves nothing)' if restart and not tcc and not hung else ''}"
                             f" (attempt {prev_streak + 1} of "
                             f"{PROXY_RELAUNCH_MAX_CONSECUTIVE} before stall alarm)", "WARN")
                         if tcc:
@@ -4531,41 +4779,77 @@ def check_proxy(pause_directory=None):
                             # com.hermes.hscc_daemon LaunchAgent's child =
                             # the grant-keeping context), not a replay of a
                             # foreign-provenance argv (t_15be1560).
+                            # t_f92fc770: and the ACTION is
+                            # stop-then-start, never --restart at a running
+                            # proxy — the restart-on-running is what left
+                            # the corpse pid in state.yaml tonight.
                             log("proxy TCC blackout: relaunching from the "
                                 "daemon's own LaunchAgent context "
-                                "(grant-keeping path)", "WARN")
-                        # A start is a launch, and a launch truncates
-                        # litellm.log — also when the proxy is already DOWN,
-                        # where the outgoing log is the only record of why
-                        # (t_9713c765, audit §3.4).
-                        _archive_proxy_log_before_restart("relaunch")
-                        args = ["proxy", "start", "--cluster", serving.HSCC_CLUSTER,
-                                "--hosts", ",".join(start_hosts), "--port", str(PROXY_PORT)]
-                        if restart:
-                            args.append("--restart")
-                        start_argv = sparkrun_bin.argv(*args)
-                        r = run_cmd(start_argv, timeout=90,
-                                    env=_proxy_launch_env())
-                        if r.get("ok"):
-                            # This is a START path, so its EXACT argv becomes
-                            # the replay seed (t_e2f9a9ad). A failed attempt
-                            # must not overwrite the last good record.
-                            record_proxy_launch_argv(start_argv)
-                        message = "relaunched" if r.get("ok") else "relaunch failed"
-                        if tcc and r.get("ok"):
+                                "(grant-keeping path) — stop first, then a "
+                                "plain start; never --restart on a running "
+                                "proxy", "WARN")
+                            r = _proxy_tcc_relaunch(start_hosts)
+                            message = ("relaunched (stop+start)"
+                                       if r.get("ok") else "relaunch failed")
+                        elif hung:
+                            # (SEND-BACK r2, pin e) the HUNG remedy is the
+                            # SAME verified stop -> stale-state clear ->
+                            # plain start, and the same two prohibitions:
+                            # never --restart (the hung proxy IS a running
+                            # proxy — --restart is exactly what left the
+                            # corpse pid 12-21), and no TCC wording (a
+                            # timeout is not a denial). Issued from the
+                            # daemon's own context like every start here.
+                            log(f"proxy HUNG after {completion_streak} "
+                                "consecutive completion timeouts: relaunching "
+                                "via the verified stop -> stale-state clear -> "
+                                "plain start path; never --restart on a "
+                                "running proxy", "WARN")
+                            r = _proxy_tcc_relaunch(start_hosts, label="HUNG")
+                            message = ("relaunched (stop+start)"
+                                       if r.get("ok") else "relaunch failed")
+                        else:
+                            # A start is a launch, and a launch truncates
+                            # litellm.log — also when the proxy is already
+                            # DOWN, where the outgoing log is the only
+                            # record of why (t_9713c765, audit §3.4).
+                            _archive_proxy_log_before_restart("relaunch")
+                            args = ["proxy", "start", "--cluster",
+                                    serving.HSCC_CLUSTER,
+                                    "--hosts", ",".join(start_hosts),
+                                    "--port", str(PROXY_PORT)]
+                            if restart:
+                                args.append("--restart")
+                            start_argv = sparkrun_bin.argv(*args)
+                            r = run_cmd(start_argv, timeout=90,
+                                        env=_proxy_launch_env())
+                            if r.get("ok"):
+                                # This is a START path, so its EXACT argv
+                                # becomes the replay seed (t_e2f9a9ad). A
+                                # failed attempt must not overwrite the
+                                # last good record.
+                                record_proxy_launch_argv(start_argv)
+                            message = ("relaunched" if r.get("ok")
+                                       else "relaunch failed")
+                        if (tcc or hung) and r.get("ok"):
                             # PORT-UP IS NOT RECOVERY (card 3(b)/4(c)).
                             # A TCC-blind orphan binds :4000 exactly as
-                            # happily as a granted proxy — the ONLY green
-                            # evidence allowed after a TCC relaunch is a
-                            # real completion through it. rc-0 is not
-                            # success here either: the start command
-                            # succeeding over a still-denied process is
-                            # precisely tonight's failed shape.
+                            # happily as a granted proxy, and a HUNG proxy
+                            # comes back up and hangs again just as
+                            # happily — for BOTH named verdicts the only
+                            # green evidence is a real completion through
+                            # it. rc-0 is not success here either: the
+                            # start command succeeding over a still-denied
+                            # (or still-hanging) process is precisely
+                            # tonight's failed shape.
                             ver = _proxy_tcc_verify_recovery(
                                 model=_proxy_completion_model(
                                     expected, probe.get("models")),
                                 expected_aliases=expected)
-                            r["tcc_verified"] = ver["ok"]
+                            if tcc:
+                                r["tcc_verified"] = ver["ok"]
+                            else:
+                                r["hung_verified"] = ver["ok"]
                             if ver["ok"]:
                                 message = ("relaunched — verified by a real "
                                            f"completion: {ver['detail']}")
@@ -4574,8 +4858,8 @@ def check_proxy(pause_directory=None):
                                     f"relaunch command exited 0 but a real "
                                     f"completion through :{PROXY_PORT} still "
                                     f"fails: {ver['detail']} — "
-                                    f"{PROXY_TCC_ALARM} not confirmed "
-                                    "cleared")}
+                                    f"{PROXY_TCC_ALARM if tcc else PROXY_HUNG_ALARM} "
+                                    "not confirmed cleared")}
                                 message = ("relaunch issued, completion still "
                                            "failing — recovery NOT declared")
                 finally:
@@ -4773,6 +5057,15 @@ def check_proxy(pause_directory=None):
         # it is not a serving resurrection.
         proxy_data["intentional"] = "autodown"
         proxy_data["message"] = "intentional autodown — worker proxy not required while fleet down"
+    _proxy_completion_streak_carry(proxy_data, completion_streak)
+    if hung:
+        # The named condition on the durable row — the mirror of
+        # `tcc_blackout` for this class: a reader of
+        # ~/.hscc/state/proxy.json (the CLI, the verify row, an audit)
+        # sees WHICH fault this is without re-deriving it from prose.
+        # The healthy branch rewrites the row fresh, so a proxy that
+        # answers again clears it.
+        proxy_data["completion_hung"] = True
     write_state("proxy", proxy_data)
     return ok
 

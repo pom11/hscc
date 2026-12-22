@@ -3759,7 +3759,12 @@ class TestProxyCompletionProbe:
         assert box["body"]["messages"] == [
             {"role": "user", "content": "Reply with the single word: ok."}]
         assert box["timeout"] == health.PROXY_COMPLETION_PROBE_TIMEOUT
-        assert out == {"ok": True, "status": 200, "skipped": False, "error": ""}
+        # t_f92fc770 added kind/errno/elapsed_s to every probe result; the
+        # four t_f0b8051b keys keep their exact values.
+        assert {k: out[k] for k in ("ok", "status", "skipped", "error")} \
+            == {"ok": True, "status": 200, "skipped": False, "error": ""}
+        assert out["kind"] == "ok"
+        assert isinstance(out["elapsed_s"], float)
 
     def test_probe_default_timeout_is_the_settled_10s(self):
         """The probe window is settled at 10 s and is overridable by env —
