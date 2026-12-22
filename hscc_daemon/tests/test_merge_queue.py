@@ -164,7 +164,8 @@ class FakeGh:
 
     def __init__(self, heads, *, views=None, required_checks=None,
                  rollup=None, update_results=None, closed=None,
-                 commit_authors=None, head_check_runs=None):
+                 commit_authors=None, head_check_runs=None,
+                 run_jobs=None, annotations=None):
         self.heads = heads          # pr -> {headRefName, headRefOid}
         self.views = {pr: list(seq) for pr, seq in (views or {}).items()}
         self.required_checks = required_checks
@@ -183,11 +184,19 @@ class FakeGh:
         # can hold the current head green/queued/cancelled while the
         # PR-wide rollup still reports a FAILED.
         self.head_check_runs = head_check_runs
+        # The capacity-probe reads (t_8308f8e3): run_id -> job rows for
+        # `actions/runs/<id>/jobs`, and job_id -> annotation rows for
+        # `check-runs/<id>/annotations`. BOTH default to UNREADABLE, so the
+        # probe fail-closes and every pre-existing red test keeps grading
+        # red exactly as before.
+        self.run_jobs = dict(run_jobs or {})
+        self.annotations = dict(annotations or {})
         self.calls = []
         self.merged = []
         self.merge_calls = []
         self.comments = []
         self.updates = []           # PR numbers passed to update-branch
+        self.reruns = []            # full argv of every `gh run rerun`
 
     def _view(self, pr, cwd=None):
         info = dict(self.heads[pr])
@@ -274,6 +283,32 @@ class FakeGh:
                                    len(self.head_check_runs),
                                    "check_runs": self.head_check_runs}),
                 stderr="")
+        if argv[:2] == ["gh", "api"] and "/actions/runs/" in str(argv[2]):
+            # The capacity probe's per-run jobs read: default UNREADABLE so
+            # an unprovable attribution keeps the fail-closed red verdict.
+            run_id = str(argv[2]).split("/actions/runs/")[1].split("/")[0]
+            jobs = self.run_jobs.get(run_id)
+            if jobs is None:
+                return SimpleNamespace(returncode=1, stdout="",
+                                       stderr="gh: could not read")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"total_count": len(jobs),
+                                   "jobs": jobs}),
+                stderr="")
+        if argv[:2] == ["gh", "api"] and str(argv[2]).endswith(
+                "/annotations"):
+            # A job_id NOT listed answers the empty list (a real job with no
+            # annotations); only a never-asked-listed RUN/JOBS read is
+            # treated unreadable above — annotations default to a real
+            # empty answer so the probe asks about every kill candidate.
+            job_id = str(argv[2]).split("/check-runs/")[1].split("/")[0]
+            ann = self.annotations.get(job_id, [])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(ann),
+                                   stderr="")
+        if argv[:3] == ["gh", "run", "rerun"]:
+            self.reruns.append(argv)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         if (argv[:2] == ["gh", "api"] and "/pulls/" in str(argv[2])
                 and str(argv[2]).endswith("/commits")):
             pr = int(str(argv[2]).split("/pulls/")[1].split("/")[0])
@@ -4810,6 +4845,212 @@ def test_a_superseded_red_on_the_pushed_head_holds_not_red_ci(tmp_path):
     assert result["processed"][0]["waiting_on_current_head"] is True, result
     assert handed == [] and gh.merged == []
     assert any("/check-runs" in str(c) for c in gh.calls), gh.calls
+
+
+# ── 0-step capacity-annotated cancels: re-run, not red (t_8308f8e3) ───────
+#
+# The measured kill (t_42c0bb91): a macOS arm64 leg job queued with no
+# runner, cancelled at ~901 s with ZERO steps, carrying GitHub's own
+# capacity annotations; the rollup's FAILED row is the needs-aggregator
+# restating that kill. These fixtures replay run 51093284439 verbatim.
+
+_KILL_RUN = "51093284439"
+_VICTIM = "157768864494"
+_AGGREGATOR = "157781001775"
+
+
+def _kill_url(job_id):
+    return (f"https://github.com/pom11/hscc/actions/runs/{_KILL_RUN}"
+            f"/job/{job_id}")
+
+
+def _kill_rows():
+    """The check-run rows of the measured kill, names and ids verbatim."""
+    return [
+        {"name": "leg hscc_daemon 2/2", "status": "COMPLETED",
+         "conclusion": "CANCELLED", "html_url": _kill_url(_VICTIM)},
+        {"name": "legs", "status": "COMPLETED",
+         "conclusion": "FAILURE", "html_url": _kill_url(_AGGREGATOR)},
+    ]
+
+
+def _kill_jobs(victim_steps=None, aggregator=True):
+    jobs = [{
+        "id": int(_VICTIM), "name": "leg hscc_daemon 2/2",
+        "conclusion": "cancelled", "steps": victim_steps or [],
+    }]
+    if aggregator:
+        jobs.append({
+            "id": int(_AGGREGATOR), "name": "legs", "conclusion": "failure",
+            "steps": [{"name": "Verdict", "conclusion": "failure"}],
+        })
+    return jobs
+
+
+_KILL_ANNOTATIONS = {
+    _VICTIM: [
+        {"annotation_level": "failure", "title": "",
+         "message": "The job was not acquired by Runner of type hosted "
+                    "even after multiple attempts"},
+        {"annotation_level": "notice", "title": "",
+         "message": "Due to capacity constraints, jobs targeting macOS "
+                    "arm64 runners may experience longer queue times."},
+    ],
+    _AGGREGATOR: [
+        {"annotation_level": "failure", "title": "",
+         "message": "Process completed with exit code 1."},
+        {"annotation_level": "failure", "title": "",
+         "message": "a leg job was cancelled/timeout (matrix result "
+                    "abandoned) — no step reported; a capacity kill, not "
+                    "a test failure — re-run the leg"},
+    ],
+}
+
+
+def _kill_gh(pr, pair):
+    """FakeGh replaying the measured kill on a VALIDATED ci-pending claim."""
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    return FakeGh({pr: {"headRefName": pair["branch"],
+                        "headRefOid": pair["head"]}},
+                  views={pr: [{"statusCheckRollup": red}]},
+                  head_check_runs=_kill_rows(),
+                  run_jobs={_KILL_RUN: _kill_jobs()},
+                  annotations=_KILL_ANNOTATIONS)
+
+
+def test_a_0_step_capacity_kill_re_runs_the_job_not_red(tmp_path):
+    """The reviewer 19:1x ruling: a confirmed head red whose only real
+    failure is a 0-step capacity-annotated cancel RE-RUNS that job and
+    holds the claim — no hand-back, no comment, no red."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    gh = _kill_gh(31, pair)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 31)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert result["processed"][0]["capacity_rerun"] == 1, result
+    assert result["processed"][0]["capacity_try"] == 1, result
+    assert gh.reruns == [["gh", "run", "rerun", _KILL_RUN, "--job",
+                          _VICTIM]], gh.reruns
+    assert handed == [] and gh.comments == [] and gh.merged == []
+    flight = mq.load_state(state)["projects"]["alpha"]["in_flight"]
+    assert flight["capacity_reruns"] == 1
+    assert flight["stage"] == "ci-pending" and flight["pushed_sha"] == \
+        pair["head"]
+
+
+def test_a_failed_job_with_steps_grades_red_never_reruns(tmp_path):
+    """Never mask a real failure: the same kill SHAPE whose non-green job
+    reports a completed step is a genuine verdict — red-ci, zero reruns."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    gh = FakeGh({32: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={32: [{"statusCheckRollup": red}]},
+                head_check_runs=_kill_rows(),
+                run_jobs={_KILL_RUN: _kill_jobs(
+                    victim_steps=[{"name": "Run the leg",
+                                   "conclusion": "failure"}])},
+                annotations=_KILL_ANNOTATIONS)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 32)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert gh.reruns == []
+    assert handed == ["t_pr32"] and gh.comments \
+        and "CI is red" in gh.comments[0][-1]
+
+
+def test_an_unlabelled_failure_grades_red_never_reruns(tmp_path):
+    """A FAILED row carrying only 'Process completed with exit code 1.'
+    is an own answer, not a derived one — red, zero reruns."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    gh = FakeGh({33: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={33: [{"statusCheckRollup": red}]},
+                head_check_runs=_kill_rows(),
+                run_jobs={_KILL_RUN: _kill_jobs()},
+                annotations={_VICTIM: _KILL_ANNOTATIONS[_VICTIM],
+                             _AGGREGATOR: [
+                                 {"message": "Process completed with exit "
+                                             "code 1."}]})
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 33)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert gh.reruns == []
+    assert handed == ["t_pr33"]
+
+
+def test_capacity_reruns_are_bounded_three_per_claim(tmp_path):
+    """The loop cap, pinned end to end: ticks 1-3 each re-run the victim,
+    tick 4 escalates — a red-ci hand-back naming the spent tries."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    gh = FakeGh({34: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={34: [{"statusCheckRollup": red}] * 4},
+                head_check_runs=_kill_rows(),
+                run_jobs={_KILL_RUN: _kill_jobs()},
+                annotations=_KILL_ANNOTATIONS)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 34)
+
+    for expected in (1, 2, 3):
+        result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+        assert result["processed"][0]["result"] == "ci-pending", result
+        assert result["processed"][0]["capacity_try"] == expected, result
+        assert len(gh.reruns) == expected
+        assert gh.reruns[-1] == [["gh", "run", "rerun", _KILL_RUN, "--job",
+                                  _VICTIM]][0]
+        assert handed == [] and gh.comments == []
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert len(gh.reruns) == 3, "the cap must not issue a fourth re-run"
+    assert handed == ["t_pr34"]
+    assert "3/3" in gh.comments[0][-1], gh.comments[0][-1]
+
+
+def test_an_unreadable_jobs_read_grades_red_fail_closed(tmp_path):
+    """Kill-SHAPED rows whose per-run jobs read cannot be answered grade
+    red: an unprovable attribution never re-runs on faith (fail-closed,
+    the same law as the head-confirmation read above)."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    gh = FakeGh({35: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={35: [{"statusCheckRollup": red}]},
+                head_check_runs=_kill_rows())   # run_jobs default UNREADABLE
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 35)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert gh.reruns == [] and handed == ["t_pr35"]
 
 
 def test_a_failed_run_on_the_current_head_is_still_red_ci(tmp_path):
