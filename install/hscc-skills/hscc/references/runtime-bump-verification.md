@@ -76,6 +76,30 @@ pinned by tests; the bump PR body and the watcher card both carry it):
    only for 0.3.10 rollback and 0.4.0 ignores it (the drift check mirrors
    that read order — see `proxy_router.router_settings_source`).
 
+## hermes-agent is ALSO a carried branch — same drop trap, different path
+
+Live runtime (verified 2026-12-22, PR #991): `~/.hermes/hermes-agent` sits on
+**`hscc-v1.0.2`** = upstream tag + 8 carried hscc kanban commits — the hermes
+analogue of the sparkrun fork branch. Two traps:
+
+1. **A plain `hermes update` targets the release channel and moves the checkout
+   off the carried branch**, silently dropping the carried commits. A hermes bump
+   is a rebase: `git branch hscc-v1.0.8 hscc-v1.0.2 && git checkout hscc-v1.0.8
+   && git rebase --onto v1.0.8 v1.0.2`, then `uv sync` in the checkout
+   (uv-built venv), then gateway/daemon restart + re-bootstrap.
+2. **The carried branch may exist ONLY on this machine** — `hscc-v1.0.2` was on
+   no remote when PR #991 was verified. The recovery capture must push a
+   `backup/prNNN-pre-hermes-<ts>` branch to the fork (pom11/hermes-agent), not
+   just a tag. The repo's lefthook pre-push needs `source ./activate` (dev env);
+   ref-only backup pushes may go through with `git push --no-verify`.
+
+Confirmation the upgrade is human-only: `hermes update` is approval-gate
+classified dangerous ("restarts gateway, kills running agents") and is
+raw-blocked from headless/kanban worker runs — don't try to route around it.
+Post-1.0.x tags the upstream range is large (v1.0.2..v1.0.8 = 6522 commits,
+51 kanban files changed) — read the carried files' upstream history
+(`git log <old>..<new> --oneline -- <file>`) instead of the full range.
+
 ## Golden rule: recovery point FIRST, before touching anything live
 
 Never proceed past the first step until you can state precisely how you'd roll
