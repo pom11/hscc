@@ -390,6 +390,25 @@ def test_the_concurrency_comment_records_the_rule_that_actually_applies():
     )
 
 
+def test_the_leg_matrix_serialises_at_one_parallel_job():
+    """t_bb29fc71: after the daemon split (t_349f4333 / PR #1069) a run requests
+    TWO macos runners at once, and t_42c0bb91 measured 5 of 8 daemon-half
+    attempts killed by macos runner-acquisition starvation (cancelled at 901 s,
+    0 steps, no runner ever acquired) against ~20% per-run pre-split. The
+    reviewer-approved mitigation is one macos request per run: max-parallel 1.
+    Pin the KEY and the VALUE so a later re-balance cannot silently restore the
+    2-parallel exposure; the same file's timeout pin shows the slice discipline
+    (END at alone-sweep, or a deleted key reads green off a neighbour)."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
+    m = re.search(r"^      max-parallel: (\d+)\s*$", leg_job, re.MULTILINE)
+    assert m, "the leg matrix lost strategy.max-parallel — two macos requests per run"
+    assert int(m.group(1)) == 1, (
+        f"max-parallel is {m.group(1)}, not 1: more than one concurrent leg job "
+        "re-opens the macos starvation exposure measured on t_42c0bb91"
+    )
+
+
 def test_the_leg_matrix_carries_a_measured_timeout_budget():
     """alone-sweep got an explicit timeout for "a hung pytest must not burn a
     macOS runner for 6 h"; the leg matrix has the same exposure and had no
