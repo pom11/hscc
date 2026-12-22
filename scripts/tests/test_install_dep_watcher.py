@@ -492,6 +492,14 @@ class _Conn:
 _CONN = _Conn()
 
 
+def connect(*, db_path=None, board=None):
+    """Explicit test-lib marker: ensure_cards rebinds connect_closing from
+    hermes_cli.kanban_db_connect UNLESS the injected lib already sets
+    `connect` — that real shim opens real files and belongs to no sandbox.
+    Nothing here should ever call this."""
+    raise AssertionError("the injected kanban_db must keep its own door")
+
+
 @contextmanager
 def connect_closing(*, board=None):
     _log("connect", board=board)
