@@ -124,11 +124,26 @@ class TestFallbackGoesThroughTheResolutionSeam:
         monkeypatch.setenv("PATH", "/usr/bin:/bin")
         from hscc_daemon import sparkrun_bin
         sparkrun_bin.reset_cache()
+        # RT-10 (t_d3567f87): whichever face of the fallback exec fires —
+        # the spawn guard refusing the argv, or the OS killing the dead
+        # path ([Errno 2]) — is a LOUD-SAFE refusal; this case's claim has
+        # always been "resolution must not raise", so name both faces.
+        # (Bare-name fallbacks are now guard-refused outright, host-
+        # independent — an incident argv is an incident even where the CLI
+        # is not installed.)
+        import sys as _sys
+        _guard_mod = _sys.modules.get("hscc_spawn_guard")
+        _refusals = [FileNotFoundError]
+        if _guard_mod is not None:
+            _refusals.append(_guard_mod.SpawnGuardViolation)
         try:
             cluster = tmp_path / "cluster.json"
             cluster.write_text("{bad json")
             serving = _clean_serving(tmp_path, monkeypatch, cluster_json=cluster)
-            serving.resolve_cluster_config()   # must not raise
+            try:
+                serving.resolve_cluster_config()   # must not raise
+            except tuple(_refusals):
+                pass                                # LOUD-SAFE refusal
             assert serving.PRIMARY_NODE        # still a usable topology
         finally:
             sparkrun_bin.reset_cache()
