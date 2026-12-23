@@ -86,3 +86,37 @@ def test_pins_keep_protobuf_out():
     google-api-core; the local BYODB path never imports it."""
     assert not any(p.startswith("protobuf") for p in ems.PINS)
     assert "memori==3.3.6" in ems.PINS
+
+
+# ── 0 resolved environments is a hard fail, never a green (t_20a3273d) ──────
+# The memori outage this guards against was SILENT: bootstrap's memori stage
+# ran with environments=[] and passed — a vacuous green indistinguishable
+# from "every environment already carries the SDK". An empty sweep must be
+# named, non-zero, and matchable by bootstrap.sh as its own failure class.
+
+
+def test_zero_environments_is_a_named_hard_fail(tmp_path):
+    report = ems.ensure(tmp_path, apply=True, run=FakeRunner(have=set()), uv="uv")
+    assert report["environments"] == []
+    assert report["ok"] is False
+    assert report["error"].startswith(ems.NO_ENVS_ERROR)
+    assert str(tmp_path) in report["error"]
+
+
+def test_main_exits_nonzero_on_zero_environments(tmp_path, capsys):
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert ems.NO_ENVS_ERROR in out
+    assert '"ok": false' in out
+
+
+def test_main_exits_zero_on_a_healthy_sweep(tmp_path, monkeypatch, capsys):
+    """The hard fail must bite only on an empty sweep — a present SDK in a
+    real environment must still ride green through main()."""
+    _env(tmp_path, "i1", "e1")
+    monkeypatch.setattr(ems, "has_sdk", lambda python, run: True)
+    monkeypatch.setattr(ems, "smoke_byodb", lambda python, run: True)
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 0
+    assert '"ok": true' in capsys.readouterr().out

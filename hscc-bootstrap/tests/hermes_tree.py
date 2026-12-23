@@ -164,3 +164,30 @@ def agent_dir_or_skip(capability):
 def venv_python_or_skip(capability):
     """The interpreter to spawn, or a loud skip. Same candidate as the dir."""
     return runtime_or_skip(capability)[1]
+
+
+def seed_sealed_managed_env(hermes_home, install="sealed", env="base"):
+    """One fake managed environment under ``installs/<install>/environments/
+    <env>/venv/bin/python`` — a shell stub that refuses to be a Python
+    interpreter (exit 1), never a working venv.
+
+    WHY (t_20a3273d): bootstrap.sh's memori SDK stage now HARD-FAILS when
+    ``ensure_memori_sdk.environments()`` resolves zero environments — the
+    silent-outage fix. Any fabricated installer home must therefore carry at
+    least one managed environment, exactly as a machine that has run a real
+    Hermes install does. The stub keeps that environment SEALED: the import
+    probe exits 1 and every install attempt against it fails fast, so the
+    stage lands on its visible per-env WARN instead of touching an
+    interpreter, a package index, or the live venv.
+    """
+    py = Path(hermes_home) / "installs" / install / "environments" / env / "venv" / "bin" / "python"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text(
+        "#!/bin/sh\n"
+        "# Sealed for the hscc-bootstrap installer tests (t_20a3273d): a managed\n"
+        "# environment must EXIST for the memori stage to sweep, but nothing may\n"
+        "# import or install through this path. Refuses to be an interpreter.\n"
+        "exit 1\n",
+        encoding="utf-8")
+    py.chmod(0o755)
+    return py

@@ -20,6 +20,13 @@ works, so every environment that passes the import check is additionally
 smoked: one synthetic fact is written to a throwaway SQLite file in a temp
 directory and recalled back (t_0aba2428). A smoke failure is a warning, never
 an install failure: it does not move ``ok`` or the exit code.
+
+An empty sweep is the opposite of a smoke failure and of a full report: it is
+a hard fail. A run that resolves zero environments used to exit 0 with
+``environments: []`` — a green indistinguishable from "every environment is
+covered", which is exactly how a memori outage stayed silent (t_20a3273d).
+It now fails non-zero under the named ``NO_ENVS_ERROR``, and the bootstrap
+stage treats that class as fatal rather than a warning.
 """
 
 from __future__ import annotations
@@ -39,6 +46,12 @@ from typing import Callable
 PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet==1.0.4")
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+#: Name of the empty-sweep hard fail. The bootstrap stage greps for this
+#: token to tell "install layout wrong / nothing reachable" (fatal) from a
+#: per-environment install failure (warn). Keep the two spellings in sync —
+#: test_bootstrap_memori_stage.py pins the stage against THIS constant.
+NO_ENVS_ERROR = "no-environments-resolved"
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -149,7 +162,15 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
     report: dict = {"environments": [], "ok": True}
     if smoke:
         report["warnings"] = []
-    for python in environments(hermes_home):
+    envs = environments(hermes_home)
+    if not envs:
+        report["ok"] = False
+        report["error"] = (
+            f"{NO_ENVS_ERROR}: no Hermes-managed environments under {hermes_home} "
+            "(installs/*/environments/*/venv/bin/python) — nothing to check or "
+            "install; an empty sweep is a failure, not a pass")
+        return report
+    for python in envs:
         env = {"python": str(python)}
         if has_sdk(python, run):
             env["status"] = "present"
