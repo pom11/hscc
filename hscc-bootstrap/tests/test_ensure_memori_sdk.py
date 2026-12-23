@@ -6,9 +6,12 @@ interpreter is probed and nothing is installed.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -20,6 +23,21 @@ def _env(home: Path, install: str, env: str) -> Path:
     py.parent.mkdir(parents=True)
     py.write_text("")
     return py
+
+
+def _record_launcher_env(home: Path, install: str, env: str) -> None:
+    """Write the facts.json the launcher actually selects from (pm's
+    ``_read_recorded_venv``): ``packages.venv.environment`` names the venv, and
+    the venv carries the ``pyvenv.cfg`` that check insists on."""
+    root = home / "installs" / install
+    venv = root / "environments" / env / "venv"
+    (venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (venv / "pyvenv.cfg").write_text("home = bin\n")
+
+    (root / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(venv)}}, "schema": 1}),
+        encoding="utf-8",
+    )
 
 
 class FakeRunner:
@@ -52,6 +70,30 @@ def test_skips_hermes_test_installs(tmp_path):
     _env(tmp_path, "scratch", "e1")
     (tmp_path / "installs" / "scratch" / "test-environment").mkdir()
     assert ems.environments(tmp_path) == [live]
+
+
+def test_marker_without_a_launcher_record_stays_skipped(tmp_path):
+    """The other half of the law: a marked install that facts.json never
+    selected stays out — Hermes's own test runs must stay untouched."""
+    _env(tmp_path, "scratch", "e1")
+    (tmp_path / "installs" / "scratch" / "test-environment").mkdir()
+    assert ems.environments(tmp_path) == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="Live incident: a runtime cutover left a test-environment/ marker on "
+    "the LIVE install (active.json groups dev,test), so the marker-blind filter "
+    "emptied environments() and gateway + every REPL reported 'Memori SDK "
+    "dependency missing'. environments() must resolve the environment the "
+    "launcher really selects — facts.json packages.venv.environment, the same "
+    "record pm's _read_recorded_venv follows — marker-blind. Flips green on fix.",
+)
+def test_launcher_environment_survives_a_test_environment_marker(tmp_path):
+    py = _env(tmp_path, "live", "e1")
+    (tmp_path / "installs" / "live" / "test-environment").mkdir()
+    _record_launcher_env(tmp_path, "live", "e1")
+    assert ems.environments(tmp_path) == [py]
 
 
 def test_report_only_never_installs(tmp_path):
