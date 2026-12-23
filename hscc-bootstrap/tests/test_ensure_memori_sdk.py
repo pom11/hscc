@@ -11,8 +11,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ensure_memori_sdk as ems  # noqa: E402
@@ -80,19 +78,26 @@ def test_marker_without_a_launcher_record_stays_skipped(tmp_path):
     assert ems.environments(tmp_path) == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Live incident: a runtime cutover left a test-environment/ marker on "
-    "the LIVE install (active.json groups dev,test), so the marker-blind filter "
-    "emptied environments() and gateway + every REPL reported 'Memori SDK "
-    "dependency missing'. environments() must resolve the environment the "
-    "launcher really selects — facts.json packages.venv.environment, the same "
-    "record pm's _read_recorded_venv follows — marker-blind. Flips green on fix.",
-)
 def test_launcher_environment_survives_a_test_environment_marker(tmp_path):
+    """Live incident (v1.0.8 cutover): the LIVE install carried a
+    test-environment/ marker while facts.json still named a working env, the
+    marker-blind filter emptied environments(), and gateway + every REPL
+    reported 'Memori SDK dependency missing'. The law: the environment the
+    launcher really selects — packages.venv.environment, the record pm's
+    _read_recorded_venv follows — is returned marker-blind."""
     py = _env(tmp_path, "live", "e1")
     (tmp_path / "installs" / "live" / "test-environment").mkdir()
     _record_launcher_env(tmp_path, "live", "e1")
+    assert ems.environments(tmp_path) == [py]
+
+
+def test_marked_install_side_generations_stay_skipped(tmp_path):
+    """On a marked install only the launcher's env passes — the other
+    generations on the same install are Hermes's own test trees."""
+    _env(tmp_path, "mixed", "e1")  # side generation, recorded is e2
+    py = _env(tmp_path, "mixed", "e2")
+    (tmp_path / "installs" / "mixed" / "test-environment").mkdir()
+    _record_launcher_env(tmp_path, "mixed", "e2")
     assert ems.environments(tmp_path) == [py]
 
 

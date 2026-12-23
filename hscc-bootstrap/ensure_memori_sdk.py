@@ -45,14 +45,59 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=600)  # noqa: S603
 
 
+def _launcher_venv(install_root: Path) -> Path | None:
+    """The venv the launcher selects from this install root, or ``None``.
+
+    Hermes's launcher resolves its interpreter from the install's
+    ``facts.json`` (``packages.venv.environment``), the same record
+    ``pm.environments._read_recorded_venv`` follows: an absolute path inside
+    the install's ``environments/``, its ``pyvenv.cfg`` present. That record,
+    not the ``test-environment`` marker, is what a live gateway/REPL process
+    actually runs — the v1.0.8 cutover put the marker on the LIVE install
+    while facts.json still named a working env, and trusting the marker lost
+    memori everywhere. A missing/corrupt record is simply "no launcher env":
+    repair is idempotent, and the next real selection rewrites it.
+    """
+    try:
+        data = json.loads((install_root / "facts.json").read_text(encoding="utf-8-sig"))
+        value = data["packages"]["venv"]["environment"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(value, str):
+        return None
+    try:
+        venv = Path(value).resolve()
+        generations = (install_root / "environments").resolve()
+    except OSError:
+        return None
+    if not venv.is_relative_to(generations) or not (venv / "pyvenv.cfg").is_file():
+        return None
+    return venv
+
+
 def environments(hermes_home: Path) -> list[Path]:
     """Interpreters of every managed environment, current and side generations.
 
     Install roots marked ``test-environment`` belong to Hermes's own test runs
-    (worktrees, CI checkouts), not to the live install: they are left alone.
+    (worktrees, CI checkouts) and their *side generations* are left alone —
+    but never the environment the launcher really selects: that one is live
+    even when the marker sits on the install (see ``_launcher_venv``), and
+    skipping it is exactly how the cutover silently lost the SDK.
     """
-    found = sorted(hermes_home.glob("installs/*/environments/*/venv/bin/python"))
-    return [p for p in found if p.exists() and not (p.parents[4] / "test-environment").exists()]
+    found: list[Path] = []
+    for python in sorted(hermes_home.glob("installs/*/environments/*/venv/bin/python")):
+        if not python.exists():
+            continue
+        install_root = python.parents[4]
+        if not (install_root / "test-environment").exists():
+            found.append(python)
+            continue
+        launcher = _launcher_venv(install_root)
+        # Both sides resolved: the record is absolute and pm resolves it; a
+        # raw glob path under a symlinked tmp home would never compare equal.
+        if launcher is not None and launcher / "bin" == python.parent.resolve():
+            found.append(python)
+    return found
 
 
 def has_sdk(python: Path, run: Runner = _run) -> bool:
