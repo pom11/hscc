@@ -25,6 +25,7 @@ below). What remains carried is the unabsorbed delta:
 | 0012 | feat(kanban): configurable out-of-tree worktree root for compiler-root repos (`hermes_cli/kanban_db_workspace.py` + `tests/hermes_cli/test_kanban_worktree_isolation.py`) |
 | 0013 | fix(kanban): resolve a card whose `active_pr` PR is already MERGED; terminal `active_pr_resolved` hold, cached merge-state probe, deduped guarded event (`hermes_cli/kanban_pr_acceptance.py` + `hermes_cli/kanban_db_dispatch.py` + `hermes_cli/kanban_db_respawn_guard.py` + `tests/hermes_cli/test_kanban_active_pr_merge_resolve.py`) |
 | 0014 | fix(kanban): a worker startup fatal books its named reason on the card (`gateway/session_kanban.py` + `hermes_cli/kanban_worker_client.py` + `tests/gateway/test_kanban_result_exit.py`) — pending upstream as DRAFT PR 172674; applies clean onto v1.0.2 pristine and onto the 0001..0013 carrier stack |
+| 0015 | fix(kanban): workspace fallback resolves the owning repo via git-common-dir and refuses a branch mismatch by name — never reuses another task's worktree (`hermes_cli/kanban_db_workspace.py` + `tests/hermes_cli/test_kanban_worktree_fallback_ownership.py`); applies clean onto v1.0.2 pristine and onto the 0001..0014 carrier stack |
 
 Notes on the re-base:
 
