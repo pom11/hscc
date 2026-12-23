@@ -232,10 +232,6 @@ class _DeadWS:
         pass
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F2: both feeds dead, "
-                   "native_attached() still True, so ensure_mounted with a "
-                   "healthy serve never repairs the mount "
-                   "(gateway_driver.py:1152-1157 / 1413-1455)")
 def test_f2_dead_feeds_must_release_the_mount_for_repair(monkeypatch):
     """LAW: when both upstreams die, the driver must stop claiming
     native_attached() so ensure_mounted() remounts a healthy driver."""

@@ -578,10 +578,13 @@ def ensure_mounted(project: str, registry_path: Optional[str] = None) -> None:
     with _LOCK:
         existing = _drivers.get(project)
         if existing is not None and existing._alive and existing.native_attached():
-            # Still connected and streaming NATIVELY — reuse it (reconnect-safe:
-            # the thread loops keep it alive; a dead one falls through to
-            # recreate). A DEGRADED (tail-only) driver does NOT count once the
-            # serve is back: fall through and remount with native attach.
+            # Still connected and streaming NATIVELY — reuse it. A dead feed
+            # clears its own socket on ConnectionError (F2 fix, t_dc2cb205),
+            # so a driver with dead readers fails native_attached() and falls
+            # through to recreate below — the fall-through mechanism now
+            # actually exists. A DEGRADED (tail-only) driver does NOT count
+            # once the serve is back: fall through and remount with native
+            # attach.
             return
         # Mount-failure backoff (iOS-chat-e2e B): a serve that is *up* but
         # refuses the mount (the 403 shape) used to be retried on EVERY WS

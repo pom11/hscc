@@ -1433,6 +1433,14 @@ class GatewayDriver:
                 self._translator.on_frame(frame)
         except ConnectionError as exc:
             log.warning("gateway: events feed disconnected: %s", exc)
+            # FIX F2 (t_dc2cb205): a feed that died releases its claim on the
+            # mount. The old code exited the loop leaving the socket (and the
+            # reuse gate in gateway_bridge) untouched — native_attached() kept
+            # answering True over two dead sockets and the mount was NEVER
+            # repaired until a full API restart. Clearing the socket here
+            # makes native_attached() False, so the next ensure_mounted() with
+            # a healthy serve tears this driver down and remounts.
+            self._events = None
         finally:
             self._translator.flush()
 
@@ -1453,6 +1461,9 @@ class GatewayDriver:
                 del opcode, payload  # ANSI bytes ignored for event translation
         except ConnectionError as exc:
             log.debug("gateway: pty feed closed: %s", exc)
+            # FIX F2 (t_dc2cb205): same release as the events feed — a dead
+            # PTY must clear the attach claim (see _run_events_loop).
+            self._pty = None
 
     # -- operator relay ----------------------------------------------------- #
 
