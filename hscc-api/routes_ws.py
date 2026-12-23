@@ -216,9 +216,16 @@ def _handle_client_send(sock: socket.socket, project: str, payload: dict) -> Non
                       "tmux) and messages will land in your terminal instead."}))
 
     # Increment 3: forward to the attached hermes serve gateway (if any). The
-    # hook defaults to a no-op when no GatewayDriver is running, so the WS
-    # endpoint stays decoupled and hermetically testable (test_ws_route).
-    relay_user_message(project, text)
+    # dispatcher (below) falls back to _default_relay when no GatewayDriver is
+    # registered for this project, so the WS endpoint stays decoupled and
+    # hermetically testable (test_ws_route). t_dc2cb205 F1: a refused relay is
+    # SURFACED, never discarded — a user action must never be accepted and
+    # dropped without a word (the law _default_relay's docstring states).
+    if not relay_user_message(project, text):
+        get_store(project).append(TYPE_ERROR, ErrorPayload(
+            code="relay_refused",
+            message="The relay refused this message — no turn was started. "
+                    "Retry, or check the project's gateway in `hscc status`."))
 
 
 def _handle_busy_send(project: str, text: str) -> None:
@@ -551,14 +558,53 @@ def _interrupt_relay(project: str) -> bool:
         return False
 
 
-# Installable by GatewayDriver.start() so the WS endpoint need not import the
-# driver. Kept decoupled: the endpoint talks only to the store + this hook.
-relay_user_message = _default_relay
+# Driver hook REGISTRIES (t_dc2cb205 F1 fix). These two hooks used to be ONE
+# global slot each, overwritten by every GatewayDriver.start(): with two
+# projects mounted, the last-mounted driver's closure served only its own
+# project and returned False for every other — silently swallowing those
+# projects' sends (echo + fake `working` frame, no reply, no error). The
+# registry keys each closure to ITS OWN project: a send for a project with a
+# live driver reaches that driver, and a project with no driver falls back to
+# _default_relay — the path that demonstrably works. Never discarded.
+_relay_hooks: dict = {}
+_interrupt_hooks: dict = {}
 
-# The interrupt counterpart of ``relay_user_message`` (t_68432c2d): GatewayDriver
-# installs ``_driver.interrupt`` here so a ``stop`` frame reaches the live PTY;
-# the default (no driver attached) cancels the in-flight relay job instead.
-interrupt_user_turn = _interrupt_relay
+
+def register_driver_hooks(project: str, relay, interrupt) -> None:
+    """Install one driver's relay + interrupt closures for ITS project only."""
+    _relay_hooks[project] = relay
+    _interrupt_hooks[project] = interrupt
+
+
+def unregister_driver_hooks(project: str, relay=None, interrupt=None) -> None:
+    """Drop a project's driver hooks.
+
+    Identity-checked: a stale teardown from a dead driver must never
+    uninstall the live driver's replacement for the same project.
+    """
+    if relay is None or _relay_hooks.get(project) is relay:
+        _relay_hooks.pop(project, None)
+    if interrupt is None or _interrupt_hooks.get(project) is interrupt:
+        _interrupt_hooks.pop(project, None)
+
+
+def relay_user_message(project: str, text: str) -> bool:
+    """Dispatch a send to the project's OWN driver hook, else _default_relay."""
+    hook = _relay_hooks.get(project)
+    if hook is None:
+        return _default_relay(project, text)
+    return hook(project, text)
+
+# The interrupt counterpart of ``relay_user_message`` (t_68432c2d): a
+# GatewayDriver registers ``_driver.interrupt`` for ITS project (see
+# :func:`register_driver_hooks`) so a ``stop`` frame reaches that driver's
+# live PTY; a project with no driver attached cancels the in-flight relay
+# job instead (same never-swallow registry as the relay, t_dc2cb205 F1).
+def interrupt_user_turn(project: str) -> bool:
+    hook = _interrupt_hooks.get(project)
+    if hook is None:
+        return _interrupt_relay(project)
+    return hook(project)
 
 
 def notify_turn_stopped(project: str) -> None:

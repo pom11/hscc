@@ -152,10 +152,6 @@ def _stop(*drivers):
 # routes_ws.py:556 is that slot; routes_ws.py:221 discards its return value).
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F1: a live project's "
-                   "app send is silently swallowed once another project mounts "
-                   "later — the relay hook is ONE global slot "
-                   "(routes_ws.py:556, gateway_driver.py:1276-1286)")
 def test_f1_relay_must_reach_a_living_non_last_mounted_driver(monkeypatch):
     """LAW: an app-message for a LIVING driver's project is relayed even when
     a different project was mounted later."""
@@ -174,37 +170,47 @@ def test_f1_relay_must_reach_a_living_non_last_mounted_driver(monkeypatch):
         _stop(a, b)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F1: a swallowed send "
-                   "leaves NO error frame in the transcript — echo + 'working' "
-                   "land, the refused relay is silent (routes_ws.py:221 "
-                   "discards the False)")
 def test_f1_dropped_send_must_surface_an_error_in_transcript(monkeypatch):
     """LAW: a user action must never be accepted and discarded without a
-    word — the transcript must say the relay was refused (the law
-    _default_relay's own docstring, routes_ws.py:421-435, states)."""
-    a = _make_driver("alpha", monkeypatch)
-    b = _make_driver("beta", monkeypatch)
+    word — a REFUSED send appends an error frame to the transcript (the law
+    _default_relay's own docstring, routes_ws.py:421-435, states).
+
+    FIX-NOTE (t_dc2cb205 fix pass): the original repro drove the
+    two-LIVING-drivers scenario — but the registry fix means a send for a
+    living project now REACHES its driver, so that scenario can never
+    exercise "refused" again. The refused case is driven honestly here
+    instead, with its real production shape: a DEGRADED (tail-only, no PTY)
+    mount refuses the native send, and the caller must say so.
+    """
     monkeypatch.setattr(routes_ws, "_tmux_pane_for", lambda p: (None, None))
     import routes_orchestrator as ro
     monkeypatch.setattr(
         ro, "detect_active_cli_owner",
         lambda project, registry_path=None: None)
+    a = gateway_driver.GatewayDriver(gateway_driver.GatewayConfig(
+        project="alpha", session_id="sess-1", profile="prof-1",
+        degraded=True))
+    monkeypatch.setattr(
+        gateway_driver, "backfill_named_session",
+        lambda p, registry_path=None: {"project": p, "backfilled": 0})
+    monkeypatch.setattr(
+        gateway_driver, "tail_named_session",
+        lambda p, registry_path=None: {"project": p, "tail_appended": 0})
     try:
-        a.start()
-        b.start()
+        a.start()                           # registers the (refusing) hook
+        a._threads[:] = []                  # (degraded: threads self-exit)
         routes_ws._handle_client_send(
             object(), "alpha", {"kind": "send", "text": "hello"})   # sync path
         evs = get_store("alpha").history()["events"]
-        # LAW (ordered first — --runxfail stops here): a refused send must
-        # append an error frame; today nothing does:
+        # LAW: a refused send must append an error frame:
         assert any(e["type"] == "error" for e in evs), \
-            "swallowed send left the transcript silent"
+            "refused send left the transcript silent"
         # Premise (correct law, asserted after): the user echo lands — the
         # app shows the message the operator typed:
         assert any(e["type"] == TYPE_MESSAGE
                    and e["payload"].get("role") == "user" for e in evs)
     finally:
-        _stop(a, b)
+        _stop(a)
 
 
 # --------------------------------------------------------------------------- #

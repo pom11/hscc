@@ -220,12 +220,21 @@ def test_client_send_path_produces_a_reply_end_to_end(monkeypatch):
         "a no-op again: %r" % (roles,))
 
 
-def test_module_hook_defaults_to_the_real_relay():
-    """GatewayDriver overrides this at runtime; the DEFAULT must still work.
+def test_module_hook_defaults_to_the_real_relay(monkeypatch):
+    """A driver registers its own hook at runtime; with NO driver the
+    dispatcher must still reach the REAL relay.
 
     The outage happened with no driver attached, which is the common case for
-    the app talking to a plain API server."""
-    assert routes_ws.relay_user_message is routes_ws._default_relay
+    the app talking to a plain API server. (t_dc2cb205 F1: the hook is now a
+    per-project registry + dispatcher; this pins the no-hook fallback without
+    running the real relay, which would spawn a live orchestrator round trip.)
+    """
+    calls = []
+    monkeypatch.setattr(routes_ws, "_default_relay",
+                        lambda project, text: calls.append((project, text)))
+    assert routes_ws._relay_hooks.get("any-project") is None
+    routes_ws.relay_user_message("any-project", "hi")
+    assert calls == [("any-project", "hi")]
 
 
 def test_stop_kind_while_turn_in_flight_cancels_and_acks(monkeypatch):
