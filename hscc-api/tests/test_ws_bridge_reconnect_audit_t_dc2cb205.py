@@ -599,10 +599,6 @@ def test_f7_bad_client_frame_must_close_with_1002_not_an_http_error(
 # make_close_frame echo onto the wire.
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F8: a status-less "
-                   "close is answered with 1005 ON THE WIRE, which RFC 6455 "
-                   "§7.4 says an endpoint MUST NOT send "
-                   "(ws_frame.py:238-244 → routes_ws.py:803-805)")
 def test_f8_status_less_close_must_not_put_1005_on_the_wire():
     """LAW: 1005 is a valid PARSED value for 'no status received', but the
     answer this server PUTS ON THE WIRE for such a close must carry a
