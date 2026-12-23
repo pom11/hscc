@@ -994,7 +994,20 @@ def backfill_named_session(project: str, registry_path: Optional[str] = None) ->
         return {"project": project, "backfilled": 0, "session": session_id,
                 "skipped": "no_session"}
     try:
-        messages = db.get_messages(session_id)
+        # FIX F3 (t_dc2cb205): INCREMENTAL seeding. The old full-history
+        # get_messages() + re-append was guarded only by the
+        # (session, store_next_seq) skip below — once the store moved for
+        # ANY reason (the 2 s tail poller advancing it is the ordinary
+        # case), the skip missed and a remount re-translated the ENTIRE
+        # transcript into the store: a duplicated window, with the
+        # duplicates consuming the ring and evicting genuine history.
+        # The shared tail watermark is exactly the "already in the store"
+        # cursor — seed only rows above it (and defensively filter, the
+        # same belt-and-suspenders tail_named_session applies).
+        cursor = _tail_watermark(project)
+        messages = db.get_messages(session_id, after_id=cursor)
+        messages = [m for m in messages
+                    if isinstance(m, dict) and m.get("id", 0) > cursor]
         count = _translate_history_to_store(store, messages)
         with _BACKFILL_LOCK:
             _BACKFILL_HW[project] = {

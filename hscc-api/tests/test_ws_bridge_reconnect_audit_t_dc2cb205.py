@@ -286,10 +286,6 @@ def test_f2_no_serve_respawn_path_exists():
 # 996-998: get_messages() with no after_id).
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F3: remount backfill "
-                   "re-translates the FULL history once the store advanced — "
-                   "duplicate transcript, and duplicates consume the ring "
-                   "(get_messages() with no after_id, gateway_driver.py:996-998)")
 def test_f3_remount_backfill_must_not_duplicate_history_after_store_advance(
         monkeypatch):
     """LAW: a second backfill after ANY store movement re-seeds nothing the
@@ -303,6 +299,8 @@ def test_f3_remount_backfill_must_not_duplicate_history_after_store_advance(
     class _DB:
         def get_messages(self, session_id, after_id=None, latest=False,
                          limit=None):
+            # Adversarial-on-purpose: ignores after_id — the fixed backfill
+            # may not trust the cursor, it must hold the store invariant too.
             return list(rows)
 
         def close(self):
