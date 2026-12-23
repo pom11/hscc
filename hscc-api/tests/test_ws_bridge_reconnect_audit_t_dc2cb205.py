@@ -342,11 +342,6 @@ def test_f3_remount_backfill_must_not_duplicate_history_after_store_advance(
 # EVENT_STORE_CAPACITY=2000; HelloPayload 88-96 carries only next_seq).
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F4: hello carries no "
-                   "oldest_seq — a client reconnecting behind an eviction gap "
-                   "cannot tell 'evicted' from 'never existed' "
-                   "(session_event.py:88-96; the store exposes oldest_seq at "
-                   "383-387 but it never reaches the wire)")
 def test_f4_hello_must_be_able_to_announce_the_eviction_gap():
     """LAW: the handshake payload can carry the gap boundary — the audit's
     fix direction is one extra oldest_seq field on the existing hello."""
@@ -359,10 +354,8 @@ def test_f4_hello_must_be_able_to_announce_the_eviction_gap():
     assert st.oldest_seq == 3                       # 1, 2 evicted
     boundary, replay, _q = st.snapshot_and_subscribe(after=0)
     assert [e.seq for e in replay] == [3, 4, 5]     # 1, 2 absent
-    # LAW (fails here under --runxfail): HelloPayload must OWN a gap field
-    # so the connect path can put the eviction boundary on the wire — today
-    # the handshake carries ONLY next_seq and the client cannot tell
-    # 'evicted' from 'never existed':
+    # LAW: HelloPayload must OWN a gap field so the connect path can put the
+    # eviction boundary on the wire:
     hello_fields = {f.name for f in dataclasses.fields(HelloPayload)}
     assert "oldest_seq" in hello_fields
 

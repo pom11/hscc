@@ -91,9 +91,18 @@ class HelloPayload:
     # The next seq the client should expect AFTER this hello; i.e. the
     # high-water mark of stored history. Live frames follow from ``next_seq``.
     next_seq: int
+    # FIX F4 (t_dc2cb205): the oldest seq still retained in the ring. A
+    # client whose cursor is BELOW it hit the eviction gap — without this
+    # field the reconnect replay silently starts at the oldest retained
+    # frame and the client cannot tell 'evicted' from 'never existed'.
+    # Omitted from the wire shape when None (contract stays additive).
+    oldest_seq: Optional[int] = None
 
     def to_json(self) -> dict:
-        return {"next_seq": self.next_seq}
+        out = {"next_seq": self.next_seq}
+        if self.oldest_seq is not None:
+            out["oldest_seq"] = self.oldest_seq
+        return out
 
 
 @dataclass(frozen=True)

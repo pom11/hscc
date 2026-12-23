@@ -47,6 +47,7 @@ import threading
 import time
 from pathlib import Path
 from queue import Empty
+from typing import Optional
 
 from api_server import ApiError, register_ws_route  # noqa: E402
 from session_event import (  # noqa: E402
@@ -109,9 +110,15 @@ def _send_text(sock: socket.socket, text: str) -> None:
     sock.sendall(ws_frame.encode_frame(ws_frame.OP_TEXT, text.encode("utf-8")))
 
 
-def _send_hello(sock: socket.socket, boundary: int) -> None:
-    """Send the opening hello envelope announcing where live frames begin."""
-    pay = HelloPayload(next_seq=boundary).to_json()
+def _send_hello(sock: socket.socket, boundary: int,
+                oldest_seq: Optional[int] = None) -> None:
+    """Send the opening hello envelope announcing where live frames begin.
+
+    ``oldest_seq`` (F4 fix, t_dc2cb205) is the oldest seq still retained: a
+    client reconnecting with a cursor BELOW it can now tell the replay starts
+    mid-history (an eviction gap) instead of silently missing frames.
+    """
+    pay = HelloPayload(next_seq=boundary, oldest_seq=oldest_seq).to_json()
     frame = {
         "seq": boundary, "type": TYPE_HELLO, "ts": _now_iso(), "payload": pay,
     }
@@ -739,7 +746,7 @@ def handle_session_ws(server, ctx, query, handler):
         # switch; the framework must close after our session.
         handler.close_connection = True
 
-        _send_hello(sock, boundary)
+        _send_hello(sock, boundary, store.oldest_seq)
         for ev in replay:
             _send_event(sock, ev)
 
