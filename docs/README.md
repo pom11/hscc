@@ -160,6 +160,11 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   drift — the silent-stall class (per-minute ERROR lines while status reads
   OK). 4 findings (1 HIGH, 2 MEDIUM, 1 LOW), 3 reproduced, no fixes made.
   **record** (t_266ac644)
+- `docs/audit/2026-12/AUDIT-memori-plugin.md` — memori plugin whole-surface
+  audit (t_ccc2422d, non-MT remainder): deployed-payload lag vs the MT-4
+  plugin-copy assert's blind spot, curation `.bak-*` accumulation, the
+  compact-over-cap dead path at 47k facts, the dead cloud-fallback branch,
+  unbounded sync-capture threads. Read-only; live DB via mode=ro only. **record**
 
 ## template-examples/
 
