@@ -132,6 +132,23 @@ def _fence_sparkrun_argv(monkeypatch):
     _sparkrun_fence.install(monkeypatch)
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_nas_ping(monkeypatch):
+    """Default-stub the NAS timeout-classifier ping (health._host_answers_ping).
+
+    The seam is consulted ONLY when a NAS probe hits its timeout, and a real
+    exec would put ICMP against the operator's NAS host inside the suite.
+    The default reproduces the PRE-change semantics exactly — an unreachable
+    host was the only timeout shape the check could not name — so no
+    pre-existing test needs editing and none silently widens. A test that
+    wants the wedge face installs its own answer (a test-body monkeypatch
+    overrides this autouse), per the hscc-daemon-ambient-seam-stub rule.
+    """
+    from hscc_daemon import health
+    monkeypatch.setattr(health, "_host_answers_ping", lambda: False)
+    assert health._host_answers_ping() is False, "NAS ping seal did not stick"
+
+
 _fence_reported = set()
 
 

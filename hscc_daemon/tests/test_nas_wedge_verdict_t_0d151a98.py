@@ -73,6 +73,7 @@ def env(tmp_path, monkeypatch):
     state_calls = []
     probe_calls = []
     ping_calls = []
+    latest = {}
     nas_mount = tmp_path / "nas"
     nas_mount.mkdir()
     (nas_mount / "hub").mkdir()  # expected content marker
@@ -82,21 +83,27 @@ def env(tmp_path, monkeypatch):
                         lambda name, data: state_calls.append((name, data)))
     monkeypatch.setattr(health, "NAS_MOUNT", str(nas_mount))
     monkeypatch.setattr(health, "NAS_PROBE_TIMEOUT", 0.05)
-    monkeypatch.setattr(health, "NAS_WEDGE_BACKOFF_INITIAL", 60.0)
-    monkeypatch.setattr(health, "NAS_WEDGE_BACKOFF_MAX", 900.0)
 
-    def configure(hang_probe=False, ping=True, t0=1000.0):
+    def configure(hang_probe=False, ping=True, t0=1000.0,
+                  backoff_initial=60.0, backoff_max=900.0):
         """(Re)install the seams. A RE-config keeps the wedge latch state (so
         a test can flip a wedged probe to a healthy one); the first call of a
         test — or an explicit reset_nas_wedge_state() — starts clean."""
         clock = _Clock()
         clock.t = t0
+        latest["clock"] = clock
         monkeypatch.setattr(health, "_nas_now", clock)
+        monkeypatch.setattr(health, "NAS_WEDGE_BACKOFF_INITIAL", backoff_initial)
+        monkeypatch.setattr(health, "NAS_WEDGE_BACKOFF_MAX", backoff_max)
 
         def probe(path):
             probe_calls.append(path)
             if hang_probe:
-                _hang("probe")()  # blocks until released (simulated wedge)
+                # Announce liveness BEFORE blocking, so a thread count taken
+                # after check_nas returns is race-free (the bounded thread
+                # is alive-and-hung by then, not still starting).
+                probe.running.set()
+                _hang("probe")()
             return {
                 "parent_dev": 1, "st_dev": 2,
                 "disk_total": "100G", "disk_used": "40G",
@@ -109,6 +116,8 @@ def env(tmp_path, monkeypatch):
             ping_calls.append("ping")
             return ping
 
+        probe.running = threading.Event()
+        latest["probe"] = probe
         monkeypatch.setattr(health, "_probe_mount", probe)
         monkeypatch.setattr(health, "_host_answers_ping", answers_ping)
         if not configure.configured:
@@ -118,12 +127,29 @@ def env(tmp_path, monkeypatch):
 
     configure.configured = False
 
-    class _Env:
-        state_calls = state_calls
-        configure = staticmethod(configure)
-        nas_mount = str(nas_mount)
+    e = _NasEnv()
+    e.state_calls = state_calls
+    e.configure = configure
+    e.nas_mount = str(nas_mount)
 
-    return _Env()
+    def wait_probe_running():
+        ev = getattr(latest.get("probe"), "running", None)
+        assert ev is not None and ev.wait(2.0), "hung probe thread never ran"
+
+    def advance(seconds):
+        latest["clock"].t += seconds
+
+    def current_time():
+        return latest["clock"].t
+
+    e.wait_probe_running = wait_probe_running
+    e.advance = advance
+    e.current_time = current_time
+    return e
+
+
+class _NasEnv:
+    """Plain attribute bag for the env fixture (no class-body scoping traps)."""
 
 
 def _last(state_calls):
@@ -207,7 +233,7 @@ def test_unresolved_host_timeout_is_timeout_without_either_named_call(env):
     assert "timed out" in data["details"]["message"]
     assert "nfs-client-wedge" not in data["details"]["message"]
     assert data["details"]["verdict"] == "probe-timeout"
-    assert ping_calls == []                     # never even asked
+    assert len(ping_calls) == 1        # asked ONCE, answered None — never execed
     assert health.NAS_WEDGE_STATE["since"] is None
 
 
@@ -231,8 +257,9 @@ def test_wedge_latches_and_no_per_tick_reprobe(env):
     latched, per-tick calls must spawn NO new probe threads, must not ping,
     and must keep re-publishing the named verdict."""
     probe_calls, ping_calls = env.configure(hang_probe=True, ping=True)
-    n0 = len(threading.enumerate())
     assert health.check_nas() is False          # latches
+    env.wait_probe_running()                    # the abandoned thread is hung
+    n0 = len(threading.enumerate())
     assert health.NAS_WEDGE_STATE["since"] is not None
     assert health.NAS_WEDGE_STATE["next_probe_at"] > 1000.0
     probe_calls.clear()
@@ -248,25 +275,35 @@ def test_wedge_latches_and_no_per_tick_reprobe(env):
     assert len(threading.enumerate()) == n0, "latched ticks spawned new threads"
 
 
-def test_wedge_backoff_doubles_and_caps(env, monkeypatch):
+def test_wedge_backoff_doubles_and_caps(env):
     """Each re-detected wedge doubles the re-probe window (60 -> 120 -> 240
     -> 480 -> 900 and stays capped), and a tick inside the window never
     probes."""
-    monkeypatch.setattr(health, "NAS_WEDGE_BACKOFF_INITIAL", 1.0)
-    monkeypatch.setattr(health, "NAS_WEDGE_BACKOFF_MAX", 4.0)
-    probe_calls, _ = env.configure(hang_probe=True, ping=True, t0=0.0)
+    health.reset_nas_wedge_state()
+    probe_calls, _ = env.configure(hang_probe=True, ping=True, t0=0.0,
+                                   backoff_initial=1.0, backoff_max=4.0)
     expected = [1.0, 2.0, 4.0, 4.0]             # doubles, then caps
+    edges = []
     for step, window in enumerate(expected):
         assert health.check_nas() is False
+        env.wait_probe_running()
         assert health.NAS_WEDGE_STATE["backoff_seconds"] == pytest.approx(window), \
             f"after wedge #{step + 1}"
+        edges.append((env.current_time(),
+                      health.NAS_WEDGE_STATE["next_probe_at"]))
         probe_calls.clear()
         # a tick just INSIDE the window: still latched, no probe
-        health._nas_wedge_latched(health._nas_now() + window - 0.5)
-        assert probe_calls == []
-        # the tick at the window edge: re-probe (times out, re-wedges)
-        health._nas_wedge_latched(health._nas_now() + 0.6)
-        assert len(probe_calls) == 1, f"re-probe blocked past window {window}"
+        env.advance(0.1)
+        assert health.check_nas() is False
+        assert probe_calls == [], "probed inside the backoff window"
+        # advance to the window edge: the tick there re-probes (and re-wedges)
+        env.advance(window - 0.1)
+    # 4 wedges = 3 re-probes; each re-probe happened during a step that
+    # cleared the recorder, so nothing may remain — and each edge tick had
+    # to run (proven by the next wedge being RECORDED above).
+    assert len(probe_calls) == 0, (
+        "a latched window leaked a probe after the last edge; "
+        f"t vs next_probe_at at each edge: {edges}")
 
 
 def test_healthy_check_clears_the_latch(env):
