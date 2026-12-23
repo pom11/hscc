@@ -4,12 +4,19 @@ Audit doc: docs/audit/2026-12/AUDIT-ws-bridge.md (findings are the reviewer's;
 this file only holds the repros).
 
 CONVENTION (reviewer 18:53): each repro asserts the CORRECT behaviour (the
-law) and carries @pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205
-F<n>: ..."). They are red-by-design against today's code — the fix PR
-deletes the marker. Premises and controls that are already correct law
-(the direct instance send, the store's own eviction/replay semantics, the
-101 handshake, 1005 as a PARSED value) stay asserted; each test is ordered
-so --runxfail stops at the inverted bug assertion.
+law) and — while unfixed — carries @pytest.mark.xfail(strict=True,
+reason="AUDIT t_dc2cb205 F<n>: ..."). They are red-by-design against the
+buggy code — the fix pass deletes the marker. Premises and controls that
+are already correct law (the direct instance send, the store's own
+eviction/replay semantics, the 101 handshake, 1005 as a PARSED value)
+stay asserted; each test is ordered so --runxfail stops at the inverted
+bug assertion.
+
+FIX PASS (t_5d79d74d, 2026-12-24): F1, F2, F3, F4, F7, F8 fixed and their
+markers deleted (green). LEFT unfixed, markers stay: F5 (never-reuse seq
+across process bounces needs a durable epoch watermark or a wire
+epoch/reset field — design judgment) and F6 (stopping a tmux-delivered
+turn needs a new tracking + interrupt subsystem — design judgment).
 
 F9 (blocking work on the socket thread) is UNVERIFIED by design — the
 audit ships no timing repro for it, so none exists here either.

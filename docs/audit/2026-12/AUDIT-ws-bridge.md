@@ -1,7 +1,9 @@
 # AUDIT — ws-bridge + chat: reconnect handling, message-loss windows
 
-Card t_dc2cb205 (HSCC-AUDIT-2026-12 child, lineage parent t_b87673cb). READ-ONLY audit —
-**no production code is changed by this branch**.
+Card t_dc2cb205 (HSCC-AUDIT-2026-12 child, lineage parent t_b87673cb). Was a
+READ-ONLY audit; as of the 2026-12-24 fix pass (card t_5d79d74d) this branch
+carries the FIXES for the CONFIRMED findings — see 'Fix-pass status' below
+the summary table.
 Base: main @ 59fc351808. Repros live at
 `hscc-api/tests/test_ws_bridge_reconnect_audit_t_dc2cb205.py` (this branch only), per the
 13:1x AUDIT LAW: under the repo tests/ tree, run from the card worktree with
@@ -274,6 +276,17 @@ severity UNVERIFIED by design.
 | F7 | LOW | CONFIRMED | Bad client frame → HTTP 500 written onto the upgraded socket's frame stream + traceback per frame; no 1002 close | 1 test |
 | F8 | LOW | CONFIRMED | Close answer echoes forbidden 1005 (RFC 6455 §7.4) | 1 test |
 | F9 | LOW | UNVERIFIED | ensure_mounted/backfill/discovery block the socket thread — latency, not loss | none (deliberate) |
+
+## Fix-pass status (t_5d79d74d, 2026-12-24)
+
+Fixed on this branch (repro markers deleted, tests green): **F1** (per-project
+hook registries + surfaced refusals), **F2** (dead feeds release the attach
+claim; the serve-RESPAWN half stays unfixed — daemon-lifecycle judgment),
+**F3** (incremental backfill), **F4** (hello carries `oldest_seq`), **F7**
+(protocol violations close 1002 in-session), **F8** (1005/1006 never sent).
+LEFT by design judgment: **F5** (needs a durable seq epoch watermark or a
+wire epoch/reset field), **F6** (needs a tmux-turn tracking + interrupt
+subsystem), **F2**-respawn. F9 stays docs-only (UNVERIFIED).
 
 ## Non-findings checked and cleared
 
