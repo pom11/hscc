@@ -405,3 +405,47 @@ def test_refused_orchpad_stays_out_of_an_install_that_actually_runs(tmp_path, mo
     assert entry["missing_packages"] == ["orchpad"]
     assert "HSCC_ORCHPAD_NO_PACKAGE" in entry["orchpad_refused"]
     assert report["ok"] is True
+# ── 0 resolved environments is a hard fail, never a green (t_20a3273d) ──────
+# The memori outage this guards against was SILENT: bootstrap's memori stage
+# ran with environments=[] and passed — a vacuous green indistinguishable
+# from "every environment already carries the SDK". An empty sweep must be
+# named, non-zero, and matchable by bootstrap.sh as its own failure class.
+# Post-1076 the sweep is a RESOLUTION, so "empty" has honest shapes: a
+# checkout with no published launcher, or one with no live launcher record.
+
+
+def test_zero_environments_is_a_named_hard_fail(tmp_path):
+    """A published launcher whose install carries no facts.json record
+    resolves nothing — the sweep must name that, not exit green."""
+    checkout = _launcher_checkout(tmp_path)
+    report = ems.ensure(tmp_path, apply=True, run=FakeRunner(have=set()),
+                        uv="uv", agent_dir=checkout)
+    assert report["environments"] == []
+    assert report["ok"] is False
+    assert report["error"].startswith(ems.NO_ENVS_ERROR)
+    assert str(tmp_path) in report["error"]
+
+
+def test_main_exits_nonzero_on_zero_environments(tmp_path, capsys):
+    """CLI face of the same class: nothing under this home resolves, so
+    main() exits 1 and the JSON names the class."""
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert ems.NO_ENVS_ERROR in out
+    assert '"ok": false' in out
+
+
+def test_main_exits_zero_on_a_healthy_sweep(tmp_path, monkeypatch, capsys):
+    """The hard fail must bite only on an empty sweep — a launcher env the
+    record resolves and whose imports pass must still ride green through
+    main()."""
+    checkout = _launcher_checkout(tmp_path)
+    _runtime_env(tmp_path, checkout)
+    monkeypatch.setattr(ems, "_launched_agent_dir", lambda env=None: checkout)
+    monkeypatch.setattr(ems, "has_sdk", lambda python, run: True)
+    monkeypatch.setattr(ems, "has_orchpad", lambda python, run: True)
+    monkeypatch.setattr(ems, "smoke_byodb", lambda python, run: True)
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 0
+    assert '"ok": true' in capsys.readouterr().out

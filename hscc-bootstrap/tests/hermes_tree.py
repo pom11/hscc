@@ -164,3 +164,73 @@ def agent_dir_or_skip(capability):
 def venv_python_or_skip(capability):
     """The interpreter to spawn, or a loud skip. Same candidate as the dir."""
     return runtime_or_skip(capability)[1]
+
+
+def seed_sealed_managed_env(hermes_home):
+    """A SEALED launcher environment that the 1076 sweep resolves for this
+    fabricated home: ``installs/<install_key(hermes-agent)>/environments/
+    base/venv/bin/python`` — a shell stub that refuses to be a Python
+    interpreter (exit 1), never a working venv.
+
+    WHY (t_20a3273d, re-shaped by the 1076 law merged after it): bootstrap.sh's
+    memori SDK stage HARD-FAILS when ``ensure_memori_sdk.environments()``
+    resolves zero environments — the silent-outage fix. And since 1076 the
+    sweep is a RESOLUTION, not a glob: it walks the homes ladder to a
+    checkout with a PUBLISHED launcher (``<checkout>/.hermes/bin/hermes``),
+    then that checkout's install state ``installs/<sha256(resolve(checkout))
+    [:16]>/facts.json``, which must name a live venv under its own
+    ``environments/``. A bare ``installs/*/`` tree — what this helper seeded
+    first — resolves nothing. So the seal spells all three parts, keyed to
+    ``$HERMES_HOME/hermes-agent`` (the ladder's first candidate, whichever
+    shape the harness gives it: fabricated dir, or the isolated harness's
+    symlink at the machine's real checkout).
+
+    SEALED law unchanged: the import probe exits 1 and every install attempt
+    against the stub fails fast, so the stage lands on its visible per-env
+    WARN instead of touching an interpreter, a package index, or the live venv.
+
+    Launcher writes obey the tmp-home seal: a fabricated checkout gets a
+    stub launcher written inside the run's home; a checkout that resolves
+    OUTSIDE it (the symlinked real tree) must already publish one — a real
+    launchable runtime does — and its absence raises loudly rather than
+    writing into a live tree.
+    """
+    import hashlib
+    import json
+
+    home = Path(hermes_home)
+    checkout = home / "hermes-agent"
+    launcher = checkout / ".hermes" / "bin" / "hermes"
+    if not launcher.is_file():
+        if launcher.resolve().is_relative_to(home.resolve()):
+            launcher.parent.mkdir(parents=True, exist_ok=True)
+            launcher.write_text(
+                "#!/bin/sh\n"
+                "# Sealed launcher stub for the hscc-bootstrap installer "
+                "tests (t_20a3273d).\n"
+                "exit 1\n",
+                encoding="utf-8")
+            launcher.chmod(0o755)
+        else:
+            raise RuntimeError(
+                f"seed_sealed_managed_env: the 1076 sweep needs a published "
+                f"launcher at {launcher} — the checkout there resolves outside "
+                f"this run's home ({home}) and nothing may be written into it; "
+                "this machine's runtime checkout publishes no launcher")
+    key = hashlib.sha256(str(checkout.resolve()).encode("utf-8")).hexdigest()[:16]
+    venv = home / "installs" / key / "environments" / "base" / "venv"
+    py = venv / "bin" / "python"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text(
+        "#!/bin/sh\n"
+        "# Sealed for the hscc-bootstrap installer tests (t_20a3273d): a managed\n"
+        "# environment must EXIST for the memori stage to sweep, but nothing may\n"
+        "# import or install through this path. Refuses to be an interpreter.\n"
+        "exit 1\n",
+        encoding="utf-8")
+    py.chmod(0o755)
+    (venv / "pyvenv.cfg").write_text("home = bin\n", encoding="utf-8")
+    (home / "installs" / key / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(venv)}}, "schema": 1}),
+        encoding="utf-8")
+    return py
