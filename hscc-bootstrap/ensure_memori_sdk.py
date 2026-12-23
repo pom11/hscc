@@ -1,10 +1,12 @@
-"""Keep the memori SDK in every Hermes-managed Python environment (t_4b0e7956).
+"""Keep the memori SDK in the Hermes-managed environment the live launcher runs.
 
-Hermes runs its gateway, REPLs and workers from package-manager environments
-(``$HERMES_HOME/installs/<id>/environments/<env>/venv``), not from
-``hermes-agent/venv``. Those environments are rebuilt on update and never carry
-the memori SDK, so the memori_byodb memory provider failed to start on every
-session ("Memori SDK dependency missing: memori") and no profile had memory.
+Hermes runs its gateway, REPLs and workers from the dependency generation its
+launcher selects for the runtime checkout — ``$HERMES_HOME/installs/<install_key
+(checkout)>/environments/<env>/venv``, recorded in that install's
+``facts.json`` — not from ``hermes-agent/venv``. Those environments are rebuilt
+on update and never carry the memori SDK, so the memori_byodb memory provider
+failed to start on every session ("Memori SDK dependency missing: memori") and
+no profile had memory.
 
 The SDK cannot be declared in the plugin manifest: memori 3.3.6 (the latest)
 pins ``protobuf<6`` while Hermes's Google libraries need ``protobuf>=6.33.5``,
@@ -25,6 +27,7 @@ an install failure: it does not move ``ok`` or the exit code.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -75,29 +78,53 @@ def _launcher_venv(install_root: Path) -> Path | None:
     return venv
 
 
-def environments(hermes_home: Path) -> list[Path]:
-    """Interpreters of every managed environment, current and side generations.
+def _install_state_dir(hermes_home: Path, agent_dir: Path) -> Path:
+    """``installs/<install_key(checkout)>`` — the state folder pm resolves for
+    a checkout (pm.environments.install_key: sha256 of the resolved checkout
+    path, first 16 hex digits)."""
+    key = hashlib.sha256(str(Path(agent_dir).resolve()).encode("utf-8")).hexdigest()[:16]
+    return hermes_home / "installs" / key
 
-    Install roots marked ``test-environment`` belong to Hermes's own test runs
-    (worktrees, CI checkouts) and their *side generations* are left alone —
-    but never the environment the launcher really selects: that one is live
-    even when the marker sits on the install (see ``_launcher_venv``), and
-    skipping it is exactly how the cutover silently lost the SDK.
+
+def _launched_agent_dir(env: dict | None = None) -> Path | None:
+    """The runtime checkout a published launcher exists for, via the shared
+    homes ladder (same candidates as ``apply_patches.agent_dir_candidates``;
+    a raw ``$HERMES_HOME`` join is not a ladder — it resolves nothing from a
+    profile session, t_8579fba4)."""
+    import apply_patches
+
+    for cand in apply_patches.agent_dir_candidates(env):
+        if (Path(cand) / ".hermes" / "bin" / "hermes").is_file():
+            return Path(cand)
+    return None
+
+
+def environments(hermes_home: Path, *, agent_dir: Path | None = None,
+                 env: dict | None = None) -> list[Path]:
+    """The interpreter the live launcher actually runs, or ``[]``.
+
+    Resolution mirrors pm for the RUNTIME CHECKOUT only: a published
+    ``<checkout>/.hermes/bin/hermes``, then that checkout's install state
+    ``installs/<install_key(checkout)>/facts.json`` and pm's own checks on the
+    record (see ``_launcher_venv``). Every other install stays out — a
+    ``test-environment`` marker never has to be consulted, because a second
+    install's launcher record describes a launcher no process on this machine
+    executes. On the real home, 19 installs each carry a valid record and
+    exactly 1 of them is the checkout's; globbing them was the 1076
+    over-broadening this scope closes.
     """
-    found: list[Path] = []
-    for python in sorted(hermes_home.glob("installs/*/environments/*/venv/bin/python")):
-        if not python.exists():
-            continue
-        install_root = python.parents[4]
-        if not (install_root / "test-environment").exists():
-            found.append(python)
-            continue
-        launcher = _launcher_venv(install_root)
-        # Both sides resolved: the record is absolute and pm resolves it; a
-        # raw glob path under a symlinked tmp home would never compare equal.
-        if launcher is not None and launcher / "bin" == python.parent.resolve():
-            found.append(python)
-    return found
+    if agent_dir is None:
+        agent_dir = _launched_agent_dir(env)
+    if agent_dir is None:
+        return []
+    agent_dir = Path(agent_dir)
+    if not (agent_dir / ".hermes" / "bin" / "hermes").is_file():
+        return []
+    venv = _launcher_venv(_install_state_dir(hermes_home, agent_dir))
+    if venv is None:
+        return []
+    python = venv / "bin" / "python"
+    return [python] if python.exists() else []
 
 
 def has_sdk(python: Path, run: Runner = _run) -> bool:
@@ -182,8 +209,11 @@ def install(python: Path, run: Runner = _run, uv: str | None = None) -> subproce
 
 
 def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None = None,
-           smoke: bool = False) -> dict:
-    """Report (and with ``apply``, repair) every managed environment.
+           smoke: bool = False, agent_dir: Path | None = None) -> dict:
+    """Report (and with ``apply``, repair) the live launcher's environment.
+
+    ``agent_dir`` names the runtime checkout; omit it to resolve one through
+    the homes ladder (see :func:`_launched_agent_dir`).
 
     ``smoke=True`` runs the write+recall smoke for every environment whose
     import check passes; failures are appended to ``report["warnings"]`` and
@@ -194,7 +224,7 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
     report: dict = {"environments": [], "ok": True}
     if smoke:
         report["warnings"] = []
-    for python in environments(hermes_home):
+    for python in environments(hermes_home, agent_dir=agent_dir):
         env = {"python": str(python)}
         if has_sdk(python, run):
             env["status"] = "present"
