@@ -744,6 +744,12 @@ def handle_session_ws(server, ctx, query, handler):
             _send_event(sock, ev)
 
         _live_loop(sock, name, boundary, live_q)
+    except OSError:
+        # FIX F7 (t_dc2cb205, same class): a dead or slow peer (sendall past
+        # the 5 s socket guard raises socket.timeout, an OSError) ends THIS
+        # session — it must never escape to the generic HTTP 500 handler on
+        # a protocol-switched connection.
+        return
     finally:
         store.unsubscribe(live_q.put)
         try:
@@ -829,7 +835,23 @@ def _drain_socket(sock: socket.socket, project: str, decoder) -> bool:
 
     close_payload: list = []
 
-    for opcode, payload in ws_frame.iter_frames(decoder, data):
+    try:
+        frames = list(ws_frame.iter_frames(decoder, data))
+    except ws_frame.WSProtocolError as exc:
+        # FIX F7 (t_dc2cb205): a client protocol violation is WS SESSION
+        # state, not an HTTP-layer failure. Escaping to api_server's generic
+        # handler wrote a 'HTTP/1.1 500' response INTO the upgraded frame
+        # stream (corrupting the client's byte stream) and logged a traceback
+        # per bad frame. End the session with a 1002 (Protocol Error) close
+        # handshake — a code a sender MAY use (§7.4) — instead.
+        log.debug("ws: %s protocol error, closing 1002: %s", project, exc)
+        try:
+            sock.sendall(ws_frame.make_close_frame(1002))
+        except OSError:
+            pass
+        return False
+
+    for opcode, payload in frames:
         if opcode == ws_frame.OP_PING:
             try:
                 sock.sendall(

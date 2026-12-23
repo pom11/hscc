@@ -510,11 +510,6 @@ def test_f6_stop_must_interrupt_a_tmux_delivered_turn(monkeypatch):
 # except → _send_json(500) attempted on a protocol-switched socket).
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F7: a bad client "
-                   "frame escapes _drain_socket into the generic HTTP 500 "
-                   "handler — 'HTTP/1.1 500' lands inside the upgraded "
-                   "stream, an 'unhandled error' traceback logs per frame, "
-                   "and no 1002 close is ever sent (routes_ws.py:786)")
 def test_f7_bad_client_frame_must_close_with_1002_not_an_http_error(
         tmp_path, caplog, monkeypatch):
     """Raw-socket drive: after 101, one unmasked client frame (an RFC 6455
@@ -607,6 +602,6 @@ def test_f8_status_less_close_must_not_put_1005_on_the_wire():
     code = ws_frame.parse_close_frame(b"")           # §5.5.1: no status
     # Premise (correct law, asserted first): the parsed sentinel is 1005:
     assert code == 1005
-    # LAW (fails here under --runxfail): what the server sends:
+    # LAW:
     wire = ws_frame.make_close_frame(code)
     assert struct.unpack("!H", wire[2:4])[0] != 1005
