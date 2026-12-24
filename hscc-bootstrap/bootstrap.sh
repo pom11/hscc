@@ -880,10 +880,15 @@ hdr "Assert: memori fleet posture per orch profile (MEMORI-TRUTH 4/6)"
 # hard failure is one named "[ASSERT-FAIL] profile=… assert=…" line. Like
 # the memori SDK step, a failure only warns: memory degraded must not abort
 # the rest of the install.
+# AUDIT-memori-plugin F1/F2: the plugin-copy assert also compares the
+# DEPLOYED root tree against $REPO_ROOT/memori_byodb — the payload THIS
+# bootstrap is deploying from — so fleet-wide stale copies (the Dec-16
+# 66/66 drift) can no longer pass profile-vs-root parity green.
 if $DRY_RUN; then
-  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME"
+  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME --payload-source $REPO_ROOT"
 elif ASSERT_OUT=$("$PYBIN" "$BOOT_DIR/assert_memori_fleet.py" \
-                    --hermes-home "$HERMES_HOME" 2>&1); then
+                    --hermes-home "$HERMES_HOME" \
+                    --payload-source "$REPO_ROOT" 2>&1); then
   ok "memori fleet posture holds on every orch profile"
 else
   warn "memori assert failures:"

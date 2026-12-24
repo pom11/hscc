@@ -16,7 +16,15 @@ Per orch profile (every ``<root>/profiles/<name>-orch`` directory):
                  byte-identical to the root's. ``__pycache__`` is excluded —
                  .pyc drift is expected runtime noise, not drift of the copy
                  (measured 2026-12-21: every profile differs from root only
-                 in its .pyc files).
+                 in its .pyc files). THIRD comparison (AUDIT-memori-plugin
+                 F1/F2): the root copy must also equal the PAYLOAD SOURCE
+                 (the repo/brew-libexec ``memori_byodb/`` that
+                 install_payload.py deploys, tests/ excluded — the payload
+                 copy strips them). Without it, fleet-wide consistent
+                 staleness — the only drift mode ever actually observed
+                 (66/66 copies a stale Dec-16 snapshot) — passes green.
+                 An unresolvable payload source reports
+                 ``payload-source-absent`` in the detail, never a silent ok.
 SDK surface (global — the fleet's envs and DB are root-level, measured
 2026-12-21: 27 managed envs, ONE shared ``<root>/memori_byodb.db``):
 
@@ -142,8 +150,27 @@ def assert_provider(profile_dir: Path) -> tuple[str, str]:
     return "ok", have
 
 
-def assert_plugin_copy(root_home: Path, profile_name: str) -> tuple[str, str]:
-    """plugin-copy parity for one orch profile. (status, detail)."""
+def _default_payload_source() -> Path:
+    """Where the deployed payload comes FROM: the repo (or brew libexec)
+    checkout's ``memori_byodb/`` — the SAME resolution install_payload.py:870
+    uses (``REPO_ROOT`` env > this bootstrap dir's parent), so the assert and
+    the deployer can never disagree about what the source of truth is."""
+    repo_root = os.environ.get("REPO_ROOT") or str(
+        Path(__file__).resolve().parents[1])
+    return Path(repo_root) / PLUGIN
+
+
+def assert_plugin_copy(root_home: Path, profile_name: str,
+                       payload_source: Path | None = None) -> tuple[str, str]:
+    """plugin-copy parity for one orch profile. (status, detail).
+
+    Two-way compare first (profile vs root — a real per-profile fault wins
+    the name), then the payload-source compare the audit's F2 proved was
+    missing: root vs the repo tree install_payload.py deploys from
+    (``tests/`` excluded — the payload strips them, so they are not drift).
+    Fleet-wide consistent staleness — every copy stale the SAME way — is
+    only visible to this third comparison.
+    """
     root_files = _sha256_py_files(root_home / "plugins" / PLUGIN)
     if root_files is None:
         return "root-missing", f"root has no plugins/{PLUGIN}"
@@ -156,7 +183,21 @@ def assert_plugin_copy(root_home: Path, profile_name: str) -> tuple[str, str]:
         if root_files.get(f) != prof_files.get(f))
     if drift:
         return "drift", f"{len(drift)} file(s) differ: {', '.join(drift[:5])}"
-    return "ok", f"{len(root_files)} .py files identical"
+    if payload_source is None:
+        payload_source = _default_payload_source()
+    src_files = {rel: sha for rel, sha in
+                 (_sha256_py_files(payload_source) or {}).items()
+                 if not rel.startswith("tests/")}
+    if not src_files:
+        return "ok", (f"{len(root_files)} .py files identical; "
+                      "payload-source-absent (repo-vs-deployed not checked)")
+    stale = sorted(f for f in src_files if root_files.get(f) != src_files[f])
+    if stale:
+        return ("payload-stale",
+                f"deployed tree lags payload source by {len(stale)} "
+                f"file(s): {', '.join(stale[:5])} — re-run hscc bootstrap "
+                "(install_payload.py) to deploy")
+    return "ok", f"{len(root_files)} .py files identical (payload parity)"
 
 
 #: Program for sdk-init, run as ``python -I -c <src> <throwaway-db>``. Mirrors
@@ -308,12 +349,16 @@ def _default_runner(*args, **kwargs):
 
 def verify(hermes_home: Path, *, run: Runner | None = None,
            envs: list[str | os.PathLike] | None = None,
-           live_db: Path | None = None) -> dict:
+           live_db: Path | None = None,
+           payload_source: Path | None = None) -> dict:
     """Run every assert. Hermetic under an injected ``run``/``envs``.
 
     ``envs`` overrides the live-environment enumeration (tests); ``live_db``
     overrides the live db path (tests; production: HSCC_MEMORI_DB_PATH env
     > ``<hermes_home>/memori_byodb.db``, the same resolution the plugin uses).
+    ``payload_source`` overrides the plugin payload source root for the
+    plugin-copy assert (tests; production: ``_default_payload_source()``,
+    i.e. REPO_ROOT env > the bootstrap dir's parent).
     """
     run = run or _default_runner
     hermes_home = Path(hermes_home).expanduser()
@@ -338,9 +383,10 @@ def verify(hermes_home: Path, *, run: Runner | None = None,
             warnings.append(f"profile={name} assert=provider-set: provider is "
                             f"{detail!r}, not {MEMORY_PROVIDER!r} — left as "
                             "the operator set it")
-        status, detail = assert_plugin_copy(hermes_home, name)
+        status, detail = assert_plugin_copy(hermes_home, name,
+                                            payload_source=payload_source)
         entry["plugin-copy"] = {"status": status, "detail": detail}
-        if status in ("missing", "drift", "root-missing"):
+        if status in ("missing", "drift", "root-missing", "payload-stale"):
             failures.append(f"profile={name} assert=plugin-copy: {detail}")
         profiles[name] = entry
 
@@ -387,8 +433,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--hermes-home",
                     default=os.environ.get("HERMES_HOME",
                                            str(Path.home() / ".hermes")))
+    ap.add_argument("--payload-source", default=None,
+                    help="Plugin payload dir to compare the DEPLOYED tree "
+                         "against (default: _default_payload_source() — "
+                         "REPO_ROOT env > this bootstrap dir's parent /"
+                         "memori_byodb, install_payload.py's own resolution)")
     args = ap.parse_args(argv)
-    report = verify(Path(args.hermes_home).expanduser())
+    source = (Path(args.payload_source).expanduser() if args.payload_source
+              else _default_payload_source())
+    report = verify(Path(args.hermes_home).expanduser(), payload_source=source)
     print(json.dumps(report))
     return 0 if report["ok"] else 1
 

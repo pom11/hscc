@@ -28,13 +28,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import assert_memori_fleet as amf  # noqa: E402
 
 
-def _plugin(base_root: Path, rel: str, files: dict[str, str]):
-    base = base_root / rel / amf.PLUGIN
+def _plugin(base: Path, rel: str, files: dict[str, str]):
+    base = base / rel / amf.PLUGIN
     for name, content in files.items():
         f = base / name
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(content)
     return base
+
+
+def _payload(plugin_dir: Path, files: dict[str, str]):
+    """Files under a PAYLOAD dir addressed directly (F1/F2 compares the
+    deployed root tree against <payload>/??.py — payload_source resolves to
+    a memori_byodb/ dir itself)."""
+    for name, content in files.items():
+        f = plugin_dir / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(content)
+    return plugin_dir
 
 
 class FakeRunner:
@@ -67,22 +78,21 @@ def test_fleet_stale_copies_now_name_payload_stale(tmp_path):
     passes green — these two asserts are the repro and its inversion."""
     stale = {"__init__.py": "DEC-16\n", "local_augmentation.py": "OLD\n"}
     home = _home(tmp_path, stale, dict(stale))
-    src = tmp_path / "repo"
-    _plugin(src, "", {"__init__.py": "DEC-16\n",
-                      "local_augmentation.py": "FIXED #1036\n"})
+    src = _payload(tmp_path / "repo" / amf.PLUGIN,
+                   {"__init__.py": "DEC-16\n",
+                    "local_augmentation.py": "FIXED #1036\n"})
     rep = _verify(home, source_root=src)
     st = rep["profiles"]["hscc-orch"]["plugin-copy"]
     assert st["status"] == "payload-stale", st
     assert "local_augmentation.py" in st["detail"]
-    assert any("assert=plugin-copy" in f and "payload-stale" in f
+    assert any("profile=hscc-orch assert=plugin-copy" in f
                for f in rep["failures"]), rep["failures"]
     assert not rep["ok"]
 
 
 def test_deployed_tree_matching_payload_is_ok(tmp_path):
     home = _home(tmp_path, {"__init__.py": "X\n"}, {"__init__.py": "X\n"})
-    src = tmp_path / "repo"
-    _plugin(src, "", {"__init__.py": "X\n"})
+    src = _payload(tmp_path / "repo" / amf.PLUGIN, {"__init__.py": "X\n"})
     rep = _verify(home, source_root=src)
     assert rep["profiles"]["hscc-orch"]["plugin-copy"]["status"] == "ok"
     assert rep["ok"], rep["failures"]
@@ -92,8 +102,8 @@ def test_tests_dir_is_not_drift(tmp_path):
     """install_payload strips tests/ from the deployed copy — a payload tree
     carrying tests must never read as deployed drift."""
     home = _home(tmp_path, {"__init__.py": "X\n"}, {"__init__.py": "X\n"})
-    src = tmp_path / "repo"
-    _plugin(src, "", {"__init__.py": "X\n", "tests/test_x.py": "T\n"})
+    src = _payload(tmp_path / "repo" / amf.PLUGIN,
+                   {"__init__.py": "X\n", "tests/test_x.py": "T\n"})
     rep = _verify(home, source_root=src)
     assert rep["profiles"]["hscc-orch"]["plugin-copy"]["status"] == "ok"
 
@@ -102,8 +112,7 @@ def test_source_profile_drift_still_wins(tmp_path):
     """The pre-existing profile→root compare keeps its exact semantics; the
     payload compare is additive and only runs once copies agree."""
     home = _home(tmp_path, {"__init__.py": "A\n"}, {"__init__.py": "B\n"})
-    src = tmp_path / "repo"
-    _plugin(src, "", {"__init__.py": "A\n"})
+    src = _payload(tmp_path / "repo" / amf.PLUGIN, {"__init__.py": "A\n"})
     rep = _verify(home, source_root=src)
     st = rep["profiles"]["hscc-orch"]["plugin-copy"]
     assert st["status"] == "drift" and "__init__.py" in st["detail"]
@@ -147,4 +156,5 @@ def test_main_passes_resolved_source(monkeypatch, tmp_path):
     monkeypatch.setattr(amf, "verify", fake_verify)
     rc = amf.main(["--hermes-home", str(tmp_path)])
     assert rc == 0
-    assert seen["payload_source"] == Path(amf.__file__).resolve().parents[0].parent
+    assert seen["payload_source"] == amf._default_payload_source()
+    assert seen["payload_source"].name == amf.PLUGIN
