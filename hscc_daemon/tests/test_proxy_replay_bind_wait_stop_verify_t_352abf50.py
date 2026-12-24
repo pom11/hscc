@@ -90,10 +90,18 @@ class _Spawned:
 
 @pytest.fixture
 def fake_spawn(monkeypatch, tmp_state):
-    """Detach seam: no child is ever created; the log dir exists."""
+    """Detach seam: no child is ever created; the log dir exists.
+
+    t_c55dd0fd (F1): verification now proves IDENTITY — the owner's chain
+    must reach the spawn PID. These rigs are 4101/4102-style numbers that
+    are not real processes, so the ancestry table is a rig too: the CHILD
+    that binds :4000 is a depth-1 descendant of the fake replay child.
+    """
     monkeypatch.setattr(health, "_proxy_launch_env", lambda: {})
     monkeypatch.setattr(health, "_proxy_popen",
                         lambda argv, **k: _Spawned())
+    monkeypatch.setattr(health, "_proc_ppid",
+                        lambda pid: _Spawned.pid if pid == CHILD else None)
     return _Spawned
 
 

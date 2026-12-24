@@ -2678,14 +2678,17 @@ def _proxy_spawn_detached(argv, popen=None):
 
 
 def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
-                             sleep_fn=None, popen=None, time_fn=None):
+                             sleep_fn=None, popen=None, time_fn=None,
+                             ppid_fn=None):
     """Replay the recorded argv detached, then OBSERVE the port again.
 
     Success is only ``verified`` when a listener is visible on :4000 after the
-    spawn. A child that was merely issued is ``pending`` — never reported as a
-    live proxy. The wait is bounded and polls only while the port is unowned;
-    the spawned process is already in its own session, so a parent that dies
-    during the wait cannot cancel the restart.
+    spawn AND its parent chain proves it is the replay child or one of its
+    bounded descendants (F1 — presence without identity is the orphan's
+    signature, not recovery). A child that was merely issued is ``pending`` —
+    never reported as a live proxy. The wait is bounded and polls only while
+    the port is unowned; the spawned process is already in its own session, so
+    a parent that dies during the wait cannot cancel the restart.
 
     THE BOUND IS PROXY_REPLAY_BIND_WAIT_S (t_352abf50), the fleet-measured
     40-60 s start with a generous envelope — NOT the 20 s command-verify wait.
@@ -2709,23 +2712,50 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
     deadline = clock() + wait
     listen = listener_fn or _proxy_listener
     sleep = sleep_fn or time.sleep
-    owner, _cmd = listen()
+    owner, owner_cmd = listen()
     while owner is None and clock() < deadline:
         sleep(1.0)
-        owner, _cmd = listen()
+        owner, owner_cmd = listen()
     result["port_owner"] = owner
-    result["verified"] = owner is not None
-    result["healthy"] = owner is not None
+    # PRESENCE IS NOT IDENTITY (AUDIT-proxy-watchdog F1). Every other repair
+    # path verifies WHO owns :4000, not merely THAT someone does: the orphan
+    # repair proves the owner via the same tri-state upward walk
+    # (:func:`_pid_ancestry_walk`), the adopt accepts only
+    # PROXY_TRUSTED_KINDS, the reap refuses on an unreadable chain. This
+    # verifier used to stop at ``owner is not None``, which let an UNTRACKED
+    # foreign listener resolve the replay VERIFIED — clearing the durable
+    # failed-replay streak and reporting a tick OK while the replayed child
+    # bound some other port (the 2026-10-15 orphan shape). An owner whose
+    # chain does not reach this replay's spawn PID is not recovery: leave
+    # the row unverified so the streak survives and the next tick re-observes.
+    verified = False
+    if owner is not None:
+        ours, _depth = _pid_ancestry_walk(owner, spawn.get("pid"),
+                                          ppid_fn=ppid_fn)
+        verified = ours is True
+        if ours is None:
+            result["identity"] = "unverified"
+        elif not verified:
+            result["identity"] = "foreign"
+    result["verified"] = verified
+    result["healthy"] = verified
     result["proxy_down"] = owner is None
-    result["ok"] = owner is not None
+    result["ok"] = verified
     if owner is None:
         result["output"] = (f"detached replay PID {spawn.get('pid')} did not "
                             f"bind :{PROXY_PORT} within {wait:g}s "
                             f"(replay bind deadline exceeded; "
                             f"log: {spawn.get('log')})")
-    else:
+    elif verified:
         result["output"] = (f"detached replay PID {spawn.get('pid')} is "
                             f"listening on :{PROXY_PORT} (owner PID {owner})")
+    else:
+        result["output"] = (
+            f"detached replay PID {spawn.get('pid')} is NOT PROVEN to own "
+            f":{PROXY_PORT} — the port owner PID {owner} ({owner_cmd!r}) has "
+            "a parent chain that does not reach the replay child, so the "
+            "replay is not verified (the orphan posture: a foreign listener "
+            "is never trusted)")
     return result
 
 
