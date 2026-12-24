@@ -1036,6 +1036,31 @@ def scan_blob_names(rel, data, patterns):
     return offenders
 
 
+def path_name_offenders(rels, patterns):
+    """PRIVATE-NAME offenders for the PATHS themselves — value-free.
+
+    (t_ccb2b95c F-2) A tracked path is as public as its content: git
+    ls-files, GitHub's tree UI, and every clone's directory listing all
+    expose it, and the AI-name class already flags ``path: (file name)``.
+    The names class must honour the same population with the same
+    ``private_name_patterns`` detector — no second matcher.
+
+    The offender line masks the matched span: unlike an AI name (a public
+    word), a banned private name IS the leak, so no report may echo it
+    (the pin: the names report never carries the value).
+    """
+    offenders = []
+    for rel in rels:
+        masked, hit = rel, False
+        for pat in patterns:
+            if pat.search(masked):
+                masked = pat.sub(lambda m: "*" * len(m.group(0)), masked)
+                hit = True
+        if hit:
+            offenders.append(f"{masked}: {MSG_CLASS_PRIVATE_NAME} (in file name)")
+    return offenders
+
+
 def scan_paths_names(root, rels, patterns, read=None):
     """Name offenders across ``rels`` (relative to ``root``) from disk.
 
@@ -1063,8 +1088,14 @@ def scan_paths_names(root, rels, patterns, read=None):
 
 
 def scan_tracked_names(repo, patterns):
-    """Name offenders over the tracked tree (mirrors ``scan_tracked``)."""
-    return scan_paths_names(repo, tracked_paths(repo), patterns)
+    """Name offenders over the tracked tree (mirrors ``scan_tracked``).
+
+    Population = the tracked PATHS (F-2) plus the content of exactly the
+    files the public scan reads — never one more file read.
+    """
+    rels = tracked_paths(repo)
+    return (path_name_offenders(rels, patterns)
+            + scan_paths_names(repo, rels, patterns))
 
 
 def scan_staged_names(repo, patterns):
@@ -1075,10 +1106,11 @@ def scan_staged_names(repo, patterns):
     scrubbed worktree over a dirty committed blob.
     """
     rels = staged_paths(repo)
-    return [o
-            for rel, blob in staged_blobs(repo, rels).items()
-            if not is_build_artefact(rel)   # refused by name by the public gate
-            for o in scan_blob_names(rel, blob, patterns)]
+    return path_name_offenders(rels, patterns) + [
+        o
+        for rel, blob in staged_blobs(repo, rels).items()
+        if not is_build_artefact(rel)   # refused by name by the public gate
+        for o in scan_blob_names(rel, blob, patterns)]
 
 
 def main(argv=None):

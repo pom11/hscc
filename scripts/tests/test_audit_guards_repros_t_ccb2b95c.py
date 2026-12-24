@@ -115,9 +115,6 @@ def _names_mode(repo: Path, tmp_path: Path):
                        "--names-file", str(names), cwd=repo)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F2: banned name in "
-                   "a tracked file PATH passes the tree names scan (rc 0) — "
-                   "scan_blob_names reads content lines only")
 def test_f2_banned_name_in_file_path_must_be_caught(sandbox, tmp_path):
     (sandbox / "notes.md").write_text("all clear\n", encoding="utf-8")
     _git(sandbox, "add", "notes.md")
