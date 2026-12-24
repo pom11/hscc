@@ -276,6 +276,7 @@ class MemoriBYODBClient:
     def curation_compact(self, params: dict[str, Any]) -> dict[str, Any]:
         from . import curation
 
+        after_id = params.get("after_id")
         return curation.compact_facts(
             self.db_path,
             threshold=float(
@@ -285,6 +286,7 @@ class MemoriBYODBClient:
             apply=bool(params.get("apply")),
             keep=params.get("keep", "newest"),
             max_facts=int(params.get("max_facts", curation.MAX_PAIRWISE_FACTS)),
+            after_id=None if after_id is None else int(after_id),
         )
 
     def shutdown(self) -> None:

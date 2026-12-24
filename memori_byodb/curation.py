@@ -41,11 +41,13 @@ DEFAULT_MODEL = "all-MiniLM-L6-v2"
 DEFAULT_SIMILARITY_THRESHOLD = 0.92
 SNIPPET_CHARS = 120
 MAX_PAGE = 200
-# Upper bound on how many facts ONE compact_facts run may pairwise-scan.
+# Upper bound on how many facts ONE compact_facts run WINDOW pairwise-scans.
 # The grouping is pure-Python O(n^2) cosine (deliberately — NO faiss or any
 # other vector-index dependency rides in for it), so an unbounded sweep over
-# a growing store is a quadratic cliff. Beyond the cap compact REFUSES with
-# an explicit over-cap result; narrow with `entity=` or raise `max_facts`.
+# a growing store is a quadratic cliff. This is a PER-WINDOW bound, not a
+# whole-store veto: a store larger than the cap is swept in `after_id`-
+# paginated windows (1057-F4 — a 2000-store veto against a 47k-fact store
+# made the documented compaction path permanently unrunnable).
 MAX_PAIRWISE_FACTS = 2000
 
 
@@ -421,6 +423,7 @@ def compact_facts(
     apply: bool = False,
     keep: str = "newest",
     max_facts: int = MAX_PAIRWISE_FACTS,
+    after_id: int | None = None,
 ) -> dict[str, Any]:
     """Find near-duplicate facts by embedding similarity; optionally merge them.
 
@@ -429,49 +432,51 @@ def compact_facts(
     ``date_created`` unless ``keep='oldest'``) and drops the rest, behind a
     verified timestamped backup. Facts are only ever merged within one entity.
 
-    ``max_facts`` (default ``MAX_PAIRWISE_FACTS`` = 2000) caps how many
-    selected facts the O(n^2) pure-Python grouping may scan — deliberately
-    no faiss dependency. Past the cap the run REFUSES with an explicit
-    ``over_cap`` result before materialising or scanning anything; narrow
-    with ``entity=`` or raise ``max_facts`` to proceed.
+    WINDOWED SWEEP (1057-F4). ``max_facts`` (default ``MAX_PAIRWISE_FACTS`` =
+    2000) bounds how many facts ONE run materialises and pairwise-scans —
+    deliberately, no faiss dependency. It is a per-window bound, NOT a
+    whole-store veto: when more facts match, the run takes the FIRST
+    ``max_facts`` of them in id order (after ``after_id``, when given), does
+    its work on that window, and reports ``has_more=True`` with
+    ``next_cursor`` so the caller can page forward until a window reports
+    ``has_more=False``. The old whole-store refusal was the 1057-F4 defect:
+    the fleet's single real entity holds 47k+ facts, so a 2000-store veto
+    made the documented compaction path permanently unrunnable.
+    KNOWN LIMIT of windowing, pinned by
+    ``tests/test_memori_curation.py::test_compact_window_boundary_pair_is_a_named_limit``:
+    facts on opposite sides of a window boundary are never compared in the
+    same pass — a full store-wide pass at one window is still correct for
+    stores that fit one window, and id-ordered windows keep the usual
+    same-session duplicate clusters together.
     """
     if keep not in ("newest", "oldest"):
         return {"error": "keep must be 'newest' or 'oldest'"}
     threshold = float(threshold)
     max_facts = max(1, int(max_facts))
+    after_id = None if after_id is None else int(after_id)
 
     with _connect(db_path) as conn:
-        where_sql = ""
+        conds: list[str] = []
         params: list[Any] = []
         if entity:
-            where_sql = " WHERE e.external_id = ?"
+            conds.append("e.external_id = ?")
             params.append(entity)
-        # Cheap count FIRST: over-cap runs refuse before pulling rows, let
-        # alone scanning them pairwise.
-        selected = conn.execute(
-            "SELECT count(*) FROM memori_entity_fact f "
-            "LEFT JOIN memori_entity e ON e.id = f.entity_id" + where_sql,
-            params,
-        ).fetchone()[0]
-        if selected > max_facts:
-            return {
-                "error": (
-                    f"over cap: {selected} facts selected exceeds max_facts="
-                    f"{max_facts}; refusing the O(n^2) pairwise scan — narrow "
-                    "with entity= or raise max_facts"
-                ),
-                "over_cap": True,
-                "facts": selected,
-                "max_facts": max_facts,
-                "apply": bool(apply),
-            }
+        if after_id is not None:
+            conds.append("f.id > ?")
+            params.append(after_id)
+        where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
+        # Fetch the window + ONE row: the extra row answers has_more without
+        # ever materialising past the cap, let alone scanning it pairwise.
         rows = conn.execute(
             "SELECT f.id, f.entity_id, f.content, f.content_embedding, f.date_created "
             "FROM memori_entity_fact f "
             "LEFT JOIN memori_entity e ON e.id = f.entity_id" + where_sql +
-            " ORDER BY f.id",
-            params,
+            " ORDER BY f.id LIMIT ?",
+            params + [max_facts + 1],
         ).fetchall()
+        has_more = len(rows) > max_facts
+        if has_more:
+            rows = rows[:max_facts]
 
         date_of = {row["id"]: row["date_created"] for row in rows}
         groups, skipped = _group_near_dupes(rows, threshold)
@@ -489,6 +494,9 @@ def compact_facts(
 
         report: dict[str, Any] = {
             "threshold": threshold,
+            "scanned": len(rows),
+            "has_more": has_more,
+            "next_cursor": rows[-1]["id"] if has_more else None,
             "groups": len(plan),
             "droppable": len(drop),
             "skipped_no_embedding": skipped,

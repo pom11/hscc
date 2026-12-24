@@ -537,8 +537,8 @@ def test_compact_apply_per_window_drops_only_inside_the_window(tmp_path):
     assert len(_backups(db)) == 1
 
     out2 = cur.compact_facts(db, threshold=0.92, max_facts=2, after_id=2, apply=True)
-    assert out2["dropped"] == 0 and "backup" not in out2   # nothing to drop -> no write
-    assert len(_backups(db)) == 1
+    assert out2["droppable"] == 0 and "dropped" not in out2 and "backup" not in out2
+    assert len(_backups(db)) == 1   # nothing to drop -> no write, no backup
 
 
 def test_compact_window_boundary_pair_is_a_named_limit(tmp_path):

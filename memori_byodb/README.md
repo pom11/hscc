@@ -28,8 +28,10 @@ plugin API — `register(ctx)` calls
   dry-run by default where meaningful and snapshot the DB to a verified
   timestamped `<db>.bak-<stamp>` sibling (sqlite3 online `backup()` API,
   gated on `PRAGMA integrity_check` of the backup) BEFORE any write.
-  `memori_byodb_compact`'s pairwise scan is pure Python, capped at
-  `max_facts` per run (default 2000) — no vector-index dependency.
+  `memori_byodb_compact`'s pairwise scan is pure Python, bounded to
+  `max_facts` facts per run WINDOW (default 2000) — no vector-index
+  dependency. A larger store is swept in `after_id`-paginated windows
+  (1057-F4): a run reports `has_more` + `next_cursor` instead of refusing.
 
 ## Configuration
 
