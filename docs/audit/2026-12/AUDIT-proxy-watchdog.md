@@ -227,3 +227,36 @@ issues no command; F1's only spawn path was the fake.
    streak should split per-path); decide at fix time — naming it here is a
    design call for that card.
 4. F4 one-line text fix + decide whether proxy-replay.log rotates.
+
+## Fix pass (this PR, 2026-12-24)
+
+The reviewer 12-24 order turned this audit doc PR into the fix card. Status
+per finding, one commit per finding-file; each repro was authored on this
+branch (this audit committed none, per its own rule) and is green:
+
+- **F1 — FIXED.** `_proxy_replay_and_verify` verifies via the same
+  tri-state `_pid_ancestry_walk` every other identity verdict uses
+  (owner == replay child or a bounded descendant of it). Foreign or
+  unproven => not verified; the output names the real owner instead of
+  attributing its socket to the replay PID.
+  Pin: `hscc_daemon/tests/test_proxy_replay_identity_f1_t_c55dd0fd.py`.
+- **F2 — FIXED, runtime pin shipped** (the green assertion pair LEFT by
+  this audit): the in-flight observation branch consults the same walk
+  against the recorded replay PID; a foreign owner resolves the tick NOT
+  verified, no second spawn, no re-strike.
+  Pin: `test_health.py::TestProxyLivenessReplay::test_foreign_owner_during_the_replay_window_never_verifies`.
+- **F3 — FIXED, design call taken here** (LEFT-3's minimal half): a
+  handled scoped tick leaves the global streak exactly as found — not
+  incremented (not a failed relaunch), not cleared (no gateway verdict
+  was proven). Per-path streak splitting stays a named future design,
+  not done here.
+  Pin: `hscc_daemon/tests/test_proxy_scoped_streak_f3_t_c55dd0fd.py`.
+- **F4 — TEXT FIXED** (the path is now the writer's real path).
+  **LEFT OPEN:** whether `proxy-replay.log` rotates (append-only inside
+  STATE_DIR, nothing prunes it — belongs to its own card).
+  Pin: `test_verify_w4_blind_spots.py::TestCheckProxyWatchdog::test_next_step_names_where_the_replay_log_ACTUALLY_lives`.
+- **F5 — standing rule honored, no shipped-code fix.** The defect was
+  repro discipline, not product code; every rig added by this fix pass
+  stubs `_proxy_popen`/`run_cmd` and (F1) asserts the spawn fake was the
+  path taken. No test on this branch touches :4000, sparkrun state, or
+  launchctl — the suite's sparkrun-fence conftest reports 0 real execs.
