@@ -4201,12 +4201,26 @@ def check_proxy(pause_directory=None):
             replay_argv = list(inflight.get("argv") or [])
             replay_pid = inflight.get("pid")
             owner, owner_cmd = _proxy_listener()
-            verified = owner is not None
+            # IDENTITY, NOT PRESENCE (AUDIT-proxy-watchdog F2 — the same law
+            # as the replay branch, this tick's other half): the invariant at
+            # :4534-4535 is "observing THE RECORDED CHILD on the port is
+            # recovery". A foreign PID that binds :4000 during the replay
+            # window used to resolve this row verified AND print a line
+            # attributing another process's socket to the replay child. One
+            # walk, same tri-state as every other identity verdict.
+            verified = False
+            identity = None
+            if owner is not None:
+                ours, _depth = _pid_ancestry_walk(owner, replay_pid)
+                verified = ours is True
+                identity = ("verified" if verified else
+                            "unverified" if ours is None else "foreign")
             replay = {
                 "ok": verified, "healthy": verified, "verified": verified,
-                "proxy_down": not verified, "argv": replay_argv,
+                "proxy_down": owner is None, "argv": replay_argv,
                 "port_owner": owner, "spawn_pid": replay_pid,
-                "log": inflight.get("log"), "output": ""}
+                "log": inflight.get("log"), "output": "",
+                "identity": identity}
             r = replay
             if verified:
                 replay["output"] = (
@@ -4214,6 +4228,16 @@ def check_proxy(pause_directory=None):
                     f":{PROXY_PORT} (owner PID {owner})")
                 message = (f"replay PID {replay_pid} now listening on "
                            f":{PROXY_PORT} — verified without another spawn")
+            elif owner is not None:
+                replay["output"] = (
+                    f"in-flight replay PID {replay_pid} does NOT own "
+                    f":{PROXY_PORT} — the port owner PID {owner} "
+                    f"({owner_cmd!r}) has a parent chain that does not reach "
+                    "the replay child, so this tick verifies nothing and "
+                    "spawns nothing (no second proxy over a foreign socket)")
+                message = ("in-flight replay NOT verified — a port owner "
+                           f"{identity} against the recorded child "
+                           f"{replay_pid}; observing only, no second spawn")
             else:
                 replay["output"] = (
                     f"in-flight replay PID {replay_pid} still has not bound "

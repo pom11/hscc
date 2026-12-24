@@ -3354,13 +3354,22 @@ class TestProxyLivenessReplay:
         monkeypatch.setattr(health, "emit_event", lambda *a, **kw: None)
         return health, state_dir
 
-    def _popen(self, health, monkeypatch, calls, *, player=None):
+    def _popen(self, health, monkeypatch, calls, *, player=None,
+               ppid_table=None):
         def fake_popen(argv, **kwargs):
             calls.append((list(argv), dict(kwargs)))
             if player is not None:
                 player()
             return type("_Proc", (), {"pid": 8888})()
         monkeypatch.setattr(health, "_proxy_popen", fake_popen)
+        # AUDIT-proxy-watchdog F1/F2: replay/in-flight VERIFICATION is an
+        # identity walk from the port owner up to the recorded replay child.
+        # These rigs are 777/8888-shaped PIDs that are not real processes, so
+        # the ancestry table is a rig too: 777 is the fake replay child's
+        # depth-1 litellm child unless a test names another table.
+        monkeypatch.setattr(health, "_proc_ppid",
+                            ppid_table or (lambda pid: 8888 if pid == 777
+                                           else None))
 
     @staticmethod
     def _state(state_dir):
@@ -3561,6 +3570,54 @@ class TestProxyLivenessReplay:
         assert st["restart_argv"] == self.RECORDED
         assert "relaunch_streak" not in st, \
             "a verified listener must reset the failed-replay streak"
+
+    def test_foreign_owner_during_the_replay_window_never_verifies(
+            self, tmp_hfcc_dir, monkeypatch):
+        """AUDIT-proxy-watchdog F2 (the runtime pin LEFT by the audit): a
+        FOREIGN PID that owns :4000 while the replay child is in flight used
+        to resolve this tick verified — clearing nothing it owns and printing
+        a line attributing another process's socket to the replay PID. The
+        row must say NOT verified, name the real owner, and spawn nothing."""
+        health, state_dir = self._rig(
+            tmp_hfcc_dir, monkeypatch, listener=None, tracked=4242)
+        monkeypatch.setattr(health, "PROXY_REPAIR_VERIFY_WAIT_S", 0.0)
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 0.0)
+        owner = {"value": (None, None)}
+        monkeypatch.setattr(health, "_proxy_listener",
+                            lambda: owner["value"])
+        monkeypatch.setattr(health, "_proxy_pid_alive",
+                            lambda pid: int(pid) == 8888)
+        assert health.record_proxy_launch_argv(self.RECORDED) is not None
+        calls = []
+        # The foreign chain COMPLETES at a root without 8888 -> proven
+        # foreign (not the unreadable-table shape).
+        self._popen(health, monkeypatch, calls, ppid_table=(
+            lambda pid: 500 if pid == 31337 else 1))
+
+        assert health.check_proxy() is False
+        assert len(calls) == 1
+        monkeypatch.setattr(health, "PROXY_REPLAY_BIND_WAIT_S", 120.0)
+        monkeypatch.setattr(health, "_proxy_clock",
+                            self._clock_at_issued(state_dir, 5))
+        # The foreign listener grabs :4000 during the replay window.
+        owner["value"] = (31337, "other-gateway --port 4000")
+        assert health.check_proxy() is False
+        assert len(calls) == 1, "a foreign owner triggered a second spawn"
+        st = self._state(state_dir)
+        assert st["restart_state"] == "issued"
+        assert st["restart_verified"] is False
+        assert st["liveness"]["listening_pid"] == 31337
+        # The false identity line is gone: the row never claims replay PID
+        # 8888 "is listening" over a socket 31337 owns.
+        assert "8888 is listening" not in st["message"]
+        assert "does NOT own" in st["message"] or "NOT verified" in st["message"]
+        # Port-held-but-foreign is NOT the proxy_down shape, and a no-spawn
+        # observed tick neither strikes nor alerts.
+        assert st["proxy_down"] is False
+        # Tick 1's deadline-exceeded replay legitimately struck 1; the
+        # foreign-owner observation tick is no-spawn — the carry rule
+        # (inflight_observed) must keep that count, never re-strike.
+        assert st["relaunch_streak"] == 1
 
     def test_dead_child_and_free_port_allows_exactly_one_new_spawn(
             self, tmp_hfcc_dir, monkeypatch):
