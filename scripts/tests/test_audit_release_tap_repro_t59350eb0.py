@@ -34,10 +34,6 @@ FORMULA_2_22 = (
 )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT t_59350eb0 F3: rewrite_formula has no monotonicity guard — "
-           "a stale/older tag silently downgrades the public formula")
 def test_r1_bump_formula_rewrite_must_refuse_downgrade():
     """Correct law: a downgrade pin (2.22.0 formula -> 2.10.0) is REFUSED —
     no changes applied and the pinned version never regresses."""
