@@ -112,22 +112,36 @@ def step(name: str, steps: list[dict], fn, *args, **kwargs):
 
 
 def ensure_clone(workdir: Path, ref: str) -> Path:
-    """Clone (or re-checkout) the pristine tag; verify it is EXACTLY the tag."""
+    """Clone (or re-checkout) the pristine tag; verify it is EXACTLY the tag.
+
+    Proof is SHA identity, never ``git describe``: a release commit can carry
+    several names (v1.1.0 measured 2026-12-24: ``v1.1.0``, ``rc.2-v1.1.0`` and
+    ``canary.20261223T203905Z-v1.1.0`` all point at one commit), and describe
+    answers with one of the others — correct repo, wrong name, false FAIL.
+    ``<ref>^{commit}`` equality + detached HEAD + a clean porcelain is the
+    exact, name-agnostic law.
+    """
     clone = workdir / "hermes-agent"
     if not (clone / ".git").is_dir():
         res = _run(["git", "clone", "--depth", "1", "--branch", ref, HERMES_REPO, str(clone)])
         if res.returncode != 0:
             raise RuntimeError(f"clone failed: {res.stderr.strip()[-400:]}")
     else:
-        for argv in (["git", "fetch", "--depth", "1", "origin", f"+{ref}:{ref}"],
-                     ["git", "checkout", "--detach", ref],
+        for argv in (["git", "fetch", "--depth", "1", "--force", "origin", "tag", ref],
+                     ["git", "checkout", "--force", "--detach", f"refs/tags/{ref}"],
                      ["git", "clean", "-fd"]):
             res = _run(argv, cwd=clone)
             if res.returncode != 0:
                 raise RuntimeError(f"{argv[1]} failed: {res.stderr.strip()[-400:]}")
-    described = _run(["git", "describe", "--tags", "--exact-match"], cwd=clone)
-    if described.returncode != 0 or described.stdout.strip() != ref:
-        raise RuntimeError(f"clone is not exactly {ref}: {described.stdout.strip()!r}")
+    tag_sha = _run(["git", "rev-parse", "--quiet", "--verify", f"{ref}^{{commit}}"], cwd=clone)
+    head = _run(["git", "rev-parse", "HEAD"], cwd=clone)
+    if tag_sha.returncode != 0 or not tag_sha.stdout.strip():
+        raise RuntimeError(f"ref '{ref}' does not resolve to a commit in the clone")
+    if head.stdout.strip() != tag_sha.stdout.strip():
+        raise RuntimeError(f"clone is not at {ref}: HEAD {head.stdout.strip()[:12]} "
+                           f"!= {ref} {tag_sha.stdout.strip()[:12]}")
+    if _run(["git", "symbolic-ref", "-q", "HEAD"], cwd=clone).returncode == 0:
+        raise RuntimeError("clone HEAD is a branch, not the detached tag")
     dirty = _run(["git", "status", "--porcelain"], cwd=clone)
     if dirty.stdout.strip():
         raise RuntimeError(f"clone is not pristine:\n{dirty.stdout[:400]}")
@@ -154,13 +168,25 @@ def make_venv(clone: Path, reuse: bool) -> Path:
     return python
 
 
+def _orchpad_plugin_dir(clone: Path) -> Path | None:
+    """The plugin directory the orchpad DISTRIBUTION ships (there is no
+    in-repo ``orchpad/`` — the plugin lives inside the pinned wheel tree),
+    resolved from the run's own venv, never from a guessed path."""
+    for site in sorted((clone / ".venv" / "lib").glob("python*/site-packages")):
+        candidate = site / "orchpad" / "hermes_plugin"
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
 def install_plugin_requirements(clone: Path, venv_python: Path, uv: str | None,
                                 steps: list) -> None:
     """Land every dependency the three plugins need, THROUGH the owning seams.
 
     ``memori`` SDK + friends  → ``ensure_memori_sdk.PINS`` via its own
     ``install()``/``has_sdk()`` (the 1076 truth: one resolver, one pin table).
-    ``orchpad``               → ``install_orchpad.PIN`` (the tag pin).
+    ``orchpad``               → ``install_orchpad.install_package()`` — the
+    seam's own command, ``--no-deps`` included, never a re-assembled pip line.
     in-manifest pip deps      → each plugin's own ``plugin.yaml``.
     """
 
@@ -171,14 +197,14 @@ def install_plugin_requirements(clone: Path, venv_python: Path, uv: str | None,
         if res.returncode != 0:
             raise RuntimeError(f"{label} install failed: {(res.stderr or res.stdout).strip()[-400:]}")
 
-    def _manifest_reqs(slug: str) -> list[str]:
-        text = (REPO_ROOT / slug / "plugin.yaml").read_text(encoding="utf-8")
+    def _manifest_reqs(plugin_dir: Path) -> list[str]:
+        text = (plugin_dir / "plugin.yaml").read_text(encoding="utf-8")
         block = re.search(r"^pip_dependencies:\n((?:[ \t]+- .*\n?)+)", text, re.M)
         return re.findall(r"-\s*(\S+)", block.group(1)) if block else []
 
     def _memori_sdk() -> str:
         sdk = _load_seam("ensure_memori_sdk")
-        for req in _manifest_reqs("memori_byodb"):
+        for req in _manifest_reqs(REPO_ROOT / "memori_byodb"):
             _pip([req], req)
         res = sdk.install(venv_python, uv=uv)
         if res.returncode != 0:
@@ -190,14 +216,20 @@ def install_plugin_requirements(clone: Path, venv_python: Path, uv: str | None,
 
     def _orchpad() -> str:
         seam = _load_seam("install_orchpad")
-        reqs = _manifest_reqs("orchpad") if (REPO_ROOT / "orchpad" / "plugin.yaml").exists() else []
+        res = seam.install_package(venv_python, uv=uv)
+        if getattr(res, "returncode", 1) != 0:
+            raise RuntimeError(f"install_orchpad.install_package failed: "
+                               f"{(getattr(res, 'stderr', '') or getattr(res, 'stdout', '') or '').strip()[-400:]}")
+        plugin_dir = _orchpad_plugin_dir(clone)
+        if plugin_dir is None:
+            raise RuntimeError("pinned orchpad installed but ships no orchpad/hermes_plugin dir")
+        reqs = _manifest_reqs(plugin_dir)
         if reqs:
             _pip(reqs, "orchpad manifest")
-        _pip([seam.PIN], "orchpad pin")
-        return f"installed {seam.PIN}"
+        return f"installed via seam.install_package({seam.PIN}); manifest reqs: {reqs}"
 
     step("deps: memori SDK via ensure_memori_sdk seam", steps, _memori_sdk)
-    step("deps: orchpad via install_orchpad PIN", steps, _orchpad)
+    step("deps: orchpad via install_orchpad seam", steps, _orchpad)
 
 
 # ---------------------------------------------------------------------------
@@ -293,14 +325,8 @@ def run_probes(clone: Path, venv_python: Path, fake_home: Path, steps: list) -> 
     probe = fake_home.parent / "probe" / "plugin_load_probe.py"
     probe.parent.mkdir(parents=True, exist_ok=True)
     probe.write_text(PROBE_SOURCE, encoding="utf-8")
-    orchpad_plugin = None
-    for site in sorted((clone / ".venv" / "lib").glob("python*/site-packages")):
-        candidate = site / "orchpad" / "hermes_plugin"
-        if candidate.is_dir():
-            orchpad_plugin = candidate
-            break
-
     targets = {slug: REPO_ROOT / dirname for slug, dirname in IN_REPO_PLUGINS.items()}
+    orchpad_plugin = _orchpad_plugin_dir(clone)
     if orchpad_plugin is not None:
         targets["orchpad"] = orchpad_plugin
 
