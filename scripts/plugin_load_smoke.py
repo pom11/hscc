@@ -370,7 +370,11 @@ def main(argv: list[str] | None = None) -> int:
                     help="keep an existing .venv (the default is a FRESH venv every run)")
     args = ap.parse_args(argv)
 
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.gettempdir()) / "hscc-plugin-load-smoke"
+    # Absolute, always: probes run with cwd=clone, and a relative venv path
+    # would resolve against the CHILD's cwd (measured 2026-12-24:
+    # FileNotFoundError on a perfectly good venv).
+    workdir = (Path(args.workdir) if args.workdir
+               else Path(tempfile.gettempdir()) / "hscc-plugin-load-smoke").resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     fake_home = workdir / "fake-home"
 

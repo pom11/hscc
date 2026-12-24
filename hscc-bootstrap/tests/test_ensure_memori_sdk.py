@@ -234,8 +234,21 @@ def test_failed_install_is_reported_not_hidden(tmp_path):
     assert "resolver said no" in report["environments"][0]["error"]
 
 
-def test_pins_keep_protobuf_out():
-    """protobuf<6 (memori's pin) would downgrade Hermes's protobuf 6 and break
-    google-api-core; the local BYODB path never imports it."""
-    assert not any(p.startswith("protobuf") for p in ems.PINS)
+def test_pins_carry_protobuf_at_the_hermes_version():
+    """PINS must ship protobuf==6.33.6 — the exact version every live Hermes
+    runtime venv (v1.0.8 lock) already runs memori 3.3.6 on.
+
+    The old law kept protobuf out because memori's own pin is ``protobuf<6``
+    and a resolver-driven downgrade past 6.0 would break Hermes'
+    google-api-core — that danger stands, an exact pin never moves anything
+    a healthy env already has. What was DISPROVEN (2026-12-24, pristine
+    v1.1.0 load smoke, t_36a13d5f): ``import memori.embeddings`` — the very
+    import has_sdk() probes, the first line of the plugin path — walks
+    ``memori/__init__ -> memori.llm._base: from google.protobuf import
+    json_format``. v1.1.0's frozen non-dev sync ships NO protobuf, so a
+    --no-deps memori is un-importable at cutover: the local BYODB path
+    does import protobuf, and the seam owns the pin that keeps it at
+    6.33.6 rather than letting a resolver downgrade it.
+    """
+    assert "protobuf==6.33.6" in ems.PINS
     assert "memori==3.3.6" in ems.PINS
