@@ -45,7 +45,8 @@ MAX_PAGE = 200
 # The grouping is pure-Python O(n^2) cosine (deliberately — NO faiss or any
 # other vector-index dependency rides in for it), so an unbounded sweep over
 # a growing store is a quadratic cliff. Beyond the cap compact REFUSES with
-# an explicit over-cap result; narrow with `entity=` or raise `max_facts`.
+# an explicit over-cap result (carrying per-entity counts); narrow with
+# `entity=` or `before=`, or raise `max_facts`.
 MAX_PAIRWISE_FACTS = 2000
 
 
@@ -421,6 +422,7 @@ def compact_facts(
     apply: bool = False,
     keep: str = "newest",
     max_facts: int = MAX_PAIRWISE_FACTS,
+    before: str | None = None,
 ) -> dict[str, Any]:
     """Find near-duplicate facts by embedding similarity; optionally merge them.
 
@@ -433,7 +435,21 @@ def compact_facts(
     selected facts the O(n^2) pure-Python grouping may scan — deliberately
     no faiss dependency. Past the cap the run REFUSES with an explicit
     ``over_cap`` result before materialising or scanning anything; narrow
-    with ``entity=`` or raise ``max_facts`` to proceed.
+    with ``entity=`` or ``before=``, or raise ``max_facts``, to proceed.
+    The refusal carries ``per_entity`` — each entity's share of the SELECTED
+    window — so a caller can see whether ``entity=`` can help at all (a
+    store whose facts sit in ONE entity cannot be narrowed that way).
+
+    ``before`` (1057-F4) is a date curtain: only facts with
+    ``date_created < before`` are counted, scanned or dropped. It accepts a
+    full ISO datetime (``2026-06-01T00:00:00``) or a plain date
+    (``2026-06-01``, treated as that midnight — day granularity, matching
+    the ``list_facts`` / ``forget_facts`` date idiom); the compare is a
+    plain string ``<``, which is exact because the SDK writes
+    ``datetime('now')`` naive stamps in lexicographic order. A store too
+    large for one cap-fit window is swept by RE-running with an earlier
+    ``before=`` — a stateless, caller-driven cursor; the cap is never
+    raised, so the quadratic law never bites past 2000 pairs per run.
     """
     if keep not in ("newest", "oldest"):
         return {"error": "keep must be 'newest' or 'oldest'"}
@@ -441,11 +457,15 @@ def compact_facts(
     max_facts = max(1, int(max_facts))
 
     with _connect(db_path) as conn:
-        where_sql = ""
+        where: list[str] = []
         params: list[Any] = []
         if entity:
-            where_sql = " WHERE e.external_id = ?"
+            where.append("e.external_id = ?")
             params.append(entity)
+        if before:
+            where.append("f.date_created < ?")
+            params.append(before)
+        where_sql = (" WHERE " + " AND ".join(where)) if where else ""
         # Cheap count FIRST: over-cap runs refuse before pulling rows, let
         # alone scanning them pairwise.
         selected = conn.execute(
@@ -454,14 +474,31 @@ def compact_facts(
             params,
         ).fetchone()[0]
         if selected > max_facts:
+            # Per-entity counts OF THE FILTERED WINDOW: they tell the caller
+            # whether entity= is a lever at all — 1057-F4's real store has
+            # 47k of its facts in ONE entity, where entity= cannot help but
+            # an earlier before= can.
+            per_entity = {
+                row["external_id"] if row["external_id"] is not None else "(none)": row["n"]
+                for row in conn.execute(
+                    "SELECT e.external_id, count(*) AS n "
+                    "FROM memori_entity_fact f "
+                    "LEFT JOIN memori_entity e ON e.id = f.entity_id"
+                    + where_sql + " GROUP BY e.id ORDER BY n DESC",
+                    params,
+                ).fetchall()
+            }
             return {
                 "error": (
                     f"over cap: {selected} facts selected exceeds max_facts="
                     f"{max_facts}; refusing the O(n^2) pairwise scan — narrow "
-                    "with entity= or raise max_facts"
+                    "with entity= (see per_entity: one entity may hold the "
+                    "whole window) or before= (re-run with an earlier date), "
+                    "or raise max_facts"
                 ),
                 "over_cap": True,
                 "facts": selected,
+                "per_entity": per_entity,
                 "max_facts": max_facts,
                 "apply": bool(apply),
             }

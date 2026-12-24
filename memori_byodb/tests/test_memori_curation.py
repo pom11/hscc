@@ -515,18 +515,21 @@ def _ts(days_ago):
 
 
 def _seed_many(tmp_path, per_entity):
-    """N distinct-direction facts per entity (no false near-dupe groups),
-    all trailing now by >=90 days. Returns (db, entity_name -> fact_ids)."""
-    import math
-
+    """N facts per entity on DISTINCT AXIS unit vectors (e0/e1/e2/e3 round-
+    robin: any two share an axis only at cos 0 or 1, and equal vectors never
+    arise here — a guaranteed zero-group seed at any threshold < 1).
+    All dates trail now by >=90 days. Returns (db, entity_id -> fact_ids)."""
     db = _db(tmp_path)
     ids = {}
     next_id = 1
     for entity_id, n in per_entity.items():
         ids[entity_id] = []
         for i in range(n):
-            angle = 0.15 * (10 * entity_id + i)  # spread: no pair merges
-            vec = [math.cos(angle), math.sin(angle), 0.0, 0.0]
+            # Globally unique axis pattern: axis cycles, entity offset breaks
+            # any cross-entity axis repeat.
+            axis = (next_id - 1) % 4
+            off = 1 + ((next_id - 1) // 4) * 0.25
+            vec = [off if j == axis else 0.0 for j in range(4)]
             _add_fact(db, next_id, entity_id, f"fact {next_id}", vec,
                       _ts(90 + next_id))
             ids[entity_id].append(next_id)
@@ -538,19 +541,20 @@ def test_compact_before_filter_bounds_the_count_and_the_rows(tmp_path):
     """(a) `before=` curtails BOTH the over-cap count and the scanned rows:
     a set that refuses whole, fits under the same cap once curtailed, and
     only the pre-curtail facts reach the scan."""
-    db, ids = _seed_many(tmp_path, {1: 4, 2: 3})  # 7 facts, oldest id = oldest
-    # A cutoff after the 5th fact's date selects exactly ids 1..5.
-    cutoff = _ts(90 + 5 - 1)  # 1s-scale margin: strictly after fact 5's stamp
+    db, ids = _seed_many(tmp_path, {1: 4, 2: 3})  # 7 facts; id order = OLDEST first
+    # A curtain at fact 6's day (fact 6 itself excluded: strict `<`) selects ids 1..5.
+    cutoff = _ts(90 + 7 - 2)  # 94 days back — between facts 5 and 6
     whole = cur.compact_facts(db, threshold=0.92, max_facts=6)
     assert whole["over_cap"] is True and whole["facts"] == 7
     fit = cur.compact_facts(db, threshold=0.92, max_facts=6, before=cutoff)
     assert "over_cap" not in fit and fit["groups"] == 0  # 5 facts <= cap 6
 
-    # The rows, not just the count, honour the curtain: drop-through under a
-    # low threshold proves only pre-curtail facts were scanned. alice's two
-    # oldest facts (ids 1,2) are near-dupes at threshold 0.92 only if we seed
-    # them so — reuse the _seed_dupes shape instead of the spread seed:
-    db2 = _db(tmp_path)
+    # The rows, not just the count, honour the curtain: a drop-through under
+    # the same threshold proves which rows reached the scan. Fresh tmp dir —
+    # _db() names its file statically, so one DB per tmp dir.
+    db2_dir = tmp_path / "curtained"
+    db2_dir.mkdir()
+    db2 = _db(db2_dir)
     _add_fact(db2, 1, 1, "likes paper towels", _e0(), _ts(120))
     _add_fact(db2, 2, 1, "likes paper towels (reworded)", _near(0.98), _ts(60))
     cut = _ts(90)  # keeps fact 1, curtains fact 2
@@ -562,7 +566,7 @@ def test_compact_before_filter_bounds_the_count_and_the_rows(tmp_path):
     # apply under a curtain never touches a post-curtain row.
     applied = cur.compact_facts(db2, threshold=0.92, before=_ts(30), apply=True)
     assert applied["dropped"] == 1
-    assert _fact_ids(db2) == [1]  # survivor is the NEWEST of the group
+    assert _fact_ids(db2) == [2]  # survivor is the NEWEST of the group (fact 2)
 
 
 def test_compact_over_cap_refusal_reports_per_entity_counts(tmp_path):
@@ -570,21 +574,26 @@ def test_compact_over_cap_refusal_reports_per_entity_counts(tmp_path):
     window, so a caller can SEE that entity= cannot help when one entity
     holds the bulk — the 47k-in-one-entity shape."""
     db, ids = _seed_many(tmp_path, {1: 5, 2: 2})  # alice 5 / bob 2
+    # Curtain strictly after fact 6's stamp: keeps facts 1..6 exactly, with no
+    # reliance on day arithmetic (the stamps are 1s apart; `+ "9"` just extends
+    # the string past fact 6's own value and strictly below fact 7's day).
+    ts6 = _rows(db, "SELECT date_created FROM memori_entity_fact WHERE id = 6")[0][0]
     pre = db.read_bytes()
     over = cur.compact_facts(db, threshold=0.92, max_facts=4)
     assert over["over_cap"] is True and over["facts"] == 7
     assert over["per_entity"] == {"alice": 5, "bob": 2}
-    assert "per-entity" in over["error"] and "before=" in over["error"]
+    assert "per_entity" in over["error"] and "before=" in over["error"]
     assert db.read_bytes() == pre and _backups(db) == []
 
     # The counts are OF THE FILTERED WINDOW: with entity=bob the 2-fit is no
-    # refusal at all; with before= curtailing 2 of 7, alice's count drops.
+    # refusal at all; a curtain at fact 7's day (facts 1..6 remain) keeps the
+    # refusal alive and shows alice holding 5 of the 6.
     assert "per_entity" not in cur.compact_facts(db, threshold=0.92,
                                                  entity="bob", max_facts=4)
     over2 = cur.compact_facts(db, threshold=0.92, max_facts=4,
-                              before=_ts(90 + 5 - 1))
+                              before=ts6 + "9")  # strictly after fact 6
     assert over2["over_cap"] is True and over2["facts"] == 6
-    assert over2["per_entity"] == {"alice": 4, "bob": 2}
+    assert over2["per_entity"] == {"alice": 5, "bob": 1}
 
     # apply=True past the cap still refuses — no backup, nothing dropped.
     over_apply = cur.compact_facts(db, threshold=0.92, max_facts=4, apply=True)
@@ -597,7 +606,7 @@ def test_compact_before_glue_and_tool_schema(tmp_path):
     cannot discover is a tool that never gets used to shrink a sweep)."""
     db, _ = _seed_many(tmp_path, {1: 4, 2: 3})
     client = _bare_client(db)
-    cutoff = _ts(90 + 5 - 1)
+    cutoff = _ts(90 + 7 - 2)  # 94 days back: selects 5 of 7 — under cap 6
     assert client.curation_compact({"max_facts": 6})["over_cap"] is True
     assert "over_cap" not in client.curation_compact(
         {"max_facts": 6, "before": cutoff})

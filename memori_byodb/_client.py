@@ -285,6 +285,7 @@ class MemoriBYODBClient:
             apply=bool(params.get("apply")),
             keep=params.get("keep", "newest"),
             max_facts=int(params.get("max_facts", curation.MAX_PAIRWISE_FACTS)),
+            before=params.get("before"),
         )
 
     def shutdown(self) -> None:
