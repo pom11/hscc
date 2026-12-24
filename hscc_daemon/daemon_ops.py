@@ -154,6 +154,16 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
     # guard, and a red row means "still leaking" — never "guard unwell".
     "gateway_leak": 60,
+    # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
+    # detector tick (gpu_low_power_wedge.check_gpu_low_power_wedge). 60 s is
+    # the watchdog class: the detector's own rule needs a contiguous 10-min
+    # window of stored minutes, so a faster tick only adds reads — the
+    # detection latency is the window, not the cadence. The tick stamps
+    # gpu_low_power_wedge.json with ok + last_check on EVERY path (healthy,
+    # wedged, cleared, detector-error — the fail-open wrapper), so a quiet
+    # stream is a live stream and verify's per-stream rule
+    # (max(600, 2*60+90) = the 600 s floor) never cries wolf on it.
+    "gpu_low_power_wedge": 60,
 }
 
 
@@ -762,6 +772,7 @@ def run_daemon_loop():
     from . import node_pause_exec
     from . import gateway_leak
     from .proxy_stall import check_proxy_stall
+    from .gpu_low_power_wedge import check_gpu_low_power_wedge
     from .stream_silence import check_stream_silence
     from .metrics_history import check_metrics_history
     from .merge_queue import check_merge_queue
@@ -911,6 +922,13 @@ def run_daemon_loop():
         # (gateway_leak.run_restart) and fenced against the suite via
         # suite_fence — a test can never bounce the live gateway.
         "gateway_leak": gateway_leak.check_gateway_leak,
+        # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
+        # detector. Same supervised-thread machinery as every stream above;
+        # the tick takes no required args and never raises (fail-open
+        # wrapper), and it stamps gpu_low_power_wedge.json on every path, so
+        # an idle detector is a visibly-healthy stream and a red row is a
+        # DECLARED wedge episode — never a guard that fell over.
+        "gpu_low_power_wedge": check_gpu_low_power_wedge,
     }
 
     # GAP-B-6 (t_2039a319): both cadences come from PERIODIC_INTERVALS — the
