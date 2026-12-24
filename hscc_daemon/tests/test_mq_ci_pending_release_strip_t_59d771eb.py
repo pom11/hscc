@@ -17,8 +17,11 @@ released; only a fresh grade may re-establish it.
 The third case is not a bug-pin: the 24 h budget's ``enqueued_at`` is stamped
 only at enqueue and never re-stamped by a re-queue, so the budget is TOTAL
 queue time across wait-list rounds. That is the behaviour, and it is the
-behaviour the ``waiting_budget_s`` docstring now states — pinned with no
-xfail marker on purpose (a passing test under strict xfail is a red suite).
+behaviour the ``waiting_budget_s`` docstring now states as well.
+
+Both bug-pins shipped under ``xfail(strict)`` and their markers were deleted
+once each reported XPASS(strict) against the fix, per the AUDIT REPRO
+CONVENTION.
 """
 import pytest
 
@@ -101,9 +104,6 @@ def _view(**over):
     return info
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_a104d8ee F3: a ci-pending "
-                   "release appends the CLAIM dict to the wait list — stage "
-                   "and the stale pushed_sha survive the release")
 def test_a_released_ci_pending_claim_is_stripped_of_its_flight_fields(
         tmp_path, monkeypatch):
     """F3: the release path re-appends a PLAIN entry, never the claim."""
@@ -150,10 +150,6 @@ def test_a_released_ci_pending_claim_is_stripped_of_its_flight_fields(
     assert released["enqueued_at"]
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_a104d8ee F3: the claim step "
-                   "promotes a poisoned FIFO entry verbatim into in_flight, "
-                   "so a restart in the claim -> first stage-stamp window "
-                   "resumes the merge off the STALE pushed_sha")
 def test_a_claimed_entry_never_enters_in_flight_carrying_flight_fields(
         tmp_path, monkeypatch):
     """F3, the harm itself, driven through a real ``tick()``.
