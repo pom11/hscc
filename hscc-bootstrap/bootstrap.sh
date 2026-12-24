@@ -323,12 +323,18 @@ hdr "Install: memori SDK in Hermes environments (memory provider)"
 # never carry the memori SDK, so the memori_byodb memory provider failed to start
 # in every profile (t_4b0e7956). ensure_memori_sdk.py installs it, --no-deps and
 # pinned, wherever it is missing; a Hermes update that rebuilds an environment is
-# repaired by the next bootstrap. A failure only warns: memory is degraded, the
-# rest of the install is not.
+# repaired by the next bootstrap. Failures are split by class (t_20a3273d): a
+# per-environment install failure only warns (memory is degraded there, the rest
+# of the install is not), but an EMPTY sweep — zero environments resolved — is a
+# hard fail. It used to exit 0 with environments=[] and pass, so a broken or
+# relocated install layout printed a green "SDK present in every Hermes
+# environment" while no environment was ever checked: the silent memori outage.
 if $DRY_RUN; then
   plan "memori SDK: $PYBIN $BOOT_DIR/ensure_memori_sdk.py --apply (uv pip install --no-deps into each $HERMES_HOME/installs/*/environments/*/venv missing it)"
 elif MEM_JSON=$(HERMES_HOME="$HERMES_HOME" "$PYBIN" "$BOOT_DIR/ensure_memori_sdk.py" --apply 2>&1); then
   ok "memori SDK present in every Hermes environment"
+elif [[ "$MEM_JSON" == *"no-environments-resolved"* ]]; then
+  die "memori SDK: no-environments-resolved — NO Hermes environments under $HERMES_HOME, the sweep checked nothing at all. A 0-environment pass is exactly the silent memori outage this stage exists to catch; aborting rather than warning: $MEM_JSON"
 else
   warn "memori SDK install failed in some Hermes environment — memory provider stays down there: $MEM_JSON"
 fi

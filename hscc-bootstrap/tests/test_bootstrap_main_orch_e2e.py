@@ -74,6 +74,9 @@ def _sandbox(tmp_path, *, hermes_initialised=True):
     (hermes / "hermes-agent" / "venv").rmdir()
     (hermes / "hermes-agent" / "venv").symlink_to(
         hermes_tree.agent_dir_or_skip(CAPABILITY) / "venv")
+    # The memori SDK stage hard-fails on a zero-environment sweep (t_20a3273d):
+    # a fabricated installer home carries one sealed managed env instead.
+    hermes_tree.seed_sealed_managed_env(hermes)
     if hermes_initialised:
         (hermes / "config.yaml").write_text("_config_version: 52\n",
                                             encoding="utf-8")

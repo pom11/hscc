@@ -92,6 +92,11 @@ def _make_home(tmp_path):
     (hermes / "hermes-agent").mkdir(parents=True)
     (hermes / "hermes-agent" / "venv").symlink_to(
         hermes_tree.agent_dir_or_skip(CAPABILITY) / "venv")
+    # bootstrap.sh's memori stage now HARD-FAILS on an empty managed-env sweep
+    # (t_20a3273d), so a fabricated installer run needs at least one sealed
+    # environment to find; the stub refuses to be a Python interpreter, the
+    # stage warns (visible degradation) and the installer continues.
+    hermes_tree.seed_sealed_managed_env(hermes)
     hscc = home / ".hscc"
     hscc.mkdir()
     binp = home / "bin"
