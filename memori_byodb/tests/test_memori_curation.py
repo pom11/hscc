@@ -17,6 +17,7 @@ ever gaining a faiss dependency.
 from __future__ import annotations
 
 import ast
+import datetime as dtm
 import inspect
 import json
 import shutil
@@ -500,6 +501,115 @@ def test_compact_dry_run_is_read_only_even_with_zero_groups(tmp_path):
     assert "deleted" not in out and "backup" not in out
     assert db.read_bytes() == pre
     assert _backups(db) == []
+
+
+# ━━━━━━━━━━━━━━━━━━ COMPACT: before= + per-entity counts (1057-F4) ━━━━━━━━━
+
+def _ts(days_ago):
+    """Naive LOCAL stamp `days_ago` days back — the fixture clock law: every
+    seeded history date must TRAIL the suite clock, so no literal 2026 dates
+    here (they silently stop being the past)."""
+    return (dtm.datetime.now() - dtm.timedelta(days=days_ago)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def _seed_many(tmp_path, per_entity):
+    """N distinct-direction facts per entity (no false near-dupe groups),
+    all trailing now by >=90 days. Returns (db, entity_name -> fact_ids)."""
+    import math
+
+    db = _db(tmp_path)
+    ids = {}
+    next_id = 1
+    for entity_id, n in per_entity.items():
+        ids[entity_id] = []
+        for i in range(n):
+            angle = 0.15 * (10 * entity_id + i)  # spread: no pair merges
+            vec = [math.cos(angle), math.sin(angle), 0.0, 0.0]
+            _add_fact(db, next_id, entity_id, f"fact {next_id}", vec,
+                      _ts(90 + next_id))
+            ids[entity_id].append(next_id)
+            next_id += 1
+    return db, ids
+
+
+def test_compact_before_filter_bounds_the_count_and_the_rows(tmp_path):
+    """(a) `before=` curtails BOTH the over-cap count and the scanned rows:
+    a set that refuses whole, fits under the same cap once curtailed, and
+    only the pre-curtail facts reach the scan."""
+    db, ids = _seed_many(tmp_path, {1: 4, 2: 3})  # 7 facts, oldest id = oldest
+    # A cutoff after the 5th fact's date selects exactly ids 1..5.
+    cutoff = _ts(90 + 5 - 1)  # 1s-scale margin: strictly after fact 5's stamp
+    whole = cur.compact_facts(db, threshold=0.92, max_facts=6)
+    assert whole["over_cap"] is True and whole["facts"] == 7
+    fit = cur.compact_facts(db, threshold=0.92, max_facts=6, before=cutoff)
+    assert "over_cap" not in fit and fit["groups"] == 0  # 5 facts <= cap 6
+
+    # The rows, not just the count, honour the curtain: drop-through under a
+    # low threshold proves only pre-curtail facts were scanned. alice's two
+    # oldest facts (ids 1,2) are near-dupes at threshold 0.92 only if we seed
+    # them so — reuse the _seed_dupes shape instead of the spread seed:
+    db2 = _db(tmp_path)
+    _add_fact(db2, 1, 1, "likes paper towels", _e0(), _ts(120))
+    _add_fact(db2, 2, 1, "likes paper towels (reworded)", _near(0.98), _ts(60))
+    cut = _ts(90)  # keeps fact 1, curtains fact 2
+    out = cur.compact_facts(db2, threshold=0.92, before=cut)
+    assert out["groups"] == 0 and out["droppable"] == 0  # partner excluded
+    out = cur.compact_facts(db2, threshold=0.92, before=_ts(30))
+    assert out["groups"] == 1 and out["droppable"] == 1   # both in window
+
+    # apply under a curtain never touches a post-curtain row.
+    applied = cur.compact_facts(db2, threshold=0.92, before=_ts(30), apply=True)
+    assert applied["dropped"] == 1
+    assert _fact_ids(db2) == [1]  # survivor is the NEWEST of the group
+
+
+def test_compact_over_cap_refusal_reports_per_entity_counts(tmp_path):
+    """(b) the over-cap refusal carries per-entity counts of the SELECTED
+    window, so a caller can SEE that entity= cannot help when one entity
+    holds the bulk — the 47k-in-one-entity shape."""
+    db, ids = _seed_many(tmp_path, {1: 5, 2: 2})  # alice 5 / bob 2
+    pre = db.read_bytes()
+    over = cur.compact_facts(db, threshold=0.92, max_facts=4)
+    assert over["over_cap"] is True and over["facts"] == 7
+    assert over["per_entity"] == {"alice": 5, "bob": 2}
+    assert "per-entity" in over["error"] and "before=" in over["error"]
+    assert db.read_bytes() == pre and _backups(db) == []
+
+    # The counts are OF THE FILTERED WINDOW: with entity=bob the 2-fit is no
+    # refusal at all; with before= curtailing 2 of 7, alice's count drops.
+    assert "per_entity" not in cur.compact_facts(db, threshold=0.92,
+                                                 entity="bob", max_facts=4)
+    over2 = cur.compact_facts(db, threshold=0.92, max_facts=4,
+                              before=_ts(90 + 5 - 1))
+    assert over2["over_cap"] is True and over2["facts"] == 6
+    assert over2["per_entity"] == {"alice": 4, "bob": 2}
+
+    # apply=True past the cap still refuses — no backup, nothing dropped.
+    over_apply = cur.compact_facts(db, threshold=0.92, max_facts=4, apply=True)
+    assert over_apply["over_cap"] is True and "backup" not in over_apply
+
+
+def test_compact_before_glue_and_tool_schema(tmp_path):
+    """The knob reaches both surfaces: client glue forwards `before`, and the
+    registered memori_byodb_compact schema documents it (a tool the caller
+    cannot discover is a tool that never gets used to shrink a sweep)."""
+    db, _ = _seed_many(tmp_path, {1: 4, 2: 3})
+    client = _bare_client(db)
+    cutoff = _ts(90 + 5 - 1)
+    assert client.curation_compact({"max_facts": 6})["over_cap"] is True
+    assert "over_cap" not in client.curation_compact(
+        {"max_facts": 6, "before": cutoff})
+
+    from memori_byodb import TOOL_SCHEMAS
+
+    schema = next(s for s in TOOL_SCHEMAS
+                  if s["name"] == "memori_byodb_compact")
+    assert "before" in schema["parameters"]["properties"]
+    assert schema["parameters"]["properties"]["before"]["type"] == "string"
+    # The description must teach the escape hatch, not just name it.
+    assert "before=" in schema["description"]
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━ CLIENT GLUE + TOOL DISPATCH ━━━━━━━━━━━━━━━━━━━━━━━━
