@@ -831,7 +831,19 @@ else
       # print 'applied' — that claim is exactly what hid the 0014 gap.
       # RT-6b's law stands untouched: the FAILED branch below still reports
       # apply_patches.py's own stderr, never a bare "reported issues".
-      ok "hermes patches: $("$PYBIN" -c "import sys,json;print(json.load(open(sys.argv[1])).get('status','unknown'))" "$_PAPP_OUT" 2>/dev/null || echo 'applied (status unreadable)')"
+      APPLY_H_STATUS=$("$PYBIN" -c "import sys,json;print(json.load(open(sys.argv[1])).get('status','unknown'))" "$_PAPP_OUT" 2>/dev/null || echo 'applied (status unreadable)')
+      ok "hermes patches: $APPLY_H_STATUS"
+      # BD-5: a commit that just landed is NOT live in a running process.
+      # This stage patches the LIVE hermes checkout — including
+      # gateway/session_kanban.py, exactly what a carrier patch changes — and
+      # the run's only restart (restart_daemon.sh, further down) reloads
+      # com.hermes.hscc_daemon, never ai.hermes.gateway. So the fleet keeps
+      # executing pre-`git am` code while the `hermes runtime pin` row reads
+      # green on the subjects (it reads history, not the live process).
+      # Naming the reload is the smallest honest thing this stage can do.
+      if [ "$APPLY_H_STATUS" = "applied" ]; then
+        warn "fresh hermes carrier commits are NOT live in the RUNNING gateway — reload it before trusting a patched behaviour: launchctl kickstart -k gui/\$UID/ai.hermes.gateway"
+      fi
     else
       warn "hermes patch apply FAILED at $HERMES_DIR — apply_patches.py gave:"
       patch_err_report "$_PAPP_ERR"
