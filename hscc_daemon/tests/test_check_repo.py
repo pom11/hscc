@@ -226,17 +226,23 @@ class TestFourStatesEndToEnd:
 
 
 class TestDefaultsAndFlags:
-    def test_repo_flag_without_value_defaults_to_the_cwd_checkout(self, shipped_source,
-                                                                   monkeypatch, tmp_path):
-        """Card's default: `--repo` with no path means cwd's top-level."""
+    def test_repo_flag_without_value_is_a_usage_error(self, monkeypatch,
+                                                      tmp_path):
+        """AUDIT t_95a306d6 F1 re-pin: `--repo` with no value is REFUSED.
+
+        This test used to pin the cwd fallback — `--repo --json` answering
+        the cwd's posture at exit 0 — which is exactly the false green the
+        audit's F1 repro drives to a refusal. The extractor's contract was
+        always "no value is an error the caller surfaces"; the fix makes
+        the caller surface it (exit 2, no posture read).
+        """
         repo = _make_repo(tmp_path, arm=True)
         (repo / "sub").mkdir()
         monkeypatch.chdir(repo / "sub")
         code, out = _run_check(monkeypatch, "--repo", "--json")
-        assert code == 0
-        p = json.loads(out)
-        assert p["state"] == "armed"
-        assert p["toplevel"] == str(repo.resolve())
+        assert code == 2
+        assert "needs a value" in out
+        assert "armed" not in out
 
     def test_bare_check_still_runs_the_check_cycle(self, tmp_hfcc_dir, monkeypatch):
         """Regression: `hscc check` with no flags is UNCHANGED — it runs the

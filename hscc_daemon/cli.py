@@ -712,6 +712,18 @@ def _extract_repo_flag(argv):
     return repo, has_repo, json_mode, rest
 
 
+def _refuse_check_argv(msg):
+    """Refuse a malformed ``hscc check`` invocation: named, exit 2.
+
+    Same refusal shape ``_cmd_check_repo``'s leftover-token branch already
+    uses (``cli.py`` sys.exit(2)) — a usage error must never fall through
+    into an executing branch (the rule the repo adopted post-incident;
+    AUDIT-cli t_95a306d6).
+    """
+    _console().print(f"[error]{esc(msg)}[/error]")
+    sys.exit(2)
+
+
 def cmd_check(stream=None, *rest):
     """Run a single check cycle — or, with ``--repo``, the address-guard posture.
 
@@ -734,6 +746,13 @@ def cmd_check(stream=None, *rest):
 
     argv = ([stream] if stream is not None else []) + [a for a in rest]
     repo, has_repo, json_mode, leftover = _extract_repo_flag(argv)
+    if has_repo and repo is None:
+        # F1 (AUDIT t_95a306d6): the extractor's own contract — `--repo`
+        # with no value is an error the caller surfaces. Never let a
+        # mistyped `hscc check --repo` read as the cwd's posture: this
+        # command's whole point is the posture of the repo NAMED.
+        _refuse_check_argv("check --repo needs a value — usage: "
+                           "hscc check --repo <path>")
     if has_repo:
         with persist_disabled():
             return _cmd_check_repo(repo, json_mode, leftover)
