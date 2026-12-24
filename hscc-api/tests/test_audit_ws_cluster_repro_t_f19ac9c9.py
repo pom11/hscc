@@ -1,10 +1,10 @@
-"""AUDIT-hscc-api repro tests (card t_f19ac9c9, 2026-12-21) — READ-ONLY audit.
+"""AUDIT-hscc-api repro tests (card t_f19ac9c9, 2026-12-21) — FIX pass.
 
-Each test asserts the CORRECT behaviour and is marked ``xfail(strict=True)``:
-green today as an xfail, and a strict XPASS the moment the defect is fixed.
+All five findings of docs/audit/2026-12/AUDIT-hscc-api.md are FIXED, so no
+xfail marker remains: each test still asserts the CORRECT behaviour and now
+passes, doubling as the regression lock a strict xfail was meant to be.
 No test here execs any binary, opens any network port, or touches ~/.hscc
-(only in-process objects and a local AF_UNIX socketpair). See
-docs/audit/2026-12/AUDIT-hscc-api.md for the findings these reproduce.
+(only in-process objects and a local AF_UNIX socketpair).
 """
 
 import json
