@@ -2158,15 +2158,29 @@ def create_project(
             seeded = ensure_roadmap(repo, _run=_run)
             roadmap_val = "ROADMAP.md"
             detail = "ROADMAP.md"
+            status = "ok"
             commit = seeded.get("commit")
             if commit == "committed":
                 detail += " (committed)"
             elif commit == "deferred":
                 detail += (" — uncommitted: the repo already has its own "
                            "commits; seed left for you to commit")
-            elif commit:  # "failed: <detail>" — reported, never swallowed
-                detail = f"ROADMAP.md (seeded; commit {commit})"
-            results.append({"id": "roadmap", "status": "ok", "detail": detail})
+            elif commit:  # "failed: <detail>" — a FAILED commit is a FAILED
+                # step (AUDIT 2026-12 F1, t_6bd1b1b1). The untracked seed
+                # this failure leaves is exactly what _purge_repo_guard
+                # (git_state.uncommitted_files counts untracked) refuses the
+                # only exit verb on — reporting ok hid a deterministic
+                # defect and re-opened the very trap t_ab19aec5 (#1020)
+                # closed ("a brand-new project could never be retired").
+                # W2-1's shape one step earlier: an ok step must never
+                # carry a known-consequence failure.
+                failed = True
+                status = "failed"
+                detail = (f"ROADMAP.md (seeded; commit {commit}) — commit "
+                          f"the seed yourself, or `project remove --purge` "
+                          f"will refuse this repo")
+            results.append({"id": "roadmap", "status": status,
+                            "detail": detail})
         except LifecycleError as exc:
             failed = True
             results.append(

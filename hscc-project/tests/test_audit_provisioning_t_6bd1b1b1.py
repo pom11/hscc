@@ -90,12 +90,6 @@ def _guard_status_stub(cmd, cwd):
     return _proc(cmd, 0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT t_6bd1b1b1 F1: a failed roadmap commit still marks the "
-           "step ok (project_lifecycle.py:2167-2169) while the untracked "
-           "seed it leaves re-opens the PR #1020 purge trap",
-)
 def test_f1_failed_roadmap_commit_must_not_report_ok(tmp_path):
     repo = str(tmp_path / "myrepo")
     registry = str(tmp_path / "registry.json")

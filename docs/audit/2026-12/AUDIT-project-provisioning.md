@@ -15,6 +15,10 @@ behaviour and PASS today; the fix card flips each assertion.
 
 ### F1 — a failed ROADMAP commit reports an `ok` step, yet blocks the only exit verb — MEDIUM — CONFIRMED
 
+> **FIXED (fix PR 1058):** step 4 now reports the failed commit as a
+> `failed` roadmap step (and the run as not-ok); the repro marker is
+> deleted and the test is green.
+
 - **Where.** `hscc-project/flightdeck/core/project_lifecycle.py:2167-2169`
   (a `failed:` commit token keeps the roadmap step `"ok"`), consumed against
   `hscc-project/flightdeck/commands/project.py:345-357` (`_purge_repo_guard`)
