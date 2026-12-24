@@ -147,8 +147,35 @@ PERIODIC_INTERVALS = {
     # healthy, breach/restart outcomes), so verify's per-stream rule
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
     # guard, and a red row means "still leaking" — never "guard unwell".
+    # A MID-DRAIN guard is covered too, not by this floor: the tick's
+    # worst-case duration is declared in stream_worst_case_ticks() below
+    # (AUDIT 1050 F5 — a full drain legitimately overshoots the 600 s
+    # floor, and verify widens to the declared bound).
     "gateway_leak": 60,
 }
+
+
+def stream_worst_case_ticks():
+    """Declared worst-case tick duration per stream (stream -> seconds).
+
+    The companion of ``PERIODIC_INTERVALS``: cadence says how often a
+    stream checks; this says how long ONE check may legitimately run
+    BEFORE its stamp refreshes — the window in which a healthy stamp is
+    old BY DESIGN. Streams declare themselves here (the value is
+    computed by the stream module from its own config, never restated);
+    verify and report_audit take their per-stream staleness bound from
+    this map so a guard performing its duty is never judged stale
+    (AUDIT 1050 F5). Defensive like every daemon-start read: a stream
+    that cannot answer simply declares nothing and stays on the
+    cadence-only rule.
+    """
+    declared = {}
+    try:
+        from . import gateway_leak
+        declared["gateway_leak"] = gateway_leak.worst_case_tick_s()
+    except Exception:  # noqa: BLE001 - a missing declaration = old rule
+        pass
+    return declared
 
 
 # ── Durable liveness heartbeat ────────────────────────────────────────────
