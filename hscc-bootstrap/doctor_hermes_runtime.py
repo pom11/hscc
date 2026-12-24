@@ -171,7 +171,16 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     f"{tag}); re-run the cutover per "
                     "docs/RELEASE-PLAN-hermes-1.0-deps.md.")
     described = desc.stdout.strip()
-    if not described.startswith(tag):
+    # A TAG match, not a string prefix (AUDIT t_e154cfd7 BD-4).
+    # `git describe` output is "<tag>" when HEAD IS the tag and
+    # "<tag>-<n>-g<sha>" when HEAD is n commits past it — those two shapes and
+    # nothing else sit ON the pin. The old `described.startswith(tag)` also
+    # accepted a LONGER tag that happens to begin with it: a runtime on
+    # v1.0.20 described "v1.0.20-3-g1234567" and satisfied a v1.0.2 pin, so a
+    # row whose entire meaning is "the runtime sits ON the pinned tag" went
+    # green on a drifted runtime. The class is latent only until the next tag
+    # that string-prefixes the pin — pin changes make it live.
+    if described != tag and not described.startswith(f"{tag}-"):
         return fail(f"runtime describes {described!r}, not the pinned {tag}",
                     f"`git -C {root} checkout -b hscc-{tag} {tag}` and re-apply "
                     "the carrier via hscc-bootstrap/apply_patches.py --set hermes.")
