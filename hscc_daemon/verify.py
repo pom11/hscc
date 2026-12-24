@@ -3247,8 +3247,15 @@ def check_proxy_watchdog(state_read_fn=None, bind_probe=None, cap=None):
     if issues:
         return {"name": "proxy_watchdog", "ok": False,
                 "detail": "; ".join(issues),
+                # F4 (AUDIT-proxy-watchdog): the replay log's WRITER is
+                # health._proxy_spawn_detached — os.path.join(STATE_DIR,
+                # PROXY_REPLAY_LOG_NAME), i.e. ~/.hscc/state/proxy-replay.log.
+                # This next_step used to name ~/.hscc/logs/... — a path where
+                # the file is NOT (measured: the state path exists, the logs
+                # path does not), sending an operator mid-outage to a
+                # nonexistent file.
                 "next_step": "check the replay log "
-                             "(~/.hscc/logs/proxy-replay.log) and the proxy "
+                             "(~/.hscc/state/proxy-replay.log) and the proxy "
                              "stream row ~/.hscc/state/proxy.json"}
     return {"name": "proxy_watchdog", "ok": True,
             "detail": f"watchdog healthy: replay streak {streak}/{cap}, "
