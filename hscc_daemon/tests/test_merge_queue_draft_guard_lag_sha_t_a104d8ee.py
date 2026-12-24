@@ -1,4 +1,4 @@
-"""AUDIT-REPRO t_a104d8ee (AUDIT-merge-queue finding F1) — NOT a fix.
+"""AUDIT-REPRO t_a104d8ee (AUDIT-merge-queue finding F1) — fixed by this PR.
 
 Business logic (what SHOULD happen): when the merge-step draft guard's own
 read cannot be answered, ``_settle_pushed_head`` HOLDS the validated claim
@@ -9,11 +9,11 @@ like every other hold in the same function (:4709-4711, :4747-4749,
 ``_pushed_head_read_state`` (:4591-4605) needs it to classify a later
 lagging read as ``"stale"`` (hold, re-poll) rather than a foreign push
 ``"moved"`` (release) — the #742/#761 false releases fixed by #778.
-The guard hold instead reads ``entry.get("pre_push_sha")`` (:4875-4876):
-true on the RESUME path (the entry IS the claim), empty on the DIRECT
-post-push call from ``process_entry`` (:3689-3694), where the correct
-value sits unused in the ``pre_push_sha`` parameter — and
-``_hold_ci_pending`` skips falsy fields (:4581-4585).
+The guard hold instead read ``entry.get("pre_push_sha")``: true on the RESUME
+path (the entry IS the claim), empty on the DIRECT post-push call from
+``process_entry`` (:3689-3694), where the correct value sat unused in the
+``pre_push_sha`` parameter — and ``_hold_ci_pending`` skips falsy fields.
+The fix passes that parameter.
 
 Repro (fakes + a LOCAL throwaway git pair only — gh is a FakeGh, every
 ``gh`` call is asserted to go through the fake; no subprocess reaches a
@@ -31,11 +31,11 @@ Run:
   HSCC_STATE_DIR=$(mktemp -d) python -m pytest -q \
     hscc_daemon/tests/test_merge_queue_draft_guard_lag_sha_t_a104d8ee.py
 
-AUDIT REPRO CONVENTION (reviewer 18:53): the F1/F2 repro tests below assert
-the CORRECT behaviour and carry a strict xfail marker — they sit xfailed
-while the bug lives and flip green when the fix card lands; the fix PR
-deletes the markers. The CONTROL test already asserted correct behaviour and
-stays a plain green pin (a marker on it would redden as a strict XPASS).
+AUDIT REPRO CONVENTION (reviewer 18:53): a repro asserts the CORRECT
+behaviour and carries a strict xfail marker while its bug lives; the fix PR
+deletes that finding's marker. F1's two repros above are green pins since the
+F1 fix commit; the F2 marker below is still live. The CONTROL test never had a
+marker (a marker on a passing test reddens it as a strict XPASS).
 """
 import subprocess
 
@@ -115,32 +115,26 @@ def _drive_to_guard_hold(tmp_path, monkeypatch):
     return pair, registry, gh, state, claim
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_a104d8ee F1: direct-path "
-                   "draft-guard hold drops the pre_push_sha it has in hand")
 def test_guard_hold_on_the_direct_path_records_the_lag_sha(tmp_path,
                                                            monkeypatch):
-    """CORRECT behaviour, tick 1 (finding F1): the direct-path guard hold
-    RECORDS ``pre_push_sha`` — the ``pre_push_sha`` parameter of
+    """LAW (finding F1 — FIXED): the direct-path draft-guard hold RECORDS
+    ``pre_push_sha`` — the ``pre_push_sha`` parameter of
     ``_settle_pushed_head`` it already has in hand — on the claim, exactly
-    like every other hold in that function. Today it instead reads the
-    FIFO ENTRY field, which the direct caller never fills (only a resumed
-    claim carries it), and ``_hold_ci_pending`` skips falsy fields."""
+    like every other hold in that function. The bug was the same call reading
+    the FIFO ENTRY field, which the direct caller never fills (only a resumed
+    claim carries it), while ``_hold_ci_pending`` skips falsy fields."""
     pair, _registry_path, _gh, _state_path, claim = \
         _drive_to_guard_hold(tmp_path, monkeypatch)
     assert claim.get("pre_push_sha") == pair["head"], claim
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_a104d8ee F1: a lagging head "
-                   "read after the field-less guard hold falsely releases "
-                   "the validated claim")
 def test_lagged_read_after_the_direct_hold_holds_the_claim(
         tmp_path, monkeypatch):
-    """CORRECT behaviour, tick 2 (finding F1): after the fixed direct-path
-    hold has recorded the lag sha, a head read still serving the pre-push
-    sha classifies "stale" and HOLDS the validated claim (gates passed,
-    head pushed) — no release, no re-grade from scratch. Today the missing
-    field makes the same read a false "moved" release — the #742/#761
-    class the #778 lag-fix exists to prevent."""
+    """LAW (finding F1 — FIXED): after the direct-path hold has recorded the
+    lag sha, a head read still serving the pre-push sha classifies "stale" and
+    HOLDS the validated claim (gates passed, head pushed) — no release, no
+    re-grade from scratch. Without the field the same read was a false "moved"
+    release — the #742/#761 class the #778 lag-fix exists to prevent."""
     pair, registry, _gh, state, _claim = \
         _drive_to_guard_hold(tmp_path, monkeypatch)
 
