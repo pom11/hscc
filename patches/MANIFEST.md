@@ -81,8 +81,11 @@ to carry forward.
 - `0001` (restart policy → `unless-stopped`) merged upstream as `9e4513f`.
 - `0002` (OpenClaw 2026.5.19 compat) merged upstream as `37a7bdb`.
 
-The patch directory exists but contains zero `.patch` files. `apply_patches.py`
-returns `ok: true` for empty sets so bootstrap stays quiet.
+The patch directory exists but contains zero `.patch` files — it is kept in the
+tree by its `sparkrun/.gitkeep` marker (git does not track empty directories,
+and a directory git does not track is MISSING, which `apply_patches.py` fails
+as an environment fault). `apply_patches.py` returns `ok: true` for empty sets
+so bootstrap stays quiet (AUDIT t_e154cfd7 BD-1).
 
 ## Recipes (not patches)
 
