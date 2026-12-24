@@ -27,13 +27,41 @@ fi
 # trailer): the merge queue squashes every commit message of a PR into main,
 # so a message is as public as a file. scripts/ai_name_guard.py is the one
 # AI-name detector (it never spells the names itself).
-top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
-py=$(command -v python3 || command -v python) || exit 0
-if [ -f "$top/scripts/ai_name_guard.py" ]; then
-  if ! "$py" "$top/scripts/ai_name_guard.py" --message-file "$msg_file"; then
-    echo "commit-msg: BLOCKED - public repo, no AI-assistant names in commit messages; write 'the reviewer'." >&2
-    exit 1
-  fi
+#
+# FAIL CLOSED, mirroring pre-commit (t_ccb2b95c F-1): this hook is the ONLY
+# gate for the message classes, and the repo's posture is that a guard which
+# CANNOT RUN never silently passes — an unresolvable top-level, a missing
+# guard script, or no interpreter BLOCKS the commit (exit 1). Each of these
+# used to `exit 0`: the message committed unscanned, silently.
+top=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  echo "commit-msg: cannot resolve the git top-level — commit blocked (fail closed)." >&2
+  exit 1
+}
+[ -f "$top/scripts/ai_name_guard.py" ] || {
+  echo "commit-msg: $top/scripts/ai_name_guard.py is missing — the guard cannot run, commit blocked." >&2
+  echo "  Restore it (git checkout -- scripts/ai_name_guard.py); do NOT bypass with --no-verify." >&2
+  exit 1
+}
+# ONE interpreter for both message guards, same preference as pre-commit's
+# (pre-commit:43-52): the declared env override, else the Hermes venv python
+# by FULL PATH — PATH-independent, guaranteed on a fleet machine, the whole
+# reason a minimal-PATH launcher used to slip this hook open — else PATH
+# python3/python.
+PY=""
+if [ -n "${HSCC_ADDRESS_GUARD_PY:-}" ]; then
+  PY="$HSCC_ADDRESS_GUARD_PY"
+else
+  for c in "$HOME/.hermes/hermes-agent/venv/bin/python" python3 python; do
+    if [ -n "$c" ] && command -v "$c" >/dev/null 2>&1; then PY="$c"; break; fi
+  done
+fi
+if [ -z "$PY" ]; then
+  echo "commit-msg: no python interpreter found — the message guards cannot run, commit blocked (fail closed)." >&2
+  exit 1
+fi
+if ! "$PY" "$top/scripts/ai_name_guard.py" --message-file "$msg_file"; then
+  echo "commit-msg: BLOCKED - public repo, no AI-assistant names in commit messages; write 'the reviewer'." >&2
+  exit 1
 fi
 
 # Message/body mode of the address guard (t_8354ff9e): refuse the identity
@@ -47,25 +75,19 @@ fi
 # the public classes still run). The AI-name class belongs to
 # ai_name_guard.py above — one detector per class, no overlap here.
 GUARD="$top/scripts/address_guard.py"
-if [ -f "$GUARD" ]; then
-  PY2=""
-  for c in "$HOME/.hermes/hermes-agent/venv/bin/python" python3 python; do
-    if [ -n "$c" ] && command -v "$c" >/dev/null 2>&1; then PY2="$c"; break; fi
-  done
-  if [ -z "$PY2" ]; then
-    echo "commit-msg (message guard): no python interpreter — commit blocked (fail closed)." >&2
-    exit 1
-  fi
-  names="$HOME/.hscc/guard-banned-names.txt"
-  if [ -f "$names" ]; then
-    "$PY2" "$GUARD" --message-file "$msg_file" --names-file "$names"
-  else
-    "$PY2" "$GUARD" --message-file "$msg_file"
-  fi
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "commit-msg (message guard): BLOCKED (guard exit $rc)." >&2
-    exit "$rc"
-  fi
+[ -f "$GUARD" ] || {
+  echo "commit-msg (message guard): $GUARD is missing — the guard cannot run, commit blocked (fail closed)." >&2
+  exit 1
+}
+names="$HOME/.hscc/guard-banned-names.txt"
+if [ -f "$names" ]; then
+  "$PY" "$GUARD" --message-file "$msg_file" --names-file "$names"
+else
+  "$PY" "$GUARD" --message-file "$msg_file"
+fi
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  echo "commit-msg (message guard): BLOCKED (guard exit $rc)." >&2
+  exit "$rc"
 fi
 exit 0

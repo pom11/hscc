@@ -44,10 +44,33 @@ from pathlib import Path
 HOOKS_DIR_NAME = ".githooks"
 HOOKS_PATH_VALUE = HOOKS_DIR_NAME  # relative -> resolved per worktree by git
 PRE_COMMIT = "pre-commit"
+# (t_ccb2b95c F-7) The committed population of .githooks is THREE guards —
+# pre-commit, commit-msg, pre-push (all mode 100755 in the tree) — and
+# git SKIPS a non-executable hook with only a stderr warning, so a hook
+# that lost its exec bit (a copy tool, a stray chmod) silently disarms a
+# fence while a one-hook posture keeps reporting `armed`. The repair and
+# posture sides therefore interrogate every PRESENT file named after a
+# real git hook, not just pre-commit. Files with any other name (a stray
+# .DS_Store) are not hooks and must not decide the state.
+GIT_HOOK_NAMES = frozenset({
+    "applypatch-msg", "commit-msg", "fsmonitor-watchman", "post-update",
+    "pre-applypatch", "pre-commit", "pre-merge-commit", "pre-push",
+    "pre-rebase", "pre-receive", "prepare-commit-msg", "push-to-checkout",
+    "update",
+})
 # The hook is plumbing; it is USELESS without this script, and it fails closed
 # when the script is missing. Both must be present in the checkout being armed.
 GUARD_REL = "scripts/address_guard.py"
 EXEC_MODE = 0o755
+
+
+def committed_hooks(hooks_dir):
+    """The hook files THIS checkout actually carries (in sorted order)."""
+    if not hooks_dir.is_dir():
+        return []
+    return sorted(p for p in hooks_dir.iterdir()
+                  if p.is_file() and p.name in GIT_HOOK_NAMES)
+
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -137,14 +160,17 @@ def install_hooks(repo_root=None, *, dry_run=False):
     result["guard_present"] = True
 
 
-    # The exec bit survives `git checkout` only because the blob is mode 100755;
-    # a file copied into place by another tool may land non-executable, and git
-    # then refuses to run it (or, worse, warns and continues).
-    mode = hook.stat().st_mode
-    if not (mode & 0o111):
-        if not dry_run:
-            os.chmod(hook, EXEC_MODE)
-        result["mode_fixed"] = True
+    # The exec bit survives `git checkout` only because the blob is mode
+    # 100755; a file copied into place by another tool may land
+    # non-executable, and git then silently SKIPS it (warning to stderr,
+    # commit proceeds). F-7: repair the WHOLE committed hook set, not
+    # just pre-commit — a dead commit-msg/pre-push is the same
+    # armed-but-blind state this installer exists to prevent.
+    for h in committed_hooks(hooks_dir):
+        if not (h.stat().st_mode & 0o111):
+            if not dry_run:
+                os.chmod(h, EXEC_MODE)
+            result["mode_fixed"] = True
 
     before = current_hooks_path(top)
     result["core_hooks_path"] = before
@@ -193,7 +219,9 @@ def posture(repo_root=None):
     EXIST and is it EXECUTABLE. This answers that, independently of the config.
 
     ``state`` is one of:
-      ``armed``            — config set AND the hook + detector exist and run here
+      ``armed``            — config set AND every committed hook + the detector
+                             exist and run here (F-7: ANY dead committed hook
+                             disqualifies the word)
       ``unarmed``          — config unset; commit-time guard not active (run bootstrap)
       ``armed-but-absent`` — config set but this checkout has no runnable hook:
                              FAIL-OPEN, and the config advertises protection. This
@@ -212,8 +240,14 @@ def posture(repo_root=None):
     guard = top / GUARD_REL
     hook_present, guard_present = hook.is_file(), guard.is_file()
     hook_executable = hook_present and bool(hook.stat().st_mode & 0o111)
+    # F-7: git skips a non-executable committed hook with only a warning,
+    # so ANY dead committed hook — not just pre-commit — means a fence
+    # that will not run while the config advertises one. A checkout with
+    # a dead commit-msg must never read `armed`.
+    dead = [h.name for h in committed_hooks(top / HOOKS_DIR_NAME)
+            if not (h.stat().st_mode & 0o111)]
     armed = hooks_path == HOOKS_PATH_VALUE
-    runnable = hook_present and hook_executable and guard_present
+    runnable = hook_present and hook_executable and guard_present and not dead
 
     # The config is the ONLY thing that arms the guard, so it decides the state
     # first. (Fix found while wiring `hscc check --repo` — t_5abdb13d. The
@@ -237,6 +271,9 @@ def posture(repo_root=None):
         bits.append(f"{HOOKS_DIR_NAME}/{PRE_COMMIT} not executable (git ignores it)")
     if not guard_present:
         bits.append(f"{GUARD_REL} absent")
+    for name in dead:
+        if name != PRE_COMMIT:  # pre-commit already named by the pair above
+            bits.append(f"{HOOKS_DIR_NAME}/{name} not executable (git ignores it)")
     return {
         "state": state,
         "toplevel": str(top),
