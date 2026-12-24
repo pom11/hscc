@@ -810,10 +810,23 @@ else
   ok "hermes checkout: $HERMES_DIR (ladder: $HERMES_DIR_FROM)"
   CHK=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes --check 2>/dev/null)
   if echo "$CHK" | grep -q '"ok": true'; then
-    "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes >/dev/null 2>&1 \
-      && ok "hermes patches applied" || warn "hermes patch apply reported issues"
-    [ -d "$HOME/sparkrun" ] && { "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HOME/sparkrun" --set sparkrun >/dev/null 2>&1 \
-      && ok "sparkrun patches applied" || warn "sparkrun patch apply reported issues"; }
+    # BD-3: RENDER THE APPLY, not the exit code. An apply that applied nothing
+    # used to print 'applied' because this stage discarded the JSON — so a
+    # re-install on an already-patched machine claimed to have applied a
+    # carrier that was already there, which is precisely how the 0014 gap
+    # stayed invisible (docs/audit/2026-12/AUDIT-bootstrap-doctor.md BD-3).
+    if APPLY_H=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes 2>/dev/null); then
+      ok "hermes patches: $("$PYBIN" -c "import sys,json;print(json.loads(sys.argv[2]).get('status','unknown'))" _ "$APPLY_H" 2>/dev/null || echo 'applied (status unreadable)')"
+    else
+      warn "hermes patch apply reported issues"
+    fi
+    if [ -d "$HOME/sparkrun" ]; then
+      if APPLY_S=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HOME/sparkrun" --set sparkrun 2>/dev/null); then
+        ok "sparkrun patches: $("$PYBIN" -c "import sys,json;print(json.loads(sys.argv[2]).get('status','unknown'))" _ "$APPLY_S" 2>/dev/null || echo 'applied (status unreadable)')"
+      else
+        warn "sparkrun patch apply reported issues"
+      fi
+    fi
   else
     warn "patches not cleanly applicable at $HERMES_DIR (already patched, or upstream drifted — run: $PYBIN $BOOT_DIR/apply_patches.py --target $HERMES_DIR --set hermes --check)"
   fi
