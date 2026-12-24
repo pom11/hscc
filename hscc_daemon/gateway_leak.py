@@ -732,10 +732,23 @@ def _enum_boards_ok():
     0 running cards is then a CONCLUDED answer — while a board store that
     cannot be opened must poison a running-count to UNKNOWN, not quietly
     read as "no boards, no workers, drain complete".
+
+    ``_enum_board_names`` answers the 2-tuple ``(boards, multi)`` and every
+    other consumer unpacks it; wrapping the call in ``list()`` yielded the
+    two-item poison list ``[<all slugs>, True]``, both entries of which
+    fail every per-board read — so the 09:43:31Z drain went UNKNOWN from
+    poll #0 and held nothing (t_c5a05226 forensics, fixed t_0eed59af).
+    The legacy single-board answer ``[None]`` carries no NAME, so it
+    resolves to hermes' own ``DEFAULT_BOARD_NAME`` here — the same slug
+    ``autodown.board_db_paths`` and the ``--board`` CLI agree on — rather
+    than reaching argv as ``None`` and reading as a permanent read error.
     """
     try:
-        from .autodown import _enum_board_names, _load_kanban_db_or_default
-        return True, list(_enum_board_names(_load_kanban_db_or_default()))
+        from .autodown import (DEFAULT_BOARD_NAME, _enum_board_names,
+                               _load_kanban_db_or_default)
+        boards, _multi = _enum_board_names(_load_kanban_db_or_default())
+        return True, [b if b is not None else DEFAULT_BOARD_NAME
+                      for b in boards]
     except Exception:  # noqa: BLE001
         return False, []
 
