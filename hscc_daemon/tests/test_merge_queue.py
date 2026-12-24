@@ -1476,6 +1476,26 @@ def test_gate_tails_are_pruned_to_the_newest(tmp_path):
     assert left[-1] == f"pr9-attempt1-t{mq.GATE_TAIL_FILES_KEPT + 5:03d}.txt", left
 
 
+def test_a_crashed_evidence_write_is_swept_by_the_next_prune(tmp_path):
+    """N1: the `.txt` bound never saw the tmp a killed write left behind."""
+    directory = pathlib.Path(mq.gate_tail_dir("alpha", root=str(tmp_path)))
+    directory.mkdir(parents=True)
+    stale = directory / ".gate-tail-dead.tmp"
+    stale.write_text("half a suite")
+    fresh = directory / ".gate-tail-live.tmp"
+    fresh.write_text("a write in flight")
+    # Timed off the clock the prune itself reads, not the wall clock: an
+    # injected clock must not decide which of these two survives.
+    now = mq.time.time()
+    os.utime(stale, (now - mq.GATE_TAIL_TMP_STALE_S - 10,) * 2)
+    os.utime(fresh, (now,) * 2)
+
+    mq._prune_gate_tails(directory)
+
+    assert not stale.exists(), "the orphan of a crashed write survives"
+    assert fresh.is_file(), "a write in flight was swept out from under us"
+
+
 def test_unwritable_evidence_never_changes_the_verdict(tmp_path, monkeypatch):
     """A lost file is a WARN, not a queue that dies inside its own failure path."""
     result, lines, _pair = _tick_with_a_red_gate(
@@ -3514,13 +3534,13 @@ def test_heartbeat_stops_the_moment_the_gate_leg_ends(tmp_path, monkeypatch):
 
     interval = 0.2
     monkeypatch.setattr(mq, "LIVENESS_STAMP_S", interval)
-    # Stub matches the real `_run_gate` signature, `cancel_check` and `on_start`
-    # included: a stub that silently absorbed `**kwargs` would keep passing if a
-    # parameter were renamed, and the real caller would then be the only thing
-    # that knows.
+    # Stub matches the real `_run_gate` signature, `cancel_check`, `on_start`
+    # and `raw_tail_sink` included: a stub that silently absorbed `**kwargs`
+    # would keep passing if a parameter were renamed, and the real caller would
+    # then be the only thing that knows.
     monkeypatch.setattr(mq, "_run_gate",
-                        lambda c, w, t, cancel_check=None,
-                        on_start=None: ("pass", ""))
+                        lambda c, w, t, cancel_check=None, on_start=None,
+                        raw_tail_sink=None: ("pass", ""))
 
     result = mq.tick(state_path=_state(tmp_path),
                      root=str(tmp_path / "queue"), registry_path=registry,

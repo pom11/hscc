@@ -164,6 +164,11 @@ GATE_TAIL_FILES_KEPT = 10
 #: project's worktree, which is also a direct child of the queue root.
 GATE_TAIL_DIRNAME = ".gate-tails"
 
+#: Age after which a `.gate-tail-*.tmp` in that dir is a crashed write rather
+#: than one in flight (see :func:`_prune_gate_tails`). The queue runs one gate
+#: per project at a time, so nothing legitimately lives here for a minute.
+GATE_TAIL_TMP_STALE_S = 60
+
 #: How many verbatim failure lines a red handback carries ahead of the tail.
 #:
 #: The tail alone cannot name a failing test: `scripts/run_tests.sh` runs 12
@@ -1760,13 +1765,30 @@ def _prune_gate_tails(directory, *, keep=GATE_TAIL_FILES_KEPT):
     be retried minutes apart or days apart), and the thing being bounded is what
     a directory of 200-line files costs. Newest-by-mtime is the honest order
     when two attempts land in the same second.
+
+    The write goes through a `.gate-tail-*.tmp` renamed into place, so a run
+    killed mid-write leaves one behind — invisible to the `.txt` bound above and
+    never read by anyone. Sweeping them is bounded the same way the queue is:
+    anything younger than :data:`GATE_TAIL_TMP_STALE_S` may still belong to a
+    write in flight and is left alone.
     """
     try:
-        rows = [os.path.join(directory, name)
-                for name in os.listdir(directory)
-                if name.endswith(".txt")]
+        names = os.listdir(directory)
     except OSError:
         return
+    now = time.time()
+    rows = []
+    for name in names:
+        path = os.path.join(directory, name)
+        if name.startswith(".gate-tail-") and name.endswith(".tmp"):
+            try:
+                if now - os.stat(path).st_mtime > GATE_TAIL_TMP_STALE_S:
+                    os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if name.endswith(".txt"):
+            rows.append(path)
     if len(rows) <= keep:
         return
     scored = []
@@ -5747,6 +5769,9 @@ def _process_batch(project, cfg, batch, *, state_path, root=None,
         if verdict != "pass":
             # Cheap bisect: the ordinary single path names the culprit and
             # gives it the normal red handling; the rest still proceed.
+            # No evidence sink here on purpose: a batch leg going red is not a
+            # verdict on any one PR, and each `_single` below re-runs its own
+            # gate, where the red branch archives that leg's raw window.
             log(f"merge-queue {project}: batch red -> singles", "WARN")
             _release_batch(state_path, project, entries=kept)
             for entry in kept:
