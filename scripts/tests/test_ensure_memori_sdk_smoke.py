@@ -4,10 +4,19 @@ write+recall round-trip against a throwaway database (t_0aba2428).
 Hermetic and import-light: a fake runner stands in for the subprocess the
 smoke embeds as SMOKE_SOURCE, so no memori SDK is needed to run this file.
 The real round-trip was proven once against the live SDK before landing.
+
+Seeding follows the launcher-env law (t_ebc99f12, mirrors
+hscc-bootstrap/tests/test_ensure_memori_sdk.py): ``ensure()`` resolves
+exactly the runtime checkout's launcher env — a published
+``<checkout>/.hermes/bin/hermes`` plus a live facts.json record at
+``installs/<install_key(checkout)>`` — so every ``ensure()``-driving test
+seeds a launcher checkout and passes ``agent_dir`` explicitly.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +31,42 @@ def _env(home: Path, install: str, env: str) -> Path:
     py = home / "installs" / install / "environments" / env / "venv" / "bin" / "python"
     py.parent.mkdir(parents=True)
     py.write_text("")
+    return py
+
+
+def _record_launcher_env(home: Path, install: str, env: str) -> None:
+    """Write the facts.json the launcher actually selects from (pm's
+    ``_read_recorded_venv``): ``packages.venv.environment`` names the venv, and
+    the venv carries the ``pyvenv.cfg`` that check insists on."""
+    root = home / "installs" / install
+    venv = root / "environments" / env / "venv"
+    (venv / "pyvenv.cfg").parent.mkdir(parents=True, exist_ok=True)
+    (venv / "pyvenv.cfg").write_text("home = bin\n")
+
+    (root / "facts.json").write_text(
+        json.dumps({"packages": {"venv": {"environment": str(venv)}}, "schema": 1}),
+        encoding="utf-8",
+    )
+
+
+def _key(checkout: Path) -> str:
+    """pm.environments.install_key — the ONLY install a checkout resolves."""
+    return hashlib.sha256(str(Path(checkout).resolve()).encode("utf-8")).hexdigest()[:16]
+
+
+def _launcher_checkout(home: Path, name: str = "hermes-agent") -> Path:
+    """A runtime checkout with the launcher pm publishes at publication."""
+    checkout = home / name
+    (checkout / ".hermes" / "bin").mkdir(parents=True)
+    (checkout / ".hermes" / "bin" / "hermes").write_text("#!/bin/sh\n")
+    return checkout
+
+
+def _runtime_env(home: Path, checkout: Path, env: str = "e1") -> Path:
+    """installs/<key(checkout)> with a recorded generation; returns its python."""
+    key = _key(checkout)
+    py = _env(home, key, env)
+    _record_launcher_env(home, key, env)
     return py
 
 
@@ -50,18 +95,20 @@ class FakeRunner:
 
 
 def test_smoke_ok_reports_ok_and_keeps_report_clean(tmp_path):
-    py = _env(tmp_path, "i1", "e1")
+    checkout = _launcher_checkout(tmp_path)
+    py = _runtime_env(tmp_path, checkout)
     run = FakeRunner(have={str(py)}, smoke_rc=0)
-    report = ems.ensure(tmp_path, apply=False, run=run, smoke=True)
+    report = ems.ensure(tmp_path, apply=False, run=run, smoke=True, agent_dir=checkout)
     assert report["environments"] == [{"python": str(py), "status": "present", "smoke": "ok"}]
     assert report["warnings"] == []
     assert report["ok"] is True
 
 
 def test_smoke_fail_warns_but_never_moves_ok_or_exit_code(tmp_path):
-    py = _env(tmp_path, "i1", "e1")
+    checkout = _launcher_checkout(tmp_path)
+    py = _runtime_env(tmp_path, checkout)
     run = FakeRunner(have={str(py)}, smoke_rc=1)
-    report = ems.ensure(tmp_path, apply=False, run=run, smoke=True)
+    report = ems.ensure(tmp_path, apply=False, run=run, smoke=True, agent_dir=checkout)
     env = report["environments"][0]
     assert env["status"] == "present"          # import check stands on its own
     assert env["smoke"] == "fail"
@@ -72,19 +119,29 @@ def test_smoke_fail_warns_but_never_moves_ok_or_exit_code(tmp_path):
 
 
 def test_smoke_runs_only_where_the_sdk_actually_exists(tmp_path):
-    with_sdk = _env(tmp_path, "i1", "e1")
-    _env(tmp_path, "i1", "e2")
-    run = FakeRunner(have={str(with_sdk)})
-    report = ems.ensure(tmp_path, apply=False, run=run, smoke=True)
-    by_status = {e["status"]: e for e in report["environments"]}
-    assert by_status["missing"].keys() == {"python", "status"}   # no smoke key on absent SDK
-    assert len(run.db_paths) == 1
+    # One resolvable env under the launcher-env law, so both sides of the
+    # contract get their own ensure(): a failed import never smokes, a
+    # passing one does.
+    checkout = _launcher_checkout(tmp_path)
+    py = _runtime_env(tmp_path, checkout)
+    run_absent = FakeRunner(have=set())
+    report = ems.ensure(tmp_path, apply=False, run=run_absent, smoke=True,
+                        agent_dir=checkout)
+    assert report["environments"] == [{"python": str(py), "status": "missing"}]  # no smoke key
+    assert run_absent.db_paths == []           # SDK absent: the smoke never ran
+
+    run_present = FakeRunner(have={str(py)})
+    report = ems.ensure(tmp_path, apply=False, run=run_present, smoke=True,
+                        agent_dir=checkout)
+    assert [e["status"] for e in report["environments"]] == ["present"]
+    assert len(run_present.db_paths) == 1      # SDK present: it ran once
 
 
 def test_smoke_never_runs_without_the_smoke_flag(tmp_path):
-    py = _env(tmp_path, "i1", "e1")
+    checkout = _launcher_checkout(tmp_path)
+    py = _runtime_env(tmp_path, checkout)
     run = FakeRunner(have={str(py)})
-    report = ems.ensure(tmp_path, apply=False, run=run)
+    report = ems.ensure(tmp_path, apply=False, run=run, agent_dir=checkout)
     assert report == {"environments": [{"python": str(py), "status": "present"}], "ok": True}
     assert run.db_paths == []
 
