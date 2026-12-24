@@ -73,6 +73,41 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+#: The ONE warn spelling for a stream stamp (AUDIT t_f73d5f21 F2). A stream that
+#: ran fine but has something to report keeps its ``ok`` BOOLEAN and names the
+#: condition in a detail starting with this prefix — the shape
+#: ``cron_watchers``/``proxy_router`` already document for verify rows
+#: (``ok: True`` + a ``WARN:``-prefixed detail), adopted for stream stamps so a
+#: warn needs no third ``ok`` value. A stamp must never put a string in ``ok``:
+#: ``verify.check_daemon_streams`` indicts only ``ok is False`` and
+#: ``trigger`` degrades only on falsy ``ok``, so a string in that field reads
+#: HEALTHY on both of those surfaces while ``hscc status`` shows the raw string.
+WARN_PREFIX = "WARN:"
+
+
+def stamp_warn_detail(data):
+    """Return a stamp's WARN-named detail, or None when it names none.
+
+    ONE derivation for every reader (``hscc status``, the verify sweep) so no
+    consumer invents its own warn rule. A stamp is WARN-shaped when its
+    ``ok`` is True and one of its values is a string carrying
+    :data:`WARN_PREFIX`. Values are scanned rather than a fixed key so any
+    stream may name its own condition (``gateway_leak`` uses
+    ``host_pressure``); keys are walked in sorted order, so a stamp that
+    somehow names two conditions always reports the same one.
+
+    A falsy ``ok`` is a FAILURE, not a warn, and is answered ``None`` — the
+    callers' fail paths keep owning it.
+    """
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return None
+    for key in sorted(data):
+        value = data[key]
+        if isinstance(value, str) and value.startswith(WARN_PREFIX):
+            return value
+    return None
+
+
 def ensure_state_dir():
     os.makedirs(STATE_DIR, exist_ok=True)
 

@@ -769,6 +769,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     dead stream is still caught within ~2 missed ticks. ``stream_intervals``
     is injectable for tests; defaulting to the live cadence.
     """
+    from .state import stamp_warn_detail
+
     if state_dir is None:
         state_dir = os.path.expanduser("~/.hscc/state")
     else:
@@ -827,6 +829,7 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     expected_operator = []  # t_97f2b38c: excused by the stay-down record
     unchecked = []      # GAP-F-2: dict-shaped but nothing assertable
     unrecognized = []   # GAP-F-1: non-dict JSON (e.g. the cards-monitor ledger)
+    warns = []          # WARN-shaped stamps: named on every path, never a fault
     checked = 0
     window_verdict = _intentional_window_verdict()
     window_label = (_intentional_window_label(window_verdict)
@@ -902,6 +905,14 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
                 # fall through to the recency check below — stale is still stale
             else:
                 issues.append(f"{fn}: ok=False")
+        else:
+            # Not a fault — but a stream may still NAME a condition, and it
+            # does so through the ONE warn derivation
+            # (``state.stamp_warn_detail``), never through a value in `ok`
+            # (AUDIT t_f73d5f21 F2).
+            warn_detail = stamp_warn_detail(data)
+            if warn_detail:
+                warns.append(f"{fn}: {warn_detail}")
 
         # Check recency via last_check or timestamp (applies to ALL streams,
         # intentional or not — an intentionally-down stream still must publish
@@ -921,6 +932,15 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     # ok/timestamp) is surfaced by name on EVERY verdict path, so a real
     # failure can never hide the un-verifiable files and vice versa.
     aside = "; ".join(unrecognized + unchecked)
+
+    # A WARN-shaped stamp (ok True + a "WARN:"-prefixed detail, state.py) is
+    # NOT a failure — that is the whole point of the warn shape — but it is
+    # never silent either: the stream is named on every verdict path, so
+    # "all N streams healthy" cannot be printed over an episode the guard
+    # itself named. AUDIT t_f73d5f21 F2 is the case this closes: the
+    # host-pressure row used to carry ok="WARN", a string this `ok is False`
+    # sweep could not see at all, and the episode read healthy here.
+    warn_note = "; ".join(warns)
 
     # Both excuses render through the SAME convention — "<label>: <the streams it
     # covers>" — and are joined, because a fleet can genuinely mix them: the
@@ -942,6 +962,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
             detail = f"{expected_note}; REAL FAILURES: {detail}"
         if aside:
             detail = f"{detail}; {aside}"
+        if warn_note:
+            detail = f"{detail}; {warn_note}"
         return {"name": "daemon_streams", "ok": False, "detail": detail}
 
     # Nothing failed. But a file this check could not assert anything about
@@ -954,11 +976,16 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         return {
             "name": "daemon_streams", "ok": None if partial else True,
             "detail": (f"ok={checked - excused} healthy, {expected_note}"
-                       + (f"; {aside}" if aside else "")),
+                       + (f"; {aside}" if aside else "")
+                       + (f"; {warn_note}" if warn_note else "")),
         }
     if partial:
         return {"name": "daemon_streams", "ok": None,
-                "detail": f"{head}; {aside}"}
+                "detail": f"{head}; {aside}"
+                          + (f"; {warn_note}" if warn_note else "")}
+    if warn_note:
+        return {"name": "daemon_streams", "ok": True,
+                "detail": f"{head}; {warn_note}"}
 
     return {"name": "daemon_streams", "ok": True, "detail": head}
 
