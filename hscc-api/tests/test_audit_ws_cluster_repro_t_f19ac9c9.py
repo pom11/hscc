@@ -72,10 +72,6 @@ def test_fragmented_message_spanning_feeds_reassembles():
 #     ws_frame.iter_frames accumulates `curr` with no total-size fence)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 D: iter_frames "
-                                       "bounds each frame at max_payload but "
-                                       "reassembles unbounded across "
-                                       "CONTINUATIONs")
 def test_reassembled_total_respects_max_payload():
     dec = ws_frame.FrameDecoder(max_payload=8)
     # One 3-frame message (fin only on the last CONTINUATION): each frame is
@@ -86,9 +82,18 @@ def test_reassembled_total_respects_max_payload():
         + _client_frame(ws_frame.OP_CONTINUATION, b"x" * 8, fin=False)
         + _client_frame(ws_frame.OP_CONTINUATION, b"x" * 8)
     )
-    out = list(ws_frame.iter_frames(dec, blob))
-    # Correct: the 24-byte reassembled total exceeds the declared 8-byte
-    # ceiling -> refuse. Today the 24-byte message yields with no error.
+    # Correct law (ws_frame's own): an over-ceiling stream RAISES
+    # WSProtocolError and yields nothing — the message never escapes, whole
+    # or partial. (The pre-fix xfail pinned 'returns []', but a frame-level
+    # decoder reports a protocol violation by raising, per this module's
+    # docstring.)
+    out: list = []
+    refused = False
+    try:
+        out = list(ws_frame.iter_frames(dec, blob))
+    except ws_frame.WSProtocolError:
+        refused = True
+    assert refused, "over-ceiling reassembly must raise WSProtocolError"
     assert out == []
 
 
