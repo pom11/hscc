@@ -147,17 +147,16 @@ def test_bd2_bare_check_exits_zero_on_a_healthy_machine(tmp_path, monkeypatch,
 
 # ── BD-3 ────────────────────────────────────────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason=(
-    "AUDIT t_e154cfd7 BD-3: a re-apply that applies nothing returns the "
-    "same ok:true an ok-fresh-apply returns, and bootstrap.sh:813-814 "
-    "renders ok from the exit code alone — printing 'hermes patches "
-    "applied' over a zero-apply run"))
 def test_bd3_zero_apply_must_report_already_applied(tmp_path, monkeypatch):
     """LAW (BD-3): an apply run that applied nothing stays a success but
-    must REPORT itself as 'already applied (skipped)' — a distinguishable
+    REPORTS itself as 'already applied (skipped)' — a distinguishable
     status — so no caller can render it 'applied'. A re-install that
     applies nothing printing 'applied' erases the only visible signal that
-    the carrier was ALREADY there (the 0014 incident's hiding place)."""
+    the carrier was ALREADY there (the 0014 incident's hiding place).
+
+    Shipped: apply_set's apply-mode dict carries `status`, and
+    bootstrap.sh's patch stage renders THAT string instead of an
+    exit-code 'applied' (same commit's sibling hunk)."""
     pdir, target = _make_synthetic_set(tmp_path)
     monkeypatch.setitem(apply_patches.SETS, "audit-synthetic", pdir)
 

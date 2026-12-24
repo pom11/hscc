@@ -162,8 +162,15 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
                 "error": f"patch directory not found: {patch_dir}"}
     patches = list_patches(set_name)
     if not patches:
-        # Intentionally empty patch set (patches landed upstream) — quiet success.
-        return {"ok": True, "set": set_name, "mode": "check", "patches": []}
+        # Intentionally empty patch set (patches landed upstream) — quiet
+        # success, and a NAMED one: an apply run of an empty set applied
+        # nothing, and saying so is what stops a caller rendering it
+        # "applied" (BD-3). Reachable only because an intentionally-empty
+        # set carries a tracked marker — see patches/sparkrun/.gitkeep (BD-1).
+        return {"ok": True, "set": set_name,
+                "mode": "check" if check else "apply",
+                "status": "empty set — nothing to apply (patches landed upstream)",
+                "patches": []}
     # A normal checkout has a .git dir; a worktree/submodule has a .git file.
     if not (target / ".git").exists():
         return {"ok": False, "set": set_name, "error": f"{target} is not a git checkout"}
@@ -204,6 +211,13 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
         applied_count += 1
         results.append({"patch": p.name, "applied": True})
     return {"ok": True, "set": set_name, "mode": "apply",
+            # The no-op must be REPORTED, not merely inferable from a count a
+            # caller that discards this JSON never reads: bootstrap.sh used to
+            # print 'applied' over a zero-apply re-install, erasing the only
+            # visible signal that the carrier was ALREADY there — the exact
+            # hiding place the 0014 incident used (BD-3).
+            "status": ("applied" if applied_count
+                       else "already applied (skipped)"),
             "applied_count": applied_count, "patches": results}
 
 
