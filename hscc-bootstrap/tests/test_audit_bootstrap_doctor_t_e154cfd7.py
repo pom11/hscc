@@ -175,16 +175,17 @@ def test_bd3_zero_apply_must_report_already_applied(tmp_path, monkeypatch):
 
 # ── BD-4 ────────────────────────────────────────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason=(
-    "AUDIT t_e154cfd7 BD-4: doctor_hermes_runtime.py:174 accepts any tag "
-    "that string-prefixes the pin (described.startswith(tag)) — "
-    "v1.0.20-3-g1234567 satisfies pin v1.0.2 as a green row"))
 def test_bd4_longer_colliding_tag_must_not_satisfy_the_pin(tmp_path):
     """LAW (BD-4): the row's whole meaning is 'the runtime sits ON the
-    pinned tag' — the matcher must be a TAG match, not a string prefix.
-    A checkout describing v1.0.20-3-g1234567 against pin v1.0.2 must
-    render as drifted (ok False). Fully stubbed: nothing execs; the test
-    asserts the exact argvs the stub received."""
+    pinned tag' — the matcher is a TAG match, not a string prefix.
+    A checkout describing v1.0.20-3-g1234567 against pin v1.0.2 renders as
+    drifted (ok False). Fully stubbed: nothing execs; the test asserts the
+    exact argvs the stub received.
+
+    Re-pinned to the shipped shape: the fixed matcher fails at the describe
+    step, so the row never reaches its history read — the argv list is the
+    ONE call it actually attempts now (pre-fix it was two, which is exactly
+    the false green this finding is about)."""
     calls = []
 
     subject = "audit synthetic carrier change"
@@ -209,8 +210,8 @@ def test_bd4_longer_colliding_tag_must_not_satisfy_the_pin(tmp_path):
         hermes_root=tmp_path / "runtime", _runner=stub_runner,
         runtime_versions=rv, patches_dir=tmp_path / "patches")
 
-    # Stub-call proof: only the two git reads were attempted, both aimed at
-    # the fake root — no argv reached a binary.
-    assert [c[-3:] for c in calls] == [
-        ["describe", "--tags", "HEAD"], ["log", "v1.0.2..HEAD", "--format=%s"]]
+    # Stub-call proof: only the describe read was attempted, aimed at the
+    # fake root — no argv reached a binary.
+    assert [c[-3:] for c in calls] == [["describe", "--tags", "HEAD"]]
     assert res["ok"] is False, res       # LAW: drifted tag = drifted runtime
+    assert "v1.0.20-3-g1234567" in res["detail"] and "v1.0.2" in res["detail"]
