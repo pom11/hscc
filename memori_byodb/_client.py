@@ -52,8 +52,6 @@ class MemoriBYODBClient:
     extraction instead of the Memori cloud API.
     """
 
-    SYNC_JOIN_TIMEOUT_SECS: int = 30
-
     def __init__(
         self,
         *,
@@ -72,7 +70,6 @@ class MemoriBYODBClient:
         # if you want the memory DB shared across machines.
         self.db_path = db_path or os.environ.get("HSCC_MEMORI_DB_PATH") or str(
             Path.home() / ".hermes" / "memori_byodb.db")
-        self._sync_thread: threading.Thread | None = None
         self._last_user_content: str = ""
         self._last_assistant_content: str = ""
         self._last_session_id: str = ""
