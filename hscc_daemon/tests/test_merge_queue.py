@@ -1381,8 +1381,14 @@ def test_a_real_red_gate_still_drops_the_entry(tmp_path, monkeypatch):
 GATE_MARKER = "FAILED hscc_daemon/tests/test_x.py::test_the_gate_said_no - boom"
 
 
-def _tick_with_a_red_gate(tmp_path, monkeypatch, *, pr, card, stdout=""):
-    """One tick whose single gate leg prints ``stdout`` and exits 1."""
+def _tick_with_a_red_gate(tmp_path, monkeypatch, *, pr, card, stdout="",
+                          popem=None):
+    """One tick whose single gate leg prints ``stdout`` and exits 1.
+
+    ``popem`` replaces the whole leg runner — how a test gets a leg that
+    never starts at all (a raising ``Popen``) rather than one that runs and
+    answers red.
+    """
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 1'"],
                          timeout_s=42)
@@ -1390,7 +1396,8 @@ def _tick_with_a_red_gate(tmp_path, monkeypatch, *, pr, card, stdout=""):
                       "headRefOid": pair["head"]}})
     mq.add_to_queue("alpha", pr, card=card, assignee="worker",
                     path=_state(tmp_path))
-    fake, _calls = _fake_subprocess(popem=_exit_popem(1, stdout=stdout))
+    fake, _calls = _fake_subprocess(
+        popem=popem or _exit_popem(1, stdout=stdout))
     monkeypatch.setattr(mq, "subprocess", fake)
     lines = []
     result = mq.tick(
@@ -1645,6 +1652,59 @@ def test_the_sinks_never_overstate_their_provenance(tmp_path, monkeypatch):
     detail = mq._red_gate_log("alpha", 76, "g", "boom", "/p",
                               source=mq.REPORT_TAIL_SOURCE)
     assert "digest" in detail, detail
+
+
+def test_a_gate_that_never_starts_archives_a_digest_never_a_raw_claim(
+        tmp_path, monkeypatch):
+    """A run that never happened may not be archived as a raw run that did.
+
+    The never-started leg produces exactly one line — a message the runner
+    CONSTRUCTED — and no raw stdout/stderr at all. If that line travelled
+    through the raw sink, every attempt on an un-startable gate (a deleted
+    worktree, a gone interpreter) would persist an evidence file claiming to
+    be a "verbatim tail of ... raw stdout+stderr" of a run that never
+    happened: the false-provenance artifact this card exists to kill,
+    re-introduced through the runner's own OSError branch.
+    """
+    def raiser(argv, kwargs):
+        raise OSError(2, "No such file or directory")
+
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=78, card="t_neverstarted", popem=raiser)
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    text = pathlib.Path(result["processed"][0]["gate_log"]).read_text()
+    assert "digest" in text, text               # what it actually is
+    assert "raw stdout+stderr" not in text, text  # never what it is not
+    assert "could not run gate" in text, text     # the reason survives
+
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg]
+    assert len(warn) == 1, lines
+    assert "digest" in warn[0], warn[0][:200]
+    assert "raw stdout+stderr" not in warn[0], warn[0][:200]
+
+
+def test_a_never_started_leg_hands_the_raw_sink_nothing(tmp_path, monkeypatch):
+    """The runner-level face of the same law: no raw window, zero sink calls.
+
+    The end-to-end pin above can only read what reached the sinks; this one
+    pins the contract AT the source, so the sink cannot be handed a
+    constructed message and honestly called raw by any future caller.
+    """
+    def raiser(argv, kwargs):
+        raise OSError(2, "No such file or directory")
+
+    fake, _calls = _fake_subprocess(popem=raiser)
+    monkeypatch.setattr(mq, "subprocess", fake)
+    raw = []
+
+    verdict, output = mq._run_gate("bash scripts/run_tests.sh", str(tmp_path),
+                                   42, raw_tail_sink=raw.append)
+
+    assert verdict == "fail", verdict
+    assert raw == [], raw
+    assert "could not run gate" in output, output
 
 
 def test_the_handback_comment_stays_the_curated_digest(tmp_path, monkeypatch):

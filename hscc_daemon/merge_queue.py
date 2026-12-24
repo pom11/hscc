@@ -2870,9 +2870,17 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
         # readable reason, and it must NOT be reported as a timeout: a timeout
         # requeues and retries forever, which is how a broken gate becomes an
         # invisible one.
-        reason = _tail(f"could not run gate: {exc}")
-        _keep_raw(reason)
-        return "fail", reason
+        #
+        # The reason goes NO further than the return value: there is no raw
+        # stdout/stderr of a run that never started, so handing this
+        # runner-CONSTRUCTED message to `raw_tail_sink` would have the archive
+        # and the WARN label a fabricated line as a "verbatim tail of ... raw
+        # stdout+stderr" — the false-provenance artifact this whole path exists
+        # to kill.  With the raw list left empty, the caller archives the
+        # returned digest under REPORT_TAIL_SOURCE, which is exactly what it
+        # is (pinned end-to-end by
+        # test_a_gate_that_never_starts_archives_a_digest_never_a_raw_claim).
+        return "fail", _tail(f"could not run gate: {exc}")
 
 
 def _push_branch(worktree, info, git_runner):
