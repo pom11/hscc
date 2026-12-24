@@ -613,6 +613,7 @@ fi
 hdr "Install: ~/.hscc state + serving.json"
 if $DRY_RUN; then
   [ -d "$HSCC_DIR" ] || plan "mkdir $HSCC_DIR"
+  [ -d "$HSCC_DIR/api_seq" ] || plan "mkdir $HSCC_DIR/api_seq (durable seq watermark dir — FIX 1064-F5)"
   [ -f "$HSCC_DIR/autonomy" ] || plan "seed $HSCC_DIR/autonomy (off)"
   [ -f "$HSCC_DIR/autodown.json" ] || plan "seed $HSCC_DIR/autodown.json (disabled — preserve_autodown.py)"
   if [ -f "$HSCC_DIR/serving.json" ] && ! $FORCE; then
@@ -621,7 +622,13 @@ if $DRY_RUN; then
     plan "write $HSCC_DIR/serving.json (orch=$ORCH recipe=${RECIPE:-<none>} model=${MODEL:-<unknown>})"
   fi
 else
-mkdir -p "$HSCC_DIR"
+# api_seq/ = the durable seq-watermark dir (FIX 1064-F5, hscc-api/
+# session_event.py): a rebuilt event store seeds its seq space ABOVE the
+# watermark it reads HERE, and a failed seed reads the same as a never-used
+# home (benign 0, fail-open — serves a fresh space). So the dir is
+# load-bearing runtime state, not a lazy cache: a fresh home gets it from
+# the install, like serving.json and triggers.json get theirs.
+mkdir -p "$HSCC_DIR" "$HSCC_DIR/api_seq"
 [ -f "$HSCC_DIR/autonomy" ] || { echo off > "$HSCC_DIR/autonomy"; ok "autonomy flag seeded (off)"; }
 hdr "Install: autodown.json (operator state — preserve, never clobber)"
 # ~/.hscc/autodown.json is OPERATOR state, not installable payload: it decides

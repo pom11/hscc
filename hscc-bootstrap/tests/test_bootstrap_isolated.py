@@ -354,6 +354,16 @@ def test_installer_completes_and_is_self_contained(sandbox):
         assert (sandbox["hermes"] / rel).exists(), f"missing {rel} in HERMES_HOME"
     for rel in ("serving.json", "triggers.json", "autodown.json", "autonomy"):
         assert (sandbox["hscc"] / rel).exists(), f"missing {rel} in HSCC_DIR"
+    # t_83929f35 (raised-by-design from 1064-F5): api_seq/ is load-bearing
+    # runtime state, not a lazily-created cache — session_event.get_store
+    # seeds a rebuilt store ABOVE the watermark this dir holds, so which seq
+    # space a fresh process starts in is decided by what it finds HERE.
+    # Absent dir + absent watermark are the same read (benign 0), so a home
+    # that never got the dir cannot distinguish "first boot ever" from a
+    # wiped watermark: consumed seqs would be re-issued silently. Bootstrap
+    # therefore owns the dir, like serving.json and triggers.json own theirs.
+    assert (sandbox["hscc"] / "api_seq").is_dir(), \
+        "fresh install left HSCC_DIR without api_seq/ (the 1064-F5 watermark dir)"
 
     # t_b312580e: a FRESH install (no target_profiles.json) must reach the main
     # orchestrator's profile home, which is created after the first payload
@@ -581,3 +591,84 @@ def test_helpers_do_not_hardcode_the_home_paths():
     assert not offenders, (
         "bootstrap helpers hardcode a home path instead of reading the env:\n  "
         + "\n  ".join(offenders))
+
+
+def test_seq_watermark_seed_failure_serves_with_warn_never_refuses(tmp_path,
+                                                                   monkeypatch,
+                                                                   capsys):
+    """STATE THE SIDE: a watermark SEED failure is FAIL-OPEN (serve, warn),
+    not fail-closed (refuse to serve).
+
+    Card t_83929f35 preferred fail-closed; the code says otherwise and the
+    card said to document that, so this is the document — as a pinned law,
+    not prose: every read failure path returns the benign 0 (and get_store
+    therefore seeds seq 1 and SERVES), each one warns on stderr first.
+    session_event.py's own design section gives the reason ("a malformed
+    file degrades to 0 WITH a warn rather than refusing service … raising
+    would kill a live chat append for a metadata promise"). If that verdict
+    is ever flipped to refuse-to-serve, this case must go red first.
+
+    Stands beside the api_seq bootstrap assertion above because that dir
+    only matters WHILE this verdict holds: with a missing dir and a missing
+    file reading identically (benign 0, silent), fail-open is exactly why
+    bootstrap must own api_seq/ from the first install — it is the only
+    signal left distinguishing "never consumed" from "watermark lost".
+    """
+    # Fresh HOME, redirected at CALL time: _watermark_path resolves one full
+    # expanduser("~/.hscc/…") string per lookup, so the pin below proves the
+    # probe could not touch the operator's live home.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    import importlib
+    import sys as _sys
+    sys_path_hack = str(REPO / "hscc-api")
+    if sys_path_hack not in _sys.path:
+        _sys.path.insert(0, sys_path_hack)
+    session_event = importlib.import_module("session_event")
+    assert str(tmp_path) in session_event._watermark_path("proj"), \
+        "the watermark probe resolved outside the tmp home — it would read the operator's"
+
+    # (1) Nothing consumed yet — no dir, no file: the BENIGN 0, silent.
+    assert session_event._read_watermark("proj") == 0
+    assert "session_event:" not in capsys.readouterr().err, \
+        "an absent watermark is 'nothing consumed yet', not a fault to warn on"
+
+    # (2) A written watermark reads back — the path bootstrap's api_seq/ feeds.
+    wm = session_event._watermark_path("proj")
+    os.makedirs(os.path.dirname(wm), exist_ok=True)
+    with open(wm, "w") as f:
+        f.write("7\n")
+    assert session_event._read_watermark("proj") == 7
+    assert "session_event:" not in capsys.readouterr().err
+
+    # (3) Malformed content: 0 WITH a warn — not a raise, not a refusal.
+    with open(wm, "w") as f:
+        f.write("not-a-seq\n")
+    assert session_event._read_watermark("proj") == 0
+    assert "malformed seq watermark" in capsys.readouterr().err, \
+        "fail-open is only honest if it says so; the warn is the signal"
+
+    # (4) Unreadable file: 0 WITH a warn (root can read 0o000 — skip there).
+    if os.geteuid() != 0:
+        with open(wm, "w") as f:
+            f.write("9\n")
+        os.chmod(wm, 0o000)
+        try:
+            assert session_event._read_watermark("proj") == 0
+            assert "cannot read seq watermark" in capsys.readouterr().err
+        finally:
+            os.chmod(wm, 0o644)
+
+    # (5) THE SERVE CLAIM: under a malformed (failed-seed) watermark a store
+    # is still built and still serves — from a FRESH space. This is the
+    # fail-open edge of the law: nothing on the seed path refuses.
+    with open(wm, "w") as f:
+        f.write("not-a-seq\n")
+    session_event.reset_stores()
+    store = session_event.get_store("proj")
+    assert store.next_seq == 1, \
+        "a failed seed must serve from seq 1 (fail-OPEN); refusing here means " \
+        "the verdict flipped — update this law deliberately, with the design " \
+        "section in session_event.py"
+    capsys.readouterr()  # drain the case-(3) warn this get_store re-triggered
+    os.remove(wm)
+    session_event.reset_stores()
