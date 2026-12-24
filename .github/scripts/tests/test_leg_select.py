@@ -228,7 +228,7 @@ def test_cli_writes_the_output_contract_a_workflow_reads(tmp_path):
     assert "full_suite=false\n" in written, written
     # ...and the human-readable half, because a job log has to answer "why these
     # legs" without re-running anything.
-    assert "SELECTED 2/12" in proc.stdout, proc.stdout
+    assert "SELECTED 2/13" in proc.stdout, proc.stdout
 
 
 def test_cli_all_selects_the_whole_roster_without_a_diff(tmp_path):
