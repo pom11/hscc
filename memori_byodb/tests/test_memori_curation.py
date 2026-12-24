@@ -515,23 +515,25 @@ def _ts(days_ago):
 
 
 def _seed_many(tmp_path, per_entity):
-    """N facts per entity on DISTINCT AXIS unit vectors (e0/e1/e2/e3 round-
-    robin: any two share an axis only at cos 0 or 1, and equal vectors never
-    arise here — a guaranteed zero-group seed at any threshold < 1).
-    All dates trail now by >=90 days. Returns (db, entity_id -> fact_ids)."""
+    """Facts on DISTINCT AXIS vectors (any two are orthogonal — a guaranteed
+    zero-group seed at any threshold < 1), dated so that ID ORDER == DATE
+    ORDER (id 1 oldest, strictly increasing stamps). All trail now.
+    Returns (db, entity_id -> fact_ids)."""
     db = _db(tmp_path)
     ids = {}
     next_id = 1
+    total = sum(per_entity.values())
     for entity_id, n in per_entity.items():
         ids[entity_id] = []
         for i in range(n):
-            # Globally unique axis pattern: axis cycles, entity offset breaks
+            # Globally unique axis pattern: axis cycles, offset breaks
             # any cross-entity axis repeat.
             axis = (next_id - 1) % 4
             off = 1 + ((next_id - 1) // 4) * 0.25
             vec = [off if j == axis else 0.0 for j in range(4)]
+            # id 1 -> oldest: days_ago shrinks as next_id grows.
             _add_fact(db, next_id, entity_id, f"fact {next_id}", vec,
-                      _ts(90 + next_id))
+                      _ts(90 + total - next_id + 1))
             ids[entity_id].append(next_id)
             next_id += 1
     return db, ids
