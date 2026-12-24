@@ -77,6 +77,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 
 ## design/
 
+- `docs/design/2026-12-24-nested-projects.md` — nested projects: tree file, one-writer resources, waits across boards, briefs and decisions, plus the upgrade path and full check for existing installs. **live**
 - `docs/design/node-pause-auto-resume-t_110adc1a.md` — decision trail for the daemon ending an expired node pause on schedule: why the tick body lives with the executor and the cadence in the loop's table, why the schedule is the overlay file read per tick instead of an in-memory timer, why the pass clears a pause only after the units are back (and never via the overlay's bulk expiry helper), and why it calls the shared resume policy rather than the verb's output. Three of those deliberately contradict the card's prose, and the file says which and why. **live** companion to `docs/ops/node-pause.md`.
 - `docs/design/2026-11-20-widget-redesign.md` — operator picks for the apps 1.4 widget consolidation (5 widgets, native look): the design contract every later widget card builds against, landing pick-by-pick — Cluster C1 + the Monitor/Cluster Graph retirement (PR #487), Boards B3 + the Board Status/Projects retirement (PR #492). **live**
 - `docs/design/2026-11-20-widget-redesign-mock.html` — clickable mock companion to that spec (one band per widget type at real sizes, with the sticky pick bar). **live** companion.
