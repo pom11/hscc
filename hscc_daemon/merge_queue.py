@@ -136,6 +136,24 @@ MAX_LAST_ERROR_CHARS = 2000
 #: than 40 lines.
 MAX_LOG_TAIL_LINES = 200
 
+#: Provenance labels for the two sinks. These are not decoration: the reader of
+#: a red-gate artifact hours later decides *whether a line the file does not
+#: contain was ever printed* from this label alone, so the label must describe
+#: exactly what the runner kept.
+#:
+#: The window is cut inside :func:`_run_gate`, where the raw text still exists.
+#: What the runner RETURNS on a fail is :func:`_gate_report` — a curated digest
+#: of a 3-regex failure-line harvest plus a 40-line tail — and the line that
+#: names the problem is usually prose the harvest does not match, sitting far
+#: above the 40-line window. Feeding the sinks that digest and calling it
+#: "stdout+stderr" is how an evidence file ends up lying about the run.
+RAW_TAIL_SOURCE = (f"verbatim tail of the last {MAX_LOG_TAIL_LINES} lines of "
+                   f"raw stdout+stderr")
+#: The fallback, and the honest wording for it: a digest is still worth keeping,
+#: it just is not the raw run.
+REPORT_TAIL_SOURCE = (f"curated digest only: failure lines + the last "
+                      f"{MAX_GATE_TAIL_LINES} lines (no raw window)")
+
 #: How many evidence files a project keeps. The dir lives with the queue, so it
 #: is bounded the way the queue is: a red PR retried every tick must not grow
 #: the directory without limit (the files are per-attempt, and a leg prints a
@@ -1762,9 +1780,29 @@ def _prune_gate_tails(directory, *, keep=GATE_TAIL_FILES_KEPT):
             os.unlink(path)
 
 
+def _gate_tail_header(source, written, *, project, pr, attempt, gate):
+    """The header block of an evidence file — with an honest ``source``.
+
+    The last line is the provenance of everything below it, and it is the part
+    that must never over-claim. An after-the-fact reader decides "the gate never
+    printed this" from this line alone, so a file holding a 40-line curated
+    digest may not say it holds 200 lines of raw output.
+    """
+    return (f"# merge-queue gate evidence\n"
+            f"# project: {project}\n"
+            f"# pr: {int(pr)}    attempt: {int(attempt)}\n"
+            f"# gate: {gate}\n"
+            f"# written: {written}\n"
+            f"# {source} (the full run was not kept)\n\n")
+
+
 def _persist_gate_tail(output, *, project, pr, gate, attempt, root=None,
-                       log=None):
+                       log=None, source=REPORT_TAIL_SOURCE):
     """Archive the tail of a red gate's output. Returns the path, or None.
+
+    ``source`` says what ``output`` actually is (see :data:`RAW_TAIL_SOURCE`);
+    the default is the WEAKER claim, so a caller that forgets to say can
+    understate the evidence but never inflate it.
 
     Nothing about an evidence write may change the queue's verdict: a read-only
     dir, a full disk or a name clash all answer None and the caller logs that
@@ -1779,13 +1817,8 @@ def _persist_gate_tail(output, *, project, pr, gate, attempt, root=None,
             "%Y%m%dT%H%M%S.%fZ")
         path = os.path.join(directory,
                            f"pr{int(pr)}-attempt{int(attempt)}-{stamp}.txt")
-        header = (f"# merge-queue gate evidence\n"
-                  f"# project: {project}\n"
-                  f"# pr: {int(pr)}    attempt: {int(attempt)}\n"
-                  f"# gate: {gate}\n"
-                  f"# written: {_now_iso()}\n"
-                  f"# tail of the last {MAX_LOG_TAIL_LINES} lines of "
-                  f"stdout+stderr (the full run was not kept)\n\n")
+        header = _gate_tail_header(source, _now_iso(), project=project,
+                                   pr=pr, attempt=attempt, gate=gate)
         body = _tail(output, MAX_LOG_TAIL_LINES)
         fd, tmp = tempfile.mkstemp(prefix=".gate-tail-", suffix=".tmp",
                                    dir=directory)
@@ -1817,18 +1850,23 @@ def _gate_log_tail(output):
     return _tail(output, MAX_LOG_TAIL_LINES)
 
 
-def _red_gate_log(project, pr, command, output, evidence_path):
+def _red_gate_log(project, pr, command, output, evidence_path, *,
+                  source=REPORT_TAIL_SOURCE):
     """The WARN line for a red gate, WITH its evidence.
 
     The first line is byte-for-byte the one the queue has always written, so
     every existing grep and monitor pattern still lands; the tail is appended
     below it as a block, the way :func:`_tick_failure` appends a traceback.
+
+    ``source`` labels what that block actually is, for the same reason the
+    evidence file's header labels itself: this line is often the only thing an
+    after-the-fact reader has, and an unlabeled block is read as the whole run.
     """
     head = (f"merge-queue {project}: PR #{pr} gate failed: {command}")
     where = (f"full tail kept: {evidence_path}" if evidence_path
              else "full tail could NOT be written — this is all that is left")
     return (f"{head}\n"
-            f"  gate output — last {MAX_LOG_TAIL_LINES} lines ({where}):\n"
+            f"  gate output — {source} ({where}):\n"
             f"{_gate_log_tail(output)}")
 
 
@@ -2686,7 +2724,7 @@ class _OverlapCiWatch:
 
 
 def _run_gate(command, worktree, timeout_s, cancel_check=None,
-              *, cancel_poll_s=None, on_start=None):
+              *, cancel_poll_s=None, on_start=None, raw_tail_sink=None):
     """Run one shell gate; returns ``(verdict, output)``.
 
     ``verdict`` is one of ``"pass"``, ``"fail"``, ``"timeout"`` or
@@ -2719,9 +2757,32 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
     leg goes through :func:`_gate_report`, which puts the verbatim failure lines
     ahead of the tail.
 
+    That fourth rule is why the RETURNED string cannot be the archival evidence,
+    and why ``raw_tail_sink`` exists.  `_gate_report` is a handback comment —
+    harvest + 40 lines, sized for a human reading a card — and a leg that dies
+    in the daemon needs a wider window than a comment can carry.  The window is
+    cut HERE, off `full`, the only place the raw text is still in hand; a
+    downstream sink handed the returned digest would archive 40 lines and, per
+    #1074, be the last thing anyone ever had.  The sink is called with the last
+    :data:`MAX_LOG_TAIL_LINES` raw lines on a `fail` only — a green leg prints a
+    whole suite nobody reads, and a timeout or a cancel is not a verdict the
+    archive should pretend to hold.  A sink that raises is swallowed for the
+    same reason `on_start` is: nothing about evidence may change a verdict.
+
     Internal contract only (``process_entry`` is the sole caller plus injected
     test runners); nothing outside this module parses this tuple.
     """
+    def _keep_raw(text):
+        # Best-effort by contract. An evidence sink that dies must not replace a
+        # real gate verdict with its own exception, and a caller that passed no
+        # sink costs nothing.
+        if raw_tail_sink is None:
+            return
+        try:
+            raw_tail_sink(text)
+        except Exception:
+            pass
+
     argv = _gate_shell_argv(command)
     # Bound before the try: `TimeoutExpired` is raised from *inside* Popen on
     # some paths, and reading an unbound name there would replace the timeout
@@ -2772,6 +2833,11 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
                 f"gate cancelled ({watch.reason}) before it finished")
         verdict = "pass" if proc.returncode == 0 else "fail"
         full = _stream_text(stdout) + _stream_text(stderr)
+        if verdict == "fail":
+            # The one place the raw run is still in hand. Cut the archival
+            # window here, from the raw text, BEFORE `_gate_report` curates it
+            # down to a comment — see the docstring.
+            _keep_raw(_tail(full, MAX_LOG_TAIL_LINES))
         # A passing leg keeps the plain tail it always kept — the digest is
         # triage evidence for a red run, and scanning 12 green legs for markers
         # would only risk reformatting output nobody reads.
@@ -2782,7 +2848,9 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
         # readable reason, and it must NOT be reported as a timeout: a timeout
         # requeues and retries forever, which is how a broken gate becomes an
         # invisible one.
-        return "fail", _tail(f"could not run gate: {exc}")
+        reason = _tail(f"could not run gate: {exc}")
+        _keep_raw(reason)
+        return "fail", reason
 
 
 def _push_branch(worktree, info, git_runner):
@@ -3670,6 +3738,10 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
         # (t_593c32a4).  Cleared on every way out of the leg, so a finished
         # gate can never leave a recycled pgid behind for recovery to signal.
         gate_pgids = []
+        #: The leg's raw archival window, cut inside `_run_gate`. One leg at a
+        #: time, so a fresh list per command: a sink that outlived its leg would
+        #: let a later red be evidenced with an earlier leg's output.
+        raw_tails = []
 
         def _record_gate_pgid(pid):
             gate_pgids.append(int(pid))
@@ -3681,7 +3753,8 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
                 verdict, output = _run_gate(
                     command, worktree, timeout_s,
                     cancel_check=_gate_cancel_check,
-                    on_start=_record_gate_pgid)
+                    on_start=_record_gate_pgid,
+                    raw_tail_sink=raw_tails.append)
         finally:
             if gate_pgids:
                 try:
@@ -3780,9 +3853,17 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
             # command. #1074's 00:45Z leg is the case: red in the daemon, green
             # from the reviewer's shell on the same head two hours later, with
             # nothing written down either way to say which was true.
+            #
+            # What gets archived is the leg's RAW window from `_run_gate`, not
+            # the handback digest; when a runner kept no raw window, the digest
+            # is archived instead and labelled as such rather than being
+            # silently upgraded to "stdout+stderr".
+            raw = raw_tails[-1] if raw_tails else None
             evidence = _persist_gate_tail(
-                output, project=project, pr=entry["pr"], gate=command,
-                attempt=attempt, root=root, log=log)
+                output if raw is None else raw, project=project,
+                pr=entry["pr"], gate=command, attempt=attempt, root=root,
+                log=log,
+                source=REPORT_TAIL_SOURCE if raw is None else RAW_TAIL_SOURCE)
             # Evidence first, boilerplate last: `output` leads with the verbatim
             # failure lines, so the comment names the broken test above the
             # resolve script instead of below six lines of it.
@@ -3798,7 +3879,10 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
             _handback(entry, cfg, body, handback, gh_runner, log=log,
                       reason="gate failed", state_path=state_path,
                       project=project)
-            log(_red_gate_log(project, entry["pr"], command, output, evidence),
+            log(_red_gate_log(project, entry["pr"], command,
+                              output if raw is None else raw, evidence,
+                              source=(REPORT_TAIL_SOURCE if raw is None
+                                      else RAW_TAIL_SOURCE)),
                 "WARN")
             return {"pr": entry["pr"], "result": "red-gate",
                     "gate": command, "gate_log": evidence}

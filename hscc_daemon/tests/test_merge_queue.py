@@ -1500,6 +1500,159 @@ def test_unwritable_evidence_never_changes_the_verdict(tmp_path, monkeypatch):
     assert "could NOT be written" in detail, detail
 
 
+# ── the SAVED tail is the RAW window, cut where the raw text still exists ──
+#
+# Reviewer r1 on this card (2026-12-24, at e7d5fbcac7) measured the first cut as
+# an evidence artifact that kept lying about its own depth: both sinks were
+# wired to what the RUNNER RETURNS, and what the runner returns on a fail is
+# :func:`_gate_report` — a curated digest of a 3-regex failure-line harvest plus
+# a 40-line tail.  A real 12-leg leg prints hundreds of lines, and the line that
+# names the problem is usually one the harvest does not match (no FAILED/ERROR/✗
+# prefix), sitting far above the 40-line window.  That line is absent from the
+# digest, so both sinks archived a digest while the file header and the WARN
+# label claimed "last 200 lines of stdout+stderr" — an after-the-fact reader
+# would conclude the gate never printed the 160 missing lines.
+#
+# The raw text exists in exactly one place: the `full` local inside `_run_gate`.
+# So the 200-line window is cut THERE and handed out through `raw_tail_sink`;
+# the 40-line handback comment stays curated, deliberately — a PR comment is
+# read from the top by a human, and 200 lines of green-leg noise below the
+# failure lines serves nobody.
+#
+# The two markers below are shaped like a real leg's prose, not like pytest's
+# short summary, so `_failure_lines` cannot harvest them: they are exactly the
+# class of line the digest drops and the raw window exists to keep.
+
+#: 101 lines from the end of :func:`_deep_gate_output` — outside the 40-line
+#: digest tail, inside the 200-line raw window.
+DEEP_GATE_MARKER = ("note from leg 6: the sandbox fixture never came up "
+                    "(no FAILED line, no ✗ row)")
+
+#: Second line of the same run: outside BOTH windows, the bound's pin.
+TOP_GATE_MARKER = "first lines of the run, from a leg nobody reads"
+
+#: Inside the 40-line digest tail, so a test can tell the two windows apart.
+END_GATE_MARKER = "note from the last leg: the run ended here"
+
+
+def _deep_gate_output(total=251):
+    """A `run_tests.sh`-shaped run of ``total`` lines carrying all markers.
+
+    251 is a real leg's order of magnitude (the 12-leg gate prints a few hundred
+    lines per leg), and it is deliberately >200 so the bound itself is
+    exercised: what falls off the top must stay off.
+    """
+    rows = [f"[leg {i % 12 + 1}] collected 41 items" for i in range(total)]
+    rows[1] = TOP_GATE_MARKER
+    rows[total - 101] = DEEP_GATE_MARKER
+    rows[total - 3] = END_GATE_MARKER
+    return "\n".join(rows) + "\n"
+
+
+def test_run_gate_cuts_the_raw_window_before_the_digest_can_drop_it(
+        tmp_path, monkeypatch):
+    """The window is cut in the runner, where `full` still exists."""
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(1, stdout=_deep_gate_output()))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    raw = []
+
+    verdict, report = mq._run_gate("bash scripts/run_tests.sh", str(tmp_path),
+                                   42, raw_tail_sink=raw.append)
+
+    assert verdict == "fail", verdict
+    assert len(raw) == 1, raw
+    window = raw[0].splitlines()
+    # Exactly the bound: 200 lines, not the whole 251-line run.
+    assert len(window) == mq.MAX_LOG_TAIL_LINES, len(window)
+    assert DEEP_GATE_MARKER in window, window[-1]
+    assert TOP_GATE_MARKER not in window, "the window is a TAIL, not a rewind"
+    # And the handback stays the curated digest: the raw window is an extra
+    # output of the runner, never a replacement for the comment body.
+    assert DEEP_GATE_MARKER not in report, report
+
+
+def test_a_green_gate_hands_out_no_raw_window(tmp_path, monkeypatch):
+    """Green legs print a whole suite nobody will read; no sink, no cost."""
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(0, stdout=_deep_gate_output()))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    raw = []
+
+    mq._run_gate("bash scripts/run_tests.sh", str(tmp_path), 42,
+                 raw_tail_sink=raw.append)
+
+    assert raw == []
+
+
+def test_a_deep_line_survives_into_both_sinks_of_a_red_gate(tmp_path,
+                                                            monkeypatch):
+    """The card's real ask: a line the digest drops reaches log AND file."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=75, card="t_deepgate",
+        stdout=_deep_gate_output())
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg]
+    assert len(warn) == 1, lines
+    assert DEEP_GATE_MARKER in warn[0], warn[0][:200]
+    text = pathlib.Path(result["processed"][0]["gate_log"]).read_text()
+    assert DEEP_GATE_MARKER in text, text
+    # Bounded: what fell off the top of the window is not there either.
+    assert TOP_GATE_MARKER not in warn[0]
+    assert TOP_GATE_MARKER not in text
+
+
+def test_the_sinks_never_overstate_their_provenance(tmp_path, monkeypatch):
+    """Provenance is part of the evidence: raw window vs runner report."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=76, card="t_provenance",
+        stdout=_deep_gate_output())
+    text = pathlib.Path(result["processed"][0]["gate_log"]).read_text()
+    assert "raw stdout+stderr" in text.splitlines()[5], text
+
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg][0]
+    assert "raw stdout+stderr" in warn, warn
+
+    # A runner that kept nothing raw — a gate that never started — says so
+    # instead of claiming a raw window it never had.
+    header = mq._gate_tail_header(mq.REPORT_TAIL_SOURCE,
+                                  "2026-12-24T06:00:00Z", project="alpha",
+                                  pr=76, attempt=1, gate="sh -c 'exit 1'")
+    assert "digest" in header and "raw stdout+stderr" not in header, header
+    detail = mq._red_gate_log("alpha", 76, "g", "boom", "/p",
+                              source=mq.REPORT_TAIL_SOURCE)
+    assert "digest" in detail, detail
+
+
+def test_the_handback_comment_stays_the_curated_digest(tmp_path, monkeypatch):
+    """The 40-line handback is a comment a human reads; it does not grow."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 1'"],
+                         timeout_s=42)
+    gh = FakeGh({77: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    mq.add_to_queue("alpha", 77, card="t_handback", assignee="worker",
+                    path=_state(tmp_path))
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(1, stdout=_deep_gate_output()))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    handed = []
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda card_, assignee, msg: handed.append(msg)
+                     or True)
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    assert len(handed) == 1, handed
+    assert DEEP_GATE_MARKER not in handed[0], handed[0][:400]
+    assert END_GATE_MARKER in handed[0], "the 40-line tail must stay put"
+
+
 # ── the failing TEST NAME must survive the tail ────────────────────────────
 #
 # Measured on main 2026-11-23: PR #673 came back `red-gate` and its handback
