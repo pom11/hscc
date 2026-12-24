@@ -76,7 +76,11 @@ def scan_tracked() -> list[str]:
 
 
 def scan_staged() -> list[str]:
-    paths = [p for p in _git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").split("\0") if p]
+    # ACMRT, not ACMR: both commit-time gates must judge the SAME staged
+    # population (t_ccb2b95c F-3; the two-gates-one-verdict law lives in
+    # address_guard.py's module docstring) — a typechange (T) path is
+    # scanned by the address gate's ACMRT filter and must not escape here.
+    paths = [p for p in _git("diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z").split("\0") if p]
 
     def read(p):
         return subprocess.run(["git", "show", f":{p}"], check=True, capture_output=True).stdout

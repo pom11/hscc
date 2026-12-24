@@ -142,9 +142,6 @@ def test_f2_banned_name_in_file_path_must_be_caught(sandbox, tmp_path):
 # ── F-3: ai_name_guard --staged must read the same population as the
 #          address guard (ACMRT, not ACMR) ───────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F3: ai_name_guard "
-                   "--staged uses --diff-filter=ACMR, so typechanges the "
-                   "address guard's ACMRT scans escape the AI gate")
 def test_f3_ai_name_guard_staged_must_see_typechanges(sandbox):
     (sandbox / "target").write_text("base\n", encoding="utf-8")
     os.symlink("target", sandbox / "hook.txt")
