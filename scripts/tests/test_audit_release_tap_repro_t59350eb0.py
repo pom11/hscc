@@ -2,12 +2,14 @@
 pure functions and a THROWAWAY git repo under tmp_path — no tap, no network,
 no live repo tags, no subprocess to any release binary.
 
-Convention (reviewer 18:53): each test asserts the CORRECT behaviour and is
-marked xfail(strict) — the fix PR deletes the marker.
+Convention (reviewer 18:53): each test asserts the CORRECT behaviour; both
+xFail(strict) markers were deleted by the fix PR (AUDIT t_59350eb0 F1/F3) —
+these tests are now GREEN gates on that law.
 
 R1 (AUDIT F3): bump_formula's rewrite must refuse a DOWNGRADE pin.
-R2 (AUDIT F1): release_apps.sh:96's tag-selection pipeline must pick the
-    actual previous app release when the three prefixes coexist.
+R2 (AUDIT F1): the PREV_TAG selection (apps_release.previous_release_tag,
+    called by release_apps.sh:96 via `apps_release.py prev-tag`) must pick
+    the actual previous app release when the three prefixes coexist.
 """
 
 import subprocess
@@ -20,6 +22,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import apps_release as ar  # noqa: E402
 import bump_formula as bf  # noqa: E402
 
 FORMULA_2_22 = (
@@ -43,14 +46,18 @@ def test_r1_bump_formula_rewrite_must_refuse_downgrade():
     assert bf.formula_version(new_text) == "2.22.0"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT t_59350eb0 F1: release_apps.sh:96 --sort=-v:refname ranks "
-           "legacy ios-/macos-widgets- tags above every apps-v* tag")
 def test_r2_release_apps_prev_tag_must_select_previous_app_release(tmp_path):
     """Correct law: the documented PREV_TAG selection (RELEASING.md:23-25)
     against a throwaway repo carrying the SAME three prefixes the live repo
-    has must return the previous app release, apps-v1.5.1."""
+    has must return the previous app release, apps-v1.5.1.
+
+    FIX-NOTE: this repro used to re-run release_apps.sh:96's VERBATIM
+    `git tag -l --sort=-v:refname ... | head -1` pipeline — that pipeline IS
+    the bug and the fix deletes it, so the drive now goes through the real
+    selection routine (apps_release.previous_release_tag — exactly what
+    release_apps.sh:96 calls via `apps_release.py prev-tag`) over the
+    throwaway repo's actual `git tag -l` output.
+    """
     repo = tmp_path / "taptags"
     repo.mkdir()
     git = ["git", "-C", str(repo)]
@@ -61,10 +68,11 @@ def test_r2_release_apps_prev_tag_must_select_previous_app_release(tmp_path):
                           "-qm", "c"], check=True, capture_output=True)
     for tag in ("apps-v1.5.1", "ios-v1.0.0", "macos-widgets-v1.0.0"):
         subprocess.run(git + ["tag", tag], check=True, capture_output=True)
-    out = subprocess.run(
-        git + ["tag", "-l", "--sort=-v:refname", "apps-v*", "ios-v*",
-               "macos-widgets-v*"],
-        capture_output=True, text=True, check=True)
-    first = out.stdout.splitlines()[0]
+    out = subprocess.run(git + ["tag", "-l"],
+                         capture_output=True, text=True, check=True)
+    first = ar.previous_release_tag(out.stdout.splitlines())
     # Documented intent (RELEASING.md:23-25): the PREVIOUS app release:
     assert first == "apps-v1.5.1"
+    # The deleted pipeline must not come back into the release script:
+    shell = (SCRIPTS / "release_apps.sh").read_text(encoding="utf-8")
+    assert "--sort=-v:refname" not in shell
