@@ -240,9 +240,6 @@ def test_f5_hash_prefixed_ai_name_must_not_escape_the_message_scan(sandbox):
 
 # ── F-6: the names scan must honour the binary hatch exactly as scan_blob ───
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F6: scan_blob_names "
-                   "skips every NUL blob while scan_blob decodes "
-                   "ALLOWED_BINARY_PATHS ones — the hatch bypasses names")
 def test_f6_hatch_nul_blob_must_be_name_scanned_too(monkeypatch):
     hatch = "pkg/blob.xbin"
     monkeypatch.setattr(addr_guard, "ALLOWED_BINARY_PATHS", frozenset({hatch}))

@@ -1014,14 +1014,17 @@ def scan_message_text(text, names_file=None, scope="message"):
 def scan_blob_names(rel, data, patterns):
     """PRIVATE-NAME offenders for one file's bytes — value-free.
 
-    The SAME skip policy as ``scan_blob``'s decode section: a declared asset
-    and a NUL-bearing blob stay unread here too, so the name class can never
-    render a verdict on bytes the public classes never read (the hook and
-    the CI job disagreeing about one file is this repo's recurring lesson).
+    The SAME skip policy as ``scan_blob``'s decode section, hatch included
+    (t_ccb2b95c F-6): a declared asset and a NUL-bearing blob stay unread
+    here too, EXCEPT a path on ``ALLOWED_BINARY_PATHS`` — the hatch may say
+    "this path may be tracked", never "this path may be unread", so a blob
+    the public class decodes, the name class decodes too (the hook and the
+    CI job disagreeing about one file is this repo's recurring lesson).
     A build ARTEFACT is not this function's business — it is refused by NAME
     by the public scan, and the callers exclude it here for the same reason.
     """
-    if is_skipped_asset(rel) or (not isinstance(data, str) and b"\0" in data):
+    if is_skipped_asset(rel) or (rel not in ALLOWED_BINARY_PATHS
+                                 and not isinstance(data, str) and b"\0" in data):
         return []
     if not isinstance(data, str):
         data = data.decode("utf-8", errors="ignore")
