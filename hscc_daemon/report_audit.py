@@ -47,10 +47,14 @@ decoupled from counting: once ``misses >= N`` the finding is shown on
 EVERY pass, advanced or not — an unread status cannot hide one.
 
 Staleness limit is verify's per-stream rule, ONE formula:
-``max(600, 2*interval + 90)`` (``verify.check_daemon_streams`` is the SOT
-of that shape; the same constants exist there as function-locals —
-verify deliberately keeps them private, so they are restated here as
-module constants and pinned equal in tests).
+``max(600, 2*interval + 90, declared_tick + interval + 90)``
+(``verify.check_daemon_streams`` is the SOT of that shape; the same
+constants exist there as function-locals — verify deliberately keeps
+them private, so they are restated here as module constants and pinned
+equal in tests). The third term comes from the live
+``daemon_ops.stream_worst_case_ticks`` registry — a value the stream
+computes from its OWN config (never a restated number), so a
+mid-drain guard is not audited as blind (AUDIT 1050 F5).
 """
 
 import json
@@ -197,7 +201,8 @@ def classify(state, *, stream, now, stale_after_s=None, cycle_s=None):
                f"ok={ok!r} is not a recognised verdict")
 
 
-def rows_from_states(states, *, now=None, intervals=None):
+def rows_from_states(states, *, now=None, intervals=None,
+                     declared_worst_case_s=None):
     """Rows for every daemon stream from ``read_all_states()`` output.
 
     The audited set is EXACTLY the cadence map's streams — the daemon's
@@ -207,9 +212,14 @@ def rows_from_states(states, *, now=None, intervals=None):
     map are deliberately NOT judged: the state dir is shared with
     non-stream writers (launch records, token ledgers, cron-watcher
     stamps — the exact set ``verify._non_stream_state_names`` excludes,
-    per the t_a3636f8f false-red lesson), and a record that never refreshes
-    can only ever answer "stale". Those files belong to other verdicts,
-    not to this audit.
+    per the t_a3636f8f false-red lesson), and a record that never
+    refreshes can only ever answer "stale". Those files belong to other
+    verdicts, not to this audit.
+
+    ``declared_worst_case_s`` is injectable for tests; defaulting to the
+    live ``daemon_ops.stream_worst_case_ticks`` registry (see the module
+    docstring — the third term of verify's ONE formula, so a mid-drain
+    guard is never audited as blind).
     """
     if intervals is None:
         try:
@@ -217,6 +227,12 @@ def rows_from_states(states, *, now=None, intervals=None):
             intervals = dict(PERIODIC_INTERVALS)
         except Exception:
             intervals = {}
+    if declared_worst_case_s is None:
+        try:
+            from .daemon_ops import stream_worst_case_ticks
+            declared_worst_case_s = dict(stream_worst_case_ticks())
+        except Exception:
+            declared_worst_case_s = {}
     now = now or datetime.now(timezone.utc)
     states = states or {}
     rows = []
@@ -228,6 +244,15 @@ def rows_from_states(states, *, now=None, intervals=None):
                         and interval > 0)
         if has_interval:
             limit = max(_STALE_FLOOR_S, _EXTRA_CYCLES * interval + _JITTER_S)
+        # verify's declared-tick term, mirrored: a long legitimate tick
+        # pushes the bound to tick + interval + jitter (interval 0 when
+        # the cadence map has none, exactly like verify's fallback).
+        tick = declared_worst_case_s.get(name)
+        if (isinstance(tick, (int, float)) and not isinstance(tick, bool)
+                and tick > 0):
+            base = limit if limit is not None else _STALE_FLOOR_S
+            limit = max(base, tick + (interval if has_interval else 0)
+                        + _JITTER_S)
         rows.append(classify(states.get(name), stream=name, now=now,
                              stale_after_s=limit,
                              cycle_s=interval if has_interval else None))
