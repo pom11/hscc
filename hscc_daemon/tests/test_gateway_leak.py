@@ -298,7 +298,13 @@ def test_tick_swap_low_small_gateway_warns_never_restarts(tmp_path):
                        (et, payload, k)))
     assert calls == []
     assert ok is True
-    assert st["ok"] == "WARN" and st["status"] == "host-pressure-swap-low"
+    # Amended by AUDIT t_f73d5f21 F2 (this card): this row used to stamp
+    # ok="WARN" — a string in a boolean-contract field, which verify's
+    # `ok is False` sweep and trigger's `not ok` test both then read as
+    # HEALTHY. The warn is named in the detail now; `ok` stays boolean.
+    assert st["ok"] is True
+    assert st["status"] == "host-pressure-swap-low"
+    assert st["host_pressure"].startswith("WARN:")
     assert "1.7 GB" in st["host_pressure"]
     assert "no restart" in st["host_pressure"]
     assert events[0][0] == "host_swap_pressure"

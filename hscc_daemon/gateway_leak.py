@@ -54,7 +54,7 @@ import sys
 import time
 
 from .daemon_ops import log
-from .state import now_iso
+from .state import WARN_PREFIX, now_iso
 
 #: Stream name — the state file under ``~/.hscc/state/`` and the
 #: ``PERIODIC_INTERVALS`` key are BOTH this string (verify keys the
@@ -1218,10 +1218,20 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
                    * cfg["footprint_gb_threshold"])
             fp_txt = ("unknown" if footprint_gb is None
                       else f"{stamp['footprint_gb']} GB")
-            stamp["ok"] = "WARN"
+            # AUDIT t_f73d5f21 F2: `ok` is a BOOLEAN contract field. This
+            # episode is not a guard fault — the sample read fine and the
+            # guard declined to act correctly — so `ok` stays True (a
+            # False here would RED the verify gate and fire degraded
+            # trigger rules for a condition this branch exists NOT to
+            # act on). The naming moves to the detail, WARN-prefixed,
+            # which is this package's own warn shape (state.WARN_PREFIX;
+            # cron_watchers.py / proxy_router.py document it), and every
+            # reader picks the verdict up off that one derivation:
+            # `hscc status` renders WARN, the verify sweep names the
+            # stream, trigger keeps no degraded event by design.
             stamp["status"] = "host-pressure-swap-low"
             stamp["host_pressure"] = (
-                f"swap free {stamp['swap_free_mb']} MB < "
+                f"{WARN_PREFIX} swap free {stamp['swap_free_mb']} MB < "
                 f"{cfg['swap_free_floor_mb']} MB floor; gateway footprint "
                 f"{fp_txt} is below the {bar:.1f} GB materiality bar — "
                 "host pressure, not a gateway leak; no restart")

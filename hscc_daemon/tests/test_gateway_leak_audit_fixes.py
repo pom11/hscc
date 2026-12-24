@@ -93,11 +93,11 @@ def test_no_swap_host_reads_as_unknown_not_zero(tmp_path, monkeypatch):
 
 # ── F2 — the host-pressure stamp must not put a string in ok ─────────────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F2: stamp['ok'] = "
-                   '"WARN" breaks the boolean contract and verify.py + '
-                   "trigger.py then report the episode HEALTHY")
 def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
     """ok is a BOOLEAN contract field; the WARN lives in the detail.
+
+    Fixed on this branch (AUDIT t_f73d5f21 F2): the marker was deleted the
+    run this repro reported XPASS(strict) against the fix.
 
     The package's established warn shape (verify.py's own convention, as
     documented by cron_watchers / proxy_router) is `ok: True` plus a
