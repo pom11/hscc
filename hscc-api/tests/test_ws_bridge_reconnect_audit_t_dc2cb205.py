@@ -287,6 +287,188 @@ def test_f2_no_serve_respawn_path_exists():
     assert bridge._serve_up is False
 
 
+class _FakeServeProc:
+    """Stand-in for the supervised watchdog Popen (what _serve_proc holds —
+    _spawn_serve supervises the watchdog, the serve is one level down).
+    ``rc`` is the operator-flippable poll() answer: None = alive."""
+
+    def __init__(self):
+        self.rc = None
+
+    def poll(self):
+        return self.rc
+
+    def terminate(self):
+        self.rc = 0 if self.rc is None else self.rc
+
+    def wait(self, timeout=None):
+        return self.rc
+
+    def kill(self):
+        self.rc = -9
+
+
+def _fake_driver_factory_1064b():
+    """Fake GatewayDriver for the bridge-mount path, with stop-observation
+    (mirrors tests/test_gateway_bridge.py's factory + the native_attached
+    law: alive and not degraded)."""
+    created = []
+
+    class _FD:
+        def __init__(self, cfg=None, *args, **kwargs):
+            self.config = cfg if cfg is not None else kwargs.get("config")
+            self._alive = False
+            self.stops = 0
+
+        def start(self):
+            self._alive = True
+
+        def native_attached(self):
+            return self._alive and not getattr(self.config, "degraded", False)
+
+        def stop(self):
+            self.stops += 1
+
+    def factory(cfg=None, *args, **kwargs):
+        d = _FD(cfg, *args, **kwargs)
+        created.append(d)
+        return d
+
+    return factory, created
+
+
+def _booted_supervised_serve(monkeypatch):
+    """Put the bridge in the exact post-start_serve shape: serve verified
+    up, token minted, supervised (watchdog) process alive. Returns the
+    fake supervised proc. All module state, no spawn."""
+    proc = _FakeServeProc()
+    bridge._serve_up = True
+    bridge._serve_token = "tok"
+    bridge._serve_port = 9119
+    bridge._serve_bin = "/bin/echo"        # exists; never executed here
+    bridge._serve_proc = proc
+    return proc
+
+
+def _arm_hermetic_start(monkeypatch):
+    """Patch every seam a real start_serve() would touch beyond module
+    state: port-occupancy probe, TCP readiness probe, and the spawn itself
+    (the subprocess_tripwire autouse fixture guarantees nothing else may
+    shell out). Returns (spawn_argv_list, fresh_alive_procs_list)."""
+    spawns, spawned = [], []
+
+    def _spawn(cmd):
+        spawns.append(list(cmd))
+        p = _FakeServeProc()
+        spawned.append(p)
+        return p
+
+    monkeypatch.setattr(bridge, "_probe_tcp_occupied", lambda port: False)
+    monkeypatch.setattr(
+        bridge, "_probe_tcp",
+        lambda host, port, timeout=1.0: True)
+    monkeypatch.setattr(bridge, "_spawn_serve", _spawn)
+    return spawns, spawned
+
+
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F2 (serve-respawn "
+                   "half): a supervised serve that dies mid-life is never "
+                   "re-spawned and its mounts are never deliberately "
+                   "remounted — start_serve is invoked exactly once per API "
+                   "boot (api_server.py:1573), the reuse gate "
+                   "(gateway_bridge.py:578-588) never consults the "
+                   "supervised proc, and _serve_up stays True over a dead "
+                   "chain")
+def test_f2_dead_supervised_serve_must_respawn_and_remount_natively(monkeypatch):
+    """LAW (F2 second half): when the supervised serve chain dies, the next
+    mount touch must re-spawn it and DELIBERATELY re-establish the mounts
+    natively against the fresh serve — not sit until the dead-feed repair
+    path (F2 first half) notices the readers are gone."""
+    factory, created = _fake_driver_factory_1064b()
+    monkeypatch.setattr(bridge, "GatewayDriver", factory)
+    _booted_supervised_serve(monkeypatch)
+
+    # Premise (correct law, asserted first): a native mount over this serve.
+    bridge.ensure_mounted("alpha")
+    assert len(created) == 1
+    drv = created[0]
+    assert drv._alive is True and drv.native_attached() is True
+    assert drv.config.token == "tok" and drv.config.port == 9119
+
+    # The supervised chain dies mid-life (crash, OOM, stray kill — the
+    # watchdog is the supervised proc, so its death IS the detectable face):
+    drv_chain = bridge._serve_proc
+    drv_chain.rc = 1
+    spawns, spawned = _arm_hermetic_start(monkeypatch)
+
+    # The operator opens the project's session — the ordinary next touch:
+    bridge.ensure_mounted("alpha")
+
+    # LAW 1 (ordered first — --runxfail stops here): the stale mount over a
+    # dead process must be torn down DELIBERATELY at respawn time, not
+    # await its reader loops' ConnectionError. Today ensure_mounted reuses
+    # it (alive + native_attached both True over the dead serve):
+    assert drv.stops == 1
+    # LAW 2: the serve was re-spawned, and _serve_up is now honestly True
+    # with the fresh supervised proc behind it:
+    assert len(spawns) == 1 and spawned[0].rc is None
+    assert bridge.is_serve_up() is True
+    assert bridge._serve_proc is spawned[0]
+    # LAW 3: the touched project's mount is re-established NATIVELY against
+    # the fresh serve — native_attached, same minted token (driver config
+    # stays stable across a respawn), same port:
+    assert len(created) == 2
+    fresh = created[1]
+    assert fresh.native_attached() is True
+    assert bridge._drivers["alpha"] is fresh
+    assert fresh.config.token == "tok" and fresh.config.port == 9119
+    # LAW 4: the fresh serve now has a native mount — a further touch
+    # reuses it (no third driver, no further spawn):
+    bridge.ensure_mounted("alpha")
+    assert len(created) == 2 and len(spawns) == 1
+
+
+@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F2 (serve-respawn "
+                   "half): when a dead supervised serve cannot be re-spawned, "
+                   "the bridge keeps claiming _serve_up True and keeps the "
+                   "stale mounts — no honest fall-back to the serve-down "
+                   "state exists because no death-detection path exists")
+def test_f2_failed_serve_respawn_must_fall_back_to_honest_serve_down_state(
+        monkeypatch):
+    """LAW: a supervised serve found dead that then FAILS to re-spawn must
+    leave the bridge in the honest serve-DOWN state (the degraded-tail /
+    REST-fallback regime the module already owns), stale mounts stopped —
+    never a live-looking mount over a dead chain."""
+    factory, created = _fake_driver_factory_1064b()
+    monkeypatch.setattr(bridge, "GatewayDriver", factory)
+    _booted_supervised_serve(monkeypatch)
+    bridge.ensure_mounted("alpha")
+    drv = created[0]
+
+    bridge._serve_proc.rc = 1
+
+    def _blocked_spawn(cmd):
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(bridge, "_probe_tcp_occupied", lambda port: False)
+    monkeypatch.setattr(bridge, "_spawn_serve", _blocked_spawn)
+    monkeypatch.setattr(bridge, "_tmux_repl_present", lambda project: False)
+
+    bridge.ensure_mounted("alpha")
+
+    # LAW 1 (ordered first — --runxfail stops here): a dead serve that
+    # refused to respawn must never leave the module claiming it up:
+    assert bridge.is_serve_up() is False
+    # LAW 2: the stale mount over the dead chain does not survive it:
+    assert drv.stops == 1
+    assert bridge.mounted("alpha") is False
+    # LAW 3: a further touch is the ordinary serve-down no-op (no tmux
+    # REPL pinned absent) — no new driver, no re-claim, never raises:
+    bridge.ensure_mounted("alpha")
+    assert len(created) == 1
+    assert bridge.is_serve_up() is False
+
+
 # --------------------------------------------------------------------------- #
 # F3 — a remount backfill must be incremental (or skip): it may never
 # re-translate rows the store already holds (gateway_driver.py:979-1009 +
