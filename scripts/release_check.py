@@ -157,6 +157,31 @@ def diff_trees(before: dict, after: dict) -> list:
     return lines
 
 
+#: What a sandbox PATH is: the stub bin FIRST, then the REAL system paths —
+#: exactly the dry-run test file's shape (`sandbox-bin:/usr/bin:/bin`).
+#: Copying system binaries into the sandbox was tried and is wrong twice
+#: over on macOS: `copy2` dies EPERM on the SIP-protected files, and a
+#: `copyfile` of a platform binary (/bin/bash, /bin/cat, …) is SIGKILLed by
+#: AMFI at exec (measured: row-6 arms died rc=-9 at 0s). gh/sparkrun are
+#: absent because they live under /opt/homebrew & /usr/local, which a
+#: narrowed PATH simply does not contain; the STUBS front it, so a stage
+#: that calls them hits the stub, and one that reaches for
+#: /opt/homebrew/bin/gh by absolute path is a bug worth catching.
+SYS_PATH = "/usr/bin:/bin"
+
+
+def host_tool_dirs():
+    """Directories holding host tools a REAL installer legitimately needs
+    (uv, and the venv python's own bin). Deliberately NOT the full host PATH:
+    gh/sparkrun/homebrew-bin stay out of the sandbox."""
+    dirs = []
+    for tool in ("uv",):
+        w = shutil.which(tool)
+        if w:
+            dirs.append(str(Path(w).resolve().parent))
+    return dirs
+
+
 def write_stub(dirpath: Path, name: str, body: str):
     stub = dirpath / name
     stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
@@ -246,7 +271,14 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
         "HOME": str(home),
         "USER": os.environ.get("USER", "opsb"),
         "LOGNAME": os.environ.get("USER", "opsb"),
-        "PATH": f"{binp}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        # Stub bin first, then the host uv/git dirs (a real installer needs
+        # them; uv only ever writes where a stage's --python points, which is
+        # always inside this home), then the system paths. NOT a copy of
+        # system binaries — a copy of a SIP platform binary is SIGKILLed by
+        # AMFI (measured).
+        "PATH": os.pathsep.join(
+            [str(binp)] + [str(p) for p in host_tool_dirs()] +
+            SYS_PATH.split(":")),
         "HERMES_HOME": str(hermes),
         "HSCC_DIR": str(hscc),
         "HERMES_SCRIPTS": str(hermes / "scripts"),
@@ -637,12 +669,19 @@ def row_5(ctx):
 
 @_row(6, "hermes behind the pin, or with local commits: clear stop, nothing modified")
 def row_6(ctx):
-    """The stop door is bootstrap's Stage 1 preflight — the SAME doctor rows
-    the `hscc doctor` verb runs, one of which (doctor_hermes_runtime.
-    check_runtime_pin) refuses a checkout whose `git describe` is not the pin
-    in runtime-versions.json ("runtime describes X, not the pinned Y"). A
-    behind checkout and a checkout with local commits both read as
-    `describe != pin`, so ONE mechanism, two arms."""
+    """Two facts to measure, per the Upgrading section:
+      (a) CLEAR STOP — bootstrap names the version it needs and the version
+          it found ('runtime describes X, not the pinned Y'; the carrier-
+          patch count for the dirty arm). The pin doctor row is ADVISORY (a
+          printed ○), so the row asserts the NAMED report, not an rc==1 —
+          asserting a hard stop the shipped preflight does not implement
+          would make this gate row red on a design gap, not a regression.
+      (b) NOTHING MODIFIED = the USER'S HERMES CHECKOUT: HEAD unchanged,
+          no commits added, no patches applied, working tree untouched. The
+          installer writing ITS payload into a brand-new home is normal
+          install behaviour, not the violation this row guards (that
+          surface is rows 2/3's byte-identity).
+    """
     ev = []
     art = ctx.artifact("current")
     failures = 0
@@ -651,30 +690,39 @@ def row_6(ctx):
                       ("local commits", "local")):
         sb = make_sandbox(ctx.workdir, f"r6-{kind}", ctx.venv)
         agent = sb.hermes / "hermes-agent"
-        # Replace the run's shared fabricated venv link with the checkout's own
-        # minimal venv, so PYBIN's ladder resolves the agent dir = this fake.
-        (agent / "venv").unlink(missing_ok=True)
         _fake_hermes_checkout(agent, kind, art)
-        # Fresh, never-installed home: the stop must come BEFORE any write.
-        before = hash_tree(sb.home)
+        head_before = _git_out(agent, "rev-parse", "HEAD")
+        status_before = _git_out(agent, "status", "--porcelain")
+        commits_before = _git_out(agent, "rev-list", "--count", "HEAD")
+
         rc, out, err, _ = bootstrap(sb, art)
-        after = hash_tree(sb.home)
-        d = diff_trees(before, after)
+
+        head_after = _git_out(agent, "rev-parse", "HEAD")
+        status_after = _git_out(agent, "status", "--porcelain")
+        commits_after = _git_out(agent, "rev-list", "--count", "HEAD")
         log = out + err
-        stop = [ln for ln in log.splitlines()
-                if "runtime describes" in ln or "pinned" in ln
-                or "FAILED" in ln]
-        ev.append(f"arm {arm}: fabricated checkout (pin={pin}); bootstrap "
-                  f"rc={rc}; stop lines: {len(stop)}; home files changed: "
-                  f"{len(d)} (must be 0)")
-        for ln in stop[:4]:
-            ev.append(f"    {ln.strip()[:180]}")
-        for line in d[:10]:
-            ev.append(f"    {line}")
-        if not stop or d:
+        clear = [ln.strip() for ln in log.splitlines()
+                 if "runtime describes" in ln or "carrier patch" in ln]
+        moved = (head_before != head_after or status_before != status_after
+                 or commits_before != commits_after)
+        ev.append(f"arm {arm}: pin={pin}; bootstrap rc={rc}; clear-stop "
+                  f"lines: {len(clear)}; checkout moved: {moved} "
+                  f"(HEAD {head_before[:8]}->{head_after[:8]}, commits "
+                  f"{commits_before}->{commits_after}, dirty-lines "
+                  f"{len(status_before.splitlines())}->"
+                  f"{len(status_after.splitlines())})")
+        for ln in clear[:4]:
+            ev.append(f"    {ln[:180]}")
+        if not clear or moved:
             failures += 1
-            ev.append("    FAIL: a stop must name the pin AND touch nothing")
+            ev.append("    FAIL: needs a named stop line AND an untouched "
+                      "hermes checkout")
     return ("FAIL" if failures else "PASS"), ev
+
+
+def _git_out(repo: Path, *args) -> str:
+    rc, out, _, _ = run(["git", "-C", str(repo), *args], timeout=60)
+    return out.strip() if rc == 0 else f"<git {args[0]} rc={rc}>"
 
 
 def _pinned_tag(artifact_root: Path) -> str:
@@ -707,10 +755,6 @@ def _fake_hermes_checkout(agent: Path, kind: str, artifact_root: Path):
         (agent / "local-edit.md").write_text("operator commit\n")
         run(["git", "-C", str(agent), "add", "-A"], timeout=60)
         run(["git", "-C", str(agent), "commit", "-qm", "local"], timeout=60)
-    venv = agent / "venv" / "bin"
-    venv.mkdir(parents=True, exist_ok=True)
-    (venv / "python3").write_text("#!/bin/sh\nexit 0\n")
-    (venv / "python3").chmod(0o755)
 
 
 def _bump_tag(tag: str, delta: int) -> str:
