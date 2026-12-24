@@ -195,6 +195,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_event_driven_kqueue_portability_t_35d9f6ea.py",
                 "hscc_daemon/tests/test_event_driven_plist_seal_t_35d9f6ea.py",
                 "hscc_daemon/tests/test_gateway_leak.py",
+                "hscc_daemon/tests/test_gateway_leak_audit_fixes.py",
                 "hscc_daemon/tests/test_heal_breaker_node_pause_t_e6ee7e60.py",
                 "hscc_daemon/tests/test_heal_cli_help.py",
                 "hscc_daemon/tests/test_heal_lease.py",
