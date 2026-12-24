@@ -200,9 +200,6 @@ def test_f4_ai_name_guard_tracked_must_scan_the_whole_repo(sandbox):
 # ── F-5: '#'-prefixed AI names are committed by `git commit -m`, so the
 #          message gate must not exempt them ─────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F5: _strip_comments "
-                   "exempts #-lines from --message though git -m keeps them "
-                   "committed (cleanup=whitespace)")
 def test_f5_hash_prefixed_ai_name_must_not_escape_the_message_scan(sandbox):
     _git(sandbox, "commit", "-q", "--allow-empty", "-m", "seed")
     _git(sandbox, "commit", "-q", "--allow-empty", "-m",

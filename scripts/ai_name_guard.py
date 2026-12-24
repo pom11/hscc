@@ -100,11 +100,6 @@ def scan_text(label: str, text: str) -> list[str]:
     return [f"{label}:{n}" for n in find(text)]
 
 
-def _strip_comments(text: str) -> str:
-    """Drop ``#``-comment lines: git strips them, so they are never committed."""
-    return "\n".join(l for l in text.splitlines() if not l.startswith("#"))
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     g = ap.add_mutually_exclusive_group(required=True)
@@ -117,8 +112,16 @@ def main(argv: list[str] | None = None) -> int:
     # --message reads no file, so a real message can never land in the
     # rc=2 "cannot run" branch: before t_72da91e1 it opened its argument as
     # a path and every multi-line message exited 2 -- a silent no-check.
+    #
+    # Message modes judge the WHOLE text, # lines included (t_ccb2b95c
+    # F-5): the old _strip_comments rested on a false premise -- git strips
+    # '#' lines only for EDITOR commits; `git commit -m` uses
+    # cleanup=whitespace and COMMITS them (git-commit(1), --cleanup=
+    # default), so an exempted '#'-line was committed history the tool had
+    # called clean. The other message gate (address_guard --message-file)
+    # always judged raw lines; one population for both.
     if a.message is not None:
-        hits = scan_text("commit message", _strip_comments(a.message))
+        hits = scan_text("commit message", a.message)
     else:
         try:
             if a.tracked:
@@ -127,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
                 hits = scan_staged()
             elif a.message_file is not None:
                 with open(a.message_file, encoding="utf-8", errors="replace") as fh:
-                    hits = scan_text("commit message", _strip_comments(fh.read()))
+                    hits = scan_text("commit message", fh.read())
             else:
                 hits = scan_text("stdin", sys.stdin.read())
         except (OSError, subprocess.CalledProcessError) as exc:

@@ -100,10 +100,19 @@ def test_stdin_flag_takes_no_argument():
     assert "unrecognized arguments" in r.stderr
 
 
-def test_commit_message_comments_are_ignored(tmp_path):
+def test_commit_message_hash_lines_are_judged(tmp_path):
+    """#-lines are NOT exempt — amended by t_e1a45527 (audit t_ccb2b95c F-5).
+
+    This test's old name pinned the false premise that git strips comment
+    lines. True only for EDITOR commits: `git commit -m` uses
+    cleanup=whitespace and COMMITS a '#'-line (git-commit(1),
+    --cleanup=default), so an exempted line was committed history the
+    guard had called clean — while the other message gate
+    (address_guard --message-file) judged it raw and blocked.
+    """
     msg = tmp_path / "MSG"
-    msg.write_text(f"fix: a thing\n\n# {NAME} in a git comment line is not committed\n")
-    assert guard.main(["--message-file", str(msg)]) == 0
+    msg.write_text(f"fix: a thing\n\n# {NAME} in a git comment line reaches history via 'git commit -m'\n")
+    assert guard.main(["--message-file", str(msg)]) == 1
     msg.write_text(f"fix: a thing\n\nper {NAME.capitalize()}'s review\n")
     assert guard.main(["--message-file", str(msg)]) == 1
 
