@@ -56,12 +56,6 @@ def _client_frame(op, payload, fin=True, mask=b"\x01\x02\x03\x04"):
     return bytes([b0, 0x80 | len(payload)]) + mask + masked
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 B: reassembly is "
-                                       "per-iter_frames-call state; a "
-                                       "CONTINUATION arriving on the next feed "
-                                       "raises 'continuation frame without a "
-                                       "data frame' instead of finishing the "
-                                       "message")
 def test_fragmented_message_spanning_feeds_reassembles():
     dec = ws_frame.FrameDecoder()
     first = list(ws_frame.iter_frames(
