@@ -421,11 +421,25 @@ def _open_proxy_alarm(proxy_state):
 
 
 def _status_for(state):
-    """Derive a human status string + ok sign from a stream state row."""
+    """Derive a human status string + ok sign from a stream state row.
+
+    A WARN-shaped row — ``ok`` True plus a ``WARN:``-prefixed detail
+    (:data:`state.WARN_PREFIX`, read through :func:`state.stamp_warn_detail`)
+    — renders WARN, never OK. This table is the surface an operator reads, and
+    a stream that named a condition must not be flattened to green by the very
+    fix that made its ``ok`` honest (AUDIT t_f73d5f21 F2: before that fix the
+    raw string ``WARN`` rode in ``ok`` and this row happened to print it;
+    making the field boolean without naming the warn here would have made
+    this surface blind instead).
+    """
+    from .state import stamp_warn_detail
+
     ok = state.get("ok", state.get("blocked", "?"))
     if state.get("blocked"):
         return "BLOCKED", "▌"
     if ok is True:
+        if stamp_warn_detail(state) is not None:
+            return "WARN", "!"
         return "OK", "✓"
     if ok is False:
         return "FAIL", "✗"
@@ -564,7 +578,9 @@ def cmd_status():
                 row_status = "[error]FAIL (stall alarm)[/error]"
             elif status_str == "FAIL":
                 row_status = f"[error]{status_str}[/error]"
-            elif status_str == "BLOCKED":
+            elif status_str in ("BLOCKED", "WARN"):
+                # A WARN row is yellow, not green: the stream ran and is not a
+                # fault, but it named a condition (state.WARN_PREFIX).
                 row_status = f"[warn]{status_str}[/warn]"
             else:
                 row_status = status_str

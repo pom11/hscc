@@ -588,6 +588,17 @@ def trigger_engine(check_gateway_fn=None,
 
     # Add state-based "pseudo-events" for state-triggered rules
     for stream, state_data in state_snapshots.items():
+        # Only a FALSY `ok` degrades a stream. A WARN-shaped stamp
+        # (`ok: True` + a "WARN:"-prefixed detail, state.WARN_PREFIX) is
+        # deliberately NOT a degraded state, so it fires no pseudo-event:
+        # a warn that paged like a fault is the "cries wolf" class this
+        # engine's cooldown floors exist to damp. The warn still reaches
+        # rule authors — as a discrete event (e.g. gateway_leak's
+        # per-window `host_swap_pressure` row), which is the channel
+        # events are for. AUDIT t_f73d5f21 F2 pinned this as law, not as
+        # an accident of a truthiness test (before that fix a
+        # host-pressure stamp carried ok="WARN" — truthy, so invisible
+        # here, while a different surface printed the raw string).
         if state_data and "ok" in state_data and not state_data.get("ok"):
             targets.append({
                 "event_type": f"state.{stream}.degraded",

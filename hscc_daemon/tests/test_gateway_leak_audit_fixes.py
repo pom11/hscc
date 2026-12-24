@@ -111,6 +111,112 @@ def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
     assert st["host_pressure"].startswith("WARN:")
 
 
+# ── F2 consumers — the three surfaces agree the episode is a WARN ────────
+#
+# The finding was not only the field's TYPE, it was the DISAGREEMENT: one
+# surface showed the raw string, the other two said HEALTHY. A fix that made
+# `ok` boolean and touched nothing else would have made all three say HEALTHY
+# — consistent, and a worse lie. These three cases pin the verdict each
+# consumer now owes the same episode.
+
+def _host_pressure_state_dir(tmp_path, ok=None):
+    """One real host-pressure tick stamped to a tmp state dir (the FIXED
+    shape); ``ok`` overrides the stamp for a control row.
+    """
+    state = tmp_path / "state"
+    state.mkdir()
+
+    def _write(stream, data):
+        row = dict(data)
+        row["last_check"] = datetime.now(timezone.utc).isoformat()
+        if ok is not None:
+            row["ok"] = ok
+        (state / f"{stream}.json").write_text(json.dumps(row))
+        return row
+
+    gl.check_gateway_leak(
+        pid_fn=lambda: 74857, threads_fn=lambda p: 40,
+        footprint_fn=lambda p: 1.7, swap_free_fn=lambda: 303.0,
+        config_fn=lambda: _CFG(),
+        executor_fn=lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("a host-pressure episode must never reach the executor")),
+        write_state_fn=_write,
+        load_record_fn=lambda path=None: {},
+        emit_fn=lambda *a, **k: None,
+        now=1000.0)
+    return state
+
+
+def test_f2_verify_names_the_warn_instead_of_reporting_healthy(tmp_path):
+    """Consumer 1 — verify: a WARN row is never a RED, and never silent."""
+    from hscc_daemon import verify
+
+    state = _host_pressure_state_dir(tmp_path)
+    res = verify.check_daemon_streams(state_dir=str(state))
+    # The guard itself is healthy: a warn is not a fault (that IS the warn
+    # shape). But the episode may no longer be flattened into "all N
+    # streams healthy" — the stream is named, with its own WARN detail.
+    assert res["ok"] is True, res["detail"]
+    assert "gateway_leak.json" in res["detail"], res["detail"]
+    assert "WARN:" in res["detail"], res["detail"]
+
+    # Control: the same dir with an honest green row says nothing about a
+    # warn — the naming is not a blanket suffix.
+    (state / "gateway_leak.json").write_text(json.dumps({
+        "ok": True, "status": "ok",
+        "last_check": datetime.now(timezone.utc).isoformat()}))
+    clean = verify.check_daemon_streams(state_dir=str(state))
+    assert clean["ok"] is True and "WARN" not in clean["detail"], clean
+
+
+def test_f2_hscc_status_renders_warn_never_ok():
+    """Consumer 2 — `hscc status`: the surface that noticed must still notice."""
+    from hscc_daemon import cli
+
+    warn_row = {"ok": True, "status": "host-pressure-swap-low",
+                "host_pressure": "WARN: swap free 303.0 MB < 500.0 MB floor"}
+    assert cli._status_for(warn_row) == ("WARN", "!")
+
+    # Controls: an honest green row and a real failure are unaffected.
+    assert cli._status_for({"ok": True, "status": "ok"}) == ("OK", "✓")
+    assert cli._status_for({"ok": False, "status": "breach"}) == ("FAIL", "✗")
+
+
+def test_f2_trigger_fires_no_degraded_event_for_a_warn_but_does_for_a_fault(
+        tmp_path, monkeypatch):
+    """Consumer 3 — trigger: a warn is NOT a degradation; a fault still is.
+
+    Non-vacuity is the control: the same rig with ok=False fires, so the
+    warn case's silence is a verdict, not a rig that never worked.
+    """
+    from hscc_daemon import trigger
+
+    fired = []
+    rule = {"id": "t_204daadc-f2", "trigger_type": "event",
+            "condition": {"metric": "event_type", "op": "==",
+                          "value": "state.gateway_leak.degraded"},
+            "action": {"type": "notify", "message": "degraded"}}
+    monkeypatch.setattr(trigger, "load_triggers", lambda: [rule])
+    monkeypatch.setattr(trigger, "load_cooldowns", lambda: {})
+    monkeypatch.setattr(trigger, "save_cooldowns", lambda c: None)
+    monkeypatch.setattr(trigger, "read_events_tail", lambda limit=100: [])
+    monkeypatch.setattr(trigger, "write_state", lambda *a, **k: {})
+    monkeypatch.setattr(trigger, "fire_trigger_action",
+                        lambda rule, target, **k: fired.append(
+                            target["event_type"]))
+
+    row = json.loads((_host_pressure_state_dir(tmp_path)
+                      / "gateway_leak.json").read_text())
+    monkeypatch.setattr(trigger, "read_all_states",
+                        lambda: {"gateway_leak": row})
+    trigger.trigger_engine()
+    assert fired == [], "a WARN must not page as a degradation"
+
+    row["ok"] = False                        # control: a real fault
+    trigger.trigger_engine()
+    assert fired == ["state.gateway_leak.degraded"], fired
+
+
 # ── F4 — a second episode may never clobber a KEPT (unreleased) trail ────
 
 def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
