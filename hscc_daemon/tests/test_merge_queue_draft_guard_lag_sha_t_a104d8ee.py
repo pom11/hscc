@@ -33,9 +33,9 @@ Run:
 
 AUDIT REPRO CONVENTION (reviewer 18:53): a repro asserts the CORRECT
 behaviour and carries a strict xfail marker while its bug lives; the fix PR
-deletes that finding's marker. F1's two repros above are green pins since the
-F1 fix commit; the F2 marker below is still live. The CONTROL test never had a
-marker (a marker on a passing test reddens it as a strict XPASS).
+deletes that finding's marker. All three repros here are green pins since the
+F1/F2 fix commits of this PR — no marker remains. The CONTROL test never had
+one (a marker on a passing test reddens it as a strict XPASS).
 """
 import subprocess
 
@@ -186,19 +186,15 @@ def test_control_same_reads_with_the_field_hold(tmp_path, monkeypatch):
 # ── F2: the 24 h expiry pass is the one path that acts on a DRAFT ──────────
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_a104d8ee F2: the expiry pass "
-                   "drops a draft with a 'never went green' misdiagnosis "
-                   "and an impossible re-add prescription")
 def test_draft_waiting_expiry_never_misdiagnoses_the_draft(tmp_path):
-    """CORRECT behaviour (finding F2): the expiry pass must never tell a
-    DRAFT "its checks never went green" (a draft's CI typically never ran
-    — that story is the misdiagnosis) nor prescribe
+    """LAW (finding F2 — FIXED): the expiry pass must never tell a DRAFT
+    "its checks never went green" (a draft's CI is never scheduled — that
+    story is the misdiagnosis) nor prescribe
     ``hscc merge-queue add`` (``_pr_ready`` refuses drafts, so the
-    prescription cannot work). Every other red-action path (:3793,
-    :3966) refuses to touch a draft — "a comment there is noise".
-    Whether the fix skips the draft on expiry or drops it with a
-    draft-aware comment is the fix card's call; either way the comment
-    must never misdiagnose. (Today: exactly one comment, saying both.)"""
+    prescription cannot work — a re-added draft re-enters the wait list and
+    re-expires on the same budget). Every other red-action path (:3793,
+    :3966) refuses to touch a draft — "a comment there is noise". The fix
+    keeps the drop and gives the draft a body that says what is true."""
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"], gates=["true"],
                          waiting_max_age_s=60)
