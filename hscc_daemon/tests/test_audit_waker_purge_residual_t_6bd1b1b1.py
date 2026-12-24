@@ -2,8 +2,11 @@
 (docs/audit/2026-12/AUDIT-project-provisioning.md, finding F2).
 
 Convention (reviewer 18:53): the repro asserts the CORRECT behaviour and
-carries @pytest.mark.xfail(strict=True, ...). Today it fails for the pinned
-bug; the fix PR deletes the marker.
+carries @pytest.mark.xfail(strict=True, ...). The fix PR normally deletes
+the marker; fix PR 1058 KEPT it — see the finding's LEFT note in the
+audit doc: clearing the REAL stamp at <root>/state/orch_waker.json needs
+a design call on how the state path reaches the drop, and a
+sibling-<dir>/state.json fix would be test-green but prod-dead.
 
 The purge's ONE waker write is ``drop_orch_map_entry`` — it clears the
 config's ``orch_map`` routing entry (orch_waker.py:2359+). The STATE document

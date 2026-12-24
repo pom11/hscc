@@ -45,6 +45,17 @@ behaviour and PASS today; the fix card flips each assertion.
 
 ### F2 — W2-5 purge drops the `orch_map` entry but leaves the board's waker STATE entries behind — MEDIUM — CONFIRMED
 
+> **LEFT (fix PR 1058, design judgment):** the residual is real, but the
+> repro pins `drop_orch_map_entry(board, path=<config>)` to clear a state
+> document at a path derivable only as the config's sibling
+> `<dir>/state.json`, while the REAL per-tick stamp lives at
+> `<root>/state/orch_waker.json` (see `_waker_files`). A fix that greened
+> the repro as written would clear a file production never writes —
+> test-green, prod-dead. The fix needs a design call on how the state
+> path reaches the drop (candidate: an explicit `state_path=` seam
+> threaded by the purge's `_drop_waker_entry`, clearing the board from
+> `last/pending/sent/fail/paneless` in the stamp). Repro marker kept.
+
 - **Where.** Purge's only waker write is
   `hscc-project/flightdeck/core/project_lifecycle.py:1464` →
   `_drop_waker_entry` (1344-1354) →
