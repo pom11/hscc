@@ -611,6 +611,24 @@ def _live_stream_intervals():
         return {}
 
 
+def _live_stream_worst_case_ticks():
+    """Streams that DECLARE a worst-case tick duration (stream -> seconds).
+
+    Reads ``daemon_ops.stream_worst_case_ticks`` — each value computed by
+    the stream module from its own config. A tick that legitimately runs
+    this long refreshes its stamp only at its tail, so a stamp this old
+    is a guard doing its duty, not a dead one (AUDIT 1050 F5: the
+    gateway-leak guard's full drain overshoots the flat 600 s floor).
+    Purely defensive like ``_live_stream_intervals``: an empty map just
+    means no stream declares, i.e. the pre-fix rule. Never raises.
+    """
+    try:
+        from .daemon_ops import stream_worst_case_ticks
+        return dict(stream_worst_case_ticks())
+    except Exception:
+        return {}
+
+
 def _json_shape_name(value):
     """Short, stable name for a JSON value's shape, used when a state file is
     reported as ``unrecognized schema`` (GAP-F-1): the operator should see
@@ -717,7 +735,8 @@ def _non_stream_state_names():
     return _watcher_stream_names() | _NON_STREAM_STATE_NAMES
 
 
-def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
+def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None,
+                         stream_worst_case_s=None):
     """Check all daemon state files are healthy and recent.
 
     OK if every *.json has ok==True and last_check within max_age_s of now,
@@ -764,10 +783,16 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     one flat window. A stream that only checks every 900s (nas) must not be
     flagged stale by a 600s flat window — that was the "cries wolf on a healthy
     cluster" bug (verify.py:206 max_age_s=600 < daemon_ops.py nas:900). Each
-    stream's limit is ``max(max_age_s, 2*interval + JITTER)``, so slow streams
-    get room for real jitter while fast streams stay tight and any genuinely
-    dead stream is still caught within ~2 missed ticks. ``stream_intervals``
-    is injectable for tests; defaulting to the live cadence.
+    stream's limit is ``max(max_age_s, 2*interval + JITTER,
+    declared_tick + interval + JITTER)``, so slow streams get room for real
+    jitter while fast streams stay tight and any genuinely dead stream is
+    still caught within ~2 missed ticks. The third term covers a stream whose
+    OWN tick legitimately runs long: it refreshes its stamp only at the
+    tick's tail, so a stamp ``declared_tick + interval`` old is a guard
+    performing its duty, not a dead one (AUDIT 1050 F5 — the gateway-leak
+    guard's full drain overshoots the 600 s floor). ``stream_intervals`` and
+    ``stream_worst_case_s`` are injectable for tests; defaulting to the live
+    cadence and the live declarations.
     """
     from .state import stamp_warn_detail
 
@@ -780,6 +805,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         max_age_s = 600
     if stream_intervals is None:
         stream_intervals = _live_stream_intervals()
+    if stream_worst_case_s is None:
+        stream_worst_case_s = _live_stream_worst_case_ticks()
     # Non-stream files are excluded here, before the count, so the healthy
     # total stays "streams the daemon owns": cron-watcher stamps are judged by
     # the doctor row, and launch records / token ledgers refresh on a schedule
@@ -789,15 +816,22 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     # How long each stream may stay silent before it is "stale": at least the
     # caller's flat window, but never less than ~2 full check cycles — so a
     # healthy slow stream (nas: 900s) is never flagged stale between ticks,
-    # while a genuinely dead one (more than ~2 missed ticks) still is.
+    # while a genuinely dead one (more than ~2 missed ticks) still is. A
+    # stream that DECLARES a long tick (worst_case map, computed from its own
+    # config) additionally gets that whole duration plus one scheduling
+    # cycle of grace: its stamp refreshes only at the tick's tail.
     _JITTER_S = 90
     _EXTRA_CYCLES = 2
 
     def _limit_for(stream):
+        limit = max_age_s
         interval = stream_intervals.get(stream)
-        if not interval:
-            return max_age_s
-        return max(max_age_s, _EXTRA_CYCLES * interval + _JITTER_S)
+        if interval:
+            limit = max(limit, _EXTRA_CYCLES * interval + _JITTER_S)
+        tick = stream_worst_case_s.get(stream)
+        if isinstance(tick, (int, float)) and not isinstance(tick, bool) and tick > 0:
+            limit = max(limit, tick + (interval or 0) + _JITTER_S)
+        return limit
 
     try:
         if not os.path.isdir(state_dir):

@@ -269,9 +269,6 @@ def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
 
 # ── F5 — a full drain window must not read as a stale stream ────────────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F5: the mutation path "
-                   "costs ~690 s + the release loop, past verify's 600 s "
-                   "floor — the guard reports itself stale mid-drain")
 def test_full_drain_window_is_not_reported_stale(tmp_path):
     """verify must tolerate a stamp aged past 600 s on this stream.
 
@@ -292,6 +289,85 @@ def test_full_drain_window_is_not_reported_stale(tmp_path):
     res = verify.check_daemon_streams(state_dir=str(state))
     assert res["ok"] is True, res["detail"]
     assert "gateway_leak" not in res["detail"]
+
+
+def test_worst_case_tick_s_is_the_declared_mutation_budget():
+    """The declaration is the SUM of what the mutation path actually spends
+    — drain grace + kickstart argv bound + restart-verify poll — computed
+    from the config, never a restated literal. Raise drain and the
+    bound moves with it; that config coupling is the whole point of (F5).
+    """
+    cfg = {"drain_timeout_s": 600.0, "restart_verify_timeout_s": 60.0}
+    assert gl.worst_case_tick_s(cfg) == (
+        600.0 + gl._MUTATION_ARGV_TIMEOUT_S + 60.0)
+    cfg["drain_timeout_s"] = 1800.0
+    assert gl.worst_case_tick_s(cfg) == 1890.0
+
+
+def test_mutation_argv_default_is_the_named_constant():
+    """_run_argv's default timeout IS the constant the budget sums. A
+    drifted literal here would silently shrink the declared bound below
+    the time the kickstart can actually take — re-opening F5 at the
+    declaration site."""
+    import inspect
+    default = inspect.signature(gl._run_argv).parameters["timeout"].default
+    assert default == gl._MUTATION_ARGV_TIMEOUT_S
+
+
+def test_registry_declares_the_gateway_leak_value():
+    """daemon_ops is the ONE registry name->module map (no second one in
+    verify/report_audit); the registry value is the stream's own live
+    computation."""
+    from hscc_daemon import daemon_ops
+    declared = daemon_ops.stream_worst_case_ticks()
+    assert declared["gateway_leak"] == gl.worst_case_tick_s()
+
+
+def test_declared_tick_bounds_the_limit_exactly(tmp_path):
+    """The widened limit for a declared stream is
+    ``tick + interval + jitter`` = 690 + 60 + 90 = 840 s: a stamp inside
+    it is fresh, a stamp past it is stale — the declaration is a BOUND,
+    not a free pass."""
+    from hscc_daemon import verify
+
+    def stamp_dir(age_s):
+        state = tmp_path / f"state-{age_s}"
+        state.mkdir()
+        (state / "gateway_leak.json").write_text(json.dumps({
+            "ok": True,
+            "last_check": (datetime.now(timezone.utc)
+                           - timedelta(seconds=age_s)).isoformat(),
+        }))
+        return str(state)
+
+    kw = {"stream_intervals": {"gateway_leak": 60},
+          "stream_worst_case_s": {"gateway_leak": 690.0}}
+    res = verify.check_daemon_streams(state_dir=stamp_dir(839), **kw)
+    assert res["ok"] is True, res["detail"]
+    res = verify.check_daemon_streams(state_dir=stamp_dir(841), **kw)
+    assert res["ok"] is False
+    assert "gateway_leak.json: stale" in res["detail"]
+
+
+def test_undeclared_streams_keep_the_cadence_only_rule(tmp_path):
+    """A declaration is per-stream law, not a global amnesty: a sibling
+    stream on the same 60 s cadence with no declaration is still stale
+    past the 600 s floor."""
+    from hscc_daemon import verify
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "dgx.json").write_text(json.dumps({
+        "ok": True,
+        "last_check": (datetime.now(timezone.utc)
+                       - timedelta(seconds=610)).isoformat(),
+    }))
+    res = verify.check_daemon_streams(
+        state_dir=str(state),
+        stream_intervals={"gateway_leak": 60, "dgx": 60},
+        stream_worst_case_s={"gateway_leak": 690.0})
+    assert res["ok"] is False
+    assert "dgx.json: stale" in res["detail"]
 
 
 # ── F7 — the rate window must bound the lockout, not just re-entry ───────
