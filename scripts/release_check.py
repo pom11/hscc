@@ -90,6 +90,11 @@ CARD_STATES = ("todo", "ready", "running", "review", "blocked", "done")
 STAGE_SKIPS = ("--skip-daemon", "--skip-node-recovery",
                "--skip-orchpad-package")
 
+#: Row 5's kill offsets (seconds after launch). Explicit, not guessed
+#: fractions of an unknown machine: a rerun with a larger --arms list refines
+#: them, and the first measured pass on CI should replace these defaults.
+KILL_ARMS_DEFAULT = "1,5,20,60,180"
+
 SYSTEM_BINS = (
     "bash", "sh", "git", "uv", "python3", "python", "pip3", "curl", "pgrep",
     "sed", "grep", "awk", "cat", "chmod", "cp", "mv", "rm", "mkdir", "ln",
@@ -173,10 +178,19 @@ def copy_system_bins(dest: Path):
         if not src:
             continue
         dst = dest / name
-        if not dst.exists():
-            shutil.copy2(src, dst)
-        # A copied python3 may itself be a symlink chain to the real binary;
-        # copy2 followed it, which is what we want for a working interpreter.
+        if dst.exists():
+            continue
+        try:
+            # copyfile + chmod, NOT copy2: system binaries carry SIP flags
+            # (and 555 modes); copy2's copystat tries to reproduce the flags
+            # on the copy and dies EPERM (measured on /bin/bash).
+            shutil.copyfile(src, dst)
+            dst.chmod(0o755)
+        except OSError:
+            # A tool we could not copy is simply absent from the sandbox —
+            # the honest posture is that a stage needing it fails loudly at
+            # use time, not that the harness half-copies a binary.
+            dst.unlink(missing_ok=True)
 
 
 def write_stub(dirpath: Path, name: str, body: str):
@@ -219,6 +233,13 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
     (home / "flightdeck").mkdir(parents=True, exist_ok=True)
     (home / "recipes").mkdir(parents=True, exist_ok=True)
     (root / "tmp").mkdir(exist_ok=True)
+    # Pre-seed a config.yaml so bootstrap's gateway-liveness stage does not
+    # shell out to the (sealed) hermes CLI — that CLI initialises
+    # <HERMES_HOME>/kanban/ + config.yaml on first run, which under a
+    # never-installed home would make a row-6 "nothing modified" check read
+    # the CLI's own bootstrap writes as a violation. test_bootstrap_isolated
+    # documents the same measurement (t_ea59a6ba).
+    (hermes / "config.yaml").write_text("_config_version: 1\n")
 
     # The venv: the run's fabricated one, placed at the site bootstrap's PYBIN
     # ladder resolves (HERMES_HOME/hermes-agent/venv). A real directory, never
@@ -321,46 +342,52 @@ def tap_dir():
     return None
 
 
-def _formula_url(tap: Path, tag: str) -> str:
-    """The url a released hscc.rb pinned AT THIS TAG — read from tap history
-    via `git show`, so no checkout state or pull is assumed."""
-    rc, out, err, _ = run(["git", "-C", str(tap), "show",
-                           f"{tag}:Formula/hscc.rb"])
+def _formula_url(tap: Path, tag: str):
+    """The url a released hscc.rb pinned AT THIS TAG, if the tap has that
+    revision. Returns None when the tap checkout has not seen the release yet
+    — then the caller uses the canonical tag-archive url (the same shape the
+    formula pins; bump_formula.py documents url ==
+    https://github.com/<repo>/archive/refs/tags/<tag>.tar.gz)."""
+    rc, out, _, _ = run(["git", "-C", str(tap), "show",
+                         f"{tag}:Formula/hscc.rb"])
     if rc != 0:
-        raise RuntimeError(f"tap has no tag {tag}: {_short(err, 200)}")
+        rc, out, _, _ = run(["git", "-C", str(tap), "log", "--all", "-1",
+                             "--format=%H", "--grep", tag, "--",
+                             "Formula/hscc.rb"])
+        if rc == 0 and out.strip():
+            rc, out, _, _ = run(["git", "-C", str(tap), "show",
+                                 f"{out.strip()}:Formula/hscc.rb"])
+    if rc != 0:
+        return None, None
     m = re.search(r'^\s*url "(.*hscc.*archive.*tar\.gz)"', out, re.M)
-    if not m:
-        raise RuntimeError(f"no archive url in {tag}:Formula/hscc.rb")
-    return m.group(1)
+    s = re.search(r'sha256 "([0-9a-f]{64})"', out)
+    return (m.group(1) if m else None), (s.group(1) if s else None)
 
 
 def acquire_artifact(tag: str, cache: Path) -> Path:
-    """Unpack the RELEASED tarball for `tag` — the exact bytes the formula
-    points at, hashed and pinned against the tap's own sha256. Nothing in a
-    row may substitute a checkout for this (the design's law)."""
+    """Unpack the RELEASED tarball for `tag` — the archive the tap's formula
+    pins (or the canonical tag archive it would pin), hashed against the
+    formula's sha256 when the tap has one. Nothing in a row may substitute a
+    checkout for this (the design's law)."""
     out_dir = cache / tag
     done = out_dir / ".acquired"
     if done.is_file():
         return out_dir / "root"
     tap = tap_dir()
-    if tap is None:
-        raise RuntimeError(
-            "no tap checkout found (set HSCC_TAP_DIR) — rows 1,2,3,10 run "
-            "against the REAL previous release from the tap")
-    url = _formula_url(tap, tag)
+    url = want = None
+    if tap is not None:
+        url, want = _formula_url(tap, tag)
+    source = "tap"
+    if not url:
+        # No tap revision for this release yet: use the canonical tag archive
+        # — the exact url shape bump_formula.py writes into the formula.
+        url = (f"https://github.com/{_repo_slug()}/archive/refs/tags/"
+               f"{tag}.tar.gz")
+        source = "canonical tag archive (tap has no revision for this tag yet)"
     tarball = cache / f"{tag}.tar.gz"
-    # The tarball is a public archive url — curl it, then pin it against the
-    # tap's own sha256 (below). A tampered or half-downloaded artifact must
-    # fail HERE, not deep inside a row.
     rc, out, err, _ = run(["curl", "-fsSL", url, "-o", str(tarball)])
     if rc != 0:
         raise RuntimeError(f"download failed for {url}: {_short(err, 200)}")
-    want = None
-    rc, formula, _, _ = run(["git", "-C", str(tap), "show",
-                             f"{tag}:Formula/hscc.rb"])
-    m = re.search(r'sha256 "([0-9a-f]{64})"', formula)
-    if m:
-        want = m.group(1)
     got = hashlib.sha256(tarball.read_bytes()).hexdigest()
     if want and want != got:
         tarball.unlink(missing_ok=True)
@@ -378,8 +405,17 @@ def acquire_artifact(tag: str, cache: Path) -> Path:
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
     inner.rename(out_dir / "root")
-    done.write_text(f"{url}\nsha256={got}\n")
+    done.write_text(f"{url}\nsha256={got}\nsource={source}\n")
     return out_dir / "root"
+
+
+def _repo_slug() -> str:
+    rc, out, _, _ = run(["git", "-C", str(REPO), "remote", "get-url",
+                         "origin"], timeout=60)
+    m = re.search(r"[:/]([^/]+/[^/.]+?)(?:\.git)?$", out.strip())
+    if not m:
+        raise RuntimeError("cannot name the origin repo for the artifact url")
+    return m.group(1)
 
 
 def current_tag() -> str:
@@ -396,10 +432,10 @@ def current_tag() -> str:
 # ── the fabricated venv (one per run, shared by all sandboxes) ──────────────
 
 def build_fabricated_venv(workdir: Path) -> Path:
-    """A real venv with the formula's dependency set + the hscc-cli console
-    script. Built once per invocation under the run's tmp dir; every sandbox
-    symlinks it as its hermes-agent/venv. This is what lets the RELEASED
-    bootstrap run its CLI-shim stage without touching the operator's venv."""
+    """A real venv with the formula's dependency set (and the test set, for
+    row 12), used by every sandbox as its hermes-agent/venv. This is what lets
+    the RELEASED bootstrap run its CLI-shim stage without touching the
+    operator's venv. `--seed` because the shim path may fall back to pip."""
     venv = workdir / "fabricated-venv"
     if (venv / ".built").is_file():
         return venv
@@ -410,12 +446,13 @@ def build_fabricated_venv(workdir: Path) -> Path:
     rc, out, err, _ = run([uv, "venv", "--seed", str(venv)], timeout=600)
     if rc != 0:
         raise RuntimeError(f"uv venv failed: {_short(err, 300)}")
-    py = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    rc, out, err, _ = run(
-        [uv, "pip", "install", "--python", str(py), "-r",
-         str(REPO / "requirements.txt")], timeout=1800)
-    if rc != 0:
-        raise RuntimeError(f"deps install failed: {_short(err, 300)}")
+    py = venv / "bin/python"
+    for reqs in ("requirements.txt", "requirements-ci.txt"):
+        rc, out, err, _ = run(
+            [uv, "pip", "install", "--python", str(py), "-r",
+             str(REPO / reqs)], timeout=1800)
+        if rc != 0:
+            raise RuntimeError(f"{reqs} install failed: {_short(err, 300)}")
     (venv / ".built").write_text("ok\n")
     return venv
 
@@ -559,13 +596,6 @@ def row_4(ctx):
     for line in lines[:40]:
         ev.append(f"  {line}")
     return ("PASS" if rc2 == 0 and not lines else "FAIL"), ev
-
-
-def _kill_stage_probe(sb: Sandbox, proc_cmd):
-    """Run bootstrap detached and poll TMPDIR for the newest mktemp file —
-    bootstrap names its mktemp files per stage (hscc-patch-check /
-    hscc-patch-apply), so the newest file present is the stage in flight."""
-    pass
 
 
 def _converges(sb: Sandbox, art: Path, kill_at: float, ctx) -> tuple:
@@ -722,14 +752,6 @@ def _bump_tag(tag: str, delta: int) -> str:
     return f"v{major}.{minor}.{patch}"
 
 
-def _runtime_stop(text: str, arm: str) -> str:
-    """The one line doctor prints when the checkout is not the pin."""
-    for line in (text or "").splitlines():
-        if "runtime describes" in line or "pinned" in line:
-            return line.strip()
-    return ""
-
-
 @_row(7, "one hermes patch does not apply: clear warning, lock reported not active")
 def row_7(ctx):
     ev = []
@@ -773,18 +795,21 @@ def row_8(ctx):
     rc1, _, _, _ = bootstrap(sb, art)
     if rc1 != 0:
         return "FAIL", [f"bootstrap rc={rc1}"]
-    # The sync door (design part 6): runs only when asked; assert it leaves
-    # foreign projects byte-identical.
-    rc2, out2, err2, _ = run(
-        [str(ctx.venv / "bin/python"), "-c",
-         "import sys"], env=sb.env, timeout=30)  # placeholder door probe
+    # The design's part 6 (`hscc project sync`) is 2.24.0 work and NOT yet a
+    # shipped verb: a missing verb is reported, not faked. The shipped part of
+    # this row is bootstrap itself — an upgrade must never write foreign
+    # Hermes projects — asserted byte-identical on the foreign store.
     rc3, out3, err3, _ = run(
-        [str(sb.home / ".hermes" / "hermes-agent" / "venv" / "bin" / "hscc"),
-         "project", "sync"], env=sb.env, timeout=600)
+        [str(sb.hermes / "hermes-agent/venv/bin/hscc"), "project", "sync"],
+        env=sb.env, timeout=600)
+    sync_note = (f"`hscc project sync` ran (rc={rc3})" if rc3 == 0 else
+                 "`hscc project sync` not shipped on this artifact "
+                 f"(rc={rc3}: {_short((out3 + err3), 120)}) — design part 6 "
+                 "targets 2.24.0; the row reports this, it does not fake it")
     after = hash_tree(store)
     d = diff_trees(before, after)
-    ev.append(f"foreign projects: {len(before)} files before, "
-              f"{len(d)} changed; `hscc project sync` rc={rc3}")
+    ev.append(f"foreign projects: {len(before)} files before, {len(d)} "
+              f"changed after bootstrap; {sync_note}")
     for line in d[:20]:
         ev.append(f"  {line}")
     ok = not d
@@ -968,28 +993,14 @@ class Ctx:
         return path
 
     def stage_timeline(self, art: Path):
-        """Wall-clock offsets of observable bootstrap progress: poll the
-        sandbox TMPDIR + printed stage headers at 0.1 s while one full run
-        proceeds, return the first-seen time of each DISTINCT probe state."""
+        """Wall-clock kill offsets for row 5. A first measured pass
+        (KILL_ARMS below, or an operator's --arms override) is the intended
+        source; polling a dry-run would only measure an empty tree, so the
+        default is the explicit list — honest arms, not guessed fractions."""
         if self._timeline is not None:
             return self._timeline
-        sb = make_sandbox(self.workdir, "r5-probe", self.venv)
-        t0 = time.time()
-        seen = []
-        marks = set()
-        boot = art / BOOTSTRAP_REL
-        proc = subprocess.Popen(["bash", str(boot), "--yes", *STAGE_SKIPS,
-                                 "--dry-run"],
-                                env=sb.env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
-        while proc.poll() is None:
-            state = (len(list((sb.root / "tmp").iterdir())),
-                     len(list(sb.hscc.rglob("*"))) if sb.hscc.exists() else 0)
-            if state not in marks:
-                marks.add(state)
-                seen.append(round(time.time() - t0, 1))
-            time.sleep(0.1)
-        self._timeline = [0.0] + seen
+        self._timeline = [float(a) for a in
+                          (self.args.arms or KILL_ARMS_DEFAULT).split(",")]
         return self._timeline
 
 
@@ -1005,6 +1016,8 @@ def main(argv=None):
     ap.add_argument("--current-tag", default=None)
     ap.add_argument("--prior-tag", dest="prior_tag", default=None)
     ap.add_argument("--prior2-tag", dest="prior2_tag", default=None)
+    ap.add_argument("--arms", default=None,
+                    help=f"row 5 kill offsets, comma s (default {KILL_ARMS_DEFAULT})")
     ap.add_argument("--cache", default=os.environ.get("HSCC_RELEASE_CHECK_CACHE"),
                     help="artifact cache dir (default: a tmp dir)")
     args = ap.parse_args(argv)
@@ -1013,7 +1026,7 @@ def main(argv=None):
         int(x) for x in (args.rows or ",".join(map(str, GATE_ROWS))).split(",")
         if x.strip())
 
-    print(f"hscs release check — gate {args.gate} — {platform.system()} "
+    print(f"hscc release check — gate {args.gate} — {platform.system()} "
           f"{platform.machine()} — python {platform.python_version()}")
     ctx = Ctx(args)
     results = []
