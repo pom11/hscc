@@ -176,6 +176,25 @@ def load_config(path=None):
     return cfg
 
 
+def worst_case_tick_s(cfg=None):
+    """Seconds ONE tick may legitimately run before its stamp refreshes.
+
+    The mutation path spends, in order: the full drain grace
+    (``drain_timeout_s``), the kickstart subprocess (bounded by
+    :data:`_MUTATION_ARGV_TIMEOUT_S`), and the restart-verify poll
+    (``restart_verify_timeout_s``) — all BEFORE the tail stamp refreshes,
+    so a healthy mid-drain stamp is this old by design (AUDIT 1050 F5).
+    Computed from the config that spends it — no restated literals — and
+    declared to verify via ``daemon_ops.stream_worst_case_ticks`` so the
+    staleness rule tolerates the guard performing its one designed duty.
+    The release loop after the tail stamp is a handful of kanban CLI
+    calls (seconds), absorbed by verify's scheduling jitter term.
+    """
+    cfg = load_config() if cfg is None else cfg
+    return (float(cfg["drain_timeout_s"]) + _MUTATION_ARGV_TIMEOUT_S
+            + float(cfg["restart_verify_timeout_s"]))
+
+
 # --------------------------------------------------------------------------
 # Persisted record (rate-limit timestamps) — atomic write, outside state/
 # --------------------------------------------------------------------------
@@ -504,7 +523,14 @@ def _default_kickstart():
     return _run_argv(cmd)
 
 
-def _run_argv(argv, timeout=30):
+#: Hard bound on each mutation-path subprocess (kickstart / systemctl).
+#: Not an operator knob — a subprocess guard — but it is part of the tick's
+#: worst-case duration, so it is a named constant, and
+#: :func:`worst_case_tick_s` sums it from HERE rather than restating 30.
+_MUTATION_ARGV_TIMEOUT_S = 30
+
+
+def _run_argv(argv, timeout=_MUTATION_ARGV_TIMEOUT_S):
     """Bounded subprocess for the mutation path. Never raises."""
     try:
         proc = subprocess.run([str(a) for a in argv], capture_output=True,
