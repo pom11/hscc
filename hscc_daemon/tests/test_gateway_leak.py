@@ -595,6 +595,148 @@ def test_drain_counts_running_across_answered_boards(monkeypatch):
     assert gl._default_running_workers() == 2
 
 
+# ------------------------------------------------- the enumeration source
+#
+# t_0eed59af (from t_c5a05226 forensics): the 09:43:31Z drain answered
+# UNKNOWN from POLL #0 — never once looked at a real board. Root cause:
+# ``autodown._enum_board_names`` answers the 2-tuple ``(boards, multi)``
+# and EVERY kanban-surface consumer unpacks it — except
+# ``_enum_boards_ok``, which wrapped the call in ``list()``, yielding the
+# two-item poison list ``[<all slugs>, True]``. Both "boards" fail every
+# per-board read, so the running-count poisoned to UNKNOWN on every poll
+# and the hold dispatch inventoried nothing (the WARN pair naming a
+# stringified board list and a bare ``True``). Every drain test above
+# patches ``_enum_boards_ok`` WHOLESALE, which is exactly why the seam
+# was never exercised from this module. These tests wire the REAL
+# enumeration through a fake hermes lib and pin the unpacking at source.
+
+class _MultiBoardLib:
+    """The real hermes lib shape: exposes ``list_boards()``."""
+
+    def __init__(self, slugs):
+        self._slugs = slugs
+
+    def list_boards(self):
+        return [{"slug": s} for s in self._slugs]
+
+
+class _LegacyLib:
+    """A lib that predates ``list_boards`` — the single-board shape."""
+
+
+def _wire_real_enum(monkeypatch, lib, reads):
+    """Patch ONLY the lib seam — the real ``_enum_boards_ok`` and the real
+    ``_enum_board_names`` unpacking run. Every non-string board, or a
+    string with no scripted answer, is a READ ERROR, mirroring what the
+    hermes CLI does with a garbage board name. Returns the board names
+    the drain actually asked for."""
+    from hscc_daemon import autodown, kanban_pause as kp
+    asked = []
+
+    def _read(board, run=None):
+        asked.append(board)
+        if isinstance(board, str) and board in reads:
+            return reads[board]
+        return False, []
+
+    monkeypatch.setattr(autodown, "_load_kanban_db_or_default",
+                        lambda quiet=False: lib)
+    monkeypatch.setattr(kp, "list_cards_ok", _read)
+    return asked
+
+
+def test_enum_boards_ok_unpairs_the_enumeration_tuple(monkeypatch):
+    # The law: _enum_boards_ok answers board NAMES, never a (boards,
+    # multi) tuple flattened by list().
+    from hscc_daemon import autodown
+    monkeypatch.setattr(autodown, "_load_kanban_db_or_default",
+                        lambda quiet=False: _MultiBoardLib(
+                            ["alpha-board", "bravo-board"]))
+    assert gl._enum_boards_ok() == (True, ["alpha-board", "bravo-board"])
+
+
+def test_drain_poll_0_answers_over_a_real_enumeration(monkeypatch):
+    # The 09:43 incident shape: a healthy board store must reach a real
+    # count at poll #0 — not UNKNOWN off the poisoned first entry.
+    asked = _wire_real_enum(
+        monkeypatch,
+        _MultiBoardLib(["alpha-board", "bravo-board"]),
+        {"alpha-board": (True, [{"id": "t_9", "status": "running"}]),
+         "bravo-board": (True, [{"id": "t_8", "status": "ready"}])})
+    assert gl._default_running_workers() == 1
+    assert asked == ["alpha-board", "bravo-board"]
+
+
+def test_legacy_single_board_lib_resolves_default_name(monkeypatch):
+    # [None] is the legacy single-board ANSWER, not a board — it must
+    # resolve to the name the CLI can actually query (hermes' own
+    # DEFAULT_BOARD_NAME), not be passed to argv as None.
+    asked = _wire_real_enum(monkeypatch, _LegacyLib(),
+                            {"default": (True, [])})
+    assert gl._default_running_workers() == 0
+    assert asked == ["default"]
+
+
+def test_multi_board_lib_with_no_boards_resolves_default_name(monkeypatch):
+    # list_boards() == [] hits autodown's `or [None]` — same [None]
+    # shape, same resolution.
+    asked = _wire_real_enum(monkeypatch, _MultiBoardLib([]),
+                            {"default": (True, [{"id": "t_1",
+                                                 "status": "running"}])})
+    assert gl._default_running_workers() == 1
+    assert asked == ["default"]
+
+
+def test_per_board_read_error_still_poisons_over_a_real_enumeration(
+        monkeypatch):
+    # The fix must not weaken the fail-closed leg: with the REAL
+    # enumeration wired, one board that cannot answer is still UNKNOWN
+    # for the whole count — the kickstart gate (PR 1098) depends on it.
+    _wire_real_enum(
+        monkeypatch,
+        _MultiBoardLib(["alpha-board", "bravo-board", "charlie-board"]),
+        {"alpha-board": (True, []),
+         "bravo-board": (False, []),
+         "charlie-board": (True, [{"id": "t_1", "status": "running"}])})
+    assert gl._default_running_workers() is None
+
+
+def test_hold_dispatch_blocks_ready_cards_over_a_real_enumeration(
+        monkeypatch):
+    # The OTHER consumer of the enumeration, and the 09:43 damage: the
+    # poisoned set inventoried NOTHING (WARN pair), so zero cards were
+    # held for the whole drain. Through the real enum, ready cards on
+    # real boards must be planned, persisted and blocked.
+    import types
+
+    from hscc_daemon import autodown, kanban_pause as kp
+    monkeypatch.setattr(autodown, "_load_kanban_db_or_default",
+                        lambda quiet=False: _MultiBoardLib(["alpha-board"]))
+
+    def _read(board, run=None):
+        if board == "alpha-board":
+            return True, [{"id": "t_1", "status": "ready"},
+                          {"id": "t_2", "status": "running"}]
+        return False, []
+
+    monkeypatch.setattr(kp, "list_cards_ok", _read)
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    runs = []
+
+    def _run(argv, env=None):
+        runs.append(argv)
+        return types.SimpleNamespace(returncode=0)
+
+    saved = {}
+    held = gl._default_hold_dispatch(
+        "drain-reason", run_hermes=_run,
+        load_fn=lambda p: {}, save_fn=lambda r, p: saved.update(r))
+    assert held == {"alpha-board": ["t_1"]}
+    assert runs == [["--board", "alpha-board", "block", "--kind",
+                     "dependency", "t_1", "drain-reason"]]
+    assert saved[gl.HOLDS_KEY]["boards"] == {"alpha-board": ["t_1"]}
+
+
 def test_conftest_seal_makes_defaults_harmless():
     """The autouse seal answers: the DEFAULT sampling seams return None
     here, so a check that forgot its fakes lands sampling-unavailable."""
