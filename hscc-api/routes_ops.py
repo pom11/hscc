@@ -382,11 +382,13 @@ def _backing_waker_status():
     return orch_waker.waker_status()
 
 
-def _backing_cluster_up():
+def _backing_cluster_up(dry_run: bool = False):
     eng = _load_cluster_engine()
     if eng is None:
         return {"error": "hscc-cluster plugin not found"}
-    return eng.cmd_cluster_up(dry_run=False)
+    # AUDIT t_f19ac9c9 A: forward the caller's dry_run so a preview request
+    # plans (engine cmd_cluster_up(dry_run=True)) instead of issuing.
+    return eng.cmd_cluster_up(dry_run=dry_run)
 
 
 def _backing_cluster_down():
@@ -770,7 +772,7 @@ def handle_cluster_up(server, ctx, query, body):
     _require_confirm(data, "bring the fleet up")
     dry_run = bool(data.get("dry_run"))
     try:
-        result = _backing_cluster_up()
+        result = _backing_cluster_up(dry_run=dry_run)
     except Exception as exc:
         raise ApiError(502, "cluster_up_failed",
                        f"fleet up failed: {exc}",
