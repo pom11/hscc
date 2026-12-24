@@ -1,0 +1,168 @@
+"""AUDIT t_f73d5f21 repros — one test per CONFIRMED finding.
+
+Each test asserts the CORRECT law (never the bug), so it is red at the
+audited revision and green once the finding is fixed. The markers are
+deleted finding-by-finding as the fixes land; a marker whose test passes
+is a strict-xfail failure, so a fix can never leave a stale marker
+behind.
+
+The audit's own drivers were fenced one-shot rigs (subprocess stubbed,
+HOME sealed) that were deleted after the run; these are the in-repo,
+hermetic forms of the same probes — no argv reaches a real binary.
+"""
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from hscc_daemon import gateway_leak as gl
+from hscc_daemon.tests import test_gateway_leak as base
+
+_CFG = base._cfg
+_TICK = base._tick
+_holds_state = base._holds_state
+_StartCli = base._StartCli
+
+AUDIT = "t_f73d5f21"
+
+NO_SWAP_MAC = "total = 0.00M used = 0.00M free = 0.00M"
+NO_SWAP_LINUX = "MemTotal:  32768 kB\nSwapTotal:       0 kB\nSwapFree:         0 kB\n"
+
+
+# ── F1 / F3 — a host with NO swap configured is not a swap-exhausted host ──
+
+@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F1/F3: no-swap host "
+                   "reads as swap-exhausted (swap_free 0), so the ceiling "
+                   "arm fires forever regardless of gateway size")
+def test_no_swap_host_reads_as_unknown_not_zero(tmp_path, monkeypatch):
+    """`_default_swap_free_mb` must return None (UNKNOWN), never 0.0, when
+    the host has no swap at all.
+
+    "Free swap" has no meaning on a host with zero swap capacity, and
+    UNKNOWN acts on nothing is this module's own discipline (every parse
+    failure path returns None). Reading it as 0 makes the ceiling arm
+    permanently true: on main a healthy gateway is kickstarted WITHOUT
+    the drain once per rate window, and even under the materiality gate a
+    4-8 GB gateway still is (F3).
+    """
+    seen = {}
+
+    def _probe(argv, timeout=None):
+        seen["argv"] = list(argv)
+        return NO_SWAP_MAC
+
+    monkeypatch.setattr(gl, "_probe_argv", _probe)
+    assert gl._default_swap_free_mb() is None
+    assert seen["argv"], "the probe never ran — the None is not the fix"
+
+    monkeypatch.setattr(gl, "_probe_argv", lambda argv, timeout=None: NO_SWAP_LINUX)
+    assert gl._default_swap_free_mb() is None
+
+
+# ── F2 — the host-pressure stamp must not put a string in ok ─────────────
+
+@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F2: stamp['ok'] = "
+                   '"WARN" breaks the boolean contract and verify.py + '
+                   "trigger.py then report the episode HEALTHY")
+def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
+    """ok is a BOOLEAN contract field; the WARN lives in the detail.
+
+    The package's established warn shape (verify.py's own convention, as
+    documented by cron_watchers / proxy_router) is `ok: True` plus a
+    "WARN:"-prefixed detail, precisely so no consumer has to learn a
+    third state. A string in `ok` is invisible to verify's
+    `ok is False` sweep and truthy to trigger's `not ok` test.
+    """
+    _ok, st = _TICK(tmp_path, footprint=1.7, swap=303.0)
+    assert st["status"] == "host-pressure-swap-low"
+    assert isinstance(st["ok"], bool), f"ok is {type(st['ok']).__name__}"
+    assert st["host_pressure"].startswith("WARN:")
+
+
+# ── F4 — a second episode may never clobber a KEPT (unreleased) trail ────
+
+@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F4: "
+                   "_default_hold_dispatch overwrites record['holds'] — a "
+                   "daemon kill mid-episode-2 strands episode-1 cards")
+def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
+    """Episode 2's plan-persist must UNION with a trail it does not own.
+
+    The trail is the ONLY thing release_recorded_holds can replay, and
+    the release path logs the promise "the holds entry is KEPT, so the
+    next daemon start retries the same list" that this write destroys.
+    Cards blocked on a reason ending "resumes automatically" with no
+    trail are the forever-block class.
+    """
+    from hscc_daemon import kanban_pause as kp
+
+    reason = f"{gl.HOLD_REASON_PREFIX} (threads 4489 > 1500) — do not " \
+             "dispatch; resumes automatically"
+    path = str(tmp_path / "gateway-leak-state.json")
+    gl._save_record({"last_restart_at": 900.0,
+                     "holds": gl._holds_doc(reason,
+                                            {"alpha-board": ["t_episode_1"]})},
+                    path)
+
+    cli = _StartCli({"beta-board": {"t_new": "ready"}}, {})
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    monkeypatch.setattr(kp, "list_cards_ok",
+                        lambda board, run=None: (True, [
+                            {"id": "t_new", "status": "ready"}]))
+    monkeypatch.setattr(gl, "_enum_boards_ok", lambda: (True, ["beta-board"]))
+
+    held = gl._default_hold_dispatch(reason, run_hermes=cli, record_path=path)
+    assert held == {"beta-board": ["t_new"]}
+
+    doc = json.loads(open(path).read())[gl.HOLDS_KEY]
+    assert sorted(doc["boards"].get("alpha-board", [])) == ["t_episode_1"], \
+        "episode 1's unreleased trail was clobbered"
+    assert sorted(doc["boards"].get("beta-board", [])) == ["t_new"]
+
+
+# ── F5 — a full drain window must not read as a stale stream ────────────
+
+@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F5: the mutation path "
+                   "costs ~690 s + the release loop, past verify's 600 s "
+                   "floor — the guard reports itself stale mid-drain")
+def test_full_drain_window_is_not_reported_stale(tmp_path):
+    """verify must tolerate a stamp aged past 600 s on this stream.
+
+    The sequence is drain_timeout 600 + kickstart up to 30 + restart
+    verify 60 + the release loop, all before the tail stamp. A guard
+    executing its one designed duty is the case the cadence comment
+    promises verify "never cries wolf" on.
+    """
+    from hscc_daemon import verify
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "gateway_leak.json").write_text(json.dumps({
+        "ok": True, "status": "restarted",
+        "last_check": (datetime.now(timezone.utc)
+                       - timedelta(seconds=700)).isoformat(),
+    }))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is True, res["detail"]
+    assert "gateway_leak" not in res["detail"]
+
+
+# ── F7 — the rate window must bound the lockout, not just re-entry ───────
+
+@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F7: a future "
+                   "last_restart_at (clock step-back) returns "
+                   "rate_limit_s + skew as the wait")
+def test_clock_step_back_does_not_stretch_the_lockout():
+    """1 h of forward clock skew must not inflate a 6 h window to 7 h."""
+    cfg = _CFG()
+    now = 1_000_000.0
+    out = gl.run_restart(cfg, {"last_restart_at": now + 3600.0}, "threads",
+                         now=now, ceiling=False,
+                         hold_fn=lambda r: {}, running_fn=lambda: 0,
+                         release_fn=lambda h: [], kickstart_fn=lambda: {},
+                         gateway_ok_fn=lambda: True, sleep_fn=lambda s: None,
+                         emit_fn=lambda *a, **k: None,
+                         save_fn=lambda rec, path=None: None,
+                         record_path=None)
+    assert out["action"] == "rate-limited"
+    assert out["seconds_until_next"] <= cfg["rate_limit_s"], out
