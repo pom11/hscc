@@ -130,8 +130,13 @@ def test_pytest_pid_resolves_one_level_down_from_the_wrapper(tmp_path):
     uses it for the same reason in multi-leg mode). The harness waits for the
     child to exist so the assertion is deterministic, not racy.
     """
+    # NB `bash -c 'sleep 60'` would EXEC sleep — the wrapper would have no
+    # child, which is not the leg posture. The real pack wrapper is a
+    # subshell whose exec'd `env` child becomes pytest, so the wrapper
+    # stays and keeps a child: mirror that with a backgrounded sleeper +
+    # wait.
     proc = _harness(tmp_path, 'GATE_LIFECYCLE_FILE="$PWD/life.json"\n'
-                             "bash -c 'sleep 60' & W=$!\n"
+                             "bash -c 'sleep 60 & wait' & W=$!\n"
                              'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n'
                              '  K=$(pgrep -P "$W" 2>/dev/null | head -1); [ -n "$K" ] && break; sleep 0.1\n'
                              'done\n'

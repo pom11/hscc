@@ -360,6 +360,26 @@ def queue_root():
     return os.path.join(_hscc_root(), "merge-queue")
 
 
+def gate_lifecycle_file(project, root=None):
+    """Where ``project``'s gate runner publishes its lifecycle (t_2ae3ae18).
+
+    ``<queue root>/.gate-lifecycle/<project>.json`` — a DOTTED SIBLING of
+    the per-project worktrees, never inside one (a file in a worktree is a
+    dirty tree to the queue's own ``git status``). Written by the gate's
+    ``scripts/run_tests.sh`` (``scripts/gate_lifecycle.sh``), at runner
+    start/finish and at every leg start/finish; this module only decides
+    the path and hands it down via ``GATE_LIFECYCLE_FILE``, so computing
+    it is inert in a sealed test — no directory is ever created here.
+
+    The reader this exists for is a WORKER about to kill a pid it did not
+    record: a pid listed here (or a child of one) is not its own. A
+    queue gate had to die rc=143 under a worker's wildcard-shaped kill
+    sweep before the fleet gave it a file to say who it was.
+    """
+    return os.path.join(root or queue_root(), ".gate-lifecycle",
+                        f"{str(project).replace('/', '-')}.json")
+
+
 def worktree_path(project):
     """The queue worktree for ``project`` (never the operator's checkout)."""
     safe = str(project).strip()
@@ -2548,7 +2568,7 @@ class _OverlapCiWatch:
 
 
 def _run_gate(command, worktree, timeout_s, cancel_check=None,
-              *, cancel_poll_s=None, on_start=None):
+              *, cancel_poll_s=None, on_start=None, lifecycle_file=None):
     """Run one shell gate; returns ``(verdict, output)``.
 
     ``verdict`` is one of ``"pass"``, ``"fail"``, ``"timeout"`` or
@@ -2589,11 +2609,21 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
     # some paths, and reading an unbound name there would replace the timeout
     # verdict with a NameError.
     stdout = stderr = ""
+    env = None
+    if lifecycle_file:
+        # The gate's runner publishes its runner + live-leg pids at this
+        # path (scripts/gate_lifecycle.sh, sourced by run_tests.sh) so a
+        # worker about to kill anything can CHECK the file first — the
+        # queue gate that died rc=143 under a wildcard-shaped kill sweep
+        # was invisible in exactly this way (t_2ae3ae18). Env-only: an
+        # unset pin keeps today's plain inheritance, byte for byte.
+        env = dict(os.environ)
+        env["GATE_LIFECYCLE_FILE"] = str(lifecycle_file)
     try:
         proc = subprocess.Popen(argv, shell=False, cwd=worktree,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
-                                start_new_session=True)
+                                start_new_session=True, env=env)
         if on_start is not None:
             # The pgid exists only once Popen ran, and a gate that later
             # outlives the daemon can only be found through the ledger.  A
@@ -3543,7 +3573,8 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
                 verdict, output = _run_gate(
                     command, worktree, timeout_s,
                     cancel_check=_gate_cancel_check,
-                    on_start=_record_gate_pgid)
+                    on_start=_record_gate_pgid,
+                    lifecycle_file=gate_lifecycle_file(project))
         finally:
             if gate_pgids:
                 try:
@@ -5483,7 +5514,8 @@ def _process_batch(project, cfg, batch, *, state_path, root=None,
                     command, worktree, timeout_s,
                     cancel_check=lambda: _cancel_reason(
                         state_path, project, pseudo, cfg),
-                    on_start=_record)
+                    on_start=_record,
+                    lifecycle_file=gate_lifecycle_file(project))
         finally:
             if gate_pgids:
                 try:

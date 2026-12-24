@@ -3281,13 +3281,13 @@ def test_heartbeat_stops_the_moment_the_gate_leg_ends(tmp_path, monkeypatch):
 
     interval = 0.2
     monkeypatch.setattr(mq, "LIVENESS_STAMP_S", interval)
-    # Stub matches the real `_run_gate` signature, `cancel_check` and `on_start`
-    # included: a stub that silently absorbed `**kwargs` would keep passing if a
-    # parameter were renamed, and the real caller would then be the only thing
-    # that knows.
+    # Stub matches the real `_run_gate` signature, `cancel_check`, `on_start`
+    # and `lifecycle_file` included: a stub that silently absorbed `**kwargs`
+    # would keep passing if a parameter were renamed, and the real caller
+    # would then be the only thing that knows.
     monkeypatch.setattr(mq, "_run_gate",
                         lambda c, w, t, cancel_check=None,
-                        on_start=None: ("pass", ""))
+                        on_start=None, lifecycle_file=None: ("pass", ""))
 
     result = mq.tick(state_path=_state(tmp_path),
                      root=str(tmp_path / "queue"), registry_path=registry,

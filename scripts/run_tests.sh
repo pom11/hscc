@@ -561,6 +561,15 @@ _leg_tmp_cleanup() {
 # what a dying shell still has to be able to call (t_b94a2b39's rule above).
 # shellcheck source=leg_kill.sh
 . "$ROOT/scripts/leg_kill.sh"
+# Lifecycle publication (t_2ae3ae18): the runner publishes its pid +
+# lstart and the live-leg wrappers to the file GATE_LIFECYCLE_FILE names —
+# set only when the QUEUE starts a gate (merge_queue.py's
+# gate_lifecycle_file), so an ordinary local run stays silent. Sourced
+# next to leg_kill.sh because both answer the same question — which pids
+# are ours — from opposite sides: leg_kill.sh decides what WE may signal;
+# this file tells everyone else whom they must not.
+# shellcheck source=gate_lifecycle.sh
+. "$ROOT/scripts/gate_lifecycle.sh"
 _on_fatal_signal() {
   # $1 = signal NAME, $2 = the code to fall back on.
   #
@@ -591,8 +600,9 @@ on_sigterm() {
   echo "!! run_tests.sh RECEIVED SIGTERM at $(date '+%Y-%m-%d %H:%M:%S') — elapsed ${SECONDS}s, during suite: $CURRENT_SUITE"
   echo "   pid=$$ ppid=$PPID; parent: $(ps -o pid=,ppid=,command= -p "$PPID" 2>/dev/null | tr -s ' ')"
   echo "   This is an EXTERNAL KILL (shell rc=143), NOT a test failure."
-  echo "   Prime suspect: an agent command 'pkill -f run_tests.sh' or a process.kill of"
-  echo "   this suite's process — check the issuing session's transcript before believing"
+  echo "   Prime suspect: an agent's name-pattern kill sweep aimed at a suite like"
+  echo "   this one, or a process.kill of this suite's process — check the issuing"
+  echo "   session's transcript before believing"
   echo "   any 'reaper' theory (docs/audits/rc143-suite-reaper-t_6bb29d46.md)."
   # With a bounded pack (t_6c2123f9) a kill that only stops the shell leaves the
   # legs in flight: they would keep burning CPU on a host running the fleet
@@ -975,11 +985,16 @@ fi
 
 rc=0
 declare -a summary
+_gate_lifecycle_write runner-start ""
 
 if [ "$PARALLEL_MODE" -eq 0 ]; then
 for d in "${LEGS[@]}"; do
   CURRENT_SUITE="$d"
   echo "━━━ $d ━━━"
+  # Serial legs run pytest in THIS pid's group, so the wrapper published is
+  # the runner itself — gate_lifecycle.sh knows that posture means "do not
+  # resolve a sibling child and call it the leg's pytest".
+  _gate_lifecycle_write leg-start "$d=$$"
   # Run each suite OUTSIDE the delegated-child execution context so a kanban
   # dispatcher worker invoking this script gets an isolated, non-read-only
   # fixture environment. When HERMES_DELEGATED_CHILD_CONTEXT is set (it is for
@@ -1055,6 +1070,7 @@ for d in "${LEGS[@]}"; do
   fi
   code=$?
   [ -n "$HB_PID" ] && kill "$HB_PID" 2>/dev/null
+  _gate_lifecycle_write leg-end ""
   # ── the wall time of THIS leg, on its own summary row ─────────────────────
   # WHY. Until now the runner carried a per-leg clock (`LEG_T0`, started for the
   # heartbeat) and threw it away: the summary said only `✓ <leg>`, so the one
@@ -1143,6 +1159,23 @@ else
     [ -n "$CURRENT_SUITE" ] || CURRENT_SUITE="(draining)"
   }
 
+  # The live set for the lifecycle publication (t_2ae3ae18) — same walk as
+  # _live_suite, but carrying each live leg's WRAPPER PID as `leg=pid`
+  # entries in roster order. Built through a global, never a command
+  # substitution: the arrays it reads are the pack's, and a subshell
+  # reading them is fine but a subshell is one more thing to get wrong.
+  _live_legs_string() {
+    _LIVE_STR=""
+    _ls_i="$P_HEAD"
+    while [ "$_ls_i" -lt "$P_NEXT" ]; do
+      if [ -z "${P_DONE[$_ls_i]}" ]; then
+        [ -z "$_LIVE_STR" ] || _LIVE_STR="$_LIVE_STR,"
+        _LIVE_STR="$_LIVE_STR${P_NAME[$_ls_i]}=${P_PID[$_ls_i]}"
+      fi
+      _ls_i=$((_ls_i+1))
+    done
+  }
+
   # A finished child is one whose STAT starts with Z (a zombie: exited, not yet
   # reaped) or whose STAT is empty (already reaped by an earlier tick). `kill -0`
   # is NOT the test — it succeeds on a zombie, which is how a pool stops seeing
@@ -1227,6 +1260,8 @@ else
       printf '%s\t%s\t%s\n' "$d" "$!" "${P_T0S[$P_NEXT]}" >> "$LEG_PIDFILE"
       P_NEXT=$((P_NEXT+1)); P_LIVE=$((P_LIVE+1))
       _live_suite
+      _live_legs_string
+      _gate_lifecycle_write leg-start "$_LIVE_STR"
     done
 
     _k="$P_HEAD"
@@ -1252,6 +1287,8 @@ else
         printf 'parallel: done leg=%s elapsed=%ss rc=%s pack=%ss\n' \
           "${P_NAME[$_k]}" "$(( ${P_END[$_k]} - ${P_T0S[$_k]} ))" \
           "${P_CODE[$_k]}" "$(( $(date +%s) - P_T0 ))"
+        _live_legs_string
+        _gate_lifecycle_write leg-end "$_LIVE_STR"
       fi
       _k=$((_k+1))
     done
@@ -1290,4 +1327,5 @@ echo
 echo "━━━ Summary ━━━"
 printf '%s\n' "${summary[@]}"
 [ $rc -eq 0 ] && echo "ALL GREEN" || echo "FAILURES ABOVE"
+_gate_lifecycle_write runner-end ""
 exit $rc
