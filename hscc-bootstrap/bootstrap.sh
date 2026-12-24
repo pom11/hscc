@@ -326,7 +326,7 @@ hdr "Install: memori SDK in Hermes environments (memory provider)"
 # repaired by the next bootstrap. A failure only warns: memory is degraded, the
 # rest of the install is not.
 if $DRY_RUN; then
-  plan "memori SDK: $PYBIN $BOOT_DIR/ensure_memori_sdk.py --apply (uv pip install --no-deps into each $HERMES_HOME/installs/*/environments/*/venv missing it)"
+  plan "memori SDK + orchpad: $PYBIN $BOOT_DIR/ensure_memori_sdk.py --apply (uv pip install --no-deps of the named five-package set into each $HERMES_HOME/installs/*/environments/*/venv missing any of it)"
 elif MEM_JSON=$(HERMES_HOME="$HERMES_HOME" "$PYBIN" "$BOOT_DIR/ensure_memori_sdk.py" --apply 2>&1); then
   ok "memori SDK present in every Hermes environment"
 else
