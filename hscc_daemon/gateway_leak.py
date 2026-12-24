@@ -263,6 +263,19 @@ def _parse_size(token):
         return None
 
 
+def _parse_swapusage_mac_total(text):
+    """``sysctl -n vm.swapusage`` -> TOTAL swap bytes, or None (UNKNOWN).
+
+    The capacity reading is what separates "swap is exhausted" from "this
+    host has no swap configured" — see :func:`_default_swap_free_mb`
+    (AUDIT F1/F3). Same unit-required law as the free field.
+    """
+    if not text:
+        return None
+    m = re.search(r"total\s*=\s*([0-9.]+[KMGTB])", text, re.IGNORECASE)
+    return _parse_size(m.group(1)) if m else None
+
+
 def _parse_swapusage_mac(text):
     """``sysctl -n vm.swapusage`` -> free-swap bytes, or None.
 
@@ -284,6 +297,18 @@ def _parse_meminfo_swapfree(text):
     if not text:
         return None
     m = re.search(r"^SwapFree:\s+([0-9]+)\s*kB", text, re.MULTILINE)
+    return int(m.group(1)) * 1024.0 if m else None
+
+
+def _parse_meminfo_swarptotal(text):
+    """``/proc/meminfo`` -> SwapTotal bytes, or None (UNKNOWN).
+
+    A zero-swap host prints ``SwapTotal: 0 kB``; that is CAPACITY, not
+    an exhausted pool (AUDIT F1/F3, see :func:`_default_swap_free_mb`).
+    """
+    if not text:
+        return None
+    m = re.search(r"^SwapTotal:\s+([0-9]+)\s*kB", text, re.MULTILINE)
     return int(m.group(1)) * 1024.0 if m else None
 
 
@@ -393,17 +418,34 @@ def _default_footprint_gb(pid):
 
 
 def _default_swap_free_mb():
-    """Free swap in MB: macOS ``sysctl vm.swapusage``; Linux /proc/meminfo."""
+    """Free swap in MB: macOS ``sysctl vm.swapusage``; Linux /proc/meminfo.
+
+    A host with NO swap configured is UNKNOWN (None), never 0.0
+    (AUDIT t_f73d5f21 F1/F3). "Free swap" describes a pool that exists;
+    ``total = 0.00M used = 0.00M free = 0.00M`` and ``SwapTotal: 0 kB /
+    SwapFree: 0 kB`` are CAPACITY readings, and reading them as an
+    exhausted pool makes the swap arm permanently true — on main that
+    kickstarted a healthy gateway WITHOUT the drain every rate window,
+    and under the materiality gate it still indicts a 4-8 GB gateway.
+    UNKNOWN is this module's own "acts on nothing" answer, so the arms
+    simply do not exist on a zero-swap host.
+    """
     if sys.platform == "darwin":
-        free = _parse_swapusage_mac(_probe_argv(["sysctl", "-n",
-                                                 "vm.swapusage"]))
+        text = _probe_argv(["sysctl", "-n", "vm.swapusage"])
+        free = _parse_swapusage_mac(text)
+        total = _parse_swapusage_mac_total(text)
     else:
-        free = None
+        free = total = None
         try:
             with open("/proc/meminfo") as f:
-                free = _parse_meminfo_swapfree(f.read())
+                text = f.read()
         except OSError:
-            pass
+            text = None
+        if text:
+            free = _parse_meminfo_swapfree(text)
+            total = _parse_meminfo_swarptotal(text)
+    if total is not None and total <= 0:
+        return None               # no swap configured, not swap exhausted
     return free / 1024.0 ** 2 if free is not None else None
 
 

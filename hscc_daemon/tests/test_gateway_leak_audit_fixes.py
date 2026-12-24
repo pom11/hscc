@@ -11,6 +11,9 @@ HOME sealed) that were deleted after the run; these are the in-repo,
 hermetic forms of the same probes — no argv reaches a real binary.
 """
 
+import importlib.util
+import io
+import sys
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -32,9 +35,6 @@ NO_SWAP_LINUX = "MemTotal:  32768 kB\nSwapTotal:       0 kB\nSwapFree:         0
 
 # ── F1 / F3 — a host with NO swap configured is not a swap-exhausted host ──
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F1/F3: no-swap host "
-                   "reads as swap-exhausted (swap_free 0), so the ceiling "
-                   "arm fires forever regardless of gateway size")
 def test_no_swap_host_reads_as_unknown_not_zero(tmp_path, monkeypatch):
     """`_default_swap_free_mb` must return None (UNKNOWN), never 0.0, when
     the host has no swap at all.
@@ -45,19 +45,50 @@ def test_no_swap_host_reads_as_unknown_not_zero(tmp_path, monkeypatch):
     permanently true: on main a healthy gateway is kickstarted WITHOUT
     the drain once per rate window, and even under the materiality gate a
     4-8 GB gateway still is (F3).
+
+    The leg's autouse seal replaces the default samplers with `None`
+    stubs (conftest._hermetic_gateway_leak_sampling), so this case drives
+    a FRESH, unsealed copy of the module — top-level import has no side
+    effects, and the sampling only ever reaches the monkeypatched probe
+    and the StringIO below. No host read happens either way.
     """
+    spec = importlib.util.spec_from_file_location("hscc_daemon._gl_unsealed",
+                                                 gl.__file__)
+    real = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = real                    # resolves the relative imports
+    try:
+        spec.loader.exec_module(real)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert real._default_swap_free_mb is not gl._default_swap_free_mb
+
     seen = {}
 
     def _probe(argv, timeout=None):
         seen["argv"] = list(argv)
         return NO_SWAP_MAC
 
-    monkeypatch.setattr(gl, "_probe_argv", _probe)
-    assert gl._default_swap_free_mb() is None
+    monkeypatch.setattr(real, "_probe_argv", _probe)
+    assert real._default_swap_free_mb() is None
     assert seen["argv"], "the probe never ran — the None is not the fix"
 
-    monkeypatch.setattr(gl, "_probe_argv", lambda argv, timeout=None: NO_SWAP_LINUX)
-    assert gl._default_swap_free_mb() is None
+    monkeypatch.setattr("sys.platform", "linux")     # restored by the mark
+    opener_seen = {}
+
+    def _open(path, *a, **k):
+        opener_seen["path"] = str(path)
+        return io.StringIO(NO_SWAP_LINUX)
+
+    monkeypatch.setattr("builtins.open", _open)
+    assert real._default_swap_free_mb() is None
+    assert opener_seen["path"].endswith("/proc/meminfo")
+
+    # A host WITH swap capacity keeps the exhausted reading (the fix is
+    # about capacity, not about the number 0).
+    monkeypatch.setattr(real, "_probe_argv", lambda argv, timeout=None:
+                        "total = 2.00G used = 2.00G free = 0.00M")
+    monkeypatch.setattr("sys.platform", "darwin")
+    assert real._default_swap_free_mb() == 0.0
 
 
 # ── F2 — the host-pressure stamp must not put a string in ok ─────────────
