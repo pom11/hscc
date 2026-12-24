@@ -77,19 +77,18 @@ def _make_synthetic_set(tmp_path):
 
 # ── BD-1 ────────────────────────────────────────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason=(
-    "AUDIT t_e154cfd7 BD-1: apply_set fails the documented-empty sparkrun "
-    "set as a missing-directory environment fault (apply_patches.py:143-150 "
-    "fires; the :152-154 quiet-success branch is unreachable because git "
-    "cannot track an empty dir, so no checkout has the directory)"))
 def test_bd1_documented_empty_set_applies_as_noop(tmp_path, capsys):
     """LAW (BD-1): a set documented as intentionally empty
     (MANIFEST.md:77-79 — 'sparkrun/ — Empty — all sparkrun patches landed
-    upstream') must apply as a quiet no-op, rc 0 — never 'reported
+    upstream') applies as a quiet no-op, rc 0 — never 'reported
     issues' on every bootstrap of every machine that has ~/sparkrun.
 
-    (Audit evidence that no checkout can hold the dir: `git ls-files
-    patches/sparkrun` returns 0 rows — recorded in the audit doc BD-1.)"""
+    Fixed by tracking `patches/sparkrun/.gitkeep`: git cannot record an
+    empty directory, so an un-tracked one presented as a MISSING patch set
+    and tripped the missing-directory environment fault. The marker file is
+    the pin — delete it and this test goes red on
+    `patch directory not found`, which is the every-bootstrap WARN returning.
+    """
     res = apply_patches.apply_set("sparkrun", tmp_path / "sparkrun",
                                   check=False)
     assert res["ok"] is True, res        # no-op success, not an env fault
