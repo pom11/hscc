@@ -16,6 +16,10 @@ assembled at runtime so this tracked file never carries the offence it
 demonstrates (same convention as the rest of this suite). The private-name
 token is `zeta-fixture-name` — the CI fixture's own invented vocabulary
 (address-guard.yml names step), never a real lane name.
+
+FIX PASS (reviewer 12-24, t_e1a45527): the markers are history — every
+F-1..F-7 xfail(strict) was deleted in its fix commit and all seven tests
+now assert GREEN.
 """
 
 from __future__ import annotations

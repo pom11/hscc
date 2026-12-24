@@ -317,6 +317,25 @@ the rc as a tracked record, set the secret, then flip
 without the secret is theatre; measuring without recording leaves the
 posture unjustifiable to the next auditor.
 
+## Fix pass (t_e1a45527, reviewer 12-24 — this PR is the fix PR)
+
+Every CONFIRMED finding F-1..F-7 was fixed in its owning file, one commit
+per finding-file, and its `xfail(strict)` repro marker was deleted in the
+same commit — all seven repros now assert GREEN. F-1's fix mirrors
+pre-commit's fail-closed interpreter resolution into
+`.githooks/commit-msg`; F-2/F-6 land the path population and hatch parity in
+`scripts/address_guard.py`, F-3/F-4/F-5 land the ACMRT parity, the
+repo-rooted `--tracked` read, and the raw message population in
+`scripts/ai_name_guard.py` (with the one sibling pin in
+`test_ai_name_guard.py` amended to the corrected law), F-7 widens
+`install_hooks`/`posture()` to the whole committed hook set.
+
+Unchanged by rule: **F-9** (UNVERIFIED intent — needs an operator
+decision, no speculative fix), **F-10** and **§D** (design judgment — the
+email allow-list shape and the advisory-wall flip knobs belong to the
+operator). The Nit (double `MASK` in `redact_guard_report.py`) stays
+parked for that file's next touch.
+
 ## What is genuinely solid (checked, not assumed)
 
 * Staged reads come from the **index** (`cat-file --batch`, `:605-647`), with
