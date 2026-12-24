@@ -36,7 +36,13 @@ enum KeychainStore {
         store = [:]
         lastError = nil
         failWritesFor = []
+        failAllPerClusterWrites = false
     }
+
+    /// Models the import corner: the per-cluster account write fails for
+    /// EVERY cluster (ids are minted inside SettingsStore.init, so they
+    /// cannot be named in `failWritesFor` up front).
+    static var failAllPerClusterWrites = false
 
     static func tokenAccount(for id: UUID) -> String {
         "\(AppGroup.keychainAccount).\(id.uuidString)"
@@ -54,6 +60,10 @@ enum KeychainStore {
         guard let token, !token.isEmpty else {
             store.removeValue(forKey: account)
             lastError = nil
+            return
+        }
+        if failAllPerClusterWrites, account != AppGroup.keychainAccount {
+            lastError = -25308
             return
         }
         if failWritesFor.contains(account) {
@@ -81,9 +91,20 @@ func check(_ name: String, _ cond: Bool, _ detail: @autoclosure () -> String = "
 let suite = UserDefaults(suiteName: AppGroup.suiteName)
 let touchedKeys = [AppGroup.clustersKey, AppGroup.activeClusterIDKey,
                    AppGroup.hostKey, AppGroup.portKey,
-                   AppGroup.fallbackHostsKey, AppGroup.lastWorkingHostKey]
-let snapshot = Dictionary(uniqueKeysWithValues:
-    touchedKeys.map { ($0, suite?.object(forKey: $0) as Any) })
+                   AppGroup.fallbackHostsKey, AppGroup.lastWorkingHostKey,
+                   // SettingsStore.legacyTokenUnmigratedKey (private) —
+                   // literal here so the harness restores it by name.
+                   "hscc.legacyTokenUnmigrated"]
+func snapshotSuite() -> [String: Any] {
+    var out: [String: Any] = [:]
+    for key in touchedKeys {
+        if let value = suite?.object(forKey: key) {
+            out[key] = value
+        }
+    }
+    return out
+}
+let snapshot = snapshotSuite()
 
 func wipeSuite() {
     for key in touchedKeys { suite?.removeObject(forKey: key) }
@@ -92,11 +113,10 @@ func wipeSuite() {
 
 func restoreSuite() {
     for key in touchedKeys {
-        let value = snapshot[key]
-        if value == nil || value is NSNull {
-            suite?.removeObject(forKey: key)
-        } else {
+        if let value = snapshot[key] {
             suite?.set(value, forKey: key)
+        } else {
+            suite?.removeObject(forKey: key)
         }
     }
     suite?.synchronize()
@@ -163,11 +183,42 @@ struct ClusterTokenMirrorCheck {
               KeychainStore.readToken() == "TOKEN-A",
               "mirror \(KeychainStore.readToken() ?? "nil")")
 
-        // 5. F-3b: delete EVERY cluster — host/port clear, and the bearer
+        // 5b. Import corner (the fix must not bite its own user): a fresh
+        //     multi-cluster install WITH a legacy token whose per-cluster
+        //     copy FAILS. The legacy item is that cluster's ONLY token and
+        //     pairs with its host — deleteToken here would destroy the
+        //     operator's only secret on first launch.
+        wipeSuite()
+        KeychainStore.reset()
+        KeychainStore.saveToken("TOKEN-LEGACY")
+        suite?.set("host-legacy.test", forKey: AppGroup.hostKey)
+        suite?.set("8788", forKey: AppGroup.portKey)
+        KeychainStore.failAllPerClusterWrites = true
+        let imported = SettingsStore()
+        check("import-failure: the legacy token SURVIVES — it is this cluster's only home and its correct pair",
+              KeychainStore.readToken() == "TOKEN-LEGACY",
+              "mirror \(KeychainStore.readToken() ?? "nil")")
+        check("import-failure: the legacy host stays published beside it",
+              suite?.string(forKey: AppGroup.hostKey) == "host-legacy.test")
+
+        // 5c. The exemption is cluster-scoped: a switch to a DIFFERENT
+        //     tokenless cluster must not leave TOKEN-LEGACY published — the
+        //     F-3 law still rules, and the extension surfaces fail honestly.
+        let plain = cluster("plain", "host-plain.test")
+        imported.saveCluster(plain, token: nil)
+        check("import-failure exemption does NOT leak across clusters",
+              KeychainStore.readToken() == nil,
+              "mirror still \(KeychainStore.readToken() ?? "?")")
+
+        // 6. F-3b: delete EVERY cluster — host/port clear, and the bearer
         //    secret must go too.
-        store.deleteCluster(a.id)
-        store.deleteCluster(b.id)
-        store.deleteCluster(c.id)
+        let last = cluster("last", "host-last.test")
+        store = freshStore()
+        store.saveCluster(last, token: "TOKEN-LAST")
+        check("re-baseline: mirror published",
+              KeychainStore.readToken() == "TOKEN-LAST",
+              "mirror \(KeychainStore.readToken() ?? "nil")")
+        store.deleteCluster(last.id)
         check("F-3b: all clusters gone clears the published host",
               suite?.string(forKey: AppGroup.hostKey) == nil,
               "host \(suite?.string(forKey: AppGroup.hostKey) ?? "nil")")

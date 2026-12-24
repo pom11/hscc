@@ -22,6 +22,15 @@ import Combine
 final class SettingsStore: ObservableObject {
     // MARK: - State
 
+    /// Suite key: the cluster id whose token import could NOT copy out of the
+    /// legacy `api-token` Keychain item. For that cluster the legacy item is
+    /// its ONLY home — and it is the token that cluster pairs with — so
+    /// `publishActiveCluster` must not read "no per-cluster token" as
+    /// "someone else's stale mirror" and delete it (that was PR 1067 F-3's
+    /// own fix; this key is what stops the fix destroying a fresh-import
+    /// user's only token when the first Keychain write fails).
+    private static let legacyTokenUnmigratedKey = "hscc.legacyTokenUnmigrated"
+
     /// Every saved cluster, in the order the operator sees them.
     @Published private(set) var clusters: [SavedCluster]
     /// Which cluster is currently active (the one the app connects to).
@@ -147,7 +156,20 @@ final class SettingsStore: ObservableObject {
                 clusters = [imported]
                 activeClusterID = imported.id
                 // Copy the legacy token into the new cluster's own account.
-                if let t = legacyToken { KeychainStore.saveToken(t, forCluster: imported.id) }
+                if let t = legacyToken {
+                    KeychainStore.saveToken(t, forCluster: imported.id)
+                    // Read-back: if the copy FAILED, the legacy item is this
+                    // cluster's only token home — and it is exactly the token
+                    // this cluster pairs with. Mark it so
+                    // `publishActiveCluster` leaves that pair intact instead
+                    // of deleting the user's only token (F-3's else-branch
+                    // would otherwise destroy it on this build's first
+                    // launch, Keychain hiccup or no hiccup).
+                    if KeychainStore.readToken(forCluster: imported.id) != t {
+                        defaults.set(imported.id.uuidString,
+                                     forKey: Self.legacyTokenUnmigratedKey)
+                    }
+                }
                 persistClusters()
             }
         }
@@ -275,6 +297,11 @@ final class SettingsStore: ObservableObject {
     func deleteCluster(_ id: UUID) {
         guard clusters.contains(where: { $0.id == id }) else { return }
         KeychainStore.deleteToken(forCluster: id)
+        if legacyTokenUnmigratedID() == id {
+            // The cluster that owned the unmigrated legacy token is gone;
+            // nothing may claim that exemption anymore.
+            Self.suite.removeObject(forKey: Self.legacyTokenUnmigratedKey)
+        }
         clusters.removeAll { $0.id == id }
         let switched = activeClusterID == id
         if switched {
@@ -314,7 +341,8 @@ final class SettingsStore: ObservableObject {
     /// Mirror the active cluster's host/port/token into the LEGACY single-value
     /// keys that the extensions / intents / `APIConfig` read. When there is no
     /// active cluster, clear the legacy host/port so nothing keeps pointing at
-    /// a dead cluster.
+    /// a dead cluster — and delete the legacy token with them, so a bearer
+    /// secret never outlives every cluster behind it (PR 1067 F-3b).
     private func publishActiveCluster() {
         let d = Self.suite
         guard let c = activeCluster else {
@@ -322,6 +350,7 @@ final class SettingsStore: ObservableObject {
             d.removeObject(forKey: AppGroup.portKey)
             d.removeObject(forKey: AppGroup.fallbackHostsKey)
             d.removeObject(forKey: AppGroup.lastWorkingHostKey)
+            KeychainStore.deleteToken()
             return
         }
         d.set(c.host, forKey: AppGroup.hostKey)
@@ -331,10 +360,34 @@ final class SettingsStore: ObservableObject {
         // the fallbacks when the primary's transport fails.
         d.set(c.hosts, forKey: AppGroup.fallbackHostsKey)
         // Mirror the active cluster's token into the legacy item the
-        // extensions/intents read.
+        // extensions/intents read. The mirror must be the PAIR the extensions
+        // actually sign with: publishing host B while the item still holds
+        // token A makes every widget / Live Activity / menu-bar read 401
+        // against B with a perfectly good TOKEN-B stored per-cluster
+        // (PR 1067 F-3). A missing/unreadable per-cluster token therefore
+        // DELETES the mirror — an extension with no token fails honestly
+        // ("check your token" on a cluster that genuinely has none
+        // reachable), never cross-cluster with a stale secret.
         if let t = KeychainStore.readToken(forCluster: c.id) {
             KeychainStore.saveToken(t)
+            // A per-cluster token now exists for this cluster: any
+            // unmigrated-import marker for it is stale — the canonical
+            // copy succeeded (or the operator re-entered the token).
+            if legacyTokenUnmigratedID() == c.id {
+                d.removeObject(forKey: Self.legacyTokenUnmigratedKey)
+            }
+        } else if legacyTokenUnmigratedID() != c.id {
+            KeychainStore.deleteToken()
         }
+    }
+
+    /// The cluster whose import could not copy its token out of the legacy
+    /// Keychain item (nil once a per-cluster copy exists for it).
+    private func legacyTokenUnmigratedID() -> UUID? {
+        guard let raw = Self.suite.string(forKey: Self.legacyTokenUnmigratedKey) else {
+            return nil
+        }
+        return UUID(uuidString: raw)
     }
 
     /// The ACTIVE cluster changed to a different one. Drop the last-known read
