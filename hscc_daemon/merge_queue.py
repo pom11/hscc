@@ -4389,6 +4389,21 @@ def _own_red_body(base, base_sha, reason, branch, checks, entry, card):
     return body
 
 
+def _waiting_capacity_tries(entry, head_sha):
+    """Re-runs a WAIT entry has spent on a capacity kill at ``head_sha``.
+
+    The count is keyed to the head, not to the waiting episode: a
+    refresh (or any author push) moves the head and re-arms the budget,
+    exactly as a fresh claim does on the pushed-head path.
+    """
+    if str(entry.get("capacity_rerun_sha") or "") != str(head_sha or ""):
+        return 0
+    try:
+        return int(entry.get(CAPACITY_RERUN_KEY) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
                        gh_runner=None, handback=None, log=None):
     """Comment on the PR and hand the card back; keep the entry waiting.
@@ -4398,21 +4413,52 @@ def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
     bookkeeping is written on a FRESH read under the file lock and only onto
     entries still in this project's wait list: a CLI ``add`` during the ``gh``
     call moves the entry, and its history belongs wherever it landed.
+
+    Before blaming an author for a ``red-after-refresh``, the head is put
+    to the 1073 capacity probe (t_6c05c81c, PR 1074): that probe used to
+    run ONLY for heads the queue itself pushed (``_settle_pushed_head``),
+    so a drain-confirmed pure 0-step capacity kill was handed back as an
+    author verdict — a fix-card for a runner that never started. A
+    proven kill re-runs the victims instead (``CAPACITY_RERUN_MAX_TRIES``
+    per head, fail-closed: an unattributable or unreadable red hands
+    back unchanged).
     """
     log = log or (lambda *a, **k: None)
     handback = handback or default_handback
     if not candidates:
         return []
     patches = {}
+    reruns = {}
     for entry, info, reason in candidates:
         try:
             pr = int(str(entry["pr"]))
         except (TypeError, ValueError, KeyError):
             continue
+        head_sha = str(info.get("headRefOid") or "")
+        tries = _waiting_capacity_tries(entry, head_sha) if head_sha else 0
+        if reason == "red-after-refresh" and head_sha and \
+                tries < CAPACITY_RERUN_MAX_TRIES:
+            victims = _capacity_kill_job_ids(cfg["repo"], head_sha,
+                                             runner=gh_runner)
+            if victims:
+                _rerun_capacity_kills(project, cfg, entry, victims, None,
+                                      gh_runner, log, repo=cfg["repo"])
+                reruns[pr] = {CAPACITY_RERUN_KEY: tries + 1,
+                              "capacity_rerun_sha": head_sha}
+                log(f"merge-queue {project}: PR #{pr} wait-list red is a "
+                    f"pure 0-step capacity kill ({len(victims)} job(s)); "
+                    f"re-ran them, try {tries + 1}/"
+                    f"{CAPACITY_RERUN_MAX_TRIES} on head "
+                    f"{head_sha[:12]} — no hand-back", "INFO")
+                continue
         branch = entry.get("branch") or info.get("headRefName")
         card, assignee = _handback_target(entry, cfg, branch=branch)
         body = _own_red_body(base, base_sha, reason, branch,
                              _failing_check_names(info), entry, card)
+        if tries:
+            body += (f"\nThe queue already spent {tries}/"
+                     f"{CAPACITY_RERUN_MAX_TRIES} capacity re-run tries on "
+                     "this head — this red is not a runner problem.\n")
         target = dict(entry)
         target["card"], target["assignee"] = card, assignee
         _handback(target, cfg, body, handback, gh_runner, log=log,
@@ -4424,7 +4470,7 @@ def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
         log(f"merge-queue {project}: PR #{pr} handed back to card "
             f"{card or '(none — branch names no card)'}: {reason} on main "
             f"{base_sha[:12]}", "WARN")
-    _stamp_waiting(state_path, project, patches)
+    _stamp_waiting(state_path, project, {**patches, **reruns})
     return sorted(patches)
 
 
@@ -4966,9 +5012,12 @@ DERIVED_RED_MARKERS = ("a capacity kill", "did not succeed (abandoned)")
 #: red-ci hand-back runs unchanged — the reviewer decides, not the queue.
 CAPACITY_RERUN_MAX_TRIES = 3
 
-#: in_flight field counting the re-runs already spent on THIS claim. A new
-#: claim (fresh push, fresh gate) starts at 0 — the loop is bounded per
-#: claim, never fleet-wide.
+#: Re-run counter field name, on two different hosts with two different
+#: bounds. On an in_flight CLAIM (t_8308f8e3) it counts re-runs for THAT
+#: claim — a new claim (fresh push, fresh gate) starts at 0, never
+#: fleet-wide. On a WAITING entry (t_6c05c81c) it counts re-runs bought
+#: before the ``red-after-refresh`` hand-back, keyed to the head it was
+#: tried against via ``capacity_rerun_sha`` — a head move re-arms it.
 CAPACITY_RERUN_KEY = "capacity_reruns"
 
 
@@ -5071,16 +5120,22 @@ def _capacity_kill_job_ids(repo, head_sha, runner=None):
 
 
 def _rerun_capacity_kills(project, cfg, entry, candidates, cwd, gh_runner,
-                          log):
+                          log, repo=None):
     """Re-issue ``gh run rerun`` for the capacity victims of a graded run.
 
     One call per victim job (``gh run rerun <run-id> --job <job-id>``).
     A rejected re-run is NOT a CI verdict — it is logged, costs a try
     like any other, and leaves the next tick to decide.
+
+    ``repo`` qualifies every re-run with ``--repo`` when the caller has
+    no repo cwd: the wait-list drain runs wherever the daemon happens to
+    be, and gh would else resolve the repo from that cwd (t_6c05c81c).
     """
     for run_id, job_id in candidates:
-        proc = _gh(["run", "rerun", str(run_id), "--job", str(job_id)],
-                   cwd, gh_runner)
+        argv = ["run", "rerun", str(run_id), "--job", str(job_id)]
+        if repo:
+            argv += ["--repo", str(repo)]
+        proc = _gh(argv, cwd, gh_runner)
         if proc is None or proc.returncode != 0:
             log(f"merge-queue {project}: PR #{entry['pr']} capacity re-run "
                 f"gh run rerun {run_id} --job {job_id} was rejected: "
