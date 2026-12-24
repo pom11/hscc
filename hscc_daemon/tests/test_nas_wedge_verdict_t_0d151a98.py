@@ -35,10 +35,17 @@ _events = []
 @pytest.fixture(autouse=True)
 def _release_hanging_threads():
     """Every hanging helper waits on `while not ev.wait(0.02)` — setting all
-    registered events at teardown lets the abandoned daemon threads exit."""
+    registered events at teardown lets the abandoned daemon threads exit.
+
+    Also fences the wedge latch BOTH ways (PR 1078 review N2): a `-k` subset
+    must never inherit a latch from an earlier case, and this file's fake-
+    clock latch must never leak into a later one (the latch stores raw
+    injected-clock values, meaningless to any other file's clock)."""
+    health.reset_nas_wedge_state()
     yield
     for ev in _events:
         ev.set()
+    health.reset_nas_wedge_state()
 
 
 def _hang(label):

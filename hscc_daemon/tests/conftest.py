@@ -138,15 +138,17 @@ def _hermetic_nas_ping(monkeypatch):
 
     The seam is consulted ONLY when a NAS probe hits its timeout, and a real
     exec would put ICMP against the operator's NAS host inside the suite.
-    The default reproduces the PRE-change semantics exactly — an unreachable
-    host was the only timeout shape the check could not name — so no
-    pre-existing test needs editing and none silently widens. A test that
-    wants the wedge face installs its own answer (a test-body monkeypatch
-    overrides this autouse), per the hscc-daemon-ambient-seam-stub rule.
+    The default is NEUTRAL — None, 'never told' — which reproduces the
+    PRE-change timeout semantics exactly (a bare unnamed timeout, neither
+    'nas-down' nor a wedge, no latch); a default of False would instead
+    silently name every forgetful future timeout test 'nas-down'. A test
+    that wants a named face installs its own answer (a test-body
+    monkeypatch overrides this autouse), per the hscc-daemon-ambient-seam-
+    stub rule.
     """
     from hscc_daemon import health
-    monkeypatch.setattr(health, "_host_answers_ping", lambda: False)
-    assert health._host_answers_ping() is False, "NAS ping seal did not stick"
+    monkeypatch.setattr(health, "_host_answers_ping", lambda: None)
+    assert health._host_answers_ping() is None, "NAS ping seal did not stick"
 
 
 _fence_reported = set()
