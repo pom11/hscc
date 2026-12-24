@@ -994,7 +994,20 @@ def backfill_named_session(project: str, registry_path: Optional[str] = None) ->
         return {"project": project, "backfilled": 0, "session": session_id,
                 "skipped": "no_session"}
     try:
-        messages = db.get_messages(session_id)
+        # FIX F3 (t_dc2cb205): INCREMENTAL seeding. The old full-history
+        # get_messages() + re-append was guarded only by the
+        # (session, store_next_seq) skip below — once the store moved for
+        # ANY reason (the 2 s tail poller advancing it is the ordinary
+        # case), the skip missed and a remount re-translated the ENTIRE
+        # transcript into the store: a duplicated window, with the
+        # duplicates consuming the ring and evicting genuine history.
+        # The shared tail watermark is exactly the "already in the store"
+        # cursor — seed only rows above it (and defensively filter, the
+        # same belt-and-suspenders tail_named_session applies).
+        cursor = _tail_watermark(project)
+        messages = db.get_messages(session_id, after_id=cursor)
+        messages = [m for m in messages
+                    if isinstance(m, dict) and m.get("id", 0) > cursor]
         count = _translate_history_to_store(store, messages)
         with _BACKFILL_LOCK:
             _BACKFILL_HW[project] = {
@@ -1269,10 +1282,12 @@ class GatewayDriver:
         # watermark — preventing the disk poller from re-translating them.
         self._translator.on_turn_closed = self._sync_tail_watermark
 
-        # Install the WS-relay hook so operator sends reach this driver. The
-        # hook narrows to this driver's project; other projects (with their own
-        # driver) would install their own. Imported lazily to keep the two
-        # modules from forming a hard import cycle at module load.
+        # Install the WS-relay + interrupt hooks so operator sends and stops
+        # reach THIS driver — registered under THIS driver's project only
+        # (t_dc2cb205 F1: the old single global slot let the last-mounted
+        # driver silently swallow every other project's sends). Imported
+        # lazily to keep the two modules from forming a hard import cycle at
+        # module load.
         import routes_ws as _routes_ws
 
         project = self.config.project
@@ -1283,19 +1298,17 @@ class GatewayDriver:
             return self.send_user_message(text)
 
         self._relay_hook = _relay
-        _routes_ws.relay_user_message = _relay
 
-        # Install the interrupt hook so a WS ``stop`` frame reaches this
-        # driver's PTY (Ctrl-C) when it owns the project (t_68432c2d). The
-        # default — no driver — falls back to cancelling the in-flight relay
-        # job, which is correct only when no GatewayDriver is attached.
+        # The interrupt hook so a WS ``stop`` frame reaches this driver's PTY
+        # (Ctrl-C) when it owns the project (t_68432c2d). A project with no
+        # registered driver falls back to cancelling the in-flight relay job.
         def _interrupt(proj: str) -> bool:
             if proj != project:
                 return False
             return self.interrupt()
 
         self._interrupt_hook = _interrupt
-        _routes_ws.interrupt_user_turn = _interrupt
+        _routes_ws.register_driver_hooks(project, _relay, _interrupt)
 
         ev_thread = threading.Thread(
             target=self._run_events_loop, name="gateway-events",
@@ -1433,6 +1446,14 @@ class GatewayDriver:
                 self._translator.on_frame(frame)
         except ConnectionError as exc:
             log.warning("gateway: events feed disconnected: %s", exc)
+            # FIX F2 (t_dc2cb205): a feed that died releases its claim on the
+            # mount. The old code exited the loop leaving the socket (and the
+            # reuse gate in gateway_bridge) untouched — native_attached() kept
+            # answering True over two dead sockets and the mount was NEVER
+            # repaired until a full API restart. Clearing the socket here
+            # makes native_attached() False, so the next ensure_mounted() with
+            # a healthy serve tears this driver down and remounts.
+            self._events = None
         finally:
             self._translator.flush()
 
@@ -1453,6 +1474,9 @@ class GatewayDriver:
                 del opcode, payload  # ANSI bytes ignored for event translation
         except ConnectionError as exc:
             log.debug("gateway: pty feed closed: %s", exc)
+            # FIX F2 (t_dc2cb205): same release as the events feed — a dead
+            # PTY must clear the attach claim (see _run_events_loop).
+            self._pty = None
 
     # -- operator relay ----------------------------------------------------- #
 
@@ -1528,17 +1552,15 @@ class GatewayDriver:
         # holder) is holder-qualified and no public verb reads a row's
         # holder. Do not re-add a lease release through retired private
         # SessionDB verbs here.
-        # Restore the default (no-op) WS relay hook for our project.
-        if self._relay_hook is not None:
+        # Restore the default WS relay + interrupt hooks for our project
+        # (t_dc2cb205 F1: registry teardown is per-project and
+        # identity-checked, so a dead driver's stop can never uninstall a
+        # live driver registered for the same project meanwhile).
+        if self._relay_hook is not None or self._interrupt_hook is not None:
             import routes_ws as _routes_ws
-            if _routes_ws.relay_user_message is self._relay_hook:
-                _routes_ws.relay_user_message = _routes_ws._default_relay
+            _routes_ws.unregister_driver_hooks(
+                self.config.project, self._relay_hook, self._interrupt_hook)
             self._relay_hook = None
-        # Restore the default interrupt hook (cancels the relay job) too.
-        if self._interrupt_hook is not None:
-            import routes_ws as _routes_ws
-            if _routes_ws.interrupt_user_turn is self._interrupt_hook:
-                _routes_ws.interrupt_user_turn = _routes_ws._interrupt_relay
             self._interrupt_hook = None
         for ws in (self._pty, self._events):
             if ws is not None:

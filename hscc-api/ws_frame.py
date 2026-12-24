@@ -245,6 +245,15 @@ def parse_close_frame(payload: bytes) -> int:
 
 
 def make_close_frame(code: int, reason: str = "") -> bytes:
-    """Encode a server close frame with the given code + reason."""
+    """Encode a server close frame with the given code + reason.
+
+    RFC 6455 §7.4: 1005 ("no status received") and 1006 ("abnormal closure")
+    are meaningful only as PARSED values — an endpoint MUST NOT put either
+    on the wire when CLOSING. A close we answer with one of those statuses
+    is sent as 1000 (normal closure, no status conveyed) instead
+    (t_dc2cb205 F8; the routes_ws echo path relied on this mapping).
+    """
+    if code in (1005, 1006):
+        code = 1000
     reason_b = reason.encode("utf-8")[:120]
     return encode_frame(OP_CLOSE, struct.pack("!H", code) + reason_b)
