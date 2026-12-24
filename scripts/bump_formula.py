@@ -416,6 +416,12 @@ def _resource_start(lines: list[str]) -> int:
     return len(lines)
 
 
+def _version_triple(raw: str) -> tuple[int, int, int] | None:
+    """(major, minor, patch) for a plain X.Y.Z (optional leading v), else None."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", raw.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
 def rewrite_formula(text: str, version: str, sha256: str, *, url: str | None = None,
                     extra_resources=None):
     """Return ``(new_text, changes)`` — changes is [(lineno, before, after), ...].
@@ -429,6 +435,20 @@ def rewrite_formula(text: str, version: str, sha256: str, *, url: str | None = N
     url = url or tarball_url(version)
     if not re.fullmatch(r"[0-9a-f]{64}", sha256 or ""):
         raise BumpError(f"sha256 {sha256!r} is not 64 hex chars — refusing to write it")
+
+    # AUDIT t_59350eb0 F3 — monotonicity guard: a DOWNGRADE is never a bump.
+    # A mis-typed older tag used to pass every gate (an old genuine tarball
+    # agrees with its old VERSION) and rewrite the public pin backwards. The
+    # guard applies NOTHING; the caller's pinned-version check (_plan) then
+    # fails loudly instead of a silent half-rewrite.
+    try:
+        pinned_now = formula_version(text)
+    except BumpError:
+        pinned_now = None  # no version stated yet — the existing shape checks decide
+    want, have = _version_triple(version), (
+        _version_triple(pinned_now) if pinned_now else None)
+    if want is not None and have is not None and want < have:
+        return text, []
 
     lines = _formula_lines(text)
     limit = _resource_start(lines)
@@ -757,6 +777,14 @@ def bump(tag: str, *, tap_dir=None, dry_run=False, push=True,
     formula = tap / FORMULA_REL
     original = formula.read_text(encoding="utf-8")
     current = formula_version(original)
+    # AUDIT t_59350eb0 F3 — refuse a downgrade before the expensive tarball work;
+    # rewrite_formula's own guard is the last line of defence for other callers.
+    _want, _have = _version_triple(version), _version_triple(current)
+    if _want is not None and _have is not None and _want < _have:
+        raise BumpError(
+            f"refusing to move the tap BACKWARDS: {FORMULA_REL} pins v{current}, "
+            f"tag {tag} is older — fix the tag (or move it), not the tap")
+
 
     # Fetch + hash + cross-check BEFORE touching anything: there is no point
     # reporting a bump the archive cannot support, and nothing is written until the
