@@ -26,7 +26,7 @@ import time
 
 import pytest
 
-from hscc_daemon import health
+from hscc_daemon import health, serving
 
 
 _events = []
@@ -248,6 +248,146 @@ def test_hung_existence_gate_still_names_the_wedge(env, monkeypatch):
     assert data["details"]["verdict"] == "nfs-client-wedge"
     assert "nfs-client-wedge (remount needed)" in data["details"]["message"]
     assert probe_calls == []                    # existence gate stopped the ladder
+
+
+# ── (b2) the ping answer, driven UN-stubbed (PR 1078 review round 1) ───────
+#
+# The nine cases above all stub `_host_answers_ping` WHOLE, which left its
+# own answer-decision untested — and the shipped parse was a GNU/Linux
+# string (" 0% packet loss"): the macOS ping this classifier exists for
+# prints a DECIMAL rate ("0.0%"), so a host that ANSWERED parsed as down and
+# the named wedge + latch (clauses b/c) never fired on the only platform the
+# defect has. These cases drive the REAL function with only `run_cmd`
+# stubbed. Nothing here execs: run_cmd is always a stub and the host is
+# always a TEST-NET address (run_cmd would be the only exec path).
+
+# The suite-wide autouse `_hermetic_nas_ping` replaces the module ATTRIBUTE
+# only, at each test's setup, so at this module's IMPORT time (collection,
+# before any fixture runs) the attribute is still the production function.
+# Pinning it here lets every case below install and drive the real parse.
+_PROD_HOST_ANSWERS_PING = health._host_answers_ping
+
+# Measured summary lines, not imagined ones. macOS/BSD ping (this host)
+# prints '0.0% packet loss'; GNU coreutils prints '0% packet loss'.
+_MACOS_PING_OK = ("PING 192.0.2.99 (192.0.2.99) 56 data bytes\n"
+                  "64 bytes from 192.0.2.99: icmp_seq=0 ttl=64 time=0.3 ms\n"
+                  "--- 192.0.2.99 ping statistics ---\n"
+                  "1 packets transmitted, 1 packets received, 0.0% packet loss\n"
+                  "round-trip min/avg/max/stddev = 0.3/0.3/0.3/0.0 ms")
+_LINUX_PING_OK = ("PING 192.0.2.99 (192.0.2.99) 56(84) bytes of data.\n"
+                  "64 bytes from 192.0.2.99: icmp_seq=1 ttl=64 time=0.3 ms\n"
+                  "--- 192.0.2.99 ping statistics ---\n"
+                  "1 packets transmitted, 1 received, 0% packet loss, time 0ms")
+
+
+def _drive_answers_ping(monkeypatch, run_result=None, run_raises=None):
+    """Install the UN-stubbed parse over a stubbed run_cmd + TEST-NET host.
+
+    Returns (answer, calls) where calls records (argv, kwargs) per run_cmd
+    invocation. `run_result` is the dict the real util.run_cmd would return
+    (ok flag + folded output); `run_raises` simulates an exec that dies.
+    """
+    calls = []
+
+    def fake_run_cmd(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if run_raises is not None:
+            raise run_raises
+        return run_result
+
+    monkeypatch.setattr(health, "_host_answers_ping", _PROD_HOST_ANSWERS_PING)
+    monkeypatch.setattr(serving, "NAS_HOST", "192.0.2.99")
+    monkeypatch.setattr(health, "run_cmd", fake_run_cmd)
+    return _PROD_HOST_ANSWERS_PING(), calls
+
+
+def test_macos_ping_ok_answers_true(monkeypatch):
+    """REGRESSION (PR 1078 review): the measured macOS summary face
+    ('0.0% packet loss', rc 0) IS an answer. The shipped GNU-only needle
+    read it as down => the named wedge never fires on this platform."""
+    answer, calls = _drive_answers_ping(
+        monkeypatch, {"ok": True, "output": _MACOS_PING_OK, "stderr": ""})
+    assert answer is True, ("a completed rc-0 ping is an answer on EVERY "
+                            "platform; do not gate on one ping's summary format")
+    # Pin the bounded budget too: exactly one `-c 1` ping of the HOST, on
+    # the ping budget — never of the mount path.
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv == ["ping", "-c", "1", "-t", str(int(health.NAS_PING_TIMEOUT)),
+                    "192.0.2.99"]
+    assert kwargs.get("timeout") == health.NAS_PING_TIMEOUT + 1
+
+
+def test_linux_ping_ok_answers_true(monkeypatch):
+    """The GNU face stays True too — the answer must not depend on the
+    summary format on either platform."""
+    answer, _ = _drive_answers_ping(
+        monkeypatch, {"ok": True, "output": _LINUX_PING_OK, "stderr": ""})
+    assert answer is True
+
+
+def test_ping_timeout_face_is_not_an_answer(monkeypatch):
+    """util.run_cmd's own timeout shape (ok=False, 'Command timed out') is
+    'no answer' => False => a probe timeout classifies as nas-down, never
+    as the named wedge (the wedge claim REQUIRES an audible answer)."""
+    answer, _ = _drive_answers_ping(
+        monkeypatch,
+        {"ok": False, "output": "Command timed out after 3s", "stderr": ""})
+    assert answer is False
+
+
+def test_ping_full_loss_face_is_not_an_answer(monkeypatch):
+    """A completed run with 100% loss exits non-zero (ok=False) — down."""
+    answer, _ = _drive_answers_ping(
+        monkeypatch,
+        {"ok": False,
+         "output": "1 packets transmitted, 0 packets received, "
+                   "100.0% packet loss",
+         "stderr": ""})
+    assert answer is False
+
+
+def test_raising_run_cmd_degrades_to_none(monkeypatch):
+    """An exec that DIES (missing binary) is 'could not ask' — None, the
+    same unclassified posture as an unresolved host. It must never
+    propagate: check_nas has no catch on this path."""
+    answer, calls = _drive_answers_ping(
+        monkeypatch, run_raises=OSError(2, "No such file or directory"))
+    assert answer is None
+    assert len(calls) == 1                     # asked once, died, no retry
+
+
+def test_raising_run_cmd_never_crashes_the_check(env, monkeypatch):
+    """End-to-end: hung probe + a ping exec that dies => check_nas still
+    RETURNS False with the bare 'probe-timeout' verdict (pre-change shape),
+    publishes state, and does NOT latch."""
+    probe_calls, _ = env.configure(hang_probe=True, ping=True)
+    monkeypatch.setattr(health, "_host_answers_ping", _PROD_HOST_ANSWERS_PING)
+    monkeypatch.setattr(serving, "NAS_HOST", "192.0.2.99")
+
+    def boom(argv, **kwargs):
+        raise OSError(2, "No such file or directory")
+
+    monkeypatch.setattr(health, "run_cmd", boom)
+    assert health.check_nas() is False         # raises pre-fix => case errors
+    env.wait_probe_running()                   # hung thread is teardown-released
+    data = _last(env.state_calls)
+    assert data["details"]["verdict"] == "probe-timeout"
+    assert "nfs-client-wedge" not in data["details"]["message"]
+    assert health.NAS_WEDGE_STATE["since"] is None
+    assert len(probe_calls) == 1               # the check itself ran, once
+
+
+def test_placeholder_host_is_never_asked(monkeypatch):
+    """Unresolved/placeholder NAS_HOST => None WITHOUT touching run_cmd —
+    the never-probe-the-placeholder rule, pinned with the parse exposed."""
+    calls = []
+    monkeypatch.setattr(health, "_host_answers_ping", _PROD_HOST_ANSWERS_PING)
+    monkeypatch.setattr(serving, "NAS_HOST", "192.0.2.20")   # the default
+    monkeypatch.setattr(health, "run_cmd",
+                        lambda argv, **kw: calls.append(argv))
+    assert health._host_answers_ping() is None
+    assert calls == [], "the documentation placeholder must never be pinged"
 
 
 # ── (c) latch + backoff ─────────────────────────────────────────────────────
