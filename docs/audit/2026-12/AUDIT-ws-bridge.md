@@ -214,6 +214,9 @@ before the upgrade (`_route` → `_authorize()` at 847, dispatch only at 857-859
   ack `stopped=False`, "No chat turn in flight".
 - **Severity** — MEDIUM: control-surface lie on the primary production
   delivery path (tmux-first is THE mainline per routes_ws.py:156-183).
+- **Design** — the tracking/signal/confirmation mechanism and the tests that
+  pin it: `docs/DESIGN-tmux-turn-stop.md` (design only — no subsystem code
+  on the fix branch).
 
 ### F7 — LOW, CONFIRMED (reproduced): in-session failures fall through to the HTTP 500 handler — an HTTP error response is written ONTO the upgraded WebSocket stream
 
@@ -289,7 +292,8 @@ failed respawn falls back to the honest serve-DOWN state),
 (protocol violations close 1002 in-session), **F8** (1005/1006 never sent).
 LEFT by design judgment: **F5** (needs a durable seq epoch watermark or a
 wire epoch/reset field), **F6** (needs a tmux-turn tracking + interrupt
-subsystem). F9 stays docs-only (UNVERIFIED).
+subsystem — mechanism designed in `docs/DESIGN-tmux-turn-stop.md`, awaiting
+an implementation card). F9 stays docs-only (UNVERIFIED).
 
 ## Non-findings checked and cleared
 
