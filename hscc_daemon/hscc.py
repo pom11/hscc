@@ -359,11 +359,12 @@ def _get_help_text():
 
     health = _section("Health & monitoring", [
         *_entry("check [stream]",
-                "Run one check cycle now (default: all)",
-                ["streams: dgx gateway local heartbeat nas watchdog triggers"]),
+                "Run one check cycle now (no stream = dgx)",
+                ["streams: dgx gateway local heartbeat nas watchdog triggers "
+                 "idle workers engine_wedge dispatcher | all"]),
         *_entry("check --repo <path>",
                 "Commit-time address-guard posture for that checkout",
-                ["(default cwd; --json; exit 0 only when 'armed')"]),
+                ["(--json; exit 0 only when 'armed')"]),
         *_entry("watch [stream]", "Live-tail check results"),
         *_entry("triggers", "Show trigger-engine rules and recent firings"),
         *_entry("verify", "Run a full compatibility/health smoke-test of the cluster"),
@@ -556,7 +557,7 @@ COMMAND_HELP = {
     "uninstall": "Remove the service and stop the daemon",
     "plist": "Print the launchd plist (no install)",
     "log": "Show the daemon log output",
-    "check": "Run one check cycle now. Usage: hscc check [stream]\n  streams: dgx gateway local heartbeat nas watchdog triggers\n  hscc check --repo <path> [--json]   address-guard posture for that checkout\n          (default: cwd's top-level). Calls posture() from hscc-bootstrap/\n          install_hooks.py — single implementation, nothing recomputed here.\n          States: armed | unarmed | armed-but-absent (config advertises\n          protection, this checkout resolves no runnable hook = FAIL-OPEN) |\n          not-a-repo. Exit 0 only for 'armed', non-zero otherwise.",
+    "check": "Run one check cycle now. Usage: hscc check [stream]\n  streams: dgx gateway local heartbeat nas watchdog triggers idle\n           workers engine_wedge dispatcher | all\n  hscc check --repo <path> [--json]   address-guard posture for that\n          checkout (path required — a bare --repo is a usage error). Calls\n          posture() from hscc-bootstrap/install_hooks.py — single\n          implementation, nothing recomputed here.\n          States: armed | unarmed | armed-but-absent (config advertises\n          protection, this checkout resolves no runnable hook = FAIL-OPEN) |\n          not-a-repo. Exit 0 only for 'armed', non-zero otherwise.",
     "watch": "Live-tail check results. Usage: hscc watch [stream]",
     "triggers": "Show trigger-engine rules and recent firings",
     "notify": "Post, list or acknowledge HSCC alert-feed entries.\n"
