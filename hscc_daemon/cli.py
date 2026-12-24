@@ -531,6 +531,19 @@ def cmd_status():
     # one line on this surface that does not depend on stream state at all.
     _print_update_notice(console)
 
+    # MEMORY-CAPTURE AGE (t_d1276904): the fleet ran memory-dead 4.5h with
+    # every stream below green — capture is not a daemon stream, so this is
+    # the one status line that looks at the memori store. Detect-only;
+    # silence on an un-onboarded machine keeps every pre-existing status
+    # assertion below byte-identical (hscc_daemon/memory_capture.py).
+    try:
+        from . import memory_capture
+        memory_capture.render_status(console)
+    except Exception as exc:
+        # Same naming posture as the row itself: a broken diagnostic is
+        # reported, never swallowed.
+        console.print(f"[warn]  ! memory capture: check unavailable: {esc(exc)}[/warn]")
+
     states = read_all_states()
 
     if not states:
