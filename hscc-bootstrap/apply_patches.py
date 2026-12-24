@@ -37,6 +37,18 @@ SETS = {"hermes": PATCH_DIR / "hermes", "sparkrun": PATCH_DIR / "sparkrun"}
 SPARKRUN_DIR = Path(os.path.expanduser("~/sparkrun"))
 
 
+#: Checkouts a set may legitimately have NO target for. `bootstrap.sh` only
+#: applies the sparkrun set when `~/sparkrun` exists, so an absent sparkrun
+#: checkout is a normal machine state, not a fault — the fleet-wide `--check`
+#: must not be structurally red on it (AUDIT t_e154cfd7 BD-2: a gate that can
+#: never go green gets greenlit, which is worse than no gate).
+#: The hermes set is NOT optional by construction: `bootstrap.sh:808` fails the
+#: whole stage when the homes ladder finds no checkout, and t_8579fba4 is
+#: precisely the incident where "no runtime here" was allowed to read as
+#: "already patched".
+OPTIONAL_CHECK_TARGETS = frozenset({"sparkrun"})
+
+
 def list_patches(set_name: str) -> list[Path]:
     d = SETS.get(set_name)
     if not d or not d.is_dir():
@@ -302,8 +314,19 @@ def main(argv=None) -> int:
                 out[name] = {"ok": False,
                              "error": f"hermes-agent checkout not found (looked: {searched})"}
                 continue
-            res = apply_set(name, tgt, check=True) if tgt.is_dir() \
-                else {"ok": False, "error": f"{tgt} not found"}
+            if not tgt.is_dir():
+                # An absent checkout is only a no-op for an OPTIONAL set (see
+                # OPTIONAL_CHECK_TARGETS); anything else stays the named fault
+                # that keeps a target-less apply from reading as success.
+                if name in OPTIONAL_CHECK_TARGETS:
+                    out[name] = {"ok": True, "set": name, "mode": "check",
+                                 "patches": [], "target": str(tgt),
+                                 "skipped": f"{tgt} not present — optional checkout"}
+                else:
+                    out[name] = {"ok": False, "target": str(tgt),
+                                 "error": f"{tgt} not found"}
+                continue
+            res = apply_set(name, tgt, check=True)
             res["target"] = str(tgt)
             out[name] = res
         print(json.dumps(out, indent=2))
