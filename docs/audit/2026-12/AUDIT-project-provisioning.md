@@ -8,8 +8,10 @@ Base: origin/main `59fc351808`. Family refs audited around: PRs #1009 (W2-1 orde
 Findings format: `file:line` | business-logic statement (what SHOULD happen) |
 concrete repro or failing test | severity | CONFIRMED/UNVERIFIED.
 No finding claims critical without a REPRODUCED failure shown below.
-All three repros are REPRO-AS-PIN tests: they assert the CURRENT (wrong)
-behaviour and PASS today; the fix card flips each assertion.
+The three repros started as REPRO-AS-PIN tests; per the reviewer convention
+they assert the CORRECT behaviour under `xfail(strict)`, and the fix PRs
+(F1/F3 1058, F2 t_39095803) deleted all three markers — every repro is now
+a green LAW test.
 
 ## Findings
 
@@ -45,16 +47,24 @@ behaviour and PASS today; the fix card flips each assertion.
 
 ### F2 — W2-5 purge drops the `orch_map` entry but leaves the board's waker STATE entries behind — MEDIUM — CONFIRMED
 
-> **LEFT (fix PR 1058, design judgment):** the residual is real, but the
-> repro pins `drop_orch_map_entry(board, path=<config>)` to clear a state
-> document at a path derivable only as the config's sibling
-> `<dir>/state.json`, while the REAL per-tick stamp lives at
-> `<root>/state/orch_waker.json` (see `_waker_files`). A fix that greened
-> the repro as written would clear a file production never writes —
-> test-green, prod-dead. The fix needs a design call on how the state
-> path reaches the drop (candidate: an explicit `state_path=` seam
-> threaded by the purge's `_drop_waker_entry`, clearing the board from
-> `last/pending/sent/fail/paneless` in the stamp). Repro marker kept.
+> **FIXED (fix card t_39095803, ruling on the LEFT):** both halves were
+> true — the residual is real, and the repro's PATH premise was wrong.
+> Production never writes a config-sibling `<dir>/state.json`; the two
+> artefacts are `<root>/orch_waker.json` (config, `DEFAULT_CONFIG_PATH`)
+> and `<root>/state/orch_waker.json` (state, `DEFAULT_STATE_PATH` /
+> `_waker_files`). So the fix clears the REAL state document: a new
+> `drop_board_state(board, state_path=None)` drops the board from the five
+> waker-OWNED per-board keys (`last`/`pending`/`sent`/`fail`/`paneless` —
+> never `orch_map_fp`, which is a whole-map fingerprint), keeping the
+> config writer's discipline (absent file / absent entry -> never create or
+> rewrite; non-object doc -> raise; foreign keys and other boards carried
+> through). `drop_orch_map_entry(board, path=None, state_path=None)` now
+> clears BOTH files, defaults resolving at call time exactly like every
+> other path seam — so a production purge with no seams is fixed, and tests
+> inject. The purge threads a hidden `--waker-state-path` seam mirroring
+> `--waker-path`. The repro is rewritten to the honest scenario (state
+> under `state/`, both paths explicit) and its xfail marker is DELETED —
+> it runs green as the LAW.
 
 - **Where.** Purge's only waker write is
   `hscc-project/flightdeck/core/project_lifecycle.py:1464` →
@@ -75,14 +85,16 @@ behaviour and PASS today; the fix card flips each assertion.
   silently skipped, and one new failure re-arms a full window instead of
   starting the board's own 3-attempt grace. A parked (`paneless`) residual
   has the same reuse hazard.
-- **Repro (green pin).**
-  `hscc_daemon/tests/test_audit_waker_purge_residual_t_6bd1b1b1.py::test_purge_drops_orch_map_but_leaves_per_board_fail_state`
-  — planted config + state; `drop_orch_map_entry` returns `"dropped"` (the
-  one write the purge makes), then `fail_state(load_state(...))` still
-  carries the board and `backoff_seconds_left > 0`.
+- **Repro (green LAW since t_39095803; was a `xfail(strict)` pin).**
+  `hscc_daemon/tests/test_audit_waker_purge_residual_t_6bd1b1b1.py::test_purge_drops_orch_map_AND_per_board_waker_state`
+  — honest config + state (state under `state/`), explicit paths;
+  `drop_orch_map_entry` returns `"dropped"` and BOTH documents come back
+  clean; the sibling test
+  `::test_purge_never_creates_or_stamps_a_waker_file` pins the
+  never-create/never-stamp discipline of the state half.
   Run: `uv run --with pytest --with rich python -m pytest
   hscc_daemon/tests/test_audit_waker_purge_residual_t_6bd1b1b1.py -q` →
-  `1 passed` (SPARKRUN + GH fences: 0 blocked calls).
+  `2 passed` (SPARKRUN + GH fences: 0 blocked calls).
 - **Scope note.** The state-residual and the backoff arithmetic are
   reproduced; the full live-tick suppression of a re-created board is
   code-read (`fail_state` keyed by board is the tick's own input), not

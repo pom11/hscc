@@ -312,6 +312,7 @@ def _cmd_remove_purge(args: argparse.Namespace, name: str) -> int:
         _run=getattr(args, "run", None),
         _kanban=getattr(args, "kanban", None),
         waker_path=getattr(args, "waker_path", None),
+        waker_state_path=getattr(args, "waker_state_path", None),
         queue_path=getattr(args, "queue_path", None),
         dry_run=not args.apply,
     )
@@ -1287,6 +1288,8 @@ def build_subparser(sub: argparse._SubParsersAction) -> None:
                          "entry, then the registry entry LAST. Refused while "
                          "the repo has uncommitted changes.")
     sp.add_argument("--waker-path", dest="waker_path", default=None,
+                    help=argparse.SUPPRESS)  # hidden seam for purge tests
+    sp.add_argument("--waker-state-path", dest="waker_state_path", default=None,
                     help=argparse.SUPPRESS)  # hidden seam for purge tests
     sp.add_argument("--queue-path", dest="queue_path", default=None,
                     help=argparse.SUPPRESS)  # hidden seam for purge tests

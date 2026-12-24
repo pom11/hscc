@@ -1341,17 +1341,20 @@ def _remove_board(slug, _kanban):
     return "removed"
 
 
-def _drop_waker_entry(board, waker_path):
-    """Drop the board's ``orch_map`` entry. The ONLY reason flightdeck touches
-    the daemon's config at all: a stale entry would outlive the profile and
-    silently mis-route wakes. Lazily imported — a missing daemon reports
+def _drop_waker_entry(board, waker_path, waker_state_path=None):
+    """Drop the board's ``orch_map`` entry AND its per-board waker STATE
+    entries. The ONLY reason flightdeck touches the daemon's files at all: a
+    stale entry would outlive the profile and silently mis-route wakes (and a
+    stale state counter would hand a re-created board a dead backoff window —
+    t_6bd1b1b1 F2). Lazily imported — a missing daemon reports
     "unavailable", it never crashes the purge (the review.py/message.py
     pattern)."""
     try:
         from hscc_daemon import orch_waker
     except ImportError:
         return "unavailable"
-    return orch_waker.drop_orch_map_entry(board, path=waker_path)
+    return orch_waker.drop_orch_map_entry(board, path=waker_path,
+                                          state_path=waker_state_path)
 
 
 def _drop_queue_entry(project, queue_path):
@@ -1366,8 +1369,8 @@ def _drop_queue_entry(project, queue_path):
 
 
 def purge_project(name, *, board=None, registry_path=None, _run=None,
-                  _kanban=None, waker_path=None, queue_path=None,
-                  dry_run=False):
+                  _kanban=None, waker_path=None, waker_state_path=None,
+                  queue_path=None, dry_run=False):
     """Retire every artifact of ``name`` except the repo (survives by design).
 
     Fixed step order, each reported as ``{"step", "status", "note"}``:
@@ -1461,7 +1464,8 @@ def purge_project(name, *, board=None, registry_path=None, _run=None,
             "retry its output names once a gateway is live")
     steps.append(_record("orch profile", _profile))
 
-    steps.append(_record("waker map", lambda: _drop_waker_entry(board, waker_path)))
+    steps.append(_record("waker map", lambda: _drop_waker_entry(
+        board, waker_path, waker_state_path)))
     steps.append(_record("queue entry", lambda: _drop_queue_entry(name, queue_path)))
 
     # Registry LAST — and ONLY if nothing failed. That is the whole point of
