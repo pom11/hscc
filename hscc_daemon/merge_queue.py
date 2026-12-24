@@ -4250,7 +4250,27 @@ def _expiry_body(project, pr, base, info, entry, age_s, budget_s):
 
     Same shape as the hand-back body — the fact first, the queue's own effort
     next, the action last — but the action here is one command, not a rebase.
+
+    A DRAFT gets its own story (AUDIT-merge-queue F2): the ordinary one below
+    asserts "its checks never went green" and prescribes a re-add, and both are
+    false for a draft — ``_pr_ready`` refuses drafts, so a draft's checks are
+    never scheduled and a re-added draft re-enters the wait list only to
+    re-expire on the same budget.
     """
+    if info.get("isDraft"):
+        return (
+            f"Merge queue: dropped from the merge queue after "
+            f"{_age_span(age_s)} waiting.\n\n"
+            f"This PR is a DRAFT — the queue does not gate or land a draft, "
+            f"so this entry was never waited on for a check result. It "
+            f"entered the queue at {entry.get('enqueued_at')} and outlived "
+            f"this project's {_age_span(budget_s)} wait-list budget. It is "
+            f"OUT of the queue now: the queue will not re-add it and will "
+            f"not gate it.\n\n"
+            "Nothing here says the code is wrong. A reviewer readies a PR, "
+            "the queue never does — once this one is out of draft it can be "
+            "queued again; re-adding it as a draft would just re-enter the "
+            "wait list and re-expire on the same budget.\n")
     checks = _failing_check_names(info)
     failed = f"\nStill red: {', '.join(checks)}\n" if checks else ""
     if entry.get("handed_back_main_sha"):
