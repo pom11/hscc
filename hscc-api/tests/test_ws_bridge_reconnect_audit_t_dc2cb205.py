@@ -24,6 +24,14 @@ re-spawned deliberately, and the mounts are torn down and re-established
 natively (_respawn_serve, gateway_bridge.py); the two serve-respawn law
 tests below pin it, markers deleted (green).
 
+FIX PASS 3 (t_b1792c33, 2026-12-24): F5 is fixed by the DURABLE WATERMARK
+design (chosen over a wire epoch/reset field — rationale in the
+session_event.py "Durable seq watermark" section): consumed seq values
+checkpoint to ~/.hscc/api_seq/<project>.seq and a rebuilt store resumes
+above it, so the never-reuse contract holds across an api-server bounce
+with no client change. The F5 marker was deleted with both law tests
+green, plus a new pin that the checkpoint is a file, not a cache.
+
 F9 (blocking work on the socket thread) is UNVERIFIED by design — the
 audit ships no timing repro for it, so none exists here either.
 
@@ -549,15 +557,13 @@ def test_f4_hello_must_be_able_to_announce_the_eviction_gap():
 
 # --------------------------------------------------------------------------- #
 # F5 — the seq space may never reuse a consumed value, across store rebuilds
-# too (session_event.py:20-21 "never reuses a value" vs :33-36, in-process
-# ring rebuilt from _first_seq = 1).
+# too (session_event.py:20-21 "never reuses a value"). FIX PASS 3
+# (t_b1792c33): the design that landed is the DURABLE WATERMARK — consumed
+# seq values checkpoint to a file under ~/.hscc/api_seq/ and a rebuilt store
+# resumes above it (session_event.py, "Durable seq watermark"). The marker
+# was deleted with the test green.
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F5: a rebuilt store "
-                   "restarts seq at 1 and reuses consumed values — the module's "
-                   "own never-reuse invariant is false across a bounce, with no "
-                   "epoch/reset frame (session_event.py:20-21 vs :33-36, "
-                   "451-468)")
 def test_f5_fresh_store_must_not_reuse_consumed_seq():
     """LAW: after an api-server bounce the new store's seq never reuses a
     value a client has already consumed, and a reconnect replays the new
@@ -575,17 +581,34 @@ def test_f5_fresh_store_must_not_reuse_consumed_seq():
     reused = fresh.append(TYPE_MESSAGE,
                           MessagePayload(role="assistant", delta="live",
                                          done=True))
-    # LAW 1 (ordered first — --runxfail stops here): the never-reuse
-    # invariant (session_event.py:20-21) must hold across rebuilds. Today
-    # the rebuilt ring restarts at 1, so reused == 1 <= 5 — a client
-    # honouring 'render strictly seq > cursor' silently never renders this:
+    # LAW 1: the never-reuse invariant (session_event.py:20-21) holds across
+    # rebuilds — the rebuilt store resumed above the durable watermark, so
+    # a client honouring 'render strictly seq > cursor' renders this frame:
     assert reused > client_cursor
-    # LAW 2 (after it): a client honouring that contract and reconnecting
-    # with its stale cursor must GET the new live frame — today replay ==
-    # [] and hello says next_seq < the client's own 5, with no epoch/reset
-    # frame anywhere to explain the fresh seq space:
+    # LAW 2: a client honouring that contract and reconnecting with its
+    # stale cursor GETS the new live frame (no epoch/reset frame is needed
+    # once the seq space itself never restarts):
     boundary, replay, _q = fresh.snapshot_and_subscribe(after=client_cursor)
     assert [e.seq for e in replay] == [reused]
+
+
+def test_f5_watermark_checkpoint_is_a_durable_file(tmp_path):
+    """LAW: the checkpoint is the FILESYSTEM, not a process dict — a fresh
+    reader (get_store after the bounce simulated by reset_stores) resumes
+    from what DISK says. Pins the durability face of FIX F5: without the
+    file write the two law assertions above could ride an in-memory cache
+    and a real process death would silently lose the watermark."""
+    st = get_store("alpha")
+    seq = st.append(TYPE_MESSAGE, MessagePayload(role="assistant",
+                                                 delta="x", done=True))
+    assert seq == 1                                  # fresh seq space
+    path = session_event._watermark_path("alpha")
+    assert str(tmp_path) in path                     # hermetic premise
+    with open(path) as f:
+        assert int(f.read().strip()) == 1            # on DISK
+    reset_stores()                                   # process death
+    fresh = get_store("alpha")
+    assert fresh.next_seq == 2                       # resumed from the file
 
 
 # --------------------------------------------------------------------------- #
