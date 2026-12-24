@@ -898,7 +898,10 @@ hdr "Install: gateway plist HSCC env (preserve, never clobber)"
 # NOT to regenerate the plist, so bootstrap RE-ASSERTS the block: fill-missing
 # only (an operator-set value stays byte-identical), never creates a plist,
 # fails closed on one it cannot parse. A real change backs up first and asks
-# for the supervised-gateway reload that restart_daemon.sh owns.
+# for the supervised-gateway reload — named by the VERB that performs it, not
+# by restart_daemon.sh, which owns only com.hermes.hscc_daemon (BD-6: an
+# operator who followed the old wording restarted the wrong service and
+# believed the caps / memori-augment env had loaded).
 if $DRY_RUN; then
   if PENV_DRY=$("$PYBIN" "$BOOT_DIR/preserve_gateway_env.py" --dry-run 2>/dev/null); then
     plan "gateway plist HSCC env: $PENV_DRY"
@@ -910,7 +913,7 @@ elif PENV_JSON=$("$PYBIN" "$BOOT_DIR/preserve_gateway_env.py" 2>/dev/null); then
   case "$PENV_STATUS" in
     no-plist)         ok "gateway plist: none installed (left absent)" ;;
     already-asserted) ok "gateway plist HSCC env: already asserted" ;;
-    re-asserted)      ok "gateway plist HSCC env: RE-ASSERTED — reload the supervised gateway (restart_daemon.sh) to load it" ;;
+    re-asserted)      ok "gateway plist HSCC env: RE-ASSERTED — reload the supervised gateway to load it: launchctl kickstart -k gui/\$UID/ai.hermes.gateway" ;;
     *)                warn "gateway plist HSCC env not checked ($PENV_STATUS)" ;;
   esac
 else
