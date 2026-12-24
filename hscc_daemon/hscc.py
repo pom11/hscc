@@ -3555,7 +3555,9 @@ def main():
         from hscc_daemon.cli import cmd_check
         # Forward EVERYTHING after `check`: cmd_check separates the optional
         # stream positional from the `--repo`/`--json` flags (t_5abdb13d).
-        cmd_check(*args[1:])
+        # The rc is the contract — a failed check exits 1 so scripts/cron can
+        # key off it, same as `hscc verify` does (AUDIT t_95a306d6 F2).
+        sys.exit(cmd_check(*args[1:]))
     elif cmd_lower == "watch":
         from hscc_daemon.cli import cmd_watch
         cmd_watch(args[1] if len(args) > 1 else None)
