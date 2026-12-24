@@ -195,6 +195,39 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
             "applied_count": applied_count, "patches": results}
 
 
+def explain_failure(res: dict) -> list[str]:
+    """Human-readable reason(s) for a non-ok apply_set result.
+
+    The stdout JSON is the machine contract; these lines are the EVIDENCE an
+    operator reads when that JSON says false — and they exist nowhere else.
+    A caller that silences stderr and greps stdout for '"ok": true' can tell
+    that the check failed but never WHY, which is how one warn ("already
+    patched, or upstream drifted") became the catch-all that hid a resolver
+    bug (t_8579fba4) and a write-once apply (RT-6, t_d5c598c1). Since RT-6 an
+    already-patched checkout checks GREEN, so a failure can only be a FAULT
+    (unknown set, missing patch dir, non-git target, unreadable history) or
+    real DRIFT (a named patch does not apply against current upstream) —
+    two different facts, and the caller must say which. One line per named
+    cause; nothing invented when no cause was named.
+    """
+    if res.get("ok"):
+        return []
+    lines = []
+    if res.get("error"):
+        lines.append(f"fault: {res['error']}")
+    for x in res.get("patches") or []:
+        if x.get("applies") is False or x.get("applied") is False:
+            name = x.get("patch", "?")
+            verb = ("does not apply against current upstream"
+                    if "applies" in x else "failed to apply")
+            lines.append(f"{name} {verb}: "
+                         f"{x.get('error') or 'git reported no reason'}")
+    if not lines:
+        lines.append("failure reported with no named cause — re-run the "
+                     "--check and read its full output")
+    return lines
+
+
 def _load_hermes_python():
     """Import ``hscc_daemon/hermes_python.py`` for the runtime-checkout ladder.
 
@@ -307,12 +340,19 @@ def main(argv=None) -> int:
             res["target"] = str(tgt)
             out[name] = res
         print(json.dumps(out, indent=2))
+        # Human reasons go to stderr next to the machine JSON, so a caller
+        # that captures stdout separately still gets the EVIDENCE (RT-6b).
+        for _name, _v in out.items():
+            for _line in explain_failure(_v):
+                print(f"apply_patches [{_name}]: {_line}", file=sys.stderr)
         return 0 if all(v.get("ok") for v in out.values()) else 1
 
     if not args.target or not args.set_name:
         ap.error("--target and --set are required unless using --check alone")
     res = apply_set(args.set_name, Path(os.path.expanduser(args.target)), check=args.check)
     print(json.dumps(res, indent=2))
+    for _line in explain_failure(res):
+        print(f"apply_patches: {_line}", file=sys.stderr)
     return 0 if res["ok"] else 1
 
 

@@ -196,6 +196,13 @@ jobs:
           INPUT_LEGS: ${{ github.event.inputs.legs }}
         run: bash .github/scripts/decide_legs.sh
 
+      - name: Verify the leg split tables cover their legs exactly
+        # Fail closed on drift (t_349f4333): a test file added under a split
+        # leg's dir that is not in leg_split.py's table, or a listed file
+        # gone from the tree, reddens the SELECT job — the split may be
+        # re-balanced, it may never silently un-collect a test.
+        run: python3 .github/scripts/leg_split.py --check
+
       - name: Refuse a zero-leg selection
         # A matrix built from an empty list runs no job and would leave the gate
         # job green — the "green because nothing ran" failure this file closes.
@@ -211,12 +218,19 @@ jobs:
           fi
 
   leg:
-    name: leg ${{ matrix.leg }}
+    name: leg ${{ matrix.leg }}${{ matrix.split && format(' {0}', matrix.split) || '' }}
     needs: select
     strategy:
       # One red leg must not hide the rest: every selected leg reports, and the
       # verdict for all of them is taken by the `legs` job below.
       fail-fast: false
+      # t_bb29fc71: the two hscc_daemon halves run serially, one macos request
+      # at a time. Post-split measurement (t_42c0bb91): 5 of 8 daemon-half
+      # attempts were killed by macos runner-acquisition starvation (cancelled
+      # at 901 s, 0 steps, no runner acquired) against ~20% per-run pre-split —
+      # a 2-parallel macos matrix roughly doubles the exposure per run.
+      # Reviewer 19:1x: accept the wall-time cost, cut the re-run churn.
+      max-parallel: 1
       matrix:
         # Objects ({leg, os}), so this is `include`, not a named axis: a named
         # axis would make matrix.leg the whole object and leave matrix.os unset.
@@ -281,6 +295,7 @@ jobs:
         # so the advisory switch cannot turn a "could not run" into a pass.
         env:
           LEG: ${{ matrix.leg }}
+          SPLIT: ${{ matrix.split }}
           ENFORCE: ${{ vars.HSCC_TESTS_ENFORCE }}
           FORCED_ENFORCE: ${{ github.event.inputs.enforce }}
           HSCC_TEST_PY: ${{ github.workspace }}/.venv/bin/python
@@ -291,6 +306,16 @@ jobs:
           set +e
           set -uo pipefail
           log="${RUNNER_TEMP}/leg.log"
+          # A split row resolves its half of the table HERE, so the list the
+          # leg runs is derived from the same table --check verified at this
+          # exact sha — never hand-typed. A resolve failure exits 1 before the
+          # runner starts: a half-leg that could not name its files must not
+          # report a verdict at all.
+          if [ -n "${SPLIT}" ]; then
+            python3 .github/scripts/leg_split.py --leg "$LEG" --split "$SPLIT" \
+              --out "${RUNNER_TEMP}/leg_files.txt" || exit 1
+            export HSCC_LEG_FILE_LIST="${RUNNER_TEMP}/leg_files.txt"
+          fi
           # Leg names come from scripts/run_tests.sh's roster, never from user
           # text; HSCC_TEST_LEGS with an unknown name exits 64 before any leg.
           HSCC_TEST_LEGS="$LEG" \

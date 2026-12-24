@@ -70,6 +70,24 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 RUNNER = REPO / "scripts" / "run_tests.sh"
 
+# Sibling module (t_349f4333). Loaded as a script or via decide_legs.sh the
+# plain import resolves; when this file is importlib-load-ed by its own tests
+# (spec_from_file_location, as test_leg_select.py does), the script dir is NOT
+# on sys.path and the plain form cannot find it — so fall back to an explicit
+# sibling path.
+try:
+    import leg_split
+except ImportError:  # pragma: no cover - only reached under importlib loading
+    import importlib.util as _ilu
+
+    _ls_spec = _ilu.spec_from_file_location(
+        "leg_split", Path(__file__).resolve().parent / "leg_split.py"
+    )
+    if _ls_spec is None or _ls_spec.loader is None:
+        raise RuntimeError("cannot resolve the sibling leg_split.py module")
+    leg_split = _ilu.module_from_spec(_ls_spec)
+    _ls_spec.loader.exec_module(leg_split)
+
 _DESCRIPTION = "Map changed paths to the test legs that have to run (t_23bf61f3)"
 
 #: The roster, read out of the runner. Duplicating it here is how the two drift.
@@ -173,16 +191,26 @@ def legs_json(legs: list[str]) -> str:
     Objects, not bare names, because the runner image is part of the faithful
     posture for a leg that touches Darwin-only APIs. Ubuntu is the default:
     it is the cheaper pool and it is what the Python-only tests need.
+
+    A leg with a split table in leg_split.py ships ONE ROW PER PART, sharing
+    the leg name plus a `split` key (t_349f4333: the daemon leg's 12-13 min
+    passes sit next to the macos pool's ~15-min lease reclaim, so the gate
+    ships it as two ~6 min parallel jobs). Everything that reads a leg NAME
+    — the selection map, run_tests.sh validation, the `legs` aggregator —
+    still sees the plain leg name; only the JOB count changes, never the
+    collection, because run_tests.sh refuses a file list that is not an
+    exact split of the leg_split.py table (its --check).
     """
-    return json.dumps(
-        [
-            {
-                "leg": leg,
-                "os": "macos-latest" if leg in MACOS_LEGS else "ubuntu-latest",
-            }
-            for leg in legs
-        ]
-    )
+    out = []
+    for leg in legs:
+        os_name = "macos-latest" if leg in MACOS_LEGS else "ubuntu-latest"
+        n = leg_split.n_parts(leg)
+        if n <= 1:
+            out.append({"leg": leg, "os": os_name})
+        else:
+            for i in range(1, n + 1):
+                out.append({"leg": leg, "os": os_name, "split": f"{i}/{n}"})
+    return json.dumps(out)
 
 
 def select_legs(paths: list[str], legs: list[str] | None = None) -> tuple[list[str], list[str]]:

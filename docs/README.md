@@ -154,9 +154,23 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   Report-only companion to the `hscc_daemon.hermes_python` venv ladder. **live**
 - `docs/audit/2026-12/AUDIT-project-provisioning.md` — AUDIT t_6bd1b1b1: project
   new/remove/purge + orch profile rendering (F1 failed ROADMAP commit reports ok
-  yet blocks the purge guard — reproduced; F2 W2-5 purge leaves board-keyed waker
-  fail state behind — reproduced; F3 create_project rollback still trusts the
-  delete rc the way #1022 proved it can't be trusted — reproduced). **record**
+  yet blocks the purge guard — fixed; F2 W2-5 purge leaves board-keyed waker
+  fail state behind — reproduced, LEFT for a design card; F3 create_project
+  rollback still trusts the delete rc the way #1022 proved it can't be trusted —
+  fixed). **record**
+- `docs/audit/2026-12/AUDIT-daemon-streams.md` — 2026-12 read-only audit of the
+  daemon periodic streams / health-verdict machinery (`PERIODIC_INTERVALS` SOT,
+  daemon.log producers, verdict correctness, stream liveness): F1
+  `check_heartbeat` claims ok=True with unreadable fleet data, F2 the
+  recovery thread is unobservable, F3 missing-file blindness, F4 cadence prose
+  drift — the silent-stall class (per-minute ERROR lines while status reads
+  OK). 4 findings (1 HIGH, 2 MEDIUM, 1 LOW), 3 reproduced, no fixes made.
+  **record** (t_266ac644)
+- `docs/audit/2026-12/AUDIT-memori-plugin.md` — memori plugin whole-surface
+  audit (t_ccc2422d, non-MT remainder): deployed-payload lag vs the MT-4
+  plugin-copy assert's blind spot, curation `.bak-*` accumulation, the
+  compact-over-cap dead path at 47k facts, the dead cloud-fallback branch,
+  unbounded sync-capture threads. Read-only; live DB via mode=ro only. **record**
 
 ## template-examples/
 
@@ -420,3 +434,4 @@ Audit notes (`*_audit.md`) ship with their e2e verify scripts (`*_verify_e2e.py`
 
 - `docs/audits/latent-read-warns_t_4dcb34e6.md` — the four latent read-path WARNs left over from the read-surface audit: a per-leaf verdict table (`board_pin._emit`, `node_pauses._warn`, `kanban_live._note_caps_unreadable` → **FIX**; `kanban_pause._warn_pin_once` read-refused → **ACCEPT**, with the call-graph proof), and the shape the fixes must keep — a nameable WARN route per module borrowed by a `silent_read()` context manager that echoes to stderr instead of appending to `$HSCC_HOME/daemon.log`, and restores the budget in `finally` because a silent mute would be a fail-open dressed as a fix. Explains why the doctor door guard is structurally blind to latent leaves (no sandbox arms a pin or plants a corrupt overlay), why the mute lives at the borrower and never inside `collect`, and which `kanban_cli.py` / `kanban_live.py` / `cards_live.py` seams must nest rather than widen. **live** (t_4dcb34e6)
 - `docs/audits/leg-tmp-leak_t_b94a2b39.md` — why a leg pack leaked its `/tmp/hscc-legs-*` dir, measured signal by signal against the shipped runner (`QUIT` 3/3 leaked dirs and orphaned both legs; `KILL` 3/3; `TERM`/`INT` clean, which is why the trap-only candidate is a no-op for this bug and why `SIGKILL` — no handler at all — is the case only a sweep can reclaim), the ruling (a bounded **age**-floor sweep at 3× the queue's own cap on one invocation, so a sibling worker's live pack is never deletable without any liveness probe, plus `HUP`/`QUIT` handlers that reap the legs and re-raise to keep `$?` at `128+N`), the two premises it corrected (the card's pre-existing dirs were *test-stub* residue, provable from the `7 passed in 0.2s` line and a missing `legs.tsv`; and `find /tmp` sweeps nothing on macOS because `/tmp` is itself a symlink), and the three scope lines it refuses to cross (untrapped `SIGPIPE`, the window after the pack where `SIGINT` is restored to its default disposition, and sweeping on the serial path). **live** (t_b94a2b39)
+- `docs/audits/memori-recall-identity-t_7f3acbcb.md` — the two orch turns whose byte-identical recall blocks the reviewer measured: replaying the two full persisted queries through the plugin path **refutes** the suspected query-path collapse (distinct inputs → distinct blocks), and the three laws that instead hold — engine truncation past ~2000 query chars (identical heads + distinct tails → byte-identical top-5 incl. scores), template dominance (shared card-prefix → shared top-3), and cluster collision (the rendered block carries no date and no score, so two turns landing on one near-duplicate fact cluster render the same block text) — with the shipped fixes: date on every entry, mild recency re-rank, a query-excerpt INFO log, and the distinct-queries-get-distinct-blocks pin. **live** (t_7f3acbcb)

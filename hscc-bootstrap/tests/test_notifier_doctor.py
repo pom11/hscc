@@ -430,6 +430,11 @@ class TestWiredIntoDoctor:
         # documented "no default cluster" answer (see the sibling-crash note on
         # the card: "null" and "[]" both crash that check on main).
         monkeypatch.setattr(doctor, "_run_cluster_default", lambda: "")
+        # RT-10 (t_d3567f87): the sibling serving-consistency check ran its
+        # OWN bare `sparkrun status …` unstubbed — on CI that face resolved
+        # to a runner-local /usr/bin/sparkrun and EXEC'd it. "" is the
+        # documented no-data answer (the check then reports skipped).
+        monkeypatch.setattr(doctor, "_run_cluster_status", lambda cluster: "")
         monkeypatch.setattr(doctor.shutil, "which",
                             lambda n: "/usr/bin/sparkrun" if n == "sparkrun" else None)
         monkeypatch.setattr(doctor, "_gateway_running",

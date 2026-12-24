@@ -18,9 +18,16 @@ layer to fall back to):
   the tail, never mid-entry. Default 1500.
 * ``HSCC_MEMORI_PREFETCH_TIMEOUT_S`` — seconds the recall may take; on
   expiry the turn proceeds without the block. Default 1.5.
+* ``HSCC_MEMORI_PREFETCH_RECENCY`` — when >= 1 (default), the recall fetches
+  a 3x-candidate window and re-ranks by ``rank_score *
+  (1 + 0.25 * exp(-age_days / 3))`` before trimming to K, so a fresh fact
+  beats a stale one at near-equal relevance while a far-more-relevant stale
+  fact still wins. 0 restores engine order. Dates render on entries either
+  way (presentation is independent of the weighting).
 
-Setting any of the three to 0 (or below) disables prefetch entirely —
-``prefetch`` returns ``''``.
+Setting any of the first three to 0 (or below) disables prefetch entirely —
+``prefetch`` returns ``''``. (``RECENCY=0`` is different: it disables only
+the re-rank, never the block.)
 
 Fail-open contract (absolute): an exception, a timeout, an empty or
 blank query, or an uninitialized SDK all yield ``''``. A turn is never
@@ -34,12 +41,15 @@ line saying so, and the current user message outranks it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import os
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -65,10 +75,27 @@ HERMES_PLATFORM = "hermes"
 PREFETCH_K_ENV = "HSCC_MEMORI_PREFETCH_K"
 PREFETCH_MAX_CHARS_ENV = "HSCC_MEMORI_PREFETCH_MAX_CHARS"
 PREFETCH_TIMEOUT_S_ENV = "HSCC_MEMORI_PREFETCH_TIMEOUT_S"
+PREFETCH_RECENCY_ENV = "HSCC_MEMORI_PREFETCH_RECENCY"
 
 PREFETCH_K_DEFAULT = 5
 PREFETCH_MAX_CHARS_DEFAULT = 1500
 PREFETCH_TIMEOUT_S_DEFAULT = 1.5
+PREFETCH_RECENCY_DEFAULT = 1.0
+
+#: Recency re-rank constants (t_7f3acbcb). Mild by design: the measured
+#: harm was a STALE health-check cluster ranking above fresh state, so the
+#: bonus only has to break near-ties. 25% max bonus with a 3-day tau keeps
+#: a clearly-more-relevant stale fact on top; a far fresher one at parity
+#: wins. Docs: docs/audits/memori-recall-identity-t_7f3acbcb.md (Law C).
+RECENCY_ALPHA = 0.25
+RECENCY_TAU_DAYS = 3.0
+#: How many times K the recall fetches when re-ranking — the fresh fact a
+#: stale cluster outranks usually sits just below the K line.
+RECENCY_CANDIDATE_WINDOW = 3
+
+#: Date shown on every entry so a stale fact reads as a timestamp instead
+#: of tying silently with a fresh one (REPORTING-TRUTH alignment).
+ENTRY_DATE_FORMAT = "%Y-%m-%d %H:%M"
 
 #: First line of every prefetch block. Deliberately declarative — the
 #: block is evidence, and this line must add no instruction of its own.
@@ -173,8 +200,25 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         timeout_s = _prefetch_knob(PREFETCH_TIMEOUT_S_ENV, PREFETCH_TIMEOUT_S_DEFAULT)
         if k <= 0 or max_chars <= 0 or timeout_s <= 0:
             return ""
+        recency_on = (
+            _prefetch_knob(PREFETCH_RECENCY_ENV, PREFETCH_RECENCY_DEFAULT) >= 1
+        )
+        recall_limit = k * RECENCY_CANDIDATE_WINDOW if recency_on else k
 
-        params = self._with_project_defaults({"query": query, "limit": k})
+        # Query excerpt at INFO (t_7f3acbcb): the 06:5x/07:1x identity
+        # incident was un-diagnosable after the fact because nothing logged
+        # what reached prefetch(). Excerpt only — the full turn text never
+        # enters the logs; sha8 keys two turns' queries for a diff.
+        logger.info(
+            "memori prefetch query: len=%d sha8=%s recency=%s head=%r tail=%r",
+            len(query),
+            hashlib.sha256(query.encode("utf-8")).hexdigest()[:8],
+            "on" if recency_on else "off",
+            query[:60],
+            query[-60:] if len(query) > 120 else "",
+        )
+
+        params = self._with_project_defaults({"query": query, "limit": recall_limit})
 
         # The recall runs on an abandoned daemon thread so a slow SDK can
         # never hold the turn: on join() timeout we return "" and the thread
@@ -199,11 +243,19 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         if not isinstance(memories, list):
             return ""
 
-        entries: list[str] = []
-        for item in memories[:k]:
+        items: list[tuple[float | None, datetime | None, str]] = []
+        for item in memories:
             text = _recall_entry_text(item)
             if text:
-                entries.append(" ".join(text.split()))
+                created, score = _recall_entry_meta(item)
+                entry = " ".join(text.split())
+                if created is not None:
+                    entry = f"[{created.strftime(ENTRY_DATE_FORMAT)}] {entry}"
+                items.append((score, created, entry))
+
+        if recency_on:
+            items = _rank_by_recency(items)
+        entries = [entry for _, _, entry in items[:k]]
         return _fit_prefetch_block(entries, max_chars)
 
     def sync_turn(
@@ -496,6 +548,94 @@ def _recall_entry_text(item: Any) -> str:
         if isinstance(as_dict, Mapping):
             return _recall_entry_text(dict(as_dict))
     return ""
+
+
+def _recall_entry_meta(item: Any) -> tuple[datetime | None, float | None]:
+    """One recalled memory's ``(created, rank_score)``, either ``None``.
+
+    Same three-shape union as :func:`_recall_entry_text` (Mapping, string,
+    dataclass-ish with ``to_dict()``/attrs). Dates are read as STORED — no
+    timezone re-interpretation: the only consumer is a 3-day-tau decay,
+    where ordering against ``datetime.now()`` at the same wall clock is
+    what matters, not precision. A fact with no parseable date is neither
+    rewarded nor punished by the re-rank (neutral factor 1.0).
+    """
+    as_dict: Mapping[str, Any] | None = None
+    if isinstance(item, Mapping):
+        as_dict = item
+    else:
+        to_dict = getattr(item, "to_dict", None)
+        if callable(to_dict):
+            try:
+                candidate = to_dict()
+            except Exception:  # noqa: BLE001 — meta is advisory, never fatal
+                candidate = None
+            if isinstance(candidate, Mapping):
+                as_dict = candidate
+        else:
+            as_dict = {
+                "date_created": getattr(item, "date_created", None),
+                "rank_score": getattr(item, "rank_score", None),
+            }
+    if as_dict is None:
+        return None, None
+    created: datetime | None = None
+    for key in ("date_created", "created_at", "date"):
+        created = _parse_created(as_dict.get(key))
+        if created is not None:
+            break
+    score: float | None = None
+    for key in ("rank_score", "score"):
+        raw = as_dict.get(key)
+        if raw is None:
+            continue
+        try:
+            score = float(raw)
+        except (TypeError, ValueError):
+            continue
+        break
+    return created, score
+
+
+def _parse_created(value: Any) -> datetime | None:
+    """Parse a stored fact timestamp; ``None`` when absent or unparseable."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo is not None else value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _rank_by_recency(
+    items: list[tuple[float | None, datetime | None, str]],
+    now: datetime | None = None,
+) -> list[tuple[float | None, datetime | None, str]]:
+    """Stable re-sort with the mild freshness bonus (see RECENCY_ALPHA).
+
+    Fail-open to engine order: ANY candidate without a numeric
+    ``rank_score`` defeats comparability, so the list is returned
+    untouched (fetching the wider window then reordering by incomparable
+    keys would be a shuffle dressed up as a ranking).
+    """
+    if any(score is None for score, _, _ in items):
+        return items
+    resolved_now = now or datetime.now()
+
+    def final_score(item: tuple[float | None, datetime | None, str]) -> float:
+        score, created, _ = item
+        assert score is not None  # guarded above
+        if created is None:
+            return score
+        age_days = max((resolved_now - created).total_seconds(), 0.0) / 86400.0
+        return score * (1.0 + RECENCY_ALPHA * math.exp(-age_days / RECENCY_TAU_DAYS))
+
+    return sorted(items, key=final_score, reverse=True)
 
 
 def _fit_prefetch_block(entries: list[str], max_chars: int) -> str:

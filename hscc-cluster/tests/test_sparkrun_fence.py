@@ -157,11 +157,19 @@ class TestExecLayerRaisesInsteadOfRunning:
                            capture_output=True, text=True, timeout=5)
         assert "SPARKRUN FENCE" in str(ei.value)
 
-    def test_fenced_popen_of_live_cli_raises(self, expect_block):
+    def test_fenced_popen_of_live_cli_raises(self, expect_block, spawn_guard):
         if not sf.live_sparkrun():
             pytest.skip("no sparkrun on PATH")
-        with pytest.raises(sf.SparkrunFenceViolation):
+        # RT-10 (t_d3567f87): a bare live-sparkrun Popen argv is refused one
+        # layer EARLIER now — the repo-wide spawn guard is outermost, and the
+        # fence wraps on top of it — so EITHER named refusal satisfies this
+        # test. The invariant is unchanged: no fork happens, the operator's
+        # CLI never execs. The guard message embeds the blocked argv, so the
+        # argv assertion below reads the same for either layer.
+        with pytest.raises((sf.SparkrunFenceViolation,
+                            spawn_guard.SpawnGuardViolation)) as ei:
             subprocess.Popen(["sparkrun", "stop", "--all", "--hosts", "192.0.2.2"])
+        assert "sparkrun" in str(ei.value)
 
     def test_fenced_run_of_fake_sparkrun_execs_normally(self, tmp_path):
         fake = tmp_path / "sparkrun"

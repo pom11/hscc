@@ -3,14 +3,72 @@ import os, sys
 
 # Put the plugin dir on sys.path so `import clusterlib` resolves without
 # importing the plugin package (whose hyphenated dir name isn't importable).
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 # This tests/ dir too, so suites (and other plugins' conftests) can import the
 # shared sparkrun fence by name.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import pytest
+
 import clusterlib
 import sparkrun_fence
+
+# ---------------------------------------------------------------------------
+# RT-10 spawn guard (t_d3567f87) — the module behind the ROOT conftest's
+# autouse wrapper, exposed to this leg's tests as a fixture. The live
+# install/teardown is the root conftest's `_spawn_guard` autouse fixture;
+# this block only loads the shared source (repo-root spawn_guard.py —
+# never widened onto sys.path, loaded by absolute path like
+# sparkrun_fence.py above) so this leg carries its own copy of the pin
+# tests (test_spawn_guard.py). A leg that cannot load the guard fails its
+# pins loudly — a silently-unapplied guard is the failure class RT-10
+# exists for.
+# ---------------------------------------------------------------------------
+import importlib.util as _spawn_guard_ilu
+
+_SPAWN_GUARD_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
+    "spawn_guard.py")
+
+
+def _load_spawn_guard():
+    # Cache key is the MODULE NAME, not the path: a path-keyed cache re-execs
+    # a fresh copy on every call, and two SpawnGuardViolation classes means a
+    # pin's pytest.raises misses the raised one (measured, t_d3567f87).
+    if "hscc_spawn_guard" not in sys.modules:
+        _spec = _spawn_guard_ilu.spec_from_file_location(
+            "hscc_spawn_guard", _SPAWN_GUARD_PATH)
+        if _spec is None or _spec.loader is None:
+            raise ImportError(f"spawn_guard.py not loadable at {_SPAWN_GUARD_PATH}")
+        _mod = _spawn_guard_ilu.module_from_spec(_spec)
+        sys.modules["hscc_spawn_guard"] = _mod
+        _spec.loader.exec_module(_mod)
+    return sys.modules["hscc_spawn_guard"]
+
+
+@pytest.fixture()
+def spawn_guard():
+    """The RT-10 guard module (blocked_reason / make_guarded / install)."""
+    return _load_spawn_guard()
+
+
+@pytest.fixture(autouse=True)
+def _spawn_guard_live():
+    """Install the spawn guard for every test on THIS leg.
+
+    The root conftest carries the same autouse; a leg whose top-level
+    ``conftest`` module identity shadows the root's (hscc-project puts the
+    repo root on sys.path; measured on t_d3567f87) otherwise loses the
+    root's registration. Installing twice is HARMLESS — the guard's check
+    is idempotent (a blocked argv raises at the outermost wrapper; an
+    allowed one passes both), and the unguard restores symmetrically.
+    """
+    _unguard = _load_spawn_guard().install()
+    try:
+        yield
+    finally:
+        _unguard()
+# --- end RT-10 spawn guard --------------------------------------------------
 
 
 @pytest.fixture(autouse=True)

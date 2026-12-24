@@ -2,7 +2,7 @@ import os
 import sys
 import tempfile
 
-_PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
 
@@ -81,7 +81,62 @@ _redirect_bootstrap_writes()
 
 import pytest  # noqa: E402
 
+# ---------------------------------------------------------------------------
+# RT-10 spawn guard (t_d3567f87) — the module behind the ROOT conftest's
+# autouse wrapper, exposed to this leg's tests as a fixture. The live
+# install/teardown is the root conftest's `_spawn_guard` autouse fixture;
+# this block only loads the shared source (repo-root spawn_guard.py —
+# never widened onto sys.path, loaded by absolute path like the
+# sparkrun_fence loader above where one exists) so this leg carries its own
+# copy of the pin tests (test_spawn_guard.py). A leg that cannot load the
+# guard fails its pins loudly — a silently-unapplied guard is the failure
+# class RT-10 exists for.
+# ---------------------------------------------------------------------------
+import importlib.util as _spawn_guard_ilu
 
+_SPAWN_GUARD_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
+    "spawn_guard.py")
+
+
+def _load_spawn_guard():
+    # Cache key is the MODULE NAME, not the path: a path-keyed cache re-execs
+    # a fresh copy on every call, and two SpawnGuardViolation classes means a
+    # pin's pytest.raises misses the raised one (measured, t_d3567f87).
+    if "hscc_spawn_guard" not in sys.modules:
+        _spec = _spawn_guard_ilu.spec_from_file_location(
+            "hscc_spawn_guard", _SPAWN_GUARD_PATH)
+        if _spec is None or _spec.loader is None:
+            raise ImportError(f"spawn_guard.py not loadable at {_SPAWN_GUARD_PATH}")
+        _mod = _spawn_guard_ilu.module_from_spec(_spec)
+        sys.modules["hscc_spawn_guard"] = _mod
+        _spec.loader.exec_module(_mod)
+    return sys.modules["hscc_spawn_guard"]
+
+
+@pytest.fixture()
+def spawn_guard():
+    """The RT-10 guard module (blocked_reason / make_guarded / install)."""
+    return _load_spawn_guard()
+
+
+@pytest.fixture(autouse=True)
+def _spawn_guard_live():
+    """Install the spawn guard for every test on THIS leg.
+
+    The root conftest carries the same autouse; a leg whose top-level
+    ``conftest`` module identity shadows the root's (hscc-project puts the
+    repo root on sys.path; measured on t_d3567f87) otherwise loses the
+    root's registration. Installing twice is HARMLESS — the guard's check
+    is idempotent (a blocked argv raises at the outermost wrapper; an
+    allowed one passes both), and the unguard restores symmetrically.
+    """
+    _unguard = _load_spawn_guard().install()
+    try:
+        yield
+    finally:
+        _unguard()
+# --- end RT-10 spawn guard --------------------------------------------------
 @pytest.fixture(autouse=True)
 def _hooks_redirect_survives_reload():
     """Re-apply the redirect after every test.
@@ -152,3 +207,31 @@ def _hermetic_kanban_home(tmp_path_factory):
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+
+# --- RT-10 doctor bare-sparkrun seams (t_d3567f87) --------------------------
+@pytest.fixture(autouse=True)
+def _doctor_seams_default_no_data():
+    """Deterministic no-data defaults for doctor's two BARE-sparkrun seams.
+
+    RT-10 made a bare ``sparkrun`` argv raise at the exec layer on EVERY
+    host, but doctor swallows FileNotFoundError and not a guard refusal —
+    so an unstubbed `_run_cluster_status` / `_run_cluster_list` face was
+    locally invisible (dead argv, swallowed) yet LOUD on CI (a runner-local
+    sparkrun exec'd, or the guard fired). "" / "[]" are the documented
+    no-data answers. Plain setattr here runs BEFORE a test's own
+    monkeypatch fixture, so a test that stubs these seams itself wins.
+    """
+    try:
+        import doctor
+    except ImportError:
+        yield
+        return
+    saved = (doctor._run_cluster_status, doctor._run_cluster_list)
+    doctor._run_cluster_status = lambda cluster: ""
+    doctor._run_cluster_list = lambda: "[]"
+    try:
+        yield
+    finally:
+        doctor._run_cluster_status, doctor._run_cluster_list = saved
+# --- end RT-10 doctor bare-sparkrun seams -----------------------------------

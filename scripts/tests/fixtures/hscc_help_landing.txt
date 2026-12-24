@@ -1,4 +1,4 @@
-HSCC — Hermes Spark Cluster Control   v2.17.9
+HSCC — Hermes Spark Cluster Control   v2.22.0
 Turn a DGX Spark GPU cluster into a self-running fleet of AI agents.
 Usage:  hscc <command> [args]        hscc help <command>   for details
 Daemon control
@@ -82,6 +82,11 @@ Utility
       Run the HSCC installer from any layout (repo, plugins, brew)
                        flags pass through: --yes --dry-run --force --no-backup
       --skip-{skills,roles,daemon,patches,cli} (see `hscc help bootstrap`)
+  doctor [flags]
+      Run the preflight doctor, Hermes venv python, no installer
+                       flags pass through to doctor.py: --home <path> --json
+                       --fix (one-time alias migration) | --skills (JSON fast)
+                       refuses to run when no Hermes venv python resolves
   update --check       Check GitHub releases for a newer version (read-only)
   clean [--apply] [--deep] [--confirm] [--days N] [--board <slug>] [--json]
       Archive + remove finished cards' workspaces, then prune rebuildable

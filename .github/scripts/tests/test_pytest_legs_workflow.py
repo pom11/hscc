@@ -129,6 +129,37 @@ def test_the_runner_is_invoked_with_the_matrix_leg_only():
     assert "HSCC_TEST_PY:" in text, "the cached venv must be the interpreter the leg runs under"
 
 
+def test_the_split_leg_is_named_by_leg_and_part():
+    """t_349f4333: the split rows must read `leg <name> <i/n>`, not silently
+    share one name — two jobs called `leg hscc_daemon` would make a check
+    list ambiguous. Pinning the name expression's parts, not the whole
+    GitHub expression."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
+    name_line = next(ln for ln in leg_job.splitlines() if ln.startswith("    name: "))
+    assert "matrix.leg" in name_line and "matrix.split" in name_line, name_line
+
+
+def test_the_split_tables_are_verified_before_the_matrix_runs():
+    """Fail-closed on drift: the select job runs leg_split.py --check, so a
+    new test file that is not in the split table reddens the gate instead of
+    being silently un-collected by a stale part list."""
+    text = _text()
+    select_job = text[text.index("  select:\n") : text.index("\n  leg:\n")]
+    assert "leg_split.py --check" in select_job
+
+
+def test_a_split_row_arms_the_runner_file_list_from_the_table():
+    """The half a split job runs is RESOLVED from the table at the run's own
+    sha (never a committed path list), and a failed resolve exits 1 before
+    the runner starts — a leg that cannot name its files reports nothing."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
+    assert "leg_split.py --leg" in leg_job
+    assert 'export HSCC_LEG_FILE_LIST=' in leg_job
+    assert leg_job.index("--out") < leg_job.index("bash scripts/run_tests.sh")
+
+
 def test_enforcement_is_a_repository_variable_with_a_per_run_override():
     text = _text()
     assert "${{ vars.HSCC_TESTS_ENFORCE }}" in text, (
@@ -356,6 +387,25 @@ def test_the_concurrency_comment_records_the_rule_that_actually_applies():
         "the concurrency comment spells the setting form `cancel-in-progress: "
         "<value>`, which test_the_legs_job_does_not_cancel_a_push_to_main greps "
         "for — write it as prose (\"leaving cancel-in-progress at false\")"
+    )
+
+
+def test_the_leg_matrix_serialises_at_one_parallel_job():
+    """t_bb29fc71: after the daemon split (t_349f4333 / PR #1069) a run requests
+    TWO macos runners at once, and t_42c0bb91 measured 5 of 8 daemon-half
+    attempts killed by macos runner-acquisition starvation (cancelled at 901 s,
+    0 steps, no runner ever acquired) against ~20% per-run pre-split. The
+    reviewer-approved mitigation is one macos request per run: max-parallel 1.
+    Pin the KEY and the VALUE so a later re-balance cannot silently restore the
+    2-parallel exposure; the same file's timeout pin shows the slice discipline
+    (END at alone-sweep, or a deleted key reads green off a neighbour)."""
+    text = _text()
+    leg_job = text[text.index("  leg:\n") : text.index("\n  alone-sweep:\n")]
+    m = re.search(r"^      max-parallel: (\d+)\s*$", leg_job, re.MULTILINE)
+    assert m, "the leg matrix lost strategy.max-parallel — two macos requests per run"
+    assert int(m.group(1)) == 1, (
+        f"max-parallel is {m.group(1)}, not 1: more than one concurrent leg job "
+        "re-opens the macos starvation exposure measured on t_42c0bb91"
     )
 
 

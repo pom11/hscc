@@ -244,3 +244,96 @@ def test_apply_history_unreadable_fails_loud(tmp_path, monkeypatch):
     monkeypatch.setattr(apply_patches, "_history_subjects", lambda t: None)
     res = apply_patches.apply_set("carrier", target, check=False)
     assert res["ok"] is False and "history" in res["error"], res
+
+
+# ── RT-6b (t_51525ca7): a failed check must NAME its own reason ──────────────
+# bootstrap.sh used to run `--check 2>/dev/null` and blame one warn on every
+# failure — "already patched, or upstream drifted". After RT-6 an
+# already-applied patch checks GREEN, so a failure is ALWAYS a named fault
+# (unknown set, missing patch dir, non-git target, unreadable history) or a
+# named drifting patch. explain_failure turns the result dict into those
+# lines, and main() writes them to stderr beside the machine JSON.
+
+
+def test_explain_failure_silent_when_ok():
+    assert apply_patches.explain_failure({"ok": True, "patches": []}) == []
+
+
+def test_explain_failure_names_top_level_fault():
+    lines = apply_patches.explain_failure(
+        {"ok": False, "error": "patch directory not found: /x"})
+    assert lines == ["fault: patch directory not found: /x"]
+
+
+def test_explain_failure_names_only_the_drifting_patch():
+    res = {"ok": False, "mode": "check", "patches": [
+        {"patch": "0001-a.patch", "applies": True, "already": True},
+        {"patch": "0014-b.patch", "applies": False,
+         "error": "error: patch failed: f.txt:1"},
+    ]}
+    lines = apply_patches.explain_failure(res)
+    assert len(lines) == 1, lines
+    assert lines[0].startswith(
+        "0014-b.patch does not apply against current upstream:")
+    assert "error: patch failed: f.txt:1" in lines[0]
+    assert "0001-a.patch" not in lines[0]  # the green sibling earns no blame
+
+
+def test_explain_failure_covers_apply_mode_and_unnamed_failure():
+    lines = apply_patches.explain_failure(
+        {"ok": False, "mode": "apply", "patches": [
+            {"patch": "0002-c.patch", "applied": False, "error": "does not match"}]})
+    assert lines == ["0002-c.patch failed to apply: does not match"]
+    # An ok:false with no recorded cause is reported honestly, not dressed up.
+    assert apply_patches.explain_failure({"ok": False}) == [
+        "failure reported with no named cause — re-run the --check and read "
+        "its full output"]
+
+
+def test_main_drift_reason_reaches_stderr_beside_json(tmp_path, monkeypatch,
+                                                      capsys):
+    """RT-6b end-to-end: an applied 0001-equivalent + a drifting later patch
+    is the exact post-1047 state the old either/or blurred. The check must
+    exit 1, keep stdout parseable JSON, and name the drifting patch on
+    stderr — never the applied one."""
+    import json
+    series = _make_series(tmp_path, ["rt6b applied one", "rt6b drift two"])
+    first = tmp_path / "first"
+    first.mkdir()
+    (first / series[0].name).write_text(series[0].read_text())
+    monkeypatch.setitem(apply_patches.SETS, "carrier", first)
+    target = tmp_path / "target"
+    _init_repo(target)
+    assert apply_patches.apply_set("carrier", target, check=False)["ok"] is True
+    # 0001-equivalent now sits in history; upstream moves g1 out from under
+    # the second patch — 'already applied' is TRUE for one, drift is REAL
+    # for the other, and only the second is missing.
+    (target / "g1.txt").write_text("conflicting upstream content\n")
+    _git(target, "commit", "-aqm", "upstream moved g1")
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+
+    rc = apply_patches.main(
+        ["--target", str(target), "--set", "carrier", "--check"])
+    cap = capsys.readouterr()
+    assert rc == 1
+    assert json.loads(cap.out)["ok"] is False   # stdout contract intact
+    assert cap.err.startswith("apply_patches: ")
+    assert series[1].name in cap.err            # the drifting patch is NAMED
+    assert "does not apply against current upstream" in cap.err
+    assert series[0].name not in cap.err        # the applied sibling: no blame
+
+
+def test_main_fault_reason_reaches_stderr(tmp_path, monkeypatch, capsys):
+    """A FAULT (here: non-git target) reads differently from drift: the
+    stderr line says 'fault:' + the script's own words."""
+    import json
+    series = _make_series(tmp_path, ["rt6b fault a"])
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    rc = apply_patches.main(
+        ["--target", str(plain), "--set", "carrier", "--check"])
+    cap = capsys.readouterr()
+    assert rc == 1
+    assert "fault:" in cap.err and "not a git checkout" in cap.err
+    assert json.loads(cap.out)["ok"] is False

@@ -98,7 +98,12 @@ def test_push_runs_the_full_roster(tmp_path):
     proc, fields = _run(tmp_path, EVENT="push")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert fields["legs"].split() == _roster()
-    assert _matrix_legs(fields) == _roster()
+    # t_349f4333: a leg with a split table occupies ONE MATRIX ROW PER PART;
+    # `legs=` and `leg_count` still count LEGS, not rows (the selector's own
+    # suite pins the table-driven expansion — this half stays independent).
+    assert _matrix_legs(fields) == [
+        leg for leg in _roster() for _ in range(2 if leg == "hscc_daemon" else 1)
+    ]
     assert fields["leg_count"] == str(len(_roster()))
     assert fields["reason"].startswith("full-suite-event")
 

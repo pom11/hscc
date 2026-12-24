@@ -346,13 +346,15 @@ class TestGreenRed:
 # ── the grant-keeping relaunch (card 3b) ────────────────────────────────────
 
 class TestGrantKeepingRelaunch:
-    def test_tcc_bypasses_foreign_replay_and_starts_with_restart(
+    def test_tcc_bypasses_foreign_replay_and_stops_before_starting(
             self, tmp_hfcc_dir, monkeypatch, _no_real_alerts):
         """Dead port + a recorded foreign argv + the Errno-65 log: the
         detached replay is BYPASSED (its provenance is an interactive
         shell — a foreign relaunch re-loses the grant, the TCC-blind
-        orphan class). The daemon's own `proxy start --restart` runs,
-        and the message only claims recovery on a REAL completion."""
+        orphan class). The daemon's own path runs, and since t_f92fc770
+        it is STOP-then-plain-START — `--restart` at a running proxy is
+        what left the corpse pid in state.yaml (outage #3). The message
+        only claims recovery on a REAL completion."""
         _log_fixture(tmp_hfcc_dir, monkeypatch)
         rig = _rig(tmp_hfcc_dir, monkeypatch,
                    completion=COMPLETION_500,
@@ -378,9 +380,11 @@ class TestGrantKeepingRelaunch:
             "the relaunch must re-ask for a completion — a green tick on "
             "port-up alone is exactly the card's prohibition")
         assert replayed == [], "TCC tick must NOT replay a foreign argv"
-        starts = [c for c in rig["run_cmd"] if "proxy" in c and "start" in c]
+        starts = [c for c in rig["run_cmd"] if c[1:3] == ["proxy", "start"]]
         assert starts, f"expected a daemon-owned proxy start, got {rig['run_cmd']}"
-        assert "--restart" in starts[0], starts[0]
+        for c in rig["run_cmd"]:
+            assert "--restart" not in c, (
+                f"the TCC path may never pass --restart (t_f92fc770): {c}")
         joined = " ".join(m for _l, m in rig["logs"])
         assert "NOT replaying" not in joined  # replay branch silently skipped
         assert "grant-keeping" in joined

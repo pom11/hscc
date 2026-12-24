@@ -11,6 +11,537 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.22.2] - 2026-12-24
+
+### Changed
+- **Hermes runtime pin v1.0.2 -> v1.0.8 (#991).** `hscc-bootstrap/runtime-versions.json` now pins `hermes-agent` `v1.0.8`. The carried kanban patch set rebases onto v1.0.8 without conflicts, and the hscc patch series is already contained upstream (bootstrap prints "already patched"). After upgrading, the gateway and REPLs run from the Hermes-managed environment under `$HERMES_HOME/installs/`; check that the memory provider initialises there.
+
+### Fixed
+* memori_byodb augmentation failures now log the exception CLASS and message —
+  the 2026-12-21 proxy outage's 'Local LLM augmentation failed:' lines were
+  empty because several aiohttp connection errors str() to ''
+* a turn whose extraction fails on a connection error is spooled and
+  re-extracted when a later turn reaches the endpoint; the spool is bounded
+  (20 turns, 3 attempts each, oldest dropped at cap) so an outage can no
+  longer silently erase every capture with no retry
+* **A 0-step capacity-annotated cancel re-runs instead of grading red.**
+  Measured 2026-12-22 (t_42c0bb91): macOS arm64 leg jobs queued with no
+  runner are cancelled by GitHub at ~901 s with ZERO steps and GitHub's
+  own capacity annotations, while the rollup's FAILED row is only the
+  needs-aggregator restating that kill. The queue now probes the
+  confirmed head's per-run jobs and their annotations: when every
+  non-green job is such a victim or a self-labelled derived aggregator,
+  it re-runs the victims (`gh run rerun <run-id> --job <job-id>`) and
+  holds the claim, up to 3 tries per claim — beyond the cap the red-ci
+  hand-back runs unchanged, naming the spent tries. Any job whose steps
+  actually answered, a cancelled row the rule cannot attribute, or an
+  unreadable probe grades red immediately: the mask-a-real-failure
+  face stays closed, and the 24 h wait-list drop law is untouched.
+* hscc-dep-watcher: the generated stub now resolves `hscc_daemon` itself (target
+  tree first, installed plugins dir as fallback), so a cron shell without
+  PYTHONPATH — the shape only the daemon's launchd plist escapes — can no
+  longer crash `ensure_cards` on its `board_pin` import. The 08:00 job failed
+  10 consecutive passes this way while the watcher-side fix sat merged but
+  unpulled in the checkout the stub pointed at (merged-not-live).
+* install_dep_watcher.sh: install-time TARGET resolution prefers the
+  brew-installed tree (`<brew --prefix hscc>/libexec/hscc/scripts`, which the
+  formula ships whole) over the invoking checkout, so `brew upgrade` — the
+  same event that redeploys `~/.hermes/plugins` — moves the live job. Source
+  installs without the formula keep the checkout target.
+* CI: the `pytest-legs` leg matrix runs `max-parallel: 1`, one concurrent leg
+  job at a time. Since the hscc_daemon split each run requests two macos
+  runners simultaneously, and t_42c0bb91 measured 5 of 8 daemon-half attempts
+  cancelled at 901 s with 0 steps (macos runner-acquisition starvation, no
+  runner ever acquired) against ~20% per-run pre-split. Serialising costs
+  ~7 min of wall time in the worst case and takes the macos kill exposure back
+  to one request per run; `fail-fast: false` is unchanged, so every selected
+  leg still reports its own verdict.
+
+### Verified
+* Hermetic end-to-end test: installer-generated stub, EMPTY PYTHONPATH,
+  tmp HOME, fake gh/hermes_cli/notifier — full card-creating pass records
+  board=hscc, idempotency key, stamp and desktop delivery all under tmp; a
+  negative control runs the pre-fix stub on the same tree and demands the
+  original ModuleNotFoundError. 38/38 green in
+  scripts/tests/test_install_dep_watcher.py + test_dep_pr_watcher.py on the
+  hermes venv interpreter under a sealed HOME.
+* The workflow parses and the rendered `leg` job reads
+  `strategy: {fail-fast: False, max-parallel: 1, matrix: {include: ...}}`
+  (PyYAML render, job order still `select, leg, alone-sweep, legs`).
+* New pin `test_the_leg_matrix_serialises_at_one_parallel_job` bites on all
+  three mutations — key dropped, value changed to 2, key moved out of the leg
+  job slice — with the unmutated copy green; the full pin file is
+  26/26 in `.github/scripts/tests/test_pytest_legs_workflow.py`.
+## [2.22.1] - 2026-12-22
+
+### Added
+`scripts/w2_purge_e2e.py` — the W2 isolation e2e, re-pointed at wakeability.
+The old teardown evidence was `board_exists()` after retire, an assertion
+that can never go green: hermes keeps an `archived` tombstone `board.json`
+at a purged board's slug on purpose (#43243 — without it a stale dashboard
+tab would resurrect an empty board), so `board_exists()` stays True forever.
+The e2e now creates a throwaway project, retires it through
+`project remove --purge --apply`, and asserts the retirement facts instead:
+the live-boards seam (`list_boards(include_archived=False)`, the one the
+orch-waker enumerates through) drops the slug; the board's `kanban.db` sits
+under `boards/_archived/<slug>-<ts>/`; hermes' dead-board guard refuses to
+re-init the retired slug. A POSITIVE pin keeps the tombstone reading alive
+(`board_exists` True AND `_board_state` == `archived`), a re-run of the
+purge must report the board step as `nothing` without minting a second
+`_archived/` entry (a raw second `remove_board` would succeed and archive
+the tombstone), and the repo still survives, by design. Everything runs in
+a throwaway HOME; a read-only before/after fingerprint of the operator's
+boards/profiles/registry/venv proves the live tree never moved.
+- **`hscc doctor` grew a `memori` row: facts written / augmentation
+  ok-no-list-failed / prefetch hit-rate, each threshold NAMED.** The
+  MEMORI-TRUTH audit read the pipeline only through manual greps — a
+  capture stall (the 2026-06-13 cutoff) and an unverifiable auto-recall
+  marker hit-rate were both invisible to every existing surface. The row
+  measures three things over a 24 h window and never prints a silent OK:
+  facts written (`memori_entity_fact.date_created`), augmentation run
+  classes counted from the gateway `agent.log` (`local_augmentation`
+  lines: extracted / no fact list / failed), and the prefetch hit-rate
+  counted the reviewer counted it — user turns whose `api_content`
+  carries the `Memori BYODB auto-recall` marker, across the root and
+  every profile's `state.db`. Below-threshold faces each name
+  themselves (`capture stalled`, `augmentation failures` with the newest
+  sample, `prefetch hit-rate low` with both percentages,
+  `prefetch UNCHECKED` for a zero denominator, `state.db unreadable` for
+  a partial one). All reads are `file:...?mode=ro` URIs with a 1 s busy
+  timeout; the row writes nothing anywhere (pinned). Thresholds
+  (window 24 h, min facts 1, max failed 0, min hit-rate 50%) are the
+  `thresholds=` seam. Standalone named-WARN surface: RT-1
+  (t_b6345dfc) has not landed, this row reconciles onto its general
+  NAMED-finding surface at that merge.
+* `hscc status` runs a reporting self-audit (RT-1, REPORTING-TRUTH): a
+  check that cannot see is never read as clean. Any daemon stream that
+  stays blind — never stamped, stamp older than verify's per-stream
+  limit (`max(600, 2*interval + 90)`), `ok: null`, or a non-verdict —
+  becomes a named finding after N consecutive blind passes: `row X has
+  not verified anything since <ts>: <reason>`. N is `threshold_runs`
+  (default 3, floor 1) in `~/.hscc/report-audit.json`; the moment a row
+  verifies anything its count resets, and a row that merely saw a
+  failure (`ok: false`) was NOT blind — it saw. Blind-run counters
+  persist at `~/.hscc/report-audit-counters.json` (outside `state/`,
+  which verify sweeps as streams); a self-audit that cannot run prints
+  `self-audit unavailable: <why>` instead of going silent.
+  42 new tests pin the N-threshold, the naming, the verdict law,
+  reset-on-verify, and the status surface itself.
+`hscc project remove --purge --apply` retires a project for real. Plain
+`remove --apply` stays registry-entry-only (unchanged); the W2 e2e showed it
+leaves the board, the `<name>-orch` profile tree, the waker `orch_map` entry
+and the merge-queue entry behind — an orphan board that stays wakeable. The
+purge runs five reported steps, each idempotent, in this order: archive the
+board via hermes' own `kanban_db.remove_board` (never a hand-rolled rmtree),
+delete the `<name>-orch` profile via `hermes profile delete --yes` (the same
+verb `project new`'s rollback uses), drop the board's `orch_map` entry in
+`~/.hscc/orch_waker.json`, drop the project's merge-queue entry (under the
+queue's own file lock), and remove the registry entry LAST — a crash
+mid-way leaves a still-registered project repairable by `project repair`,
+never an orphan. Dry-run (no `--apply`) enumerates exactly what is present, and a lookup that
+fails reports `unknown` rather than a guessed yes/no. Guards: a repo with
+uncommitted changes is refused before anything is touched, and a project
+whose board is `default` can never be purged. If any step fails, the
+registry entry is deliberately NOT removed — a half-retired project stays
+registered, and therefore repairable by `project repair` or a re-run. The
+repo and the Telegram topic still survive by stated design. New daemon
+primitives: `orch_waker.drop_orch_map_entry` and
+`merge_queue.drop_project_state`.
+
+Measured live against a throwaway hermes home (real hermes venv, through the
+same remote-runtime seam the shipped CLI uses): hermes' archive LEAVES AN
+`archived` tombstone `board.json` at the slug on purpose (anti-resurrection),
+so `board_exists()` stays true after a purge and a re-run keyed on it would
+archive the tombstone into `boards/_archived/` on every retry. The board step
+therefore reads `board_state` (exists + archived) and reports a retired board
+as `nothing`. What a purge actually retires is WAKEABILITY — the slug drops
+out of `list_boards(include_archived=False)`, which is the seam the
+orch-waker enumerates through — not the presence of a directory.
+* Hermetic pins for the hermes carrier set: 0014 is present in the apply set
+  with the subject this row verifies, every `patches/hermes/*.patch` file has a
+  MANIFEST row and vice versa, and the skip rule is mutation-proven by four
+  behavioural cases (already-applied check, incremental land, idempotent
+  re-apply, drift-beside-applied-sibling still red).
+
+### Changed
+- **`leg hscc_daemon` ships as TWO parallel CI jobs, ~6 min each, split by a
+  measured file table.** The premise was a timeout ("cancelled at the 15m
+  ceiling — raise it"); the measurements said otherwise: PR 1058 run
+  50816508215 and PR 1063 run 50832782474 died `cancelled` at 15m01s with
+  zero steps and no runner — the macos pool's ~15-min lease reclaim
+  signature — while the leg's `timeout-minutes` is 30 and a real expiry ends
+  `failure`, not `cancelled`. Raising a ceiling never moves a kill that
+  arrives before it; halving the job's exposure does.
+  `.github/scripts/leg_split.py` owns the 212-file table (both parts
+  measured at 294.1 s of pytest time from a full-leg junit run), its
+  `--check` runs in the select job and reddens CI if the two parts' union
+  drifts from the leg dir by even one file, and `scripts/run_tests.sh`
+  honors a new `HSCC_LEG_FILE_LIST` — unset, the full-leg posture is
+  unchanged. PR 1061's 13m22s red was a genuine completion (all steps
+  reported), never a timeout case.
+- **The armed-target resolution is inline in the leg loops, not a preamble
+  function.** `test_run_tests_leg_duration.py` extracts and EXECUTES the
+  shipped serial loop verbatim; while the loop body called
+  `hscc_leg_targets` from the preamble, that fragment died at
+  `command not found`, the pytest target expanded EMPTY, and a red leg
+  reported ALL GREEN with exit 0 — the guard's rc contract inverted rather
+  than tightened. The loops now resolve `$ROOT/$d/tests` (or the armed
+  list) inline with `${VAR:-}` defaults, so the loop is executable on its
+  own again and every extraction-based guard of it measures the full-leg
+  posture, as before the split.
+
+### Removed
+* The node-side surface of `doctor_sparkrun_reservations` (`remote_command`, `check_host`, the clusterlib ssh transport, and the base64 shell payload that only served them) is gone, pinned by attribute-level and AST-level tests so a second transport for a leg that can never answer cannot creep back. `run_doctor_fix()` loses its `ssh_factory` parameter; the release half keeps its one seam (`local_runner`) and still never deletes on an unanswered probe.
+
+### Fixed
+- **A node pause now re-syncs the :4000 proxy route table and verifies it
+  against the LIVE router; a resume does the same in the other direction.**
+  The 2026-11-27 incident: a worker paused at 12:38 stayed in the route
+  table (four backends per alias) until someone ran `sparkrun proxy sync`
+  by hand — until then, traffic was being routed at a node hscc believed
+  was parked, and nothing reconciled the two systems. `hscc node pause`
+  now issues the same sync the operator used to type (the stop of a unit
+  is the event the router must learn about), and convergence is judged by
+  the running proxy's own `/v1/model/info` read, never by the writer's
+  report. A pause whose table stays stale fails rc=1 naming the leftover
+  backend, the pause overlay still standing (the units ARE down).
+  `node_pause_exec.resume_host` gates its pause-clear behind the
+  route-table leg: a restarted backend the router will not re-admit keeps
+  the pause recorded and the next resume retries the leg (idempotent
+  through sparkrun's `--ensure`). Three honest outcomes, never conflated:
+  not issued (a failure), issued-but-unverifiable (reported as such),
+  verified-converged (claimed). New suite
+  `test_proxy_resync_on_pause_t_094756ba.py` drives both verbs against a
+  causal fake proxy client and a fake per-alias route table, asserting
+  the sync CALL happens (a log line was exactly how this defect survived
+  unnoticed) and that two pause/resume cycles leave exactly one entry.
+* The `sparkrun reservations` doctor row now reads the reservation ledger only on the control host — where the sparkrun client actually runs. The per-node leg had answered UNVERIFIABLE on all four DGX nodes, every doctor run, forever (`sparkrun CLI not found on this node`): nodes are targets of sparkrun's remote execution, not sparkrun clients, so they hold no ledger and no owner pids for a probe to judge. A row that can never verify is noise, not coverage — it is removed rather than retried around.
+- **The RT-10 spawn guard now covers the os-level spawn seams, not just
+  `subprocess.Popen`.** `Popen` was never the only route to `exec`:
+  `os.execvp` replaces the pytest process itself, `os.system`/`os.popen`
+  run through `/bin/sh`, and `os.posix_spawn` is the fast path CPython's
+  own `Popen._execute_child` takes as a module global — the actual exec
+  UNDER the Popen wrapper. A live example already shipped in-repo
+  (`flightdeck/core/tmux_chat.py` dispatches the chat via `os.execvp`).
+  `install()` now wraps every fixed-arity os spawn seam (`system`,
+  `popen`, the `exec*` and `spawn*` families, `posix_spawn`/`posix_spawnp`)
+  with the same argv rules, the same block-set, and the same fail-loud
+  `SPAWN GUARD` error; a call shape the guard cannot read raises instead
+  of exec'ing unchecked. Pinned per leg by the os-seam class in
+  `tests/test_spawn_guard.py`, end to end: `os.system("launchctl …")`
+  inside pytest now fails with the named guard error.
+- The os wrappers forward `**kwargs` verbatim and read only positional
+  argv (fixed after the first roll went RED on CI's ubuntu/py3.13 legs:
+  3.13's `Popen._execute_child` fast path calls
+  `os.posix_spawn(executable, args, env, file_actions=…, setsigdef=…)`
+  under the live guard, and a wrapper that dropped the keywords broke
+  every honest spawn — invisible on macOS, which never takes that fast
+  path). A named-positional fold keeps argv arriving as keyword slots
+  (`posix_spawn(path=…, argv=…)`, `execlp(file=…)`) inside the checked
+  surface; a slot supplied both ways fails loud rather than guess.
+- **`project remove --purge`: a profile delete that COMPLETES the removal
+  but reports failure no longer fails the step, and the delete child's
+  report is no longer discarded.** hermes' `profile delete` runs rmtree +
+  the finished tombstone BEFORE the durable identity settlement, and
+  raises its typed `ProfileIdentitySettlementPending` (retry:
+  `hermes profile purge-identity <name>`) when only the settlement lags —
+  a completed removal that exits 1. hscc's `delete_profile` kept only the
+  returncode, so the purge treated that partial success as a leftover,
+  skipped the registry LAST step, and exited 1 while the profile was in
+  fact gone (measured: the first-pass rc of the W2 purge e2e, 6/6
+  reproducible). The purge step now re-checks the SAME
+  `hermes profile list` seam that gated the delete: the name gone means
+  the step is done, with hermes' own report traveling in the note; the
+  name still there — live or as a `delete incomplete` recovery line — is
+  a real leftover and still fails, now WITH the cause the old bool
+  dropped. `delete_profile`'s bool (the `project new` rollback contract)
+  is unchanged; the purge goes through the new
+  `delete_profile_reported`.
+- **The bootstrap patch stage now prints WHICH reason a carrier check
+  failed — no more "already patched, or upstream drifted".** The stage ran
+  `apply_patches.py --check 2>/dev/null`, discarding the script's own error
+  text (unknown set, missing patch dir, non-git target, unreadable
+  history), so the warning was never evidence. And after RT-6 (#1047) a
+  failed check can no longer mean "already patched" — a fully-patched
+  checkout checks GREEN — so the either/or blamed upstream for every
+  failure. `apply_patches.py` gained `explain_failure()`, one line per
+  named cause written to stderr beside the machine JSON, and the stage
+  captures + prints it; the apply branch now says "hermes patches applied
+  (N new)" or "none missing, this checkout is current" instead of one
+  fixed sentence either way.
+* `project new --apply` no longer aborts with a raw KanbanError traceback when no
+  Hermes agent source tree sits at `HERMES_AGENT_PATH`: `ensure_board` now resolves
+  the kanban provider inside its per-step try, so provider-unavailable is a
+  REPORTED board-step failure (rc 1, retry line, and the actionable
+  "Set HERMES_AGENT_PATH if it lives elsewhere." wording kept verbatim) —
+  create_project's report-every-step contract holds (W2-2, from the W2 e2e).
+* `hscc doctor` is a real verb: it locates `doctor.py` through the same
+  bootstrap-dir resolver as `hscc bootstrap` and spawns it under the Hermes
+  venv python resolved via `hscc_daemon.hermes_python` — never a PATH
+  python3, never a hardcoded path. Under any other interpreter the two
+  kanban rows read hermes' kanban lib through `autodown.board_db_paths`,
+  the import fails, the seam fails closed, and the rows print UNCHECKED —
+  an invocation artifact, not fleet state. The verb refuses to run (rc 1,
+  naming where it looked) rather than fall back and dress that up as a
+  green report. `-h`/`--help` intercept before any spawn.
+- **A capacity-killed `pytest-legs` leg read as a test failure.** Measured
+  across the last 60 runs (2026-12-13→15): 5 `leg hscc_daemon` jobs ended
+  `cancelled` at 15.0–16.2 min with ZERO steps and no runner name — the
+  macOS pool reclaims a dead lease ~15 min after accepting the job —
+  while all 31 passing daemon legs finished in 9.0–13.7 min, well inside
+  the 30-min budget #923 introduced. The `legs` gate reported every one of
+  them as "at least one selected leg is red or could not run", and the
+  verdict cost two red-hand spawns (#1002, #1003 — the latter resolved
+  no-defect). The aggregator now names a `cancelled`/`abandoned` matrix
+  result `cancelled/timeout — a capacity kill, not a test failure`;
+  `leg_verdict.sh` names a mid-leg kill too (exit 143 → `timeout`,
+  137/130 → `cancelled`, distinct from the genuine-fail verdict). All
+  branches stay fail-closed. `timeout-minutes` is deliberately UNCHANGED
+  at 30 — these kills are not timeout expiries (an expiry fires at 30.0
+  min with step progress; every kill here was at ~15 min with zero steps),
+  and 30 min is already 2.2x the slowest measured pass.
+* memori_byodb prefetch: every recalled entry now renders its stored date (`[YYYY-MM-DD HH:MM]` prefix), a mild recency re-rank (score x (1 + 0.25e^-age/3d) over a 3x candidate window, `HSCC_MEMORI_PREFETCH_RECENCY=0` restores engine order) keeps stale near-duplicates from topping fresh state, and an INFO log records each turn's query excerpt (len + sha8 + head/tail) — the 06:5x/07:1x identical-block incident was un-diagnosable after the fact because nothing logged what reached `prefetch()`
+- **Every profile creation/rename logged
+  `AttributeError: 'MemoriBYODBMProvider' object has no attribute
+  'on_profile_created'` in the gateway error log.** hermes fires the
+  memory-provider lifecycle hooks positionally on a freshly loaded,
+  uninitialized provider (`hermes_cli/profiles.py:1422` create,
+  `:2280` rename, both via `notify_memory_provider`), and
+  `MemoriBYODBMProvider` is duck-typed — it does not subclass
+  `agent.memory_provider.MemoryProvider`, so the no-op stubs the base
+  class would supply were simply absent. The exception was swallowed by
+  `notify_memory_provider`'s best-effort except, so no create/rename
+  ever broke; it just poisoned `gateway.error.log` once per event and
+  silently opted the provider out of the lifecycle surface. The
+  provider is fleet-shared by design (one global `memori_byodb.json`,
+  one DB, the profile-home fallback in `_load_config` doing the
+  routing; nothing keyed per profile/peer/host), so the correct hook
+  body IS a no-op — both hooks now exist as explicit no-ops carrying
+  that WHY, pinned by `tests/test_profile_lifecycle_hooks.py` at the
+  call sites' exact shapes.
+## merge-queue: `add` now refuses a queue that can never drain
+
+`hscc merge-queue add <project> <pr>` wrote straight to the ledger, so an
+entry queued onto a disabled (`no gates`) or unregistered project was a
+permanent orphan — no tick reaches a disabled project's FIFO, so nothing
+claims it, retries it, or clears it. Measured: PR pom11/orchpad#9,
+enqueued 6 s before a hand-merge, sat as a stuck `queued=1` for 4 days
+(W3 audit, C3).
+
+`add` now refuses with exit 1 when the project has no registry entry or
+its queue is not effectively enabled, naming the two real fixes (declare
+`merge_queue.gates`, or `hscc merge-queue enable <project>`, then
+re-add). The hold guard's pattern, one layer over: policy at the CLI,
+`add_to_queue` stays a pure ledger primitive. An enabled-but-paused
+project still accepts (pause keeps entries for resume by design).
+- **`hscc status` gained a `proxy` row, and an OPEN proxy stall alarm can no
+  longer be represented as "all streams OK".** Measured 2026-12-21: `:4000`
+  sat dead 1h44m with every orch on Connection errors while the Check
+  Streams table showed everything OK — the `proxy` verdict stream
+  `check_proxy` writes was simply never in `_STATUS_STREAMS`. The row now
+  renders the check's own verdict + last-probe stamp, and while the
+  `stall_alerted_at` stamp is present with `ok` not True the row reads
+  `FAIL (stall alarm)` and a loud line names the alarm with its raised-at
+  stamp and the measured recovery order.
+- **A dead PID in sparkrun's proxy state no longer deadlocks every replay.**
+  The same outage's repair loop died three times on `Proxy is already
+  running (PID 75257)` while that PID was long dead — stale state said
+  "already running", reality said dead, and replay could never succeed.
+  Before any detached replay, hscc now reads sparkrun's tracked pid through
+  its own `proxy status --json` surface, probes it for liveness (never a
+  `stop_requested` field), and clears a provably-dead record via
+  `sparkrun proxy stop` before replaying the start — refusing when a live
+  listener owns the port (the orphan-repair path owns that shape).
+  Verified by new pins `test_status_proxy_row_t_9c8528df.py` and
+  `test_proxy_replay_stale_state_t_9c8528df.py`.
+* `project new` commits the ROADMAP.md it seeds when the repo it just
+  created has no commits yet, so a brand-new project's repo is clean and
+  the `project remove --purge` repo-guard no longer refuses a file the
+  product itself wrote; a repo with existing history is left alone and
+  the report says the seed is uncommitted.
+* `install_gpu_clock_cap.doctor_check([])` no longer short-answers
+  "no cluster hosts resolved" — an empty-hosts caller now resolves through
+  doctor.py's own `_node_hosts()` sparkrun reader (lazy import, no second
+  transport); the named error remains only when the cluster is genuinely
+  unresolvable
+* `hscc-bootstrap/apply_patches.py`: a carrier patch whose subject is already in
+  the target's commit history is now skipped instead of re-applied, so a
+  once-patched runtime can receive a NEW carrier patch at all. Before this, a
+  re-bootstrap failed `git apply --check` on the first already-applied patch,
+  reported `ok: false`, and `bootstrap.sh` read that as "upstream drifted" and
+  skipped the whole apply stage — which is why carrier patch 0014 never landed
+  on the live runtime even though it has been in `patches/hermes/` since #1028.
+  A fully-patched checkout now checks green, an idempotent second apply commits
+  nothing, and a patch that is neither in history nor cleanly applicable still
+  fails loud rather than being masked.
+* The patch-subject derivation moved to `apply_patches.patch_subjects`;
+  `doctor_hermes_runtime._patch_subjects` delegates to it so the writer's
+  "already applied" decision and the `hermes runtime pin` row's green/red
+  decision cannot drift apart.
+- **`gateway-leak` guard: the swap hard-ceiling misfired on a healthy
+  small gateway.** The ceiling ("free swap < floor") restarted the
+  gateway even when the gateway was NOT a material contributor to the
+  host pressure — a live 304.9 MB-swap sample bounced a healthy 1.7 GB
+  gateway with the drain skipped, and macOS never gives swap back
+  after a kickstart, so the FAIL row persisted and the ceiling would
+  kill the fresh gateway again at the next rate window. The ceiling
+  now requires a MATERIAL footprint (>= `swap_materiality_ratio` x
+  `footprint_gb_threshold` — new config knob, default 0.5, i.e. a 4 GB
+  bar at the default threshold). Low swap with a non-material or
+  unreadable footprint now stamps a NAMED `host-pressure-swap-low`
+  WARN status row and emits a named `host_swap_pressure` event
+  (throttled to one per rate window, its own record key) — never a
+  restart, never a rate-window claim.
+- **The daily 08:00 `hscc-dep-watcher` lane was dead: the cron shim
+  runpy's `scripts/dep_pr_watcher.py` with no repo root on
+  `sys.path`.** The shim (`~/.hermes/scripts/hscc-dep-watcher.py`)
+  mirrors `python <script>` — `sys.path.insert(0, dirname(TARGET))` —
+  so under the gateway interpreter only the scripts dir is visible;
+  `ensure_cards`' deliberate, non-optional `from hscc_daemon import
+  board_pin` guard (the one that stops cards being written to a board
+  other than the named one) raised `ModuleNotFoundError: No module
+  named 'hscc_daemon'` 3 consecutive passes (root-home job
+  1787cffc117a). The script now self-locates its package root
+  (`__file__`'s parent-of-parent, inserted before any use, only when
+  it actually contains `hscc_daemon/` — the same guard-then-insert
+  idiom as the `_HERMES` block above it), so the import works however
+  the script is launched: cron shim, launchd, or bare python3.
+- **Local memory augmentation discarded whole fact lists the moment they
+  hit `max_tokens`; it now salvages every complete fact from the intact
+  prefix.** Measured 12-20/21: 18 gateway-logged
+  `No fact list in LLM response` discards vs 29 extractions, every logged
+  reply a valid JSON array whose tail was cut mid-token at the 2048-token
+  default. `_extract_fact_list` now falls back to
+  `_salvage_complete_objects` — a `raw_decode` walk that keeps every
+  object parsing whole and drops only the unterminated tail, so a
+  half-object never becomes a half-fact (a reply cut inside its FIRST
+  object still stores nothing). The extraction budget rose with it:
+  `max_tokens` 2048 -> 8192 (a 20-message conversation extracts past
+  2048 — the exact cut observed), `timeout_seconds` 120 -> 300 so the
+  longer generations trade truncation for nothing rather than for
+  timeouts. Tests run the REAL logged truncated shapes across every cut
+  face (mid-value, mid-key, after-comma, after-object), open-fence and
+  after-reasoning placements, and pin that the plugins root stays off the
+  test `sys.path` (`~/.hermes/plugins/google` is a regular package and
+  shadows `google.protobuf` when it is on it).
+* The self-audit blind counters (RT-1) no longer tick once per
+  `hscc status` CALL — three quick reads of one unchanged blind state
+  used to manufacture a finding at `threshold_runs=3`. A blind row now
+  advances once per NEW stamp (a real daemon cycle that stayed blind)
+  or once per elapsed cadence cycle for identity-frozen rows
+  (never-stamped, stale), persisting the last-counted
+  `stamp`/`last_counted` in `report-audit-counters.json`. A matured
+  finding renders on every pass regardless of whether the count
+  advanced, so an unread status cannot hide one. 10 new count-law pins
+  (both directions) red-before under the old law, green after.
+* the through-proxy completion probe now classifies its own failure
+  (`kind`/`errno`/`elapsed_s`): a TimeoutError is graded SLOW — the tick
+  closes green, the duration is logged — and can no longer be named
+  "proxy lost Local Network permission (TCC)" or fire a repair at a
+  healthy-but-slow proxy (third proxy outage of 2026-12-21: a 10 s probe
+  window against measured-normal 0.7-16 s latency started the chain);
+  a connect-phase timeout surfacing as URLError(reason=TimeoutError)
+  grades the same way; an errno-65-style denial still names TCC
+* the TCC repair action is stop-then-start, never `--restart`:
+  `proxy start --restart` at a running proxy is what left sparkrun's
+  state holding a dead pid, after which every replay refused "Proxy is
+  already running" and :4000 stayed down 1h40. The TCC path now runs the
+  verified stop, the stale-state deadlock break, a plain start, and the
+  completion-probe recovery verify — in that order
+* a persistent timeout is no longer green forever: consecutive
+  completion timeouts are counted in the proxy stream state file
+  (durable across daemon restarts; any non-timeout answer resets);
+  at 3 consecutive (env HSCC_PROXY_COMPLETION_HUNG_STREAK) the verdict
+  becomes the NAMED `proxy HUNG` — never TCC — the status row goes
+  non-OK, and the remedy is the same verified stop -> stale-state
+  clear -> plain start, never `--restart`
+- **`hscc project new --apply` now prints the operator checklist.** The
+  measured W2 e2e (t_3f1d6772) run log ended at "project 'w2probe' created."
+  — no mention of tmux/pane/layout/fleet-check/cron anywhere. The success
+  panel now names the operator-only steps under `next steps:`: open a tmux
+  pane for `<name>-orch` (`hscc project chat <name>`), add the board to the
+  fleet-check cron's board list, and (W2-3, t_ff726563 — verbatim the PR
+  1007 lines, so whichever lands first subsumes the other)
+  `hscc merge-queue enable <name>`.
+- **A never-paned fresh `<board>-orch` now backs off instead of retrying
+  forever.** Complementing the print: `make_paneless_checker(repl=no panes)`
+  had returned `None` for a freshly created profile — the never-paned new
+  orch was NOT skipped, it stayed on the retry path. That is how the
+  orchpad→orchpad-orch ~2200-failed-wake loop was BORN (t_a5970748):
+  `project new` creates board + profile by convention, pane-liveness is an
+  undocumented manual step, and the waker retries until someone opens a
+  pane. The waker now recognizes the third, transient evidence — zero
+  panes AND a profile directory created inside `fresh_grace_s` (default
+  86400; 0 disables) — records `fresh-orch-grace` in its state, and DEFERS:
+  the batch is kept pending (a drain would drop wakes that become
+  deliverable once the operator opens the pane), nothing is attempted, no
+  audit line, no wake claim, one log line per backoff window. Bounded by
+  construction: a pane appearing, or the directory ageing past the window,
+  hands the board back to the normal retry/backoff path.
+- **`hscc project new --apply` names the merge-queue enable command in its
+  result panel.** A freshly created project is invisible to the queue lanes:
+  the default-on rule needs declared gates and a new project has none, so
+  nothing (no state entry, no enable) ever covered it unless the operator
+  already knew to run the enable by hand (W2 e2e, t_3f1d6772, probe
+  `merge_queue_registration`). The fix deliberately PRINTS the step instead
+  of writing a state entry: a CLI enable override on a gates-less project
+  buys nothing (the gate step would find no gates), so the honest next
+  step is `hscc merge-queue status` + `hscc merge-queue enable <project>`
+  under a "next steps:" heading in the success panel.
+
+### Verified
+* bootstrap leg green after the change: `1801 passed` (`hscc-bootstrap/tests`,
+  one pytest process, runner venv), incl. 13 new tests — 6 hermetic
+  apply-patches tests on tmp git trees (drift names only the drifting
+  patch; a fault reads `fault: <script's own words>`; stdout stays
+  parseable JSON) and 7 that execute the extracted stage block in bash
+  against a stub apply_patches.py (TMPDIR pinned, cleaned).
+- `.github/scripts/tests/test_leg_verdict.py`: 8 -> **11** cases — the
+  t_6a93c5ac gate pins a synthetic timeout (143), cancelled (137) and
+  genuine-fail input to three distinct verdicts, each fail-closed.
+  `.github/scripts/tests/test_pytest_legs_workflow.py` gains the
+  aggregator pin (naming branch present, genuine-red branch intact,
+  three fail-closed `exit 1`s). CI-check trio
+  (`test_leg_verdict.py`, `test_pytest_legs_workflow.py`,
+  `test_sweep_verdict.py`): **44 passed**.
+* replay of the two measured orch turns' FULL persisted queries through the plugin path on a `.backup` copy of the live store yields DISTINCT, topically-correct blocks — the suspected query-path collapse (prefix/template/truncation) is refuted for those inputs; measured laws instead: engine ignores query content past ~2000 chars (byte-identical top-5 incl. scores for pairs differing only beyond the cut), long template prefixes pull top-3 together, and the undated content-only block renders byte-identical text whenever two turns touch one fact cluster. Read-only probes: live DB never written (docs/audits/memori-recall-identity-t_7f3acbcb.md)
+- Red-before-green executed for
+  `memori_byodb/tests/test_profile_lifecycle_hooks.py`: with only the
+  `__init__.py` fix stashed, 3 of 4 tests fail (both hook-call tests on
+  the exact production `AttributeError`, the signature test on the
+  missing attribute); with the fix, the full memori_byodb leg passes
+  (`HSCC_TEST_LEGS=memori_byodb bash scripts/run_tests.sh` → ALL GREEN,
+  75 passed). Tests are hermetic (no config, no DB, no SDK, live DB
+  untouched — read-only rule held trivially since no recall is
+  performed) and pin sys.path hygiene: `~/.hermes/plugins` is asserted
+  absent from `sys.path` and the provider is asserted resolved from the
+  repo copy, because the plugins root's `google/` sibling is a REGULAR
+  package that shadows the `google` namespace (and with it
+  `google.protobuf`) whenever that dir lands on the path.
+- `hscc_daemon/tests/test_gateway_leak.py`: 51 -> **60** cases, green
+  — the material-ceiling face, the small-gateway WARN face, the
+  unknown-footprint face, and the post-restart sticky-swap case
+  (swap stuck below the floor with a fresh small gateway at an open
+  window) are each pinned; no executor call on the WARN faces.
+</content>
+- Red-before-green executed for
+  `scripts/tests/test_dep_pr_watcher.py::test_cron_context_script_imports_hscc_daemon`:
+  with only the fix stashed the guard fails on the exact production
+  error (`ModuleNotFoundError: No module named 'hscc_daemon'`), with
+  it in place it passes. The guard replays the cron execution
+  context — `sys.executable`, `cwd=/`, worker pin/fence env vars and
+  `PYTHONPATH` scrubbed, a runner mirroring the shim's
+  `sys.path.insert(0, dirname(TARGET))` + `runpy.run_path` — and
+  calls `ensure_cards([], _kb=<fake kanban_db>)`, the crash line
+  itself, with no gh calls and no card writes. Non-vacuity is pinned
+  inside the probe: `hscc_daemon` must be unresolvable BEFORE the
+  script's own insert, or the guard prints GUARD-VACUOUS and fails.
+
+### Docs
+* `docs/ops/report-self-audit.md`: the blind-row law, the N knob, the
+  two files the audit owns, and the follow-up card's scope
+  (fleet-check/doctor-row wiring of the same core). Indexed in
+  `docs/README.md`.
 ## [2.22.0] - 2026-12-20
 
 ### Added

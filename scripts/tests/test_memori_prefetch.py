@@ -4,9 +4,12 @@
 each turn starts with past state in context. These tests pin its contract:
 
 * knobs ``HSCC_MEMORI_PREFETCH_K`` / ``_MAX_CHARS`` / ``_TIMEOUT_S``, read at
-  CALL time (so monkeypatch.setenv works per test), any of them 0 -> '';
+  CALL time (so monkeypatch.setenv works per test), any of them 0 -> ''
+  (plus ``_RECENCY``, default on -> the recall fetches the candidate window);
 * the MAX_CHARS budget is a hard cap and trims WHOLE entries from the tail —
-  a kept line is always exactly ``'- ' + <full entry>``;
+  a kept line is always exactly ``'- ' + <full entry>`` (a dated entry's
+  full text is ``'[<date>] ' + <content>`` since t_7f3acbcb, undated stays
+  bare);
 * fail-open, absolutely: slow recall -> '' (on timeout), raising recall ->
   '', blank query -> '' (and no recall attempted), K=0 -> '' (no recall
   attempted), no client -> ''.
@@ -26,9 +29,11 @@ dir's conftest redirects, not the operator's home.
 from __future__ import annotations
 
 import importlib
+import re
 import sys
 import tempfile
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -39,6 +44,7 @@ KNOB_ENVS = (
     "HSCC_MEMORI_PREFETCH_K",
     "HSCC_MEMORI_PREFETCH_MAX_CHARS",
     "HSCC_MEMORI_PREFETCH_TIMEOUT_S",
+    "HSCC_MEMORI_PREFETCH_RECENCY",
 )
 
 
@@ -109,7 +115,14 @@ def _entries(n, width=60):
 
 def test_prefetch_returns_top_k_evidence_block(memori_byodb, monkeypatch):
     _set_knobs(monkeypatch)
-    client = FakeClient({"memories": _entries(10), "count": 10})
+    # Dated entries: every entry renders its stored date (t_7f3acbcb).
+    # NO rank_score -> the recency re-rank fails open to engine order
+    # (see _rank_by_recency), so recall order stays pinnable here.
+    dated = [
+        {**e, "date_created": f"2026-01-{i + 1:02d} 09:0{i % 6}"}
+        for i, e in enumerate(_entries(10))
+    ]
+    client = FakeClient({"memories": dated, "count": 10})
     provider = _provider(memori_byodb, client)
 
     block = provider.prefetch("cluster status")
@@ -117,15 +130,26 @@ def test_prefetch_returns_top_k_evidence_block(memori_byodb, monkeypatch):
     assert block.startswith(memori_byodb.PREFETCH_MARKER)
     lines = block.splitlines()
     assert len(lines) == 1 + memori_byodb.PREFETCH_K_DEFAULT  # default K=5
-    # Recall-ranked order is preserved, top-K only.
-    assert lines[1] == f"- {client.result['memories'][0]['content']}"
+    # Recall-ranked order is preserved, top-K only. Dated line shape:
+    # '- ' + '[<stored date per ENTRY_DATE_FORMAT>] ' + full content —
+    # pin the date-prefix PATTERN, never a literal date.
+    pinned = re.match(r"^- \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\] (.*)$", lines[1])
+    assert pinned is not None, lines[1]
+    assert (
+        datetime.strptime(pinned.group(1), memori_byodb.ENTRY_DATE_FORMAT)
+        == datetime(2026, 1, 1, 9, 0)
+    )  # entry 0's own stored date, echoed back through the format
+    assert pinned.group(2) == client.result["memories"][0]["content"]
     assert "entry-04" in block
     assert "entry-05" not in block
 
-    # The tool's own recall surface, with the tool's own defaults.
+    # The tool's own recall surface, with the tool's own defaults:
+    # recency default-on pays for the wider candidate window.
     assert len(client.calls) == 1
     assert client.calls[0]["query"] == "cluster status"
-    assert client.calls[0]["limit"] == memori_byodb.PREFETCH_K_DEFAULT
+    assert client.calls[0]["limit"] == (
+        memori_byodb.PREFETCH_K_DEFAULT * memori_byodb.RECENCY_CANDIDATE_WINDOW
+    )
     assert client.calls[0]["projectId"] == "testproj"
 
 

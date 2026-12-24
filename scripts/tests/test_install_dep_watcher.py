@@ -22,6 +22,7 @@ stub's own failure mode — a baked repo path that no longer exists.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -35,12 +36,15 @@ WRAPPER = "hscc-dep-watcher.py"
 RETIRED = "dep_pr_watcher.py"
 
 
-def _run(tmp_path, *, args=(), hermes_home=None, log_name="cron_stub.log"):
+def _run(tmp_path, *, args=(), hermes_home=None, log_name="cron_stub.log",
+         path_extra=None):
     """Run the installer with HOME=tmp_path/home and HERMES_HOME=hermes_home.
 
     ``hermes`` itself is stubbed: the installer prefers
     ``$HOME/.hermes/hermes-agent/venv/bin/hermes``, so we plant an executable
     there that appends its argv to $log_name. Nothing touches the real cron.
+    ``path_extra`` prepends a directory of extra fake executables (e.g. a fake
+    ``brew`` for the TARGET-resolution tests).
     """
     home = tmp_path / "home"
     stub_bin = home / ".hermes" / "hermes-agent" / "venv" / "bin"
@@ -63,6 +67,8 @@ def _run(tmp_path, *, args=(), hermes_home=None, log_name="cron_stub.log"):
         env["HERMES_HOME"] = str(hermes_home)
     # Never let a PATH `hermes` shadow the stub (the installer falls back to it).
     env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    if path_extra:
+        env["PATH"] = f"{path_extra}:{env['PATH']}"
     proc = subprocess.run(
         ["bash", INSTALLER, *args], capture_output=True, text=True, env=env,
         cwd=str(tmp_path), timeout=60,
@@ -279,7 +285,7 @@ def test_status_warns_when_the_baked_target_no_longer_exists(tmp_path):
     run = subprocess.run([sys.executable, str(stub)], capture_output=True,
                          text=True, timeout=60)
     assert run.returncode == 2, run.stdout
-    assert "checkout this stub was installed from is gone" in run.stderr, run.stderr
+    assert "tree this stub was installed from is gone" in run.stderr, run.stderr
     assert "install_dep_watcher.sh" in run.stderr, run.stderr
 
 
@@ -387,3 +393,265 @@ def test_generated_stub_is_valid_python_and_bakes_no_relative_path(tmp_path):
     assert len(baked) == 1 and os.path.isabs(baked[0]), baked
     # The HSCC-TARGET marker --status reads must agree with what runs.
     assert f"# HSCC-TARGET: {baked[0]}" in stub
+
+
+# ── t_b5f68a1f: TARGET resolution + the stub's own hscc_daemon resolver ────
+#
+# The incident: hscc-dep-watcher failed 10 consecutive 08:00 passes with
+# ModuleNotFoundError: hscc_daemon. Chain: the cron shell has no PYTHONPATH
+# (only the daemon's launchd plist sets it), the stub put only the target's
+# scripts/ dir on sys.path, and the TARGET file was the live checkout's —
+# which predated the self-locate fix that IS on main (4ba2764c4d, #1016).
+# Merged-not-live: the fix shipped in a brew release while the checkout the
+# stub pointed at was never pulled. Two closures, both pinned here:
+#   1. TARGET prefers the BREW tree (versioned, moves with `brew upgrade`);
+#   2. the STUB resolves hscc_daemon itself, so even a stale target — one
+#      predating its own fix — cannot crash on the import again.
+
+def _fake_bin(tmp_path, name, body):
+    """Plant an executable `name` in a fresh bin dir; return the dir."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    exe = bin_dir / name
+    exe.write_text(body)
+    exe.chmod(0o755)
+    return bin_dir
+
+
+def test_target_prefers_the_brew_tree(tmp_path):
+    """brew --prefix hscc resolving to a tree that ships scripts/ => the stub
+    bakes THAT watcher, not the invoking checkout's. Live automation runs
+    installed code; the dev checkout drifts mid-edit and lags merged fixes."""
+    prefix = tmp_path / "brewprefix"
+    brew_watcher = prefix / "libexec" / "hscc" / "scripts" / RETIRED
+    brew_watcher.parent.mkdir(parents=True)
+    (prefix / "libexec" / "hscc" / "hscc_daemon").mkdir()
+    brew_watcher.write_text(open(POLLER, encoding="utf-8").read())
+    bin_dir = _fake_bin(tmp_path, "brew",
+                        f"#!/bin/sh\necho '{prefix}'\n")
+
+    profile_home = tmp_path / "profile"
+    proc, _log = _run(tmp_path, hermes_home=profile_home, path_extra=bin_dir)
+    assert proc.returncode == 0, proc.stderr
+    stub = (profile_home / "scripts" / WRAPPER).read_text()
+    assert f"# HSCC-TARGET: {brew_watcher}" in stub, stub
+    assert f'TARGET = "{brew_watcher}"' in stub
+
+
+def test_target_falls_back_to_the_checkout(tmp_path):
+    """No usable brew tree (formula absent, or older than the scripts/
+    layout): the checkout is a legitimate target — with the stub resolver
+    below, it no longer needs a PYTHONPATH to work."""
+    # brew exists but knows no hscc prefix (what `brew --prefix hscc` does on
+    # an uninstallable/unknown formula: empty stdout, non-zero).
+    bin_dir = _fake_bin(tmp_path, "brew", "#!/bin/sh\nexit 1\n")
+    profile_home = tmp_path / "profile"
+    proc, _log = _run(tmp_path, hermes_home=profile_home, path_extra=bin_dir)
+    assert proc.returncode == 0, proc.stderr
+    stub = (profile_home / "scripts" / WRAPPER).read_text()
+    assert f"# HSCC-TARGET: {POLLER}" in stub, stub
+
+
+def test_generated_stub_carries_the_plugins_fallback(tmp_path):
+    """The stub's resolver: baked PLUGINS + both roots loop, target-tree
+    precedence stated, and HSCC-PLUGINS readable by future tooling."""
+    profile_home = tmp_path / "profile"
+    proc, _log = _run(tmp_path, hermes_home=profile_home)
+    assert proc.returncode == 0, proc.stderr
+    stub = (profile_home / "scripts" / WRAPPER).read_text()
+    assert re.search(r'^# HSCC-PLUGINS: /', stub, re.M), stub
+    assert 'PLUGINS = "' in stub
+    assert ("for _root in (PLUGINS, os.path.dirname(os.path.dirname(TARGET))):"
+            in stub)
+    # Precedence law (t_77db1513): the target's tree must END UP first, so
+    # PLUGINS must be inserted FIRST (each insert(0, ...) outranks the last).
+    assert stub.index("for _root in (PLUGINS,") < stub.index(
+        "sys.path.insert(0, _root)")
+
+
+_FAKE_KANBAN_DB = '''"""hermes_cli.kanban_db stand-in: records every board write to a sentinel."""
+import json
+from contextlib import contextmanager
+
+REC = {rec!r}
+
+
+def _log(event, **kw):
+    with open(REC, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(dict(event=event, **kw)) + "\\n")
+
+
+class _Conn:
+    def execute(self, stmt, params=None):
+        _log("execute", stmt=str(stmt), params=list(params or []))
+
+    def commit(self):
+        _log("commit")
+
+
+_CONN = _Conn()
+
+
+def connect(*, db_path=None, board=None):
+    """Explicit test-lib marker: ensure_cards rebinds connect_closing from
+    hermes_cli.kanban_db_connect UNLESS the injected lib already sets
+    `connect` — that real shim opens real files and belongs to no sandbox.
+    Nothing here should ever call this."""
+    raise AssertionError("the injected kanban_db must keep its own door")
+
+
+@contextmanager
+def connect_closing(*, board=None):
+    _log("connect", board=board)
+    yield _CONN
+
+
+def create_task(conn, *, title, body, assignee, created_by, session_id,
+                idempotency_key, board=None):
+    _log("create_task", title=title, assignee=assignee,
+         created_by=created_by, session_id=session_id,
+         idempotency_key=idempotency_key, board=board)
+    return "t_fake0001"
+'''
+
+# The pre-fix stub, verbatim in shape: script dir on sys.path, nothing else.
+# This is what ran on the host for the 10 failed passes.
+_OLD_STUB = '''#!/usr/bin/env python3
+import os
+import runpy
+import sys
+TARGET = {target!r}
+sys.path.insert(0, os.path.dirname(TARGET))
+sys.argv[0] = TARGET
+runpy.run_path(TARGET, run_name="__main__")
+'''
+
+
+def test_stub_end_to_end_with_empty_pythonpath_creates_the_card(tmp_path):
+    """THE hermetic test (t_b5f68a1f): installer-generated stub, EMPTY
+    PYTHONPATH, tmp HOME — run end-to-end (fake gh feeds one dep-bump PR) and
+    assert ensure_cards' `from hscc_daemon import board_pin` resolves — via
+    the STUB's resolver (faketree is a scripts/-only tree, so neither the
+    target nor a cron-shell env can supply hscc_daemon) — and every live
+    effect lands under tmp (AUDIT-12: fake gh, fake notifier binary, planted
+    hermes_cli recording to a sentinel, stamps under <home>/.hscc).
+
+    The negative control runs the PRE-FIX stub against the same tree and
+    demands the original crash: without it, a passing positive could just
+    mean this host happens to make hscc_daemon importable."""
+    import json
+
+    home = tmp_path / "home"
+
+    # 1. faketree: a scripts-only tree (no hscc_daemon sibling). The current
+    #    watcher's self-locate checks isdir(<root>/hscc_daemon) -> False here,
+    #    exactly reproducing the live "target cannot resolve the package"
+    #    shape without editing the real watcher.
+    tree = tmp_path / "inst" / "scripts"
+    tree.mkdir(parents=True)
+    shutil.copy(POLLER, tree / RETIRED)
+    shutil.copy(INSTALLER, tree / "install_dep_watcher.sh")
+
+    # 2. The deployed payload — the resolver's fallback root.
+    plugins = home / ".hermes" / "plugins" / "hscc_daemon"
+    plugins.parent.mkdir(parents=True)
+    shutil.copytree(os.path.join(REPO, "hscc_daemon"), plugins,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+
+    # 3. hermes_cli (the runtime package the poller imports) is planted under
+    #    the watcher's ~/.hermes/hermes-agent self-locate path IN THE FAKE
+    #    HOME, so card creation records to a sentinel and never opens a real
+    #    board db.
+    hk = home / ".hermes" / "hermes-agent" / "hermes_cli"
+    hk.mkdir(parents=True)
+    (hk / "__init__.py").write_text("")
+    rec = tmp_path / "kb_calls.jsonl"
+    (hk / "kanban_db.py").write_text(
+        _FAKE_KANBAN_DB.format(rec=str(rec)))
+
+    # 4. Fake gh (one labelled PR with the owner reviewer) and a fake
+    #    notifier binary (the desktop delivery's only external process) —
+    #    the two processes a card-creating pass would otherwise run live.
+    #    The notifier fake is named for what desktop.py resolves via
+    #    shutil.which on darwin; a stub on PATH swallows the delivery.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        "echo '[{\"number\":123,"
+        "\"title\":\"chore(deps): runtime bump - hermes-agent v1.0.2 -> v1.0.8\","
+        "\"url\":\"https://github.com/pom11/hscc/pull/123\","
+        "\"reviewRequests\":[{\"login\":\"pom11\"}]}]'\n")
+    gh.chmod(0o755)
+    notify = tmp_path / "notify.log"
+    notifier_name = "osascript" if sys.platform == "darwin" else "notify-send"
+    notifier = bin_dir / notifier_name
+    notifier.write_text(
+        '#!/bin/sh\n'
+        f'printf \'notifier %s\\n\' "$*" >> "{notify}"\n'
+        "exit 0\n")
+    notifier.chmod(0o755)
+
+    # 5. Install FROM the faketree (same _run shape as every test above: the
+    #    venv hermes stub swallows the cron registration).
+    venv_bin = home / ".hermes" / "hermes-agent" / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    hs = venv_bin / "hermes"
+    hs.write_text("#!/usr/bin/env bash\nexit 0\n")
+    hs.chmod(0o755)
+    env = {
+        "HOME": str(home),
+        "PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    inst = subprocess.run(
+        ["bash", str(tree / "install_dep_watcher.sh")],
+        capture_output=True, text=True, env=env, cwd=str(tmp_path),
+        timeout=60)
+    assert inst.returncode == 0, inst.stdout + inst.stderr
+    stub = home / ".hermes" / "scripts" / WRAPPER
+    stub_text = stub.read_text()
+    assert f'# HSCC-TARGET: {tree / RETIRED}' in stub_text
+    expected_plugins = 'PLUGINS = "%s"' % (home / ".hermes" / "plugins")
+    assert expected_plugins in stub_text
+
+    run_env = dict(env)  # NO PYTHONPATH key anywhere: the cron shell's shape.
+    assert "PYTHONPATH" not in run_env
+
+    # 6. Negative control — the ORIGINAL failure, on this exact tree.
+    old = tmp_path / "pre_fix_stub.py"
+    old.write_text(_OLD_STUB.format(target=str(tree / RETIRED)))
+    neg = subprocess.run([sys.executable, str(old)], cwd="/", env=run_env,
+                         capture_output=True, text=True, timeout=120)
+    assert neg.returncode != 0, neg.stdout + neg.stderr
+    assert "No module named 'hscc_daemon'" in neg.stderr, neg.stderr
+
+    # 7. The fixed chain: same env, generated stub, full pass.
+    run = subprocess.run([sys.executable, str(stub)], cwd="/", env=run_env,
+                         capture_output=True, text=True, timeout=180)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "PR #123" in run.stdout, run.stdout
+
+    calls = [json.loads(line) for line in rec.read_text().splitlines()]
+    by_event = {}
+    for c in calls:
+        by_event.setdefault(c["event"], []).append(c)
+    assert by_event["connect"][0]["board"] == "hscc", calls
+    task = by_event["create_task"][0]
+    assert task["title"] == "verify runtime dep bump — PR #123", task
+    assert task["idempotency_key"] == "dep-check-pr-123", task
+    assert task["assignee"] == "backend-engineer", task
+    assert by_event["commit"], "the pass must commit its own writes"
+    # workspace UPDATE rides the same connection (worktree pin).
+    assert any("worktree" in c["stmt"] for c in by_event["execute"]), calls
+
+    # The GAP-B-4 pass stamp: non-idle, ok, through the PLANTED payload
+    # (faketree has no cron_watchers — candidate 2, the plugins fallback).
+    stamp_file = home / ".hscc" / "state" / "dep_pr_watcher.json"
+    assert stamp_file.is_file(), run.stderr
+    stamped = json.loads(stamp_file.read_text())
+    assert stamped.get("idle") is False and stamped.get("cards") == 1, stamped
+
+    # Desktop delivery fired — into the FAKE notifier, not the operator's.
+    assert notify.is_file() and "HSCC dep-check" in notify.read_text()

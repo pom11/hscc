@@ -4679,6 +4679,152 @@ def _head_check_run_state(repo, head_sha, runner=None):
     return "waiting"
 
 
+#: GitHub's own annotation wording for the 0-step capacity kill, measured
+#: 2026-12-22 on the macOS arm64 runner-acquisition starvation (jobs queued
+#: with no runner, cancelled at ~901 s, ZERO steps): "The job was not
+#: acquired by Runner of type hosted even after multiple attempts" and
+#: "Due to capacity constraints, jobs targeting macOS arm64 runners may
+#: experience longer queue times." Either marker, on a 0-step cancelled
+#: job, proves the kill is GitHub-side capacity — not a verdict about code.
+CAPACITY_KILL_MARKERS = ("capacity constraints", "not acquired")
+
+#: Labels a FAILED row must carry to be read as a DERIVED red — an
+#: aggregator restating the victims' kill instead of answering about the
+#: code. Measured on run 51093284439: ``legs`` says "a leg job was
+#: cancelled/timeout (matrix result abandoned) — no step reported; a
+#: capacity kill, not a test failure — re-run the leg" and ``compile``
+#: says "Apple build inputs changed but the compile did not succeed
+#: (abandoned)". GitHub reports the needs-result of a never-acquired job
+#: as `abandoned`, so both wording pairs pin that. Any other FAILED row —
+#: including a "Process completed with exit code 1." alone — stays a
+#: genuine red: this never masks a failure that answered.
+DERIVED_RED_MARKERS = ("a capacity kill", "did not succeed (abandoned)")
+
+#: Re-runs a claim may buy against capacity kills. Beyond the cap the
+#: red-ci hand-back runs unchanged — the reviewer decides, not the queue.
+CAPACITY_RERUN_MAX_TRIES = 3
+
+#: in_flight field counting the re-runs already spent on THIS claim. A new
+#: claim (fresh push, fresh gate) starts at 0 — the loop is bounded per
+#: claim, never fleet-wide.
+CAPACITY_RERUN_KEY = "capacity_reruns"
+
+
+def _run_job_slug(html_url):
+    """``(run_id, job_id)`` from a check-run's html_url, or None.
+
+    An Actions job's check-run carries ``.../actions/runs/<run_id>/job/
+    <job_id>`` (measured 2026-12-22); the check-run id IS the job id, so
+    the annotations endpoint is addressed with the same number.
+    """
+    match = re.search(r"/actions/runs/(\d+)/job/(\d+)", str(html_url or ""))
+    return (match.group(1), match.group(2)) if match else None
+
+
+def _gh_json(args, runner):
+    """One ``gh api`` read parsed as JSON; None when unreadable."""
+    proc = _gh(args, None, runner)
+    if proc is None or proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout or "")
+    except (TypeError, ValueError):
+        return None
+
+
+def _job_has_steps(job):
+    """True when a job record reports at least one step."""
+    steps = job.get("steps")
+    return isinstance(steps, list) and len(steps) > 0
+
+
+def _capacity_kill_job_ids(repo, head_sha, runner=None):
+    """Jobs to RE-RUN when this head's red is a pure 0-step capacity kill.
+
+    Answers a sorted ``[(run_id, job_id), ...]`` — empty when the red is
+    NOT a pure capacity kill, None when a read needed for the verdict is
+    unreadable (fail-closed: an unprovable attribution grades red, it
+    never re-runs on faith).
+
+    The measured kill (t_42c0bb91, run 51093284439): the rollup's FAILED
+    row is the needs-aggregator — the actual starvation is a sibling job
+    CANCELLED with ZERO steps carrying ``CAPACITY_KILL_MARKERS``. So a
+    red is a pure capacity kill exactly when every non-success,
+    non-skipped job of every involved run is either (a) such a victim or
+    (b) a FAILED aggregator labelled derived by ``DERIVED_RED_MARKERS``.
+    A non-success job with a step that actually answered is a genuine
+    failure — a 0-step never-acquired job can never be one — and grades
+    red immediately: nothing here masks a real failure, and a cancelled
+    row this rule cannot attribute (an operator's Cancel, say) does too.
+    """
+    if not head_sha:
+        return None
+    body = _gh_json(["api", f"repos/{repo}/commits/{head_sha}/check-runs",
+                     "--per-page", "100"], runner)
+    rows = body.get("check_runs") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        return None
+    involved = {}
+    for row in rows:
+        if _check_outcome(row) not in ("fail", "cancelled"):
+            continue
+        slug = _run_job_slug(row.get("html_url"))
+        if slug is None:
+            return []          # a non-Actions red is never a capacity kill
+        involved.setdefault(slug[0], []).append(slug[1])
+    if not involved:
+        return []              # nothing non-green on this head to attribute
+    victims = []
+    for run_id in sorted(involved):
+        jobs = _gh_json(["api", f"repos/{repo}/actions/runs/{run_id}/jobs",
+                         "--per-page", "100"], runner)
+        items = jobs.get("jobs") if isinstance(jobs, dict) else None
+        if not isinstance(items, list):
+            return None        # the run's own jobs ARE the verdict — unreadable
+        for job in items:
+            if not isinstance(job, dict) or job.get("id") is None:
+                return None
+            conclusion = str(job.get("conclusion") or "").upper()
+            if conclusion in _PASSING_CONCLUSIONS:
+                continue
+            annotations = _gh_json(
+                ["api", f"repos/{repo}/check-runs/{job['id']}/annotations"],
+                runner)
+            if not isinstance(annotations, list):
+                return None    # the label is the whole question — unreadable
+            texts = [str(a.get("message") or "").lower()
+                     for a in annotations if isinstance(a, dict)]
+            if (conclusion == CANCELLED_CONCLUSION and not _job_has_steps(job)
+                    and any(any(marker in text for marker
+                                in CAPACITY_KILL_MARKERS)
+                            for text in texts)):
+                victims.append((run_id, str(job["id"])))
+                continue
+            if conclusion == "FAILURE" and any(
+                    any(marker in text for marker in DERIVED_RED_MARKERS)
+                    for text in texts):
+                continue       # a derived aggregator: it answers nothing itself
+            return []          # a non-green job with an own answer: grade red
+    return sorted(victims) if victims else []
+
+
+def _rerun_capacity_kills(project, cfg, entry, candidates, cwd, gh_runner,
+                          log):
+    """Re-issue ``gh run rerun`` for the capacity victims of a graded run.
+
+    One call per victim job (``gh run rerun <run-id> --job <job-id>``).
+    A rejected re-run is NOT a CI verdict — it is logged, costs a try
+    like any other, and leaves the next tick to decide.
+    """
+    for run_id, job_id in candidates:
+        proc = _gh(["run", "rerun", str(run_id), "--job", str(job_id)],
+                   cwd, gh_runner)
+        if proc is None or proc.returncode != 0:
+            log(f"merge-queue {project}: PR #{entry['pr']} capacity re-run "
+                f"gh run rerun {run_id} --job {job_id} was rejected: "
+                f"{_tail(proc.stderr if proc else '', 3)}", "WARN")
+
+
 def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                         state_path, cwd, git_runner, gh_runner, handback,
                         log, ci_since=None, pre_push_sha=None):
@@ -4790,6 +4936,37 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
             "The project gates passed locally and the queue pushed this head, "
             "but the repository's own checks failed on the result.\n\n"
             f"{resolve_instructions(entry.get('branch'), base)}\n")
+        # 0-step capacity-annotated cancels are GitHub-side runner
+        # starvation (t_42c0bb91), not a verdict: re-run the victim jobs
+        # and keep the claim, bounded per claim. Anything else — a job
+        # whose steps answered, an unattributable cancel, an unreadable
+        # probe — is graded red exactly as before: this never masks a
+        # genuine failure.
+        tries = int(entry.get(CAPACITY_RERUN_KEY) or 0)
+        candidates = _capacity_kill_job_ids(cfg["repo"], head_sha,
+                                            runner=gh_runner) or []
+        if candidates and tries < CAPACITY_RERUN_MAX_TRIES:
+            _rerun_capacity_kills(project, cfg, entry, candidates, cwd,
+                                  gh_runner, log)
+            _update_flight(state_path, project, pr,
+                           **{CAPACITY_RERUN_KEY: tries + 1})
+            log(f"merge-queue {project}: PR #{pr} red on the pushed head is a "
+                f"pure 0-step capacity kill ({len(candidates)} job(s)); "
+                f"re-ran them, try {tries + 1}/"
+                f"{CAPACITY_RERUN_MAX_TRIES} — holding the claim", "WARN")
+            # A re-run buys a fresh CI window: re-stamp `since` so the
+            # budget belongs to the attempt just issued, not to the kill.
+            _hold_ci_pending(state_path, project, entry, head_sha=head_sha,
+                             base=base, since=_now_iso(), log=log,
+                             pre_push_sha=pre_push_sha)
+            return {"pr": pr, "result": CI_PENDING_STAGE,
+                    "capacity_rerun": len(candidates),
+                    "capacity_try": tries + 1}
+        if tries:
+            body += (f"\nThe queue already spent {tries}/"
+                     f"{CAPACITY_RERUN_MAX_TRIES} capacity re-run tries on "
+                     "this head and the red is still standing — surfacing "
+                     "to the reviewer.\n")
         _finish(None, project, state_path, None, "red-ci", entry,
                 head_sha=head_sha, log=log)
         _handback(entry, cfg, body, handback, gh_runner, log=log,
