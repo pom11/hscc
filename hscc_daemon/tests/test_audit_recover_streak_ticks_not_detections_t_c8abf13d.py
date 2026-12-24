@@ -1,12 +1,13 @@
 """AUDIT t_c8abf13d F1 repro: the recovery streak must count fresh probe
 DETECTIONS, not recovery TICKS.
 
-REPRO CONVENTION (reviewer 18:5x). A repro test asserts the CORRECT behaviour
-and carries ``xfail(strict=True)``: it is green while the defect stands (an
-expected failure) and the day a fix lands it turns XPASS -> hard leg failure,
-which is exactly when the marker gets deleted. Do NOT soften an assertion here
-to make a fix PR comfortable — a weakened repro is how a defect gets
-re-introduced green.
+FIXED (AUDIT t_c8abf13d F1, 2026-12-24 fix PR): the consume-on-new-stamp gate
+landed in ``recover_engine_wedge`` and the ``xfail(strict=True)`` markers came
+off — these assertions are now the live law, not an expected failure. Do NOT
+soften an assertion here — a weakened repro is how a defect gets re-introduced
+green. (Convention for live repros: assert the CORRECT behaviour under
+``xfail(strict=True)``; the marker gets deleted exactly when a fix flips the
+case XPASS-red.)
 
 The law being asserted (read code, recover.py:17, 49-54, 63-65):
 ``RECOVER_CONSECUTIVE_WEDGES`` means "fire only after N CONSECUTIVE **checks**
@@ -16,12 +17,14 @@ recovery 'check' corresponds to one probe check". So one probe verdict, however
 many recovery ticks read it, is ONE detection, and nothing may be stopped until
 three DISTINCT verdicts have arrived.
 
-What the code does today (recover.py:377-381 consumption, :403-404 increment):
-every call re-reads the latest ``engine_wedge`` stream and increments
-``_recover_units[key]["wedge_streak"]`` for every wedged unit on EVERY call,
-with no comparison of the stream's ``last_check`` stamp against the last
-consumed one — so a byte-identical, never-refreshed stream advances the streak
-once per recovery-loop tick and fires a container stop off a single detection.
+What the code used to do (pre-fix recover.py:377-381 consumption, :403-404
+increment): every call re-read the latest ``engine_wedge`` stream and
+incremented ``_recover_units[key]["wedge_streak"]`` for every wedged unit on
+EVERY call, with no comparison of the stream's ``last_check`` stamp against
+the last consumed one — so a byte-identical, never-refreshed stream advanced
+the streak once per recovery-loop tick and fired a container stop off a
+single detection. The fix made the consumer compare the stamp
+(consume-on-new-stamp); these two cases pin both halves of that law.
 
 Call law (SAFETY DIRECTIVE 12:5x): every actor here is an injected fake;
 nothing in this file shells out. subprocess.Popen/run are additionally
@@ -35,16 +38,6 @@ import pytest
 
 from hscc_daemon import recover
 
-# AUDIT t_c8abf13d F1: both cases below reproduce the live defect, so they FAIL
-# on an unfixed tree. xfail(strict=True) keeps the leg green while the defect
-# stands — and a fix flips XPASS -> hard error, forcing the marker to be deleted
-# exactly when the counting law is fixed.
-XFAIL = pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT t_c8abf13d F1: the recovery streak counts recovery ticks, "
-           "not fresh probe detections — one frozen verdict replayed 3x fires "
-           "a container stop (recover.py:403-404 never compares last_check)")
-
 # ── global process-spawn guard: NOTHING may fork/exec here ────────────────
 _spawn_calls = []
 
@@ -55,7 +48,6 @@ class _NoSpawn:
         raise AssertionError(f"real spawn attempted: {a!r}")
 
 
-@XFAIL
 def test_frozen_stream_replay_must_not_fire_a_stop(monkeypatch, tmp_path):
     """F1: one probe verdict replayed to three recovery ticks must stop nothing."""
     monkeypatch.setattr(subprocess, "Popen", _NoSpawn)
@@ -123,12 +115,12 @@ def test_frozen_stream_replay_must_not_fire_a_stop(monkeypatch, tmp_path):
     assert _spawn_calls == []
 
 
-@XFAIL
 def test_consumer_compares_the_stream_stamp_before_counting():
     """F1 structure pin: the consumer must read the stream's stamp.
 
-    Retires by name: when the consume-on-new-stamp gate lands, the stamp
-    appears in the consumer, this XPASSes loudly and the marker comes off.
+    Landed with the fix: the consume-on-new-stamp gate is in the consumer,
+    the stamp comparison is visible in its source, and the xfail marker
+    came off. This case keeps the gate from being dropped silently.
     """
     import inspect
     src = inspect.getsource(recover.recover_engine_wedge)
