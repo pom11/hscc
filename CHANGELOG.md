@@ -11,6 +11,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.22.2] - 2026-12-24
+
+### Changed
+- **Hermes runtime pin v1.0.2 -> v1.0.8 (#991).** `hscc-bootstrap/runtime-versions.json` now pins `hermes-agent` `v1.0.8`. The carried kanban patch set rebases onto v1.0.8 without conflicts, and the hscc patch series is already contained upstream (bootstrap prints "already patched"). After upgrading, the gateway and REPLs run from the Hermes-managed environment under `$HERMES_HOME/installs/`; check that the memory provider initialises there.
+
+### Fixed
+* memori_byodb augmentation failures now log the exception CLASS and message —
+  the 2026-12-21 proxy outage's 'Local LLM augmentation failed:' lines were
+  empty because several aiohttp connection errors str() to ''
+* a turn whose extraction fails on a connection error is spooled and
+  re-extracted when a later turn reaches the endpoint; the spool is bounded
+  (20 turns, 3 attempts each, oldest dropped at cap) so an outage can no
+  longer silently erase every capture with no retry
+* **A 0-step capacity-annotated cancel re-runs instead of grading red.**
+  Measured 2026-12-22 (t_42c0bb91): macOS arm64 leg jobs queued with no
+  runner are cancelled by GitHub at ~901 s with ZERO steps and GitHub's
+  own capacity annotations, while the rollup's FAILED row is only the
+  needs-aggregator restating that kill. The queue now probes the
+  confirmed head's per-run jobs and their annotations: when every
+  non-green job is such a victim or a self-labelled derived aggregator,
+  it re-runs the victims (`gh run rerun <run-id> --job <job-id>`) and
+  holds the claim, up to 3 tries per claim — beyond the cap the red-ci
+  hand-back runs unchanged, naming the spent tries. Any job whose steps
+  actually answered, a cancelled row the rule cannot attribute, or an
+  unreadable probe grades red immediately: the mask-a-real-failure
+  face stays closed, and the 24 h wait-list drop law is untouched.
+* hscc-dep-watcher: the generated stub now resolves `hscc_daemon` itself (target
+  tree first, installed plugins dir as fallback), so a cron shell without
+  PYTHONPATH — the shape only the daemon's launchd plist escapes — can no
+  longer crash `ensure_cards` on its `board_pin` import. The 08:00 job failed
+  10 consecutive passes this way while the watcher-side fix sat merged but
+  unpulled in the checkout the stub pointed at (merged-not-live).
+* install_dep_watcher.sh: install-time TARGET resolution prefers the
+  brew-installed tree (`<brew --prefix hscc>/libexec/hscc/scripts`, which the
+  formula ships whole) over the invoking checkout, so `brew upgrade` — the
+  same event that redeploys `~/.hermes/plugins` — moves the live job. Source
+  installs without the formula keep the checkout target.
+* CI: the `pytest-legs` leg matrix runs `max-parallel: 1`, one concurrent leg
+  job at a time. Since the hscc_daemon split each run requests two macos
+  runners simultaneously, and t_42c0bb91 measured 5 of 8 daemon-half attempts
+  cancelled at 901 s with 0 steps (macos runner-acquisition starvation, no
+  runner ever acquired) against ~20% per-run pre-split. Serialising costs
+  ~7 min of wall time in the worst case and takes the macos kill exposure back
+  to one request per run; `fail-fast: false` is unchanged, so every selected
+  leg still reports its own verdict.
+
+### Verified
+* Hermetic end-to-end test: installer-generated stub, EMPTY PYTHONPATH,
+  tmp HOME, fake gh/hermes_cli/notifier — full card-creating pass records
+  board=hscc, idempotency key, stamp and desktop delivery all under tmp; a
+  negative control runs the pre-fix stub on the same tree and demands the
+  original ModuleNotFoundError. 38/38 green in
+  scripts/tests/test_install_dep_watcher.py + test_dep_pr_watcher.py on the
+  hermes venv interpreter under a sealed HOME.
+* The workflow parses and the rendered `leg` job reads
+  `strategy: {fail-fast: False, max-parallel: 1, matrix: {include: ...}}`
+  (PyYAML render, job order still `select, leg, alone-sweep, legs`).
+* New pin `test_the_leg_matrix_serialises_at_one_parallel_job` bites on all
+  three mutations — key dropped, value changed to 2, key moved out of the leg
+  job slice — with the unmutated copy green; the full pin file is
+  26/26 in `.github/scripts/tests/test_pytest_legs_workflow.py`.
 ## [2.22.1] - 2026-12-22
 
 ### Added
