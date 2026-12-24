@@ -74,10 +74,6 @@ def _run_script(script: str, *args: str, cwd: Path):
 
 # ── F-1: commit-msg must fail CLOSED like every sibling guard ───────────────
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F1: commit-msg with "
-                   "no PATH-visible python exits 0 — message unscanned, "
-                   "trailer unstripped (pre-commit fails closed on the same "
-                   "shape)")
 def test_f1_commit_msg_must_fail_closed_without_python_on_path(tmp_path):
     def fresh_msg() -> Path:
         m = tmp_path / f"MSG-{os.urandom(4).hex()}"
