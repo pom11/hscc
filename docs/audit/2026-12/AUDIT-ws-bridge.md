@@ -281,12 +281,15 @@ severity UNVERIFIED by design.
 
 Fixed on this branch (repro markers deleted, tests green): **F1** (per-project
 hook registries + surfaced refusals), **F2** (dead feeds release the attach
-claim; the serve-RESPAWN half stays unfixed — daemon-lifecycle judgment),
+claim — and the serve-RESPAWN half fixed on t_faad6df3: a dead supervised
+chain is detected on the next mount touch, re-spawned deliberately via
+`_respawn_serve()`, and its mounts are torn down and re-established natively;
+failed respawn falls back to the honest serve-DOWN state),
 **F3** (incremental backfill), **F4** (hello carries `oldest_seq`), **F7**
 (protocol violations close 1002 in-session), **F8** (1005/1006 never sent).
 LEFT by design judgment: **F5** (needs a durable seq epoch watermark or a
 wire epoch/reset field), **F6** (needs a tmux-turn tracking + interrupt
-subsystem), **F2**-respawn. F9 stays docs-only (UNVERIFIED).
+subsystem). F9 stays docs-only (UNVERIFIED).
 
 ## Non-findings checked and cleared
 

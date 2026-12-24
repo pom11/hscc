@@ -18,6 +18,12 @@ across process bounces needs a durable epoch watermark or a wire
 epoch/reset field — design judgment) and F6 (stopping a tmux-delivered
 turn needs a new tracking + interrupt subsystem — design judgment).
 
+FIX PASS 2 (t_faad6df3, 2026-12-24): the LEFT serve-respawn half of F2
+is fixed — a dead supervised chain is detected on the next mount touch,
+re-spawned deliberately, and the mounts are torn down and re-established
+natively (_respawn_serve, gateway_bridge.py); the two serve-respawn law
+tests below pin it, markers deleted (green).
+
 F9 (blocking work on the socket thread) is UNVERIFIED by design — the
 audit ships no timing repro for it, so none exists here either.
 
@@ -278,7 +284,13 @@ def test_f2_no_serve_respawn_path_exists():
     lifecycle flag is one-way between boots. These assertions are correct
     behaviour as-is (start leaves it False; shutdown() clears it) — the
     finding is the ABSENCE of any re-invocation of start_serve, which no
-    assertion can pin. Stays green, unmarked, by design."""
+    assertion can pin. Stays green, unmarked, by design.
+
+    FIX-NOTE (t_faad6df3): the ABSENCE has since been fixed —
+    _respawn_serve() re-invokes start_serve deliberately when the
+    supervised chain dies; the two law tests above pin that behaviour.
+    This test still holds, unchanged: start leaves the claim False and
+    shutdown() takes it down one-way."""
     assert bridge._serve_up is False
     # shutdown() clears the flag but cannot restore it — assert that reset is
     # one-way for the module's own consumers between boots:
@@ -294,6 +306,7 @@ class _FakeServeProc:
 
     def __init__(self):
         self.rc = None
+        self.pid = 424242             # real Popen has one (start_serve logs it)
 
     def poll(self):
         return self.rc
@@ -371,14 +384,6 @@ def _arm_hermetic_start(monkeypatch):
     return spawns, spawned
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F2 (serve-respawn "
-                   "half): a supervised serve that dies mid-life is never "
-                   "re-spawned and its mounts are never deliberately "
-                   "remounted — start_serve is invoked exactly once per API "
-                   "boot (api_server.py:1573), the reuse gate "
-                   "(gateway_bridge.py:578-588) never consults the "
-                   "supervised proc, and _serve_up stays True over a dead "
-                   "chain")
 def test_f2_dead_supervised_serve_must_respawn_and_remount_natively(monkeypatch):
     """LAW (F2 second half): when the supervised serve chain dies, the next
     mount touch must re-spawn it and DELIBERATELY re-establish the mounts
@@ -428,11 +433,6 @@ def test_f2_dead_supervised_serve_must_respawn_and_remount_natively(monkeypatch)
     assert len(created) == 2 and len(spawns) == 1
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_dc2cb205 F2 (serve-respawn "
-                   "half): when a dead supervised serve cannot be re-spawned, "
-                   "the bridge keeps claiming _serve_up True and keeps the "
-                   "stale mounts — no honest fall-back to the serve-down "
-                   "state exists because no death-detection path exists")
 def test_f2_failed_serve_respawn_must_fall_back_to_honest_serve_down_state(
         monkeypatch):
     """LAW: a supervised serve found dead that then FAILS to re-spawn must

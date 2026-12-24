@@ -499,6 +499,67 @@ def _serve_token_value() -> Optional[str]:
         return _serve_token
 
 
+def _supervised_serve_dead() -> bool:
+    """True when the supervised process has exited.
+
+    The supervised process is the serve's WATCHDOG (``_spawn_serve`` returns
+    the watchdog's Popen — the serve is one level down); a watchdog whose
+    ``poll()`` answers non-None is the in-process-detectable face of
+    "the serve chain we started is gone": the watchdog exits when the serve
+    it supervises exits, so serve-death surfaces here. An ADOPTED serve
+    (``start_serve``'s token-match path) leaves ``_serve_proc`` None —
+    we do not own that process, so we neither detect its death nor respawn
+    it; its regime stays the boot-time port-occupancy heal.
+    """
+    with _LOCK:
+        proc = _serve_proc
+    return proc is not None and proc.poll() is not None
+
+
+def _respawn_serve() -> bool:
+    """AUDIT t_dc2cb205 F2 (serve-respawn half): the supervised chain died
+    mid-life — re-spawn it DELIBERATELY instead of waiting for the dead-feed
+    repair path (F2's first half) to notice per-driver.
+
+    Every mount over a dead serve is a stale mount, and the bridge — not
+    each driver's reader loops — owns the decision to tear them down:
+    stop the mounted drivers, forget the mounts (the next
+    ``ensure_mounted`` per project re-establishes them against the fresh
+    serve), clear the per-project mount-failure backoff (failures earned
+    under the old serve must not rate-limit mounts on the new one), then
+    re-invoke ``start_serve()``. The minted token and port are reused, so
+    a respawn needs no driver-config change, and ``start_serve``'s
+    port-occupancy heal covers the serve-outlived-its-watchdog shape
+    (adopting an occupant that authenticates with OUR token, or clearing
+    a stale one).
+
+    Returns True only when a fresh serve is verified reachable. On any
+    other outcome everything is left in the honest serve-DOWN state — the
+    degraded-tail / REST-fallback regime ``ensure_mounted`` already owns.
+    NEVER raises into the caller.
+    """
+    global _serve_up, _drivers
+    with _LOCK:
+        drivers = list(_drivers.values())
+        _drivers = {}
+        _serve_up = False           # dead chain: the claim comes down first
+        _serve_proc = None
+        _MOUNT_FAIL_HW.clear()
+    log.warning("gateway-bridge: supervised serve chain is dead — stopping "
+                "%s mount(s) and re-spawning the sidecar", len(drivers))
+    for d in drivers:
+        try:
+            d.stop()
+        except Exception as exc:  # noqa: BLE001 — never raises
+            log.warning("gateway-bridge: stop driver during serve respawn: %r",
+                        exc)
+    try:
+        return start_serve()
+    except Exception as exc:  # noqa: BLE001 — fail-safe, per start_serve's own contract
+        log.warning("gateway-bridge: serve respawn attempt errored: %r", exc)
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # Driver mounts (lazy per-project, gated on the serve being up)
 # --------------------------------------------------------------------------- #
@@ -548,6 +609,12 @@ def ensure_mounted(project: str, registry_path: Optional[str] = None) -> None:
     mounting a dead driver would shadow it, see routes_ws._default_relay).
     """
     serve_up = is_serve_up()
+    if serve_up and _supervised_serve_dead():
+        # AUDIT t_dc2cb205 F2 (serve-respawn half): the supervised chain
+        # died mid-life — respawn deliberately and re-establish this
+        # project's mount fresh below. A failed respawn leaves serve_up
+        # False and falls through to the honest serve-DOWN branch.
+        serve_up = _respawn_serve()
     if not serve_up:
         if not _tmux_repl_present(project):
             return
