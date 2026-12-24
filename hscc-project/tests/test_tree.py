@@ -112,6 +112,7 @@ nodes:
   - name: checkout
     kind: effort
     parent: shop-eu
+    uses: []
 """)
     t = tree.load_tree(str(tp), registry_names=[])
     got = {r.name: r.mode for r in t.resources_for("checkout")}
@@ -123,21 +124,27 @@ nodes:
 # --------------------------------------------------------------------------- #
 
 @pytest.mark.parametrize("fragment, needle", [
-    ("nodes:\n  - name: a\n    kind: widget\n", "kind"),
-    ("nodes:\n  - name: a\n", "kind"),                       # kind missing
-    ("nodes:\n  - name: a\n    kind: umbrella\n    parrot: x\n", "parrot"),
-    ("nodes:\n  - name: a\n    kind: umbrella\n  - name: a\n    kind: umbrella\n", "duplicate"),
+    ("version: 1\nnodes:\n  - name: a\n    kind: widget\n", "kind"),
+    ("version: 1\nnodes:\n  - name: a\n", "kind"),                       # kind missing
+    ("version: 1\nnodes:\n  - name: a\n    kind: umbrella\n    parrot: x\n", "parrot"),
+    ("version: 1\nnodes:\n  - name: a\n    kind: umbrella\n  - name: a\n    kind: umbrella\n", "duplicate"),
     ("version: [oops]\nnodes: []\n", "version"),
     ("version: 2\nnodes: []\n", "version"),
-    ("nodes: {}\n", "nodes"),
-    ("nodes: []\nparents: []\n", "parents"),
-    ("nodes: []\ngarbage: 1\n", "garbage"),
+    ("version: 1\nnodes: {}\n", "nodes"),
+    ("version: 1\nnodes: []\nparents: []\n", "parents"),
+    ("version: 1\nnodes: []\ngarbage: 1\n", "garbage"),
 ])
 def test_malformed_documents_are_refused(tmp_path, fragment, needle):
     _, tp = seed(tmp_path, tree_text=fragment)
     with pytest.raises(tree.TreeError) as ei:
         tree.load_tree(str(tp), registry_names=[])
     assert needle in str(ei.value).lower()
+
+
+def test_missing_version_is_refused(tmp_path):
+    _, tp = seed(tmp_path, tree_text="nodes: []\n")
+    with pytest.raises(tree.TreeError, match="version"):
+        tree.load_tree(str(tp), registry_names=[])
 
 
 def test_newer_version_is_reported_as_such(tmp_path):
@@ -159,6 +166,7 @@ nodes:
   - name: checkout
     kind: effort
     parent: ghost
+    uses: []
 """)
     with pytest.raises(tree.TreeError, match="ghost"):
         tree.load_tree(str(tp), registry_names=[])
@@ -282,18 +290,19 @@ def test_registry_dependency_errors_stay_registry_errors(tmp_path):
 
 def test_save_round_trips_byte_stable(tmp_path):
     reg, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=registry_names(reg))
+    names = registry_names(reg)
+    t = tree.load_tree(str(tp), registry_names=names)
     tree.save_tree(t, str(tp))
     first = tp.read_bytes()
-    again = tree.load_tree(str(tp), registry_names=registry_names(reg))
+    again = tree.load_tree(str(tp), registry_names=names)
     tree.save_tree(again, str(tp))
     assert tp.read_bytes() == first  # idempotent — re-save changes nothing
 
 
 def test_save_creates_backup_of_previous_bytes(tmp_path):
-    _, tp = seed(tmp_path)
+    reg, tp = seed(tmp_path)
     original = tp.read_bytes()
-    t = tree.load_tree(str(tp), registry_names=[])
+    t = tree.load_tree(str(tp), registry_names=registry_names(reg))
     t.nodes.append(tree.Node(name="extra", kind="umbrella"))
     tree.save_tree(t, str(tp))
     bak = tp.with_name(tp.name + ".bak")
@@ -302,13 +311,14 @@ def test_save_creates_backup_of_previous_bytes(tmp_path):
 
 
 def test_save_is_atomic_no_temp_litter_and_tree_survives(tmp_path):
-    _, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=[])
+    reg, tp = seed(tmp_path)
+    t = tree.load_tree(str(tp), registry_names=registry_names(reg))
     tree.save_tree(t, str(tp))
-    leftovers = [p.name for p in tp.parent.iterdir() if p.name.startswith("tree.yaml.")]
+    # the sanctioned backup may exist; any OTHER tree.yaml.* sibling
+    # (a leaked temp file) must not
+    leftovers = [p.name for p in tp.parent.iterdir()
+                 if p.name.startswith("tree.yaml.") and p.name != "tree.yaml.bak"]
     assert leftovers == []
-    # a .tmp sibling must never linger under any name
-    assert (tmp_path / "tree.yaml.tmp") not in list(tmp_path.iterdir())
 
 
 def test_save_refuses_to_rewrite_a_broken_file(tmp_path):
@@ -348,11 +358,12 @@ def test_release_law_registry_bytes_identical_through_tree_lifecycle(tmp_path):
     """Tree use NEVER touches the registry file — not one byte."""
     reg, tp = seed(tmp_path)
     before = reg.read_bytes()
+    names = registry_names(reg)
 
-    t = tree.load_tree(str(tp), registry_names=registry_names(reg))
+    t = tree.load_tree(str(tp), registry_names=names)
     t.nodes.append(tree.Node(name="ship", kind="umbrella"))
     tree.save_tree(t, str(tp))
-    t2 = tree.load_tree(str(tp), registry_names=registry_names(reg))
+    t2 = tree.load_tree(str(tp), registry_names=names)
     assert t2.parents == {"shop-api": "shop", "shop-app": "shop"}
 
     assert reg.read_bytes() == before
@@ -411,19 +422,23 @@ class Backend:
     """Fake lock backend: records every claim the gate attempts."""
 
     def __init__(self, status):
-        self.status = status
+        self.status_value = status
         self.claimed = []
 
-    def __call__(self):
-        return self.status
+    def status(self):
+        return self.status_value
 
     def claim(self, resource, task):
         self.claimed.append((resource, task))
 
 
+def _loaded_tree(tmp_path):
+    reg, tp = seed(tmp_path)
+    return tree.load_tree(str(tp), registry_names=registry_names(reg))
+
+
 def test_release_law_claim_refused_when_backend_reports_not_running(tmp_path):
-    _, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=[])
+    t = _loaded_tree(tmp_path)
     b = Backend("not_running")
     with pytest.raises(tree.ResourceLockError, match="not running"):
         tree.claim_resource_lock(t, "staging", "t_deadbeef", backend=b)
@@ -432,23 +447,20 @@ def test_release_law_claim_refused_when_backend_reports_not_running(tmp_path):
 
 def test_release_law_lock_check_fails_closed_with_no_backend(tmp_path):
     """No backend wired (patched Hermes never detected) => refuse, don't guess."""
-    _, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=[])
+    t = _loaded_tree(tmp_path)
     with pytest.raises(tree.ResourceLockError, match="not running"):
         tree.claim_resource_lock(t, "staging", "t_deadbeef", backend=None)
 
 
 def test_claim_allowed_only_when_backend_running_and_resource_claims_lock(tmp_path):
-    _, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=[])
+    t = _loaded_tree(tmp_path)
     b = Backend("running")
     assert tree.claim_resource_lock(t, "staging", "t_deadbeef", backend=b) is True
     assert b.claimed == [("staging", "t_deadbeef")]
 
 
 def test_operator_only_resource_is_never_claimable(tmp_path):
-    _, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=[])
+    t = _loaded_tree(tmp_path)
     b = Backend("running")
     with pytest.raises(tree.ResourceLockError, match="operator-only"):
         tree.claim_resource_lock(t, "production", "t_deadbeef", backend=b)
@@ -456,8 +468,7 @@ def test_operator_only_resource_is_never_claimable(tmp_path):
 
 
 def test_unknown_resource_is_refused_before_the_backend_is_consulted(tmp_path):
-    _, tp = seed(tmp_path)
-    t = tree.load_tree(str(tp), registry_names=[])
+    t = _loaded_tree(tmp_path)
     b = Backend("running")
     with pytest.raises(tree.ResourceLockError, match="ghost"):
         tree.claim_resource_lock(t, "ghost", "t_deadbeef", backend=b)
