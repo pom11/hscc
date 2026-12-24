@@ -1,5 +1,6 @@
-"""ensure_memori_sdk: the memori SDK must exist in the environment the LIVE
-launcher runs (t_4b0e7956, scoped by the 1076 send-back).
+"""ensure_memori_sdk: the named five-package set must exist in the environment
+the LIVE launcher runs (t_4b0e7956, scoped by the 1076 send-back; the set
+extended with orchpad by t_28e86fe7).
 
 The law (reviewer, PR 1076): resolve ONLY the install the runtime checkout's
 launcher selects — `<checkout>/.hermes/bin/hermes` published, install state
@@ -68,8 +69,22 @@ def _runtime_env(home: Path, checkout: Path, env: str = "e1") -> Path:
     return py
 
 
+#: The two probes a complete environment passes — the keys of FakeRunner.have.
+MODULES = ("memori.embeddings", "orchpad")
+
+
+def _have_both(run: "FakeRunner", py: Path) -> None:
+    for mod in MODULES:
+        run.have.add((str(py), mod))
+
+
 class FakeRunner:
-    def __init__(self, have: set[str], fail_install: bool = False):
+    """Answers the probe and install programs over a fake set of
+    (python, module) pairs. An install succeeds only for the pins it is
+    actually given: a set that omits orchpad never grants the orchpad
+    module, so a refused/skipped package stays visibly missing."""
+
+    def __init__(self, have: set[tuple[str, str]], fail_install: bool = False):
         self.have = set(have)
         self.fail_install = fail_install
         self.calls: list[list[str]] = []
@@ -77,11 +92,20 @@ class FakeRunner:
     def __call__(self, argv):
         self.calls.append(argv)
         if argv[-2:] == ["-c", "import memori.embeddings"]:
-            return subprocess.CompletedProcess(argv, 0 if argv[0] in self.have else 1, "", "")
+            ok = (argv[0], "memori.embeddings") in self.have
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
+        if argv[-2:] == ["-c", "import orchpad"]:
+            ok = (argv[0], "orchpad") in self.have
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, "", "")
         if "install" in argv:
             if self.fail_install:
                 return subprocess.CompletedProcess(argv, 1, "", "resolver said no")
-            self.have.add(argv[argv.index("--python") + 1] if "--python" in argv else argv[0])
+            py = argv[argv.index("--python") + 1] if "--python" in argv else argv[0]
+            for pin in argv:
+                if pin.startswith("memori=="):
+                    self.have.add((py, "memori.embeddings"))
+                elif pin.startswith("orchpad"):
+                    self.have.add((py, "orchpad"))
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(argv)
 
@@ -198,11 +222,14 @@ def test_report_only_never_installs(tmp_path):
     py = _runtime_env(tmp_path, checkout)
     run = FakeRunner(have=set())
     report = ems.ensure(tmp_path, apply=False, run=run, uv="uv", agent_dir=checkout)
-    assert report["environments"] == [{"python": str(py), "status": "missing"}]
+    assert report["environments"] == [{
+        "python": str(py), "status": "missing",
+        "missing_packages": ["memori", "orchpad"],
+    }]
     assert not any("install" in c for c in run.calls)
 
 
-def test_apply_installs_pinned_sdk_without_deps(tmp_path):
+def test_apply_installs_pinned_set_without_deps(tmp_path):
     checkout = _launcher_checkout(tmp_path)
     py = _runtime_env(tmp_path, checkout)
     run = FakeRunner(have=set())
@@ -216,7 +243,8 @@ def test_apply_installs_pinned_sdk_without_deps(tmp_path):
 def test_apply_leaves_a_present_env_untouched(tmp_path):
     checkout = _launcher_checkout(tmp_path)
     py = _runtime_env(tmp_path, checkout)
-    run = FakeRunner(have={str(py)})
+    run = FakeRunner(have=set())
+    _have_both(run, py)
     report = ems.ensure(tmp_path, apply=True, run=run, uv="uv", agent_dir=checkout)
     assert report["environments"] == [{"python": str(py), "status": "present"}]
     assert not any("install" in c for c in run.calls)
@@ -239,3 +267,118 @@ def test_pins_keep_protobuf_out():
     google-api-core; the local BYODB path never imports it."""
     assert not any(p.startswith("protobuf") for p in ems.PINS)
     assert "memori==3.3.6" in ems.PINS
+
+
+# ---------------------------------------------------------------------------
+# t_28e86fe7: the ensure set is FIVE named packages — orchpad included.
+
+
+def test_the_ensure_set_names_five_packages():
+    """The set stays NAMED in this module — no star, no wildcard index."""
+    assert len(ems.PINS) == 5
+    assert ems.MEMORI_PINS == ("memori==3.3.6", "faiss-cpu==1.16.0",
+                               "grpcio==1.85.3", "pyfiglet==1.0.4")
+    assert ems.ORCHPAD_PIN in ems.PINS
+    assert ems.ORCHPAD_PIN.startswith("orchpad @ git+https://")
+
+
+def test_orchpad_pin_matches_the_orchpad_installer():
+    """One pin, one owner: install_orchpad.py owns the orchpad tag; ensure
+    must never drift its own copy past it."""
+    import install_orchpad
+    assert ems.ORCHPAD_PIN == install_orchpad.PIN
+
+
+def test_env_missing_orchpad_is_reported_missing(tmp_path):
+    """The card's red-first row: memori present, orchpad absent, check only →
+    the env is NOT 'present', and the entry names orchpad."""
+    checkout = _launcher_checkout(tmp_path)
+    py = _runtime_env(tmp_path, checkout)
+    run = FakeRunner(have=set())
+    run.have.add((str(py), "memori.embeddings"))
+    report = ems.ensure(tmp_path, apply=False, run=run, uv="uv", agent_dir=checkout)
+    entry = report["environments"][0]
+    assert entry["status"] == "missing"
+    assert entry["missing_packages"] == ["orchpad"]
+    assert not any("install" in c for c in run.calls)
+
+
+def test_apply_repairs_an_env_that_only_lost_orchpad(tmp_path):
+    checkout = _launcher_checkout(tmp_path)
+    py = _runtime_env(tmp_path, checkout)
+    run = FakeRunner(have=set())
+    run.have.add((str(py), "memori.embeddings"))
+    report = ems.ensure(tmp_path, apply=True, run=run, uv="uv", agent_dir=checkout)
+    assert report["environments"][0]["status"] == "installed"
+    assert "missing_packages" not in report["environments"][0]
+    installs = [c for c in run.calls if "install" in c]
+    assert installs == [["uv", "pip", "install", "--quiet", "--python", str(py),
+                         "--no-deps", *ems.PINS]]
+    assert report["ok"] is True
+
+
+def test_orchpad_probe_imports_orchpad(tmp_path):
+    run = FakeRunner(have=set())
+    assert ems.has_orchpad(Path("/x/python"), run) is False
+    run.have.add(("/x/python", "orchpad"))
+    assert ems.has_orchpad(Path("/x/python"), run) is True
+
+
+def _refused_setup(tmp_path):
+    """A launcher env whose ``venv/bin`` is a symlink resolving OUTSIDE the
+    home — the spelling install_orchpad.package_install_refused (#997) exists
+    to catch. Returns (home, checkout, python)."""
+    home = tmp_path / "home"
+    outside = tmp_path / "shared"
+    (outside / "bin").mkdir(parents=True)
+    (outside / "bin" / "python").write_text("")
+    checkout = _launcher_checkout(home)
+    venv = home / "installs" / _key(checkout) / "environments" / "e1" / "venv"
+    venv.mkdir(parents=True)
+    (venv / "bin").symlink_to(outside / "bin")
+    _record_launcher_env(home, _key(checkout), "e1")
+    return home, checkout, venv / "bin" / "python"
+
+
+def test_refused_orchpad_is_never_installed_and_stays_reported(tmp_path, monkeypatch):
+    """#997 discipline: with HSCC_ORCHPAD_NO_PACKAGE set, an install target
+    that resolves OUTSIDE this run's home (the symlinked-venv spelling that
+    leaked orchpad into the LIVE venv) must not receive the orchpad pin.
+    memori (the row's own subject, installed into in-home managed envs) and
+    the refusal note keep the state visible instead of silently 'present'."""
+    home, checkout, py = _refused_setup(tmp_path)
+    monkeypatch.setenv("HSCC_ORCHPAD_NO_PACKAGE", "1")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    run = FakeRunner(have=set())
+    run.have.add((str(py), "memori.embeddings"))
+    report = ems.ensure(home, apply=True, run=run, uv="uv", agent_dir=checkout)
+    entry = report["environments"][0]
+    assert not any("install" in c for c in run.calls)
+    assert entry["status"] == "missing"
+    assert entry["missing_packages"] == ["orchpad"]
+    assert "HSCC_ORCHPAD_NO_PACKAGE" in entry["orchpad_refused"]
+    assert report["ok"] is True
+
+
+def test_refused_orchpad_stays_out_of_an_install_that_actually_runs(tmp_path, monkeypatch):
+    """Review round 1 / F1: the no-write arm above can never SEE the
+    exclusion — it returns before any install command exists. Here BOTH
+    packages are missing, so the write arm runs with a refused orchpad in
+    the missing set: exactly one install command, and it is MEMORI_PINS —
+    the orchpad pin is excluded from a live write, not just from a
+    no-op report. The env reads 'installed' (memori repaired), orchpad
+    still named and refused."""
+    home, checkout, py = _refused_setup(tmp_path)
+    monkeypatch.setenv("HSCC_ORCHPAD_NO_PACKAGE", "1")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    run = FakeRunner(have=set())          # memori AND orchpad both absent
+    report = ems.ensure(home, apply=True, run=run, uv="uv", agent_dir=checkout)
+    installs = [c for c in run.calls if "install" in c]
+    assert installs == [["uv", "pip", "install", "--quiet", "--python", str(py),
+                         "--no-deps", *ems.MEMORI_PINS]]
+    assert ems.ORCHPAD_PIN not in installs[0]
+    entry = report["environments"][0]
+    assert entry["status"] == "installed"
+    assert entry["missing_packages"] == ["orchpad"]
+    assert "HSCC_ORCHPAD_NO_PACKAGE" in entry["orchpad_refused"]
+    assert report["ok"] is True
