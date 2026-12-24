@@ -69,7 +69,7 @@ def test_the_roster_this_covers_is_the_runners_own_roster():
     assert leg_select.roster() == _roster_from_runner()
     # Non-vacuity: an empty or one-element parse would make every loop below
     # pass while covering nothing.
-    assert len(leg_select.roster()) == 12, leg_select.roster()
+    assert len(leg_select.roster()) == 13, leg_select.roster()
 
 
 @pytest.mark.parametrize("leg", leg_select.roster())
