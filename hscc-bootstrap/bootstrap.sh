@@ -816,7 +816,19 @@ else
     # carrier that was already there, which is precisely how the 0014 gap
     # stayed invisible (docs/audit/2026-12/AUDIT-bootstrap-doctor.md BD-3).
     if APPLY_H=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes 2>/dev/null); then
-      ok "hermes patches: $("$PYBIN" -c "import sys,json;print(json.loads(sys.argv[2]).get('status','unknown'))" _ "$APPLY_H" 2>/dev/null || echo 'applied (status unreadable)')"
+      APPLY_H_STATUS=$("$PYBIN" -c "import sys,json;print(json.loads(sys.argv[2]).get('status','unknown'))" _ "$APPLY_H" 2>/dev/null || echo 'applied (status unreadable)')
+      ok "hermes patches: $APPLY_H_STATUS"
+      # BD-5: a commit that just landed is NOT live in a running process.
+      # This stage patches the LIVE hermes checkout — including
+      # gateway/session_kanban.py, exactly what a carrier patch changes — and
+      # the run's only restart (restart_daemon.sh, further down) reloads
+      # com.hermes.hscc_daemon, never ai.hermes.gateway. So the fleet keeps
+      # executing pre-`git am` code while the `hermes runtime pin` row reads
+      # green on the subjects (it reads history, not the live process).
+      # Naming the reload is the smallest honest thing this stage can do.
+      if [ "$APPLY_H_STATUS" = "applied" ]; then
+        warn "fresh hermes carrier commits are NOT live in the RUNNING gateway — reload it before trusting a patched behaviour: launchctl kickstart -k gui/\$UID/ai.hermes.gateway"
+      fi
     else
       warn "hermes patch apply reported issues"
     fi
