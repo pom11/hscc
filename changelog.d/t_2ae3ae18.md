@@ -1,0 +1,6 @@
+kind: Fixed
+task: t_2ae3ae18
+
+* Merge queue: a live gate is no longer invisible. `~/.hscc/merge-queue/.gate-lifecycle/<project>.json` names the runner pid + start-time and the live leg wrappers + resolved pytest pids, republished atomically at runner start/finish and at every leg start/finish (`scripts/gate_lifecycle.sh`, opt-in via `GATE_LIFECYCLE_FILE` — set by the queue, silent for local runs). A queue gate had to die rc=143 under a worker session's wildcard-shaped kill sweep — a false red on the PR it was gating — before the fleet gave it a file to say who it was.
+* Worker hygiene made mechanical, not just prose: a new lint (`scripts/tests/test_worker_hygiene_lint.py`) keeps shipped shell/python surfaces free of any name-swept kill (zero tolerance, scanned across the runner's own DIRS roster; comments and quoted bare names stay legal), and the deployed kanban-worker skill now spells the kill rule as: explicit numeric pids from your own bookkeeping only, checked against the lifecycle publication first.
+* The rc=143 guard selftest no longer proves its point with the incident's own defect: it delivers the same TERM to the same inner bash per-pid through its own spawn tree instead of a name-pattern sweep that could not distinguish its target from a concurrent queue gate running the same script.

@@ -5,9 +5,20 @@
 #
 # Test A: a stand-in runner with the trap receives a per-pid SIGTERM -> log carries
 #         the "RECEIVED SIGTERM" note and the shell exits 143.
-# Test B: the EXACT incident shape — zsh -lic wrapper + `timeout 2400 bash <run_tests.sh>`
-#         + `pkill -f "bash <run_tests.sh>"`. Asserts (1) the note lands in the log,
-#         (2) the wrapper survives the sweep and reports inner rc=143 — the same
+# Test B: the incident's EFFECT, delivered per-pid — zsh -lic wrapper +
+#         `timeout 2400 bash <run_tests.sh>` + a TERM aimed at exactly the
+#         inner bash. The original incident was a name-pattern sweep, and
+#         a pattern like `pkill -f "bash <run_tests.sh>"` cannot tell this
+#         spawn from a concurrent queue gate running the same script —
+#         that is precisely why it is banned (t_2ae3ae18). The sweep's only
+#         effective victim was the inner bash anyway (the `zsh -lic`
+#         wrapper and the timeout child of it inherit the interactive
+#         shell's SIG_IGN on TERM, so the pattern's other matches were
+#         no-ops). Resolve OUR OWN two levels down — zsh's child is
+#         timeout, timeout's child is the inner bash — and signal that one
+#         pid. Same signal, same victim, zero reach past this spawn.
+#         Asserts (1) the note lands in the log,
+#         (2) the wrapper survives and reports inner rc=143 — the same
 #         survival that let the 03:38 workers jump straight to run2.
 #         The real runner is invoked with HSCC_TEST_PY=<sleep stub>, so no tests run.
 #
@@ -45,8 +56,14 @@ BLOG="$SCRATCH/B.log"
 zsh -lic "HSCC_TEST_PY='$SCRATCH/stubpy' timeout 2400 bash '$SUT' > '$BLOG' 2>&1; echo \"inner rc=\$?\" >> '$BLOG'" &
 zp=$!
 sleep 3
-pkill -f "bash $SUT" 2>/dev/null   # matches the timeout parent AND the inner bash; the
-                                  # zsh -lic wrapper ignores SIGTERM (incident behaviour)
+# Per-pid, own-subtree only (see the header): never a pattern.
+_timeout_pid="$(pgrep -P "$zp" | head -1)"
+_inner_pid=""
+[ -n "$_timeout_pid" ] && _inner_pid="$(pgrep -P "$_timeout_pid" | head -1)"
+if [ -z "$_inner_pid" ]; then
+  echo "TEST B: FAIL (inner bash never became our grandchild)"; fail=1
+fi
+kill -TERM "$_inner_pid" 2>/dev/null   # the incident's effective victim, by pid
 wait "$zp"; sleep 1
 if grep -q "RECEIVED SIGTERM" "$BLOG" && grep -q "inner rc=143" "$BLOG" \
    && ! grep -qE "^ALL GREEN|^FAILURES ABOVE" "$BLOG"; then

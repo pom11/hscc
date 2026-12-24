@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import signal
 import sqlite3
 import subprocess
@@ -715,6 +716,64 @@ def test_run_gate_returns_a_tri_state_verdict_not_a_bool(tmp_path,
     verdict, output = mq._run_gate("sh -c 'exit 7'", worktree, 42)
     assert verdict == "fail", verdict
     assert "BOOM" in output, output
+
+
+# ── gate lifecycle publication wiring (t_2ae3ae18) ──────────────────────────
+#
+# A queue gate is invisible to other sessions on the host except as a `ps`
+# row, and a worker's hygiene attempt (a wildcard-shaped kill sweep) reaped a
+# live gate with rc=143 — a false red on the PR it was gating. The gate-side
+# half (scripts/gate_lifecycle.sh + run_tests.sh, pinned by
+# scripts/tests/test_gate_lifecycle.py) publishes the runner + live-leg pids
+# at each leg start/finish; these cases pin the queue-side half: the queue
+# decides the path (a dotted sibling of the per-project worktrees, never
+# inside one) and hands it to the leg via the environment the writer reads.
+
+
+def test_gate_lifecycle_file_is_a_dotted_sibling_under_the_queue_root(tmp_path):
+    """Explicit root in, deterministic path out; a slash-leg name is flattened."""
+    p = mq.gate_lifecycle_file("hscc", root=str(tmp_path))
+    assert p == str(tmp_path / ".gate-lifecycle" / "hscc.json"), p
+    p2 = mq.gate_lifecycle_file("some/proj", root=str(tmp_path))
+    assert p2 == str(tmp_path / ".gate-lifecycle" / "some-proj.json"), p2
+
+
+def test_run_gate_hands_the_leg_the_lifecycle_path_it_was_given(tmp_path,
+                                                                monkeypatch):
+    """The opt-in is environmental: with it, env carries the pin; without,
+    the gate keeps inheriting the daemon's environment untouched."""
+    fake, calls = _fake_subprocess(popem=_exit_popem(0))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    pin = str(tmp_path / ".gate-lifecycle" / "hscc.json")
+    mq._run_gate("true", str(tmp_path), 42, lifecycle_file=pin)
+    _argv, kwargs = calls[0][:2]
+    assert kwargs.get("env") is not None
+    assert kwargs["env"].get("GATE_LIFECYCLE_FILE") == pin
+
+    fake2, calls2 = _fake_subprocess(popem=_exit_popem(0))
+    monkeypatch.setattr(mq, "subprocess", fake2)
+    mq._run_gate("true", str(tmp_path), 42)
+    _argv2, kwargs2 = calls2[0][:2]
+    assert "env" not in kwargs2 or kwargs2.get("env") is None, \
+        "an ungated run must not start rewriting the inherited environment"
+
+
+def test_both_production_gate_calls_publish(tmp_path):
+    """Every place the queue starts a gate names a lifecycle file.
+
+    A grep over the shipped module, not a behaviour run: the point is that
+    NO production leg can be re-wired back to silent by forgetting the kwarg
+    — the 07:38 posture is exactly a leg nobody could see.
+    """
+    src = pathlib.Path(mq.__file__).read_text(encoding="utf-8")
+    # The def itself is not a call; strip it, then every call site must carry
+    # the kwarg before the closing paren.
+    body = src[src.index("def _run_gate("):]
+    body = body[body.index("\n\n\n"):]
+    calls = re.findall(r"_run_gate\((?:[^()]|\([^()]*\))*\)", body)
+    assert len(calls) >= 2, calls
+    for c in calls:
+        assert "lifecycle_file=" in c, f"gate leg without a lifecycle publication: {c}"
 
 
 # ── gate process handling: scheduling posture, the orphan, and the evidence ──
@@ -3222,13 +3281,13 @@ def test_heartbeat_stops_the_moment_the_gate_leg_ends(tmp_path, monkeypatch):
 
     interval = 0.2
     monkeypatch.setattr(mq, "LIVENESS_STAMP_S", interval)
-    # Stub matches the real `_run_gate` signature, `cancel_check` and `on_start`
-    # included: a stub that silently absorbed `**kwargs` would keep passing if a
-    # parameter were renamed, and the real caller would then be the only thing
-    # that knows.
+    # Stub matches the real `_run_gate` signature, `cancel_check`, `on_start`
+    # and `lifecycle_file` included: a stub that silently absorbed `**kwargs`
+    # would keep passing if a parameter were renamed, and the real caller
+    # would then be the only thing that knows.
     monkeypatch.setattr(mq, "_run_gate",
                         lambda c, w, t, cancel_check=None,
-                        on_start=None: ("pass", ""))
+                        on_start=None, lifecycle_file=None: ("pass", ""))
 
     result = mq.tick(state_path=_state(tmp_path),
                      root=str(tmp_path / "queue"), registry_path=registry,
