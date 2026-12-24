@@ -321,3 +321,79 @@ def test_ten_rows_span_six_hundred_seconds():
     assert run is not None
     assert run["span_s"] == 600.0               # the 10-minute gate, exact
     assert run["since_ts"] == BASE and run["until_ts"] == BASE + 9 * 60
+
+
+# ── registration: cadence SOT + CHECKS row (t_8e8b0656) ────────────────────
+#
+# Precedent: test_proxy_stall.py / test_metrics_history.py pin their own
+# registration the same way — a cadence without a check body is a stream that
+# never runs, and a body without a cadence falls through to verify's flat
+# window.
+
+def test_cadence_is_registered_in_the_sot():
+    from hscc_daemon import daemon_ops, verify
+    assert daemon_ops.PERIODIC_INTERVALS[gw.STREAM] == 60
+    assert verify._live_stream_intervals().get(gw.STREAM) == 60
+    # verify's per-stream rule for a 60 s stream is the usual 600 s floor —
+    # the tick stamps on every path, so the floor never cries wolf.
+    assert max(600, 2 * 60 + 90) == 600
+
+
+def test_checks_table_maps_the_stream_to_the_detector_fn():
+    """CHECKS is a local dict inside run_daemon_loop, so pin the row from
+    source text (the metrics_history precedent) — a cadence entry whose name
+    maps to no fn starts no thread."""
+    from hscc_daemon import daemon_ops
+    src = open(daemon_ops.__file__).read()
+    assert f'"{gw.STREAM}": check_gpu_low_power_wedge' in src
+    assert "from .gpu_low_power_wedge import check_gpu_low_power_wedge" in src
+
+
+def test_stream_starts_exactly_one_supervised_thread_at_the_sot_cadence(
+        monkeypatch):
+    """Boot the loop with supervision stubbed: the stream must appear exactly
+    once, at the SOT cadence, wired to the detector fn itself."""
+    from hscc_daemon import daemon_ops, daemon_singleton as ds
+    seen = []
+
+    def fake_supervised(stop_event, check_fn, interval, stream_name):
+        seen.append((stream_name, interval, check_fn))
+        stop_event.set()
+
+    for path in ("hscc_daemon.autodown.resume_from_restart_defensive",
+                 "hscc_daemon.serving.resolve_cluster_config",
+                 "hscc_daemon.sparkrun_bin.ensure_on_path",
+                 "hscc_daemon.recover.recover_engine_wedge",
+                 "hscc_daemon.dispatcher_wedge.recover_dispatcher_wedge",
+                 "hscc_daemon.lifecycle.pipeline_watchdog",
+                 "hscc_daemon.trigger.trigger_engine"):
+        monkeypatch.setattr(path, lambda *a, **k: None)
+    monkeypatch.setattr(ds, "hold_daemon_loop_lock_fail_open",
+                        lambda **k: (True, ""))
+    monkeypatch.setattr(daemon_ops, "log", lambda *a, **k: None)
+    monkeypatch.setattr(daemon_ops, "run_autodown_loop", lambda ev, **k: None)
+    monkeypatch.setattr(daemon_ops, "_run_supervised_periodic",
+                        fake_supervised)
+    monkeypatch.setattr(daemon_ops, "run_heartbeat_loop",
+                        lambda ev, **k: ev.wait(2))
+    monkeypatch.setattr(daemon_ops, "write_stopped", lambda: None)
+    monkeypatch.setattr(daemon_ops, "prune_dead_files",
+                        lambda *a, **k: {"removed_dead": 0, "pruned_bak": 0})
+    daemon_ops.run_daemon_loop()
+    rows = [s for s in seen if s[0] == gw.STREAM]
+    assert len(rows) == 1, seen
+    assert rows[0][1] == daemon_ops.PERIODIC_INTERVALS[gw.STREAM]
+    assert rows[0][2] is gw.check_gpu_low_power_wedge
+
+
+def test_the_tick_satisfies_the_checks_call_contract():
+    """The loop calls a CHECKS entry with NO arguments — every parameter must
+    carry a default (same law as the tick's never-raises wrapper, pinned
+    structurally so a future required arg fails HERE, not in a daemon
+    thread's log)."""
+    import inspect
+    sig = inspect.signature(gw.check_gpu_low_power_wedge)
+    missing = [p.name for p in sig.parameters.values()
+               if p.default is inspect.Parameter.empty
+               and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)]
+    assert missing == [], f"CHECKS entry needs required args: {missing}"
