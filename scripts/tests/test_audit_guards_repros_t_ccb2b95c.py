@@ -250,9 +250,6 @@ def test_f6_hatch_nul_blob_must_be_name_scanned_too(monkeypatch):
 
 # ── F-7: posture()/install_hooks() must interrogate ALL committed hooks ─────
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F7: posture()/"
-                   "install_hooks() interrogate only pre-commit — a "
-                   "non-executable commit-msg reads 'armed'/'verified'")
 def test_f7_install_hooks_must_repair_a_dead_committed_hook(sandbox):
     hooks = sandbox / ".githooks"
     shutil.copytree(ROOT / ".githooks", hooks)
