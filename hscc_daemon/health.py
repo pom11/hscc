@@ -4133,6 +4133,16 @@ def check_proxy(pause_directory=None):
     # alarm path instead (the bounded half of t_e2f9a9ad review).
     capped = False
     attempted = False
+    # AUDIT-proxy-watchdog F3: a SCOPED, HANDLED drift-repair tick is neither
+    # a relaunch attempt nor a failure — the gateway is not restarted and the
+    # row says ok. It must not feed relaunch_streak, whose only jobs are to
+    # bound the detached-REPLAY loop, arm escalation, and raise the stall
+    # alarm ("Consecutive FAILED RELAUNCH attempts", :1873-1879). Before this
+    # flag a drift episode riding its per-unit cooldown pushed the GLOBAL
+    # streak to the cap with `not ok` never true, and the NEXT genuine
+    # dead-:4000 tick was replay_capped from its very first attempt — the
+    # watchdog paging instead of replaying.
+    scoped_handled = False
     replay = None
     replay_issued_at = None
     # A CONFIRMED DEAD PROXY DOES NOT WAIT OUT A COOLDOWN. The 300 s window
@@ -4426,6 +4436,7 @@ def check_proxy(pause_directory=None):
                         if dead_only_drift:
                             handled, why = _repair_drifted_backends(dead_hp)
                             if handled:
+                                scoped_handled = True
                                 log(f"repairing proxy backend drift on :{PROXY_PORT}"
                                     f" — SCOPED to the drifted backend(s), the "
                                     f"gateway is NOT restarted: {why}", "WARN")
@@ -4592,6 +4603,13 @@ def check_proxy(pause_directory=None):
     # keeps its escalation armament (the pin in test_proxy_repair_pid_identity).
     if r.get("verified") and ok:
         new_streak = 0
+    elif scoped_handled:
+        # F3 (design call made here, minimal half): a handled scoped tick
+        # leaves the GLOBAL streak EXACTLY as it found it — not incremented
+        # (it is not a failed relaunch), not cleared (the gateway was never
+        # proven restored, so a prior replay failure keeps its escalation
+        # armament, the same honesty as the suppressed/deferred carry rule).
+        new_streak = prev_streak
     else:
         new_streak = prev_streak + (1 if attempted else 0)
     # REPAIR NEVER LEAVES :4000 DOWN (t_90958eb8, fix 2). `proxy_down` is the
