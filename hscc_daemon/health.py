@@ -770,7 +770,10 @@ def _workloads_from_cluster_status(data):
         meta = entry.get("meta") or {}
         recipe = meta.get("recipe") or ""
         host = entry.get("host", "?")
-        cid = entry.get("cluster_id", "?")
+        # sparkrun 0.4.2 renamed the solo id to workload_id (fork bba61557);
+        # accept both spellings like node_pause_exec.py:184 so the rename
+        # cannot silently make every standalone workload anonymous.
+        cid = entry.get("workload_id") or entry.get("cluster_id") or "?"
         name = f"{recipe} ({host})" if recipe else f"{cid} ({host})"
         workloads.append({"name": name, "container": cid})
     return workloads
