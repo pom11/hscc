@@ -136,6 +136,39 @@ class TestStalenessFormula:
         row = ra.classify(_stamp(700, ok=True), stream="x", now=NOW)
         assert row["status"] == ra.STALE  # no per-stream limit → 600 floor
 
+    def test_declared_tick_term_mirrors_verify(self):
+        # F5 mirror, ONE formula: a stream DECLARING a 690 s worst-case
+        # tick on a 60 s cadence gets tick + interval + jitter — a 700 s
+        # stamp is VERIFIED here exactly as verify.check_daemon_streams
+        # keeps it fresh. A sibling without a declaration stays STALE,
+        # and the declared stream goes STALE again past the bound.
+        from hscc_daemon import report_audit as ra
+        rows = {r["name"]: r for r in ra.rows_from_states(
+            {"gateway_leak": _stamp(700), "other": _stamp(700)},
+            now=NOW, intervals={"gateway_leak": 60, "other": 60},
+            declared_worst_case_s={"gateway_leak": 690.0})}
+        assert rows["gateway_leak"]["status"] == ra.VERIFIED
+        assert rows["other"]["status"] == ra.STALE
+        past = ra.rows_from_states(
+            {"gateway_leak": _stamp(700 + 690)}, now=NOW,
+            intervals={"gateway_leak": 60},
+            declared_worst_case_s={"gateway_leak": 690.0})
+        assert past[0]["status"] == ra.STALE
+
+    def test_live_registry_default_widens_the_declared_row(self):
+        # No injection: the live daemon_ops registry read is what moves
+        # the bound — the value is the stream's own config-sum, taken
+        # from the same source verify reads (nothing restated here).
+        from hscc_daemon import report_audit as ra
+        from hscc_daemon import daemon_ops, gateway_leak as gl
+        interval = daemon_ops.PERIODIC_INTERVALS["gateway_leak"]
+        budget = gl.worst_case_tick_s()
+        inside = budget + interval + ra._JITTER_S - 1
+        row = ra.rows_from_states({"gateway_leak": _stamp(inside)},
+                                  now=NOW,
+                                  intervals={"gateway_leak": interval})[0]
+        assert row["status"] == ra.VERIFIED
+
 
 # ── evaluate: N-threshold, naming, reset-on-verify ────────────────────
 
