@@ -1960,6 +1960,23 @@ def _reported_cause(proc) -> str:
     return " | ".join(lines[-3:])[:400]
 
 
+def _profile_list_shows_absent(name: str, _run=None) -> bool:
+    """True when a fresh ``hermes profile list`` no longer names the profile.
+
+    The rollback's liveness look — the SAME seam the purge step trusts
+    (t_47f0668d, PR #1022): hermes' ``delete`` rmtree's + records BEFORE the
+    identity settlement, so an rc cannot tell a COMPLETED removal (typed
+    ``ProfileIdentitySettlementPending``, exits 1 with its own retry line)
+    from a leftover. An rc!=0 list answers False — an unverdictable look
+    never marks the delete done; reporting the leftover stays the honest
+    fallback.
+    """
+    listed = _run_cmd(["hermes", "profile", "list"], os.getcwd(), _run)
+    if getattr(listed, "returncode", 1) != 0:
+        return False
+    return _orch_profile_name(name) not in (listed.stdout or "").split()
+
+
 def delete_profile_reported(name: str, _run=None) -> tuple:
     """``(ok, reported_cause)`` for a ``hermes profile delete``.
 
@@ -2345,6 +2362,27 @@ def create_project(
                 {"id": "profile", "status": "rolled_back",
                  "detail": f"profile {name}-orch created then rolled back "
                            f"(session step failed)"}
+            )
+        elif _profile_list_shows_absent(name, _run=_run):
+            # AUDIT 2026-12 F3 (t_6bd1b1b1): rc cannot tell a COMPLETED
+            # removal from a leftover (PR #1022 measured it; the PURGE step
+            # gained this look — the rollback had kept trusting the rc).
+            # hermes removed the home before its typed identity-settlement
+            # exit-1, so treat it as rolled back and SAY so honestly.
+            results = [r for r in results if r["id"] != "profile"]
+            results.insert(
+                next(i for i, r in enumerate(results) if r["id"] == "session"),
+                {"id": "profile", "status": "rolled_back",
+                 "detail": f"profile {name}-orch created then rolled back "
+                           f"(session step failed)"}
+            )
+            results.append(
+                {"id": "profile-cleanup", "status": "ok",
+                 "detail": f"rollback delete of {name}-orch reported a "
+                           f"failure but `hermes profile list` shows it "
+                           f"absent — hermes' typed partial success: run "
+                           f"the purge-identity retry its output names "
+                           f"once a gateway is live"}
             )
         else:
             results.append(

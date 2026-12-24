@@ -1,9 +1,9 @@
 """AUDIT t_6bd1b1b1 — provisioning/purge repros (docs/audit/2026-12/
-AUDIT-project-provisioning.md). READ-ONLY audit: no fixes in this PR.
+AUDIT-project-provisioning.md).
 
-Convention (reviewer 18:53): each repro asserts the CORRECT behaviour and
+Convention (reviewer 18:53): a repro asserts the CORRECT behaviour and
 carries @pytest.mark.xfail(strict=True, reason="AUDIT <card> F<n>: ...").
-Today every xfail fails for the pinned bug; the fix PR deletes the marker.
+The fix PR deletes the marker — F1 and F3 are fixed and green here.
 
 Every subprocess goes through the injectable ``_run`` seam — no real git, no
 real hermes, nothing reaching :4000/~/.cache/sparkrun/~/.hscc (SAFETY
@@ -117,12 +117,6 @@ def test_f1_failed_roadmap_commit_must_not_report_ok(tmp_path):
         f"expected the purge guard to refuse on the untracked seed, got {note!r}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT t_6bd1b1b1 F3: rollback delete claims 'could not roll "
-           "back' on rc==1 without the post-delete profile-list look the "
-           "purge step gained in PR #1022 (project_lifecycle.py:2326-2341)",
-)
 def test_f3_rollback_must_verify_absence_before_claiming_leftover():
     """1022-class: rc=1 delete whose removal COMPLETED (profile absent from
     the next list — hermes rmtree's before the identity settlement) must not

@@ -79,6 +79,12 @@ behaviour and PASS today; the fix card flips each assertion.
 
 ### F3 — the create_project rollback reports a leftover profile that does not exist (1022-class residual on the rollback path) — MEDIUM — CONFIRMED
 
+> **FIXED (fix PR 1058):** the rollback now runs the same
+> `hermes profile list` look the purge step trusts; a delete that reported
+> failure but shows the profile absent is recorded as rolled back (with an
+> ok `profile-cleanup` note naming hermes' retry). The repro marker is
+> deleted and the test is green.
+
 - **Where.** `hscc-project/flightdeck/core/project_lifecycle.py:2326-2341`
   keys the atomicity rollback on `delete_profile()`, which is
   `delete_profile_reported(...)[0]` = **rc == 0** (project_lifecycle.py:1963-1986).
