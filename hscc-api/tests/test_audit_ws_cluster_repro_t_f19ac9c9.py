@@ -105,12 +105,6 @@ def test_reassembled_total_respects_max_payload():
 #     ALREADY-UPGRADED socket and logs an 'unhandled error' traceback)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 C: WSProtocolError "
-                                       "from a malformed client frame has no "
-                                       "handler in the WS session path; a "
-                                       "spec-violating client becomes a "
-                                       "server-side unhandled 500 instead of a "
-                                       "clean drop")
 def test_drain_socket_drops_malformed_close_without_raising():
     a, b = socket.socketpair()
     try:
