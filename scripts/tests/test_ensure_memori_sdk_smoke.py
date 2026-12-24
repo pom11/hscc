@@ -73,7 +73,9 @@ def _runtime_env(home: Path, checkout: Path, env: str = "e1") -> Path:
 class FakeRunner:
     """Stands in for the smoke's subprocess contract.
 
-    Import checks answer from ``have``; smoke calls (argv shaped
+    Import checks answer from ``have`` — membership means the env carries the
+    FULL named set, so both the memori and the orchpad probe (t_28e86fe7)
+    answer from it; smoke calls (argv shaped
     ``[python, -I, -c, SMOKE_SOURCE, db]``, the contract smoke_byodb emits)
     record their db path and answer with ``smoke_rc``.
     """
@@ -87,6 +89,8 @@ class FakeRunner:
     def __call__(self, argv):
         self.calls.append(argv)
         if argv[-2:] == ["-c", "import memori.embeddings"]:
+            return subprocess.CompletedProcess(argv, 0 if argv[0] in self.have else 1, "", "")
+        if argv[-2:] == ["-c", "import orchpad"]:
             return subprocess.CompletedProcess(argv, 0 if argv[0] in self.have else 1, "", "")
         if len(argv) == 5 and argv[3] == ems.SMOKE_SOURCE:
             self.db_paths.append(argv[-1])
@@ -127,7 +131,11 @@ def test_smoke_runs_only_where_the_sdk_actually_exists(tmp_path):
     run_absent = FakeRunner(have=set())
     report = ems.ensure(tmp_path, apply=False, run=run_absent, smoke=True,
                         agent_dir=checkout)
-    assert report["environments"] == [{"python": str(py), "status": "missing"}]  # no smoke key
+    # no smoke key on an env without the set; the entry names what it lacks
+    assert report["environments"] == [{
+        "python": str(py), "status": "missing",
+        "missing_packages": ["memori", "orchpad"],
+    }]
     assert run_absent.db_paths == []           # SDK absent: the smoke never ran
 
     run_present = FakeRunner(have={str(py)})

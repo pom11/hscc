@@ -17,6 +17,16 @@ SDK goes in with ``--no-deps`` next to its other runtime dependencies, pinned.
   ensure_memori_sdk.py            report what is missing (JSON)
   ensure_memori_sdk.py --apply    install where missing
 
+The ensure set is five NAMED packages: memori, faiss-cpu, grpcio, pyfiglet and
+orchpad (t_28e86fe7). orchpad is otherwise only ever installed at bootstrap
+(``install_orchpad.py``), so an env rebuilt by a Hermes update lost it with
+nothing to repair it — an env missing it reads healthy while every
+orchestrator surface is gone. Its pip-install obeys
+``install_orchpad.package_install_refused``: under
+``HSCC_ORCHPAD_NO_PACKAGE`` an install may never leave the run's Hermes root,
+and a refused orchpad is reported (``missing_packages`` +
+``orchpad_refused``), never forced.
+
 An import that succeeds says nothing about whether the BYODB client actually
 works, so every environment that passes the import check is additionally
 smoked: one synthetic fact is written to a throwaway SQLite file in a temp
@@ -39,7 +49,17 @@ from typing import Callable
 
 #: memori's runtime dependencies other than protobuf; every other requirement it
 #: declares (aiohttp, botocore, numpy, requests) is already in a Hermes env.
-PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet==1.0.4")
+MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet==1.0.4")
+
+#: The orchestrator's pad (t_28e86fe7). Bootstrap installs it via
+#: ``install_orchpad.py``, but ONLY at bootstrap: an env rebuilt by a Hermes
+#: update lost it and every orchestrator surface then died with no row
+#: noticing — the same class of loss as memori itself. The tag is owned by
+#: install_orchpad.PIN (a test pins the parity); a tag, never a branch.
+ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.0"
+
+#: The named five-package ensure set.
+PINS = MEMORI_PINS + (ORCHPAD_PIN,)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
@@ -132,6 +152,26 @@ def has_sdk(python: Path, run: Runner = _run) -> bool:
     return res.returncode == 0
 
 
+def has_orchpad(python: Path, run: Runner = _run) -> bool:
+    """Same import law as :func:`has_sdk`, over the orchpad module."""
+    res = run([str(python), "-I", "-c", "import orchpad"])
+    return res.returncode == 0
+
+
+def _orchpad_refused(python: Path, hermes_home: Path) -> str | None:
+    """Why an orchpad pip-install into *python* must be refused right now;
+    None = allowed. Delegates to the one guard that owns this question,
+    ``install_orchpad.package_install_refused`` (#997): while
+    ``HSCC_ORCHPAD_NO_PACKAGE`` marks an isolated run, no install may leave
+    that run's Hermes root — a symlinked-venv spelling that resolves into the
+    shared/live venv is exactly what leaked orchpad there once, and the
+    memori-side ensure loop runs unconditionally enough that it must inherit
+    the same discipline for the shared package."""
+    import install_orchpad
+
+    return install_orchpad.package_install_refused(str(python), str(hermes_home))
+
+
 #: The single synthetic fact the smoke writes to its throwaway database.
 SMOKE_FACT = "The haddock pilot wears a tiny red cap."
 
@@ -201,11 +241,12 @@ def smoke_byodb(python: Path, run: Runner = _run,
         shutil.rmtree(base, ignore_errors=True)
 
 
-def install(python: Path, run: Runner = _run, uv: str | None = None) -> subprocess.CompletedProcess:
+def install(python: Path, run: Runner = _run, uv: str | None = None,
+            pins: tuple[str, ...] = PINS) -> subprocess.CompletedProcess:
     uv = uv if uv is not None else shutil.which("uv")
     if uv:
-        return run([uv, "pip", "install", "--quiet", "--python", str(python), "--no-deps", *PINS])
-    return run([str(python), "-m", "pip", "install", "--quiet", "--no-deps", *PINS])
+        return run([uv, "pip", "install", "--quiet", "--python", str(python), "--no-deps", *pins])
+    return run([str(python), "-m", "pip", "install", "--quiet", "--no-deps", *pins])
 
 
 def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None = None,
@@ -226,18 +267,42 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
         report["warnings"] = []
     for python in environments(hermes_home, agent_dir=agent_dir):
         env = {"python": str(python)}
-        if has_sdk(python, run):
-            env["status"] = "present"
-        elif not apply:
-            env["status"] = "missing"
-        else:
-            res = install(python, run, uv)
-            if res.returncode == 0 and has_sdk(python, run):
-                env["status"] = "installed"
-            else:
-                env["status"] = "failed"
-                env["error"] = (res.stderr or res.stdout or "").strip()[-400:]
-                report["ok"] = False
+        missing: list[str] = []
+        if not has_sdk(python, run):
+            missing.append("memori")
+        if not has_orchpad(python, run):
+            missing.append("orchpad")
+        refused = _orchpad_refused(python, hermes_home) if "orchpad" in missing else None
+        installed = False
+        if missing and apply:
+            if "memori" in missing or refused is None:
+                # One command, the named set — re-installing a present pin is
+                # the module's idempotent-repair law, unchanged. A refused
+                # orchpad is EXCLUDED from the set, never forced.
+                pins = PINS if refused is None else MEMORI_PINS
+                res = install(python, run, uv, pins)
+                ok = (res.returncode == 0
+                      and has_sdk(python, run)
+                      and (refused is not None or has_orchpad(python, run)))
+                if res.returncode != 0:
+                    env["error"] = (res.stderr or res.stdout or "").strip()[-400:]
+                elif not ok:
+                    env["error"] = "install exited 0 but the named set is still not importable"
+                else:
+                    installed = True
+                    if refused and "orchpad" in missing:
+                        missing = ["orchpad"]  # excluded from the set by the guard
+                    else:
+                        missing = []          # repair confirmed
+                if not installed:
+                    env["status"] = "failed"
+                    report["ok"] = False
+        if "status" not in env:
+            env["status"] = "installed" if installed else ("missing" if missing else "present")
+        if missing:
+            env["missing_packages"] = missing
+        if refused:
+            env["orchpad_refused"] = refused
         if smoke and env["status"] in ("present", "installed"):
             env["smoke"] = "ok" if smoke_byodb(python, run) else "fail"
             if env["smoke"] == "fail":
