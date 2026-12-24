@@ -541,6 +541,46 @@ def _holds_doc(reason, plan):
             "boards": {b: sorted(ids) for b, ids in plan.items() if ids}}
 
 
+def _merge_holds_doc(existing, doc):
+    """Union a new plan with a KEPT (unreleased) trail — AUDIT F4.
+
+    ``_default_hold_dispatch`` used to overwrite ``record["holds"]``
+    outright, which destroyed exactly what the release path promises when
+    a release FAILS: "the holds entry is KEPT, so the next daemon start
+    retries the same list". Episode 2's plan-persist plus a daemon kill
+    before its tail save therefore stranded episode 1's cards forever —
+    blocked on a reason that ends "resumes automatically", with no trail
+    left to replay (and the replay then CLEARS the entry, because
+    nothing it could see had failed).
+
+    An episode may never drop names from a trail it does not own, so the
+    boards UNION. Keeping the trail's own ``reason``/``armed_at`` keeps
+    its identity (the release path only ever touches cards still carrying
+    the DRAIN prefix, and a third-party block is KEPT, so a merged trail
+    stays safe to replay).
+
+    Returns None when the existing entry is not ours to merge with — a
+    foreign or malformed entry is never rewritten, and an un-persistable
+    plan blocks NOTHING (the forever-block class again, see the caller).
+    """
+    if existing is None:
+        return doc
+    if not isinstance(existing, dict) or not isinstance(
+            existing.get("boards"), dict):
+        return None                                # malformed: not ours
+    if not str(existing.get("reason") or "").startswith(HOLD_REASON_PREFIX):
+        return None                                # foreign: not ours
+    merged = dict(doc)
+    merged["reason"] = existing.get("reason") or doc["reason"]
+    merged["armed_at"] = existing.get("armed_at") or doc["armed_at"]
+    boards = {b: sorted(set(ids) | set(doc["boards"].get(b, [])))
+              for b, ids in existing["boards"].items()}
+    for b, ids in doc["boards"].items():
+        boards.setdefault(b, sorted(ids))
+    merged["boards"] = {b: ids for b, ids in boards.items() if ids}
+    return merged
+
+
 def _clear_holds(path=None):
     """Drop the holds entry from the record (leave every other key)."""
     record = _load_record(path)
@@ -591,7 +631,14 @@ def _default_hold_dispatch(reason, *, run_hermes=None, record_path=None,
         return {}
     try:
         record = load_fn(record_path)
-        record[HOLDS_KEY] = _holds_doc(reason, plan)
+        merged = _merge_holds_doc(record.get(HOLDS_KEY),
+                                 _holds_doc(reason, plan))
+        if merged is None:
+            log("gateway-leak: an existing holds entry is on record and is "
+                "not ours to merge with — NO cards blocked (rewriting a "
+                "trail we do not own is the forever-block class)", "ERROR")
+            return {}
+        record[HOLDS_KEY] = merged
         save_fn(record, record_path)
     except OSError as e:
         log(f"gateway-leak: holds plan not persisted ({e}) — NO cards "
@@ -918,7 +965,13 @@ def run_restart(cfg, record, reason, *, now, ceiling,
     except (TypeError, ValueError):
         since = None  # garbage timestamp: treat as "never", fail open to acting
     if since is not None and since < cfg["rate_limit_s"]:
-        wait = cfg["rate_limit_s"] - since
+        # The window bounds the LOCKOUT too, not just re-entry
+        # (AUDIT t_f73d5f21 F7): a clock step-back makes `since` negative,
+        # and an unclamped wait would then be rate_limit_s + skew — a 1 h
+        # step stretching the guard's blind period to 7 h. The promise is
+        # "at most one restart per 6 h", so 6 h is also the most it can
+        # ever ask nobody to wait.
+        wait = min(cfg["rate_limit_s"] - since, cfg["rate_limit_s"])
         return {"action": "rate-limited", "seconds_until_next": round(wait, 1)}
 
     hold_reason = (f"{HOLD_REASON_PREFIX} ({reason}) — do not "

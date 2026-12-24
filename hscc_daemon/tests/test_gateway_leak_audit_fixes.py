@@ -113,9 +113,6 @@ def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
 
 # ── F4 — a second episode may never clobber a KEPT (unreleased) trail ────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F4: "
-                   "_default_hold_dispatch overwrites record['holds'] — a "
-                   "daemon kill mid-episode-2 strands episode-1 cards")
 def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
     """Episode 2's plan-persist must UNION with a trail it does not own.
 
@@ -149,6 +146,19 @@ def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
     assert sorted(doc["boards"].get("alpha-board", [])) == ["t_episode_1"], \
         "episode 1's unreleased trail was clobbered"
     assert sorted(doc["boards"].get("beta-board", [])) == ["t_new"]
+    assert doc["reason"] == reason and doc["armed_at"]  # the trail's identity
+
+    # An entry that is NOT ours is never rewritten — and an
+    # un-persistable plan blocks NOTHING.
+    gl._save_record({"holds": {"reason": "someone else", "boards":
+                               {"alpha-board": ["t_mine"]}}}, path)
+    before = len(cli.calls)
+    assert gl._default_hold_dispatch(reason, run_hermes=cli,
+                                     record_path=path) == {}
+    assert json.loads(open(path).read())[gl.HOLDS_KEY]["reason"] == \
+        "someone else"
+    assert not [c for c in cli.calls[before:] if c[2] == "block"], \
+        "blocked despite an un-mergeable trail (the forever-block class)"
 
 
 # ── F5 — a full drain window must not read as a stale stream ────────────
@@ -180,9 +190,6 @@ def test_full_drain_window_is_not_reported_stale(tmp_path):
 
 # ── F7 — the rate window must bound the lockout, not just re-entry ───────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F7: a future "
-                   "last_restart_at (clock step-back) returns "
-                   "rate_limit_s + skew as the wait")
 def test_clock_step_back_does_not_stretch_the_lockout():
     """1 h of forward clock skew must not inflate a 6 h window to 7 h."""
     cfg = _CFG()
