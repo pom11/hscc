@@ -1905,12 +1905,6 @@ _PASSING_CONCLUSIONS = ("SUCCESS", "NEUTRAL", "SKIPPED")
 #: ~60 s later with no test failure anywhere).
 CANCELLED_CONCLUSION = "CANCELLED"
 
-#: GitHub also reports a never-acquired matrix leg itself as ABANDONED
-#: (measured 2026-12-24 on release PR 1074, run 51450664237, job
-#: 159039980176: matrix result abandoned, no step reported). Terminal
-#: and non-green like CANCELLED, but never an answer about the code.
-ABANDONED_CONCLUSION = "ABANDONED"
-
 
 def _check_outcome(entry):
     """"pass", "fail", "cancelled" for one rollup row; None while pending.
@@ -4956,13 +4950,6 @@ def _head_check_run_state(repo, head_sha, runner=None):
 #: job, proves the kill is GitHub-side capacity — not a verdict about code.
 CAPACITY_KILL_MARKERS = ("capacity constraints", "not acquired")
 
-#: Conclusions a never-acquired victim job answers with. Measured shapes:
-#: CANCELLED (t_42c0bb91: queued with no runner, cancelled at ~901 s) and
-#: ABANDONED (1074: matrix leg reported abandoned with no step). Both are
-#: victims only with ZERO steps plus ``CAPACITY_KILL_MARKERS`` — same
-#: 0-step + capacity handling, never broader.
-CAPACITY_VICTIM_CONCLUSIONS = (CANCELLED_CONCLUSION, ABANDONED_CONCLUSION)
-
 #: Labels a FAILED row must carry to be read as a DERIVED red — an
 #: aggregator restating the victims' kill instead of answering about the
 #: code. Measured on run 51093284439: ``legs`` says "a leg job was
@@ -5023,9 +5010,8 @@ def _capacity_kill_job_ids(repo, head_sha, runner=None):
 
     The measured kill (t_42c0bb91, run 51093284439): the rollup's FAILED
     row is the needs-aggregator — the actual starvation is a sibling job
-    CANCELLED (or, measured on 1074, ABANDONED) with ZERO steps carrying
-    ``CAPACITY_KILL_MARKERS``. So a red is a pure capacity kill exactly
-    when every non-success,
+    CANCELLED with ZERO steps carrying ``CAPACITY_KILL_MARKERS``. So a
+    red is a pure capacity kill exactly when every non-success,
     non-skipped job of every involved run is either (a) such a victim or
     (b) a FAILED aggregator labelled derived by ``DERIVED_RED_MARKERS``.
     A non-success job with a step that actually answered is a genuine
@@ -5070,8 +5056,7 @@ def _capacity_kill_job_ids(repo, head_sha, runner=None):
                 return None    # the label is the whole question — unreadable
             texts = [str(a.get("message") or "").lower()
                      for a in annotations if isinstance(a, dict)]
-            if (conclusion in CAPACITY_VICTIM_CONCLUSIONS
-                    and not _job_has_steps(job)
+            if (conclusion == CANCELLED_CONCLUSION and not _job_has_steps(job)
                     and any(any(marker in text for marker
                                 in CAPACITY_KILL_MARKERS)
                             for text in texts)):
