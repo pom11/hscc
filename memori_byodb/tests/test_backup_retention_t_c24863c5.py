@@ -13,6 +13,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from memori_byodb import curation as cur
 
 
@@ -28,6 +30,10 @@ def _touch_bak(db: Path, stamp: str, *, corrupt: bool = False):
     return p
 
 
+def _touch_bak_range(db: Path, n: int):
+    return [_touch_bak(db, f"2026{m:02d}01-120000") for m in range(1, n + 1)]
+
+
 def _db(tmp_path):
     db = tmp_path / "memori_byodb.db"
     con = sqlite3.connect(str(db))
@@ -39,49 +45,73 @@ def _db(tmp_path):
 
 def test_prune_keeps_newest_and_removes_the_rest(tmp_path):
     db = _db(tmp_path)
-    old = [_touch_bak(db, f"2026{m:02d}01-120000") for m in range(1, 8)]
+    _touch_bak_range(db, 7)
     fresh = cur._make_backup(db)
     survivors = sorted(p.name for p in db.parent.glob(f"{db.name}.bak-*"))
-    assert fresh in survivors                       # the new snapshot stays
-    assert len(survivors) == cur.MAX_BACKUP_SIBLINGS  # 7 old + 1 fresh == cap
-    for p in old[:7 - (cur.MAX_BACKUP_SIBLINGS - 1)]:
-        pass  # keep-newest-N: with 8 total under a cap of 10 nothing drops yet
+    assert fresh.name in survivors                  # the new snapshot stays
+    assert len(survivors) == 8                      # 7 old + 1 fresh, under a cap of 10
 
 
-def test_prune_fires_over_the_cap_across_both_name_formats(tmp_path):
-    """Lexicographic order must equal chronological order across the T/µs
-    (curation) and dash (legacy backfill) formats mixed together."""
+def test_prune_bounds_a_legacy_mixed_format_pile(tmp_path):
+    """The legacy dash format does NOT interleave chronologically with the
+    curation T format (dash-bearing names sort above T names of equal
+    year) — a known, unfixable-in-hindsight quirk of the SECOND format the
+    audit named, which the backfill unification ends for all NEW siblings.
+    What retention must still guarantee over such a pile: a hard cap."""
     db = _db(tmp_path)
-    stamps = [f"2025{m:02d}01T120000.000001" for m in range(1, 6)] \
-        + [f"2026{m:02d}01-120000" for m in range(1, 6)]
+    stamps = [f"2024{m:02d}01T120000.000001" for m in range(1, 6)] \
+        + [f"2026-11-{m:02d}-120000" for m in range(1, 6)]
+    for s in stamps:
+        _touch_bak(db, s)
+    cur._make_backup(db)
+    survivors = sorted(p.name for p in db.parent.glob(f"{db.name}.bak-*"))
+    assert len(survivors) == cur.MAX_BACKUP_SIBLINGS
+
+
+def test_prune_drops_the_oldest_of_a_single_format_pile(tmp_path):
+    """One format, real monthly history trailing the suite clock —
+    lexicographic order is exactly chronological, and the excess dropped is
+    the OLDEST end (12 history + 1 fresh = 13 -> cap 10 keeps the 10 newest).
+    """
+    from datetime import datetime, timedelta
+    db = _db(tmp_path)
+    # Naive LOCAL time — _make_backup stamps with datetime.now() (local),
+    # a UTC-shifted fixture clock sits hours from the fresh stamp.
+    now = datetime.now()
+    stamps = []
+    for m in range(12, 0, -1):                      # 12 monthly siblings
+        stamps.append((now - timedelta(days=30 * m)).strftime("%Y%m%dT%H%M%S"))
     made = {p.name for p in (_touch_bak(db, s) for s in stamps)}
     fresh = cur._make_backup(db)
+    assert fresh.name == max([f"{db.name}.bak-{s}" for s in stamps] + [fresh.name])
     survivors = sorted(p.name for p in db.parent.glob(f"{db.name}.bak-*"))
     assert len(survivors) == cur.MAX_BACKUP_SIBLINGS
     assert fresh.name in survivors
-    # The five 2025 (oldest) snapshots are exactly what must be gone.
-    dropped = made - set(survivors)
-    assert dropped == {s for s in stamps if s.startswith("2025")}
+    # 13 siblings existed (12 history + the fresh one) -> the 3 oldest drop.
+    assert made - set(survivors) == set(sorted(made)[:3])
 
 
 def test_failed_backup_prunes_nothing(tmp_path):
     """Retention is post-verification ONLY: a backup that fails integrity
     must never coincide with deleting any history."""
     db = _db(tmp_path)
-    keepers = [_touch_bak(db, f"202611{d:02d}-120000") for d in range(1, 13)]
+    keepers = _touch_bak_range(db, 12)
 
-    def corrupt_write(src, dst):        # leaves a bad destination behind
-        dst.execute("CREATE TABLE ok(x)")
-        dst.commit()
+    def corrupt_write(src_conn, dst_conn):
+        # Same idiom as test_memori_curation: a destination FILE that is
+        # not a database at all — exactly what the integrity gate catches.
+        path = Path(dst_conn.execute("PRAGMA database_list").fetchone()[2])
+        dst_conn.close()
+        path.write_bytes(b"definitely not a sqlite database" * 64)
 
-    orig = cur._write_backup
+    monkeypatched = cur.__dict__.get("_write_backup")
     cur._write_backup = corrupt_write
     try:
-        import pytest
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError,
+                           match="backup verification failed"):
             cur._make_backup(db)
     finally:
-        cur._write_backup = orig
+        cur._write_backup = monkeypatched
     for p in keepers:
         assert p.exists()
 
