@@ -5425,6 +5425,133 @@ def test_an_unreadable_jobs_read_grades_red_fail_closed(tmp_path):
     assert gh.reruns == [] and handed == ["t_pr35"]
 
 
+# ── matrix result `abandoned`: the same capacity kill (t_bd24f035) ─────────
+#
+# The measured 1074 kill (release PR 1074, run 51450664237, job
+# 159039980176): GitHub reported the never-acquired matrix leg itself as
+# `abandoned` — not `cancelled` — so the t_8308f8e3 victim predicate missed
+# it and the queue graded the release red instead of re-running. Same
+# 0-step + capacity-annotation shape, same handling.
+
+_ABANDON_RUN = "51450664237"
+_ABANDON_VICTIM = "159039980176"
+
+
+def _abandon_url(job_id):
+    return (f"https://github.com/pom11/hscc/actions/runs/{_ABANDON_RUN}"
+            f"/job/{job_id}")
+
+
+def _abandon_rows(victim_conclusion="ABANDONED"):
+    """The 1074 check-run rows: the matrix leg itself, reported
+    ABANDONED, plus the FAILED needs-aggregator."""
+    return [
+        {"name": "leg hscc_daemon 2/2", "status": "COMPLETED",
+         "conclusion": victim_conclusion,
+         "html_url": _abandon_url(_ABANDON_VICTIM)},
+        {"name": "legs", "status": "COMPLETED",
+         "conclusion": "FAILURE", "html_url": _abandon_url(_AGGREGATOR)},
+    ]
+
+
+def _abandon_jobs(victim_steps=None):
+    return [{
+        "id": int(_ABANDON_VICTIM), "name": "leg hscc_daemon 2/2",
+        "conclusion": "abandoned", "steps": victim_steps or [],
+    }, {
+        "id": int(_AGGREGATOR), "name": "legs", "conclusion": "failure",
+        "steps": [{"name": "Verdict", "conclusion": "failure"}],
+    }]
+
+
+_ABANDON_ANNOTATIONS = {
+    _ABANDON_VICTIM: _KILL_ANNOTATIONS[_VICTIM],   # GitHub's own capacity pair
+    _AGGREGATOR: [
+        {"annotation_level": "failure", "title": "",
+         "message": "a leg job was cancelled/timeout (matrix result "
+                    "abandoned) — no step reported; a capacity kill, not "
+                    "a test fail"},
+    ],
+}
+
+
+def _abandon_gh(pr, pair, rows=None, jobs=None, annotations=None):
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    return FakeGh({pr: {"headRefName": pair["branch"],
+                        "headRefOid": pair["head"]}},
+                  views={pr: [{"statusCheckRollup": red}]},
+                  head_check_runs=rows if rows is not None
+                  else _abandon_rows(),
+                  run_jobs={_ABANDON_RUN: jobs if jobs is not None
+                            else _abandon_jobs()},
+                  annotations=annotations if annotations is not None
+                  else _ABANDON_ANNOTATIONS)
+
+
+def test_an_abandoned_matrix_result_re_runs_the_job_not_red(tmp_path):
+    """The 1074 replay: a 0-step ABANDONED matrix leg with GitHub's
+    capacity annotations is the same kill — RE-RUN, hold the claim, no
+    red grade, no hand-back."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    gh = _abandon_gh(36, pair)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 36)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert result["processed"][0]["capacity_rerun"] == 1, result
+    assert result["processed"][0]["capacity_try"] == 1, result
+    assert gh.reruns == [["gh", "run", "rerun", _ABANDON_RUN, "--job",
+                          _ABANDON_VICTIM]], gh.reruns
+    assert handed == [] and gh.comments == [] and gh.merged == []
+    flight = mq.load_state(state)["projects"]["alpha"]["in_flight"]
+    assert flight["capacity_reruns"] == 1
+    assert flight["stage"] == "ci-pending" and flight["pushed_sha"] == \
+        pair["head"]
+
+
+def test_an_abandoned_job_with_steps_grades_red_never_reruns(tmp_path):
+    """Never mask a real failure: an ABANDONED-labeled job whose steps
+    actually answered is a verdict — red-ci, zero reruns."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    gh = _abandon_gh(37, pair,
+                     jobs=_abandon_jobs(victim_steps=[
+                         {"name": "Run the leg", "conclusion": "failure"}]))
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 37)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert gh.reruns == []
+    assert handed == ["t_pr37"] and gh.comments \
+        and "CI is red" in gh.comments[0][-1]
+
+
+def test_an_unlabelled_abandoned_grades_red_never_reruns(tmp_path):
+    """An ABANDONED 0-step job WITHOUT the capacity annotations is
+    unattributable — fail-closed: red, zero reruns."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    gh = _abandon_gh(38, pair, annotations={
+        _ABANDON_VICTIM: [{"message": "Something else went wrong."}],
+        _AGGREGATOR: _ABANDON_ANNOTATIONS[_AGGREGATOR]})
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 38)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert gh.reruns == [] and handed == ["t_pr38"]
+
+
 def test_a_failed_run_on_the_current_head_is_still_red_ci(tmp_path):
     """The fail-closed regression pin: a terminal FAILED ON the pushed sha
     hands the card back exactly as before."""
