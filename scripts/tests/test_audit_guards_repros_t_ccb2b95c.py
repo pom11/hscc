@@ -179,9 +179,6 @@ def test_f3_ai_name_guard_staged_must_see_typechanges(sandbox):
 
 # ── F-4: ai_name_guard --tracked must scan the whole repo, not the cwd ──────
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_ccb2b95c F4: --tracked "
-                   "scans only the cwd subtree — green from a subdir, red "
-                   "from the root for one tree")
 def test_f4_ai_name_guard_tracked_must_scan_the_whole_repo(sandbox):
     (sandbox / "planted.md").write_text(f"note by {AI_NAME}\n", encoding="utf-8")
     _git(sandbox, "add", ".")

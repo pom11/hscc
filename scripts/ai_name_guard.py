@@ -32,6 +32,7 @@ given to ``--message`` is scanned directly and can never "cannot run".
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -67,10 +68,18 @@ def _scan_paths(paths: list[str], read) -> list[str]:
 
 
 def scan_tracked() -> list[str]:
-    paths = [p for p in _git("ls-files", "-z").split("\0") if p]
+    # (t_ccb2b95c F-4) A bare `git ls-files` restricts to the CALLER's
+    # subtree, and a relative open() reads from the cwd — so a pre-flight
+    # run from a subdirectory reported a tracked tree it never saw.
+    # "--tracked" is documented as EVERY tracked file: resolve the
+    # toplevel, read the whole index, root the reads there — the same
+    # posture as address_guard._git (always `git -C <repo>`).
+    top = _git("rev-parse", "--show-toplevel").strip()
+
+    paths = [p for p in _git("-C", top, "ls-files", "-z").split("\0") if p]
 
     def read(p):
-        with open(p, "rb") as fh:
+        with open(os.path.join(top, p), "rb") as fh:
             return fh.read()
     return _scan_paths(paths, read)
 
