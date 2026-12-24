@@ -29,7 +29,11 @@ OTHER_R = "~/recipes/embed-vllm.yaml"
 
 
 def solo(host, port, recipe=VLLM_R, cid="sparkrun_aaa"):
-    return {"cluster_id": cid, "host": host, "status": "Up 2 hours",
+    # Producer-shaped solo entry: sparkrun 0.4.2 to_dict() spells the id
+    # 'workload_id' (AUDIT t_4ceebcce F4 — the builder used to carry the
+    # pre-rename 'cluster_id', keeping the suite green while live 0.4.2
+    # payloads made every refusal name nobody).
+    return {"workload_id": cid, "host": host, "status": "Up 2 hours",
             "image": "img", "meta": {"port": port, "recipe": recipe}}
 
 
@@ -118,7 +122,7 @@ class TestPolicy:
     def test_unknown_recipe_counts_as_vllm(self):
         """An unlabelled workload is exactly the orphan-proxy shape — an
         untracked listener holding a port nobody declared. Fail closed."""
-        st = status({"cluster_id": "sparkrun_orphan", "host": H2,
+        st = status({"workload_id": "sparkrun_orphan", "host": H2,
                      "status": "Up", "image": "?", "meta": {"port": 9999}})
         ok, reason, _ = lg.evaluate(st, H2, 8001, [H2], declared=DECLARED)
         assert ok is False and reason == lg.REASON_FOREIGN
