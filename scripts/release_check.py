@@ -95,15 +95,6 @@ STAGE_SKIPS = ("--skip-daemon", "--skip-node-recovery",
 #: them, and the first measured pass on CI should replace these defaults.
 KILL_ARMS_DEFAULT = "1,5,20,60,180"
 
-SYSTEM_BINS = (
-    "bash", "sh", "git", "uv", "python3", "python", "pip3", "curl", "pgrep",
-    "sed", "grep", "awk", "cat", "chmod", "cp", "mv", "rm", "mkdir", "ln",
-    "mktemp", "basename", "dirname", "head", "tail", "wc", "date", "find",
-    "diff", "comm", "sort", "uniq", "tr", "cut", "du", "ls", "sleep", "kill",
-    "ps", "touch", "stat", "md5sum", "sha256sum", "shasum", "uname", "id",
-    "expr", "printf", "seq", "xargs", "tee", "df", "which", "cython3",
-)
-
 
 # ── small utilities ─────────────────────────────────────────────────────────
 
@@ -166,33 +157,6 @@ def diff_trees(before: dict, after: dict) -> list:
     return lines
 
 
-def copy_system_bins(dest: Path):
-    """A PATH that contains the tools bootstrap legitimately needs, resolved
-    from THIS machine but copied as files — narrowing PATH is how the
-    dry-run-file earns hermeticity, and copying (rather than pointing at
-    /usr/bin) keeps the narrowing from re-exposing gh, sparkrun or a second
-    hermes install that happen to live in /usr/local or /opt/homebrew."""
-    dest.mkdir(parents=True, exist_ok=True)
-    for name in SYSTEM_BINS:
-        src = shutil.which(name)
-        if not src:
-            continue
-        dst = dest / name
-        if dst.exists():
-            continue
-        try:
-            # copyfile + chmod, NOT copy2: system binaries carry SIP flags
-            # (and 555 modes); copy2's copystat tries to reproduce the flags
-            # on the copy and dies EPERM (measured on /bin/bash).
-            shutil.copyfile(src, dst)
-            dst.chmod(0o755)
-        except OSError:
-            # A tool we could not copy is simply absent from the sandbox —
-            # the honest posture is that a stage needing it fails loudly at
-            # use time, not that the harness half-copies a binary.
-            dst.unlink(missing_ok=True)
-
-
 def write_stub(dirpath: Path, name: str, body: str):
     stub = dirpath / name
     stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
@@ -248,7 +212,7 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
     if not venv_link.exists():
         venv_link.symlink_to(Path(venv_src).resolve())
 
-    copy_system_bins(binp)
+    binp.mkdir(parents=True, exist_ok=True)
     # Sealed stubs shadow anything a live machine would expose.
     write_stub(binp, "sparkrun",
                'if [ "$1" = cluster ] && [ "$2" = list ]; then\n'
@@ -260,12 +224,20 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
         write_stub(binp, "gh",
                    "echo 'gh: sealed by release_check' >&2\nexit 1\n")
     else:
-        # Row 9's start state: no gh at all, not even a sealed one.
-        for name in ("gh", "sparkrun"):
-            (binp / name).unlink(missing_ok=True)
+        # Row 9's start state. gh/sparkrun-with-fleet live in /opt/homebrew &
+        # /usr/local on a real machine — the narrowed PATH (/usr/bin:/bin +
+        # this bin) already removes them; nothing to delete. Network tools
+        # that DO ship in /usr/bin are SEALED with a failing stub: same
+        # posture as the hermes stub — a stage that tries to reach out fails
+        # visibly and named, not silently with a real socket.
+        (binp / "sparkrun").unlink(missing_ok=True)
         write_stub(binp, "sparkrun",
                    'if [ "$1" = cluster ] && [ "$2" = list ]; then\n'
                    f"  printf '%s' '{FAKE_CLUSTER}'\n  exit 0\nfi\nexit 0\n")
+        for net in ("curl", "wget", "nc"):
+            write_stub(binp, net,
+                       f"echo '{net}: sealed (row 9 — no network)' >&2\n"
+                       "exit 7\n")
 
     registry = home / "flightdeck" / "registry.yaml"
     registry.write_text(FAKE_REGISTRY.format(home=home), encoding="utf-8")
@@ -821,11 +793,9 @@ def row_9(ctx):
     ev = []
     art = ctx.artifact("current")
     sb = make_sandbox(ctx.workdir, "r9", ctx.venv, with_gh=False)
-    # A minimal PATH with NO network tooling: no gh, no sparkrun-with-fleet,
-    # no curl/wget. Only coreutils + the venv.
-    binp = sb.root / "bin"
-    for name in ("curl", "wget", "gh"):
-        (binp / name).unlink(missing_ok=True)
+    # The PATH from make_sandbox(with_gh=False) already has no gh (narrowing
+    # excludes /opt/homebrew & /usr/local) and seals curl/wget/nc at a failing
+    # stub; nothing to delete here.
     seed_projects_and_cards(sb)
     rc1, out1, err1, _ = bootstrap(sb, art)
     if rc1 != 0:
