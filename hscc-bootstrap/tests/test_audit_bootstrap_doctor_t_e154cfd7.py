@@ -103,20 +103,18 @@ def test_bd1_documented_empty_set_applies_as_noop(tmp_path, capsys):
 
 # ── BD-2 ────────────────────────────────────────────────────────────────────
 
-@pytest.mark.xfail(strict=True, reason=(
-    "AUDIT t_e154cfd7 BD-2: bare --check 'all sets' mode can never exit 0 "
-    "— both sparkrun branches of apply_patches.py:289-310 are structurally "
-    "red (absent -> 'not found'; present -> BD-1's missing-dir fault)"))
 def test_bd2_bare_check_exits_zero_on_a_healthy_machine(tmp_path, monkeypatch,
                                                         capsys):
     """LAW (BD-2): the advertised bare `--check` 'dry-run all sets' mode
-    (apply_patches.py:9) must exit 0 on a healthy machine — a
-    documented-empty set never turns the fleet-wide dry-run red, whether
-    ~/sparkrun is absent (an optional checkout of an empty set is not a
-    fault) or present (BD-1's no-op law).
+    (apply_patches.py:9) exits 0 on a healthy machine — a documented-empty
+    set never turns the fleet-wide dry-run red, whether ~/sparkrun is
+    absent (an optional checkout of an empty set is not a fault —
+    OPTIONAL_CHECK_TARGETS) or present (BD-1's no-op law).
 
     The hermes leg is stubbed GREEN so the rc under test is the sparkrun
-    leg + the aggregate only."""
+    leg + the aggregate only. A NON-optional set keeps its absent-target
+    fault: see test_apply_patches_hermes_dir.py's candidate-listing pin.
+    """
     monkeypatch.setattr(apply_patches, "resolve_agent_dir",
                         lambda *a, **k: (str(tmp_path / "hermes"), "stubbed"))
     (tmp_path / "hermes").mkdir()
