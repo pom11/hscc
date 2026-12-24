@@ -118,6 +118,34 @@ ORPHAN_GATE_TERM_POLLS = 20
 #: the traceback; the cap keeps a pathological traceback out of the ledger.
 MAX_LAST_ERROR_CHARS = 2000
 
+#: How much of a red gate's output the engine keeps for AFTER-THE-FACT triage
+#: (t_5655fdfd: PR #1074's 00:45Z leg went red inside the daemon and NOTHING was
+#: written down — the WARN line named only the command, and the same head came
+#: back 12/12 green from the reviewer's shell two hours later. With nothing
+#: kept, "flaky leg" vs "real break" is unanswerable and the only remedy is to
+#: re-run and hope.)
+#:
+#: Two sinks, because they answer two different readers: the DAEMON LOG is what
+#: an operator greps at the moment of failure, so it gets the tail inline; the
+#: per-attempt FILE is what survives log rotation and is what a card written an
+#: hour later can still quote.
+#:
+#: 200 lines, not 40: the 40-line handback tail is a comment body and is
+#: deliberately short (see :data:`MAX_GATE_TAIL_LINES`); an archived evidence
+#: file has no such cost, and a 12-leg run buries its failing leg far deeper
+#: than 40 lines.
+MAX_LOG_TAIL_LINES = 200
+
+#: How many evidence files a project keeps. The dir lives with the queue, so it
+#: is bounded the way the queue is: a red PR retried every tick must not grow
+#: the directory without limit (the files are per-attempt, and a leg prints a
+#: whole suite).
+GATE_TAIL_FILES_KEPT = 10
+
+#: Dir name under the queue root. Dotted so it can never be confused with a
+#: project's worktree, which is also a direct child of the queue root.
+GATE_TAIL_DIRNAME = ".gate-tails"
+
 #: How many verbatim failure lines a red handback carries ahead of the tail.
 #:
 #: The tail alone cannot name a failing test: `scripts/run_tests.sh` runs 12
@@ -1692,6 +1720,116 @@ def _gate_report(text, *, note=None):
         return tail
     header = "━━━ Failed lines from the full gate output (verbatim) ━━━"
     return "\n".join([header, *lines, "", tail])
+
+
+def gate_tail_dir(project, root=None):
+    """Where a project's red-gate evidence files live (sibling of its worktree).
+
+    Under the queue's OWN dir, next to the worktrees :func:`ensure_worktree`
+    creates — never inside one, where the next `git status` would call the
+    evidence a dirty tree. Dotted name, so it cannot collide with a project.
+    """
+    safe = str(project).strip()
+    if not safe or safe in (".", "..") or os.sep in safe:
+        raise ValueError(f"invalid project name for a gate-tail dir: {project!r}")
+    return os.path.join(root or queue_root(), GATE_TAIL_DIRNAME, safe)
+
+
+def _prune_gate_tails(directory, *, keep=GATE_TAIL_FILES_KEPT):
+    """Delete all but the ``keep`` newest evidence files. Never raises.
+
+    Bounded by COUNT, not age: the queue has no clock on this path (a red PR can
+    be retried minutes apart or days apart), and the thing being bounded is what
+    a directory of 200-line files costs. Newest-by-mtime is the honest order
+    when two attempts land in the same second.
+    """
+    try:
+        rows = [os.path.join(directory, name)
+                for name in os.listdir(directory)
+                if name.endswith(".txt")]
+    except OSError:
+        return
+    if len(rows) <= keep:
+        return
+    scored = []
+    for path in rows:
+        try:
+            scored.append((os.stat(path).st_mtime, path))
+        except OSError:
+            continue
+    for _, path in sorted(scored, reverse=True)[keep:]:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _persist_gate_tail(output, *, project, pr, gate, attempt, root=None,
+                       log=None):
+    """Archive the tail of a red gate's output. Returns the path, or None.
+
+    Nothing about an evidence write may change the queue's verdict: a read-only
+    dir, a full disk or a name clash all answer None and the caller logs that
+    the evidence was LOST rather than dying inside the failure path it is
+    reporting on (the same rule as :func:`_stream_stamp`).
+    """
+    log = log or (lambda *a, **k: None)
+    try:
+        directory = gate_tail_dir(project, root=root)
+        os.makedirs(directory, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y%m%dT%H%M%S.%fZ")
+        path = os.path.join(directory,
+                           f"pr{int(pr)}-attempt{int(attempt)}-{stamp}.txt")
+        header = (f"# merge-queue gate evidence\n"
+                  f"# project: {project}\n"
+                  f"# pr: {int(pr)}    attempt: {int(attempt)}\n"
+                  f"# gate: {gate}\n"
+                  f"# written: {_now_iso()}\n"
+                  f"# tail of the last {MAX_LOG_TAIL_LINES} lines of "
+                  f"stdout+stderr (the full run was not kept)\n\n")
+        body = _tail(output, MAX_LOG_TAIL_LINES)
+        fd, tmp = tempfile.mkstemp(prefix=".gate-tail-", suffix=".tmp",
+                                   dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(header + body + "\n")
+            os.replace(tmp, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        os.chmod(path, 0o600)
+        _prune_gate_tails(directory)
+        return path
+    except Exception as exc:
+        log(f"merge-queue {project}: PR #{pr} gate evidence could not be "
+            f"written: {type(exc).__name__}: {exc}", "WARN")
+        return None
+
+
+def _gate_log_tail(output):
+    """The tail a red-gate log line carries: :data:`MAX_LOG_TAIL_LINES`, verbatim.
+
+    Deliberately NOT :func:`_failure_lines`: the log is the after-the-fact
+    record, and the whole lesson of #1074 is that the two lines a grep would
+    have matched were exactly the ones a curated digest drops. The line-count
+    bound is what makes that affordable; nothing here rewrites a line.
+    """
+    return _tail(output, MAX_LOG_TAIL_LINES)
+
+
+def _red_gate_log(project, pr, command, output, evidence_path):
+    """The WARN line for a red gate, WITH its evidence.
+
+    The first line is byte-for-byte the one the queue has always written, so
+    every existing grep and monitor pattern still lands; the tail is appended
+    below it as a block, the way :func:`_tick_failure` appends a traceback.
+    """
+    head = (f"merge-queue {project}: PR #{pr} gate failed: {command}")
+    where = (f"full tail kept: {evidence_path}" if evidence_path
+             else "full tail could NOT be written — this is all that is left")
+    return (f"{head}\n"
+            f"  gate output — last {MAX_LOG_TAIL_LINES} lines ({where}):\n"
+            f"{_gate_log_tail(output)}")
 
 
 #: Conclusions that read as "this run finished green enough".
@@ -3635,6 +3773,16 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
             # `attempts` counts retries ALREADY SPENT (0 on a first pass), so the
             # handback reports the 1-based attempt the reader expects to see.
             attempt = int(entry.get("attempts") or 0) + 1
+            # Archive BEFORE anything else can drop this verdict. The handback
+            # below is a comment on a PR and a card body — neither is durable
+            # evidence (comments get deleted, a fix card is rewritten by its own
+            # worker), and the daemon log line used to carry nothing but the
+            # command. #1074's 00:45Z leg is the case: red in the daemon, green
+            # from the reviewer's shell on the same head two hours later, with
+            # nothing written down either way to say which was true.
+            evidence = _persist_gate_tail(
+                output, project=project, pr=entry["pr"], gate=command,
+                attempt=attempt, root=root, log=log)
             # Evidence first, boilerplate last: `output` leads with the verbatim
             # failure lines, so the comment names the broken test above the
             # resolve script instead of below six lines of it.
@@ -3650,10 +3798,10 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
             _handback(entry, cfg, body, handback, gh_runner, log=log,
                       reason="gate failed", state_path=state_path,
                       project=project)
-            log(f"merge-queue {project}: PR #{entry['pr']} gate failed: "
-                f"{command}", "WARN")
+            log(_red_gate_log(project, entry["pr"], command, output, evidence),
+                "WARN")
             return {"pr": entry["pr"], "result": "red-gate",
-                    "gate": command}
+                    "gate": command, "gate_log": evidence}
 
     # A remove/pause/disable that landed while the gates ran wins before the
     # force-push. The claim is re-read under the file lock, never from our

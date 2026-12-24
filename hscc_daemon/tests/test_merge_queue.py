@@ -1361,6 +1361,145 @@ def test_a_real_red_gate_still_drops_the_entry(tmp_path, monkeypatch):
     assert gh.merged == []
 
 
+# ── a red gate's output must SURVIVE the run (t_5655fdfd) ──────────────────
+#
+# Reviewer ask, 2026-12-24. PR #1074's 00:45Z queue gate went red inside the
+# daemon and the log kept exactly one line:
+#
+#   [2026-12-24T00:45:39] [ WARN] merge-queue hscc: PR #1074 gate failed:
+#       bash scripts/run_tests.sh
+#
+# That is the whole record — the command, and no output. The same head came back
+# 12/12 green from the reviewer's shell two hours later, so the one question the
+# log could have answered (what actually broke?) was the one it could not. The
+# gate's words were not lost to a truncation: `_run_gate` returns a real report,
+# and the red branch handed it to the handback body and then threw it away
+# without ever naming it in a log line or a file. Two sinks now — the WARN
+# line's details, and a per-attempt file under the queue's own dir.
+
+#: Stands in for the line only the gate itself would have printed.
+GATE_MARKER = "FAILED hscc_daemon/tests/test_x.py::test_the_gate_said_no - boom"
+
+
+def _tick_with_a_red_gate(tmp_path, monkeypatch, *, pr, card, stdout=""):
+    """One tick whose single gate leg prints ``stdout`` and exits 1."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 1'"],
+                         timeout_s=42)
+    gh = FakeGh({pr: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    mq.add_to_queue("alpha", pr, card=card, assignee="worker",
+                    path=_state(tmp_path))
+    fake, _calls = _fake_subprocess(popem=_exit_popem(1, stdout=stdout))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    lines = []
+    result = mq.tick(
+        state_path=_state(tmp_path), root=str(tmp_path / "queue"),
+        registry_path=registry, gh_runner=gh, git_runner=subprocess.run,
+        log=lambda msg, level="INFO": lines.append((level, msg)))
+    return result, lines, pair
+
+
+def test_a_red_gate_writes_its_output_into_the_log_line(tmp_path, monkeypatch):
+    """The gate's own words must reach the daemon log, not just the handback."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=71, card="t_logtail",
+        stdout=f"{GATE_MARKER}\n1 failed in 0.04s\n")
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg]
+    assert len(warn) == 1, lines
+    # The line the queue has always written is still the FIRST line: anything
+    # grepping for a red gate keeps landing, and the evidence hangs below it.
+    assert warn[0].startswith("merge-queue alpha: PR #71 gate failed:"), warn[0]
+    assert GATE_MARKER in warn[0], warn[0]
+
+
+def test_a_red_gate_archives_its_output_to_a_file_under_the_queue(
+        tmp_path, monkeypatch):
+    """The file is what outlives log rotation and a rewritten fix card."""
+    result, _lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=72, card="t_filetail",
+        stdout=f"{GATE_MARKER}\n1 failed in 0.04s\n")
+
+    tail_path = result["processed"][0]["gate_log"]
+    assert tail_path, result["processed"][0]
+    # Under the queue's own dir, and NOT inside a project's worktree — a file
+    # in the worktree is a dirty tree to the next `git status` the queue runs.
+    queue_root = tmp_path / "queue"
+    path = pathlib.Path(tail_path)
+    assert path.is_file(), tail_path
+    assert path.relative_to(queue_root).parts[0] == mq.GATE_TAIL_DIRNAME, path
+    assert path.parent.name == "alpha", path
+    text = path.read_text()
+    assert GATE_MARKER in text, text
+    assert "pr72" in path.name and "attempt1" in path.name, path.name
+
+
+def test_a_green_gate_writes_no_evidence_file(tmp_path, monkeypatch):
+    """Green stays silent: an evidence dir full of passing runs is noise."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 0'"],
+                         timeout_s=42)
+    gh = FakeGh({73: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    mq.add_to_queue("alpha", 73, card="t_green", assignee="worker",
+                    path=_state(tmp_path))
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(0, stdout="649 passed in 1358.65s\n"))
+    monkeypatch.setattr(mq, "subprocess", fake)
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run)
+
+    assert result["processed"][0]["result"] == "merged", result
+    assert not (tmp_path / "queue" / mq.GATE_TAIL_DIRNAME).exists()
+
+
+def test_gate_tails_are_pruned_to_the_newest(tmp_path):
+    """Bounded per project — a red PR retried every tick cannot grow without end."""
+    directory = pathlib.Path(mq.gate_tail_dir("alpha", root=str(tmp_path)))
+    directory.mkdir(parents=True)
+    for i in range(mq.GATE_TAIL_FILES_KEPT + 6):
+        path = directory / f"pr9-attempt1-t{i:03d}.txt"
+        path.write_text("x")
+        os.utime(path, (1_000 + i, 1_000 + i))
+
+    mq._prune_gate_tails(directory)
+
+    left = sorted(p.name for p in directory.iterdir())
+    assert len(left) == mq.GATE_TAIL_FILES_KEPT, left
+    # The survivors are the NEWEST, not the first-written.
+    assert left[0] == "pr9-attempt1-t006.txt", left
+    assert left[-1] == f"pr9-attempt1-t{mq.GATE_TAIL_FILES_KEPT + 5:03d}.txt", left
+
+
+def test_unwritable_evidence_never_changes_the_verdict(tmp_path, monkeypatch):
+    """A lost file is a WARN, not a queue that dies inside its own failure path."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=74, card="t_nowrite",
+        stdout=f"{GATE_MARKER}\n")
+    assert result["processed"][0]["result"] == "red-gate", result
+
+    # A queue ROOT that is a FILE: every path under it is unlinkable, and the
+    # write dies exactly where a read-only disk would kill it — no global `os`
+    # monkeypatch, which would reach the rest of the suite's file writes too.
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+    path = mq._persist_gate_tail("boom", project="alpha", pr=74, gate="g",
+                                 attempt=1, root=str(blocked),
+                                 log=lambda msg, level="INFO":
+                                 lines.append((level, msg)))
+
+    assert path is None
+    assert [m for lvl, m in lines if lvl == "WARN" and "could not be" in m], lines
+    # And the log line says so, rather than pointing at a file that is not there.
+    detail = mq._red_gate_log("alpha", 74, "g", "boom", None)
+    assert "could NOT be written" in detail, detail
+
+
 # ── the failing TEST NAME must survive the tail ────────────────────────────
 #
 # Measured on main 2026-11-23: PR #673 came back `red-gate` and its handback
