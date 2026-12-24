@@ -289,9 +289,16 @@ chain is detected on the next mount touch, re-spawned deliberately via
 `_respawn_serve()`, and its mounts are torn down and re-established natively;
 failed respawn falls back to the honest serve-DOWN state),
 **F3** (incremental backfill), **F4** (hello carries `oldest_seq`), **F7**
-(protocol violations close 1002 in-session), **F8** (1005/1006 never sent).
-LEFT by design judgment: **F5** (needs a durable seq epoch watermark or a
-wire epoch/reset field), **F6** (needs a tmux-turn tracking + interrupt
+(protocol violations close 1002 in-session), **F8** (1005/1006 never sent),
+**F5** (t_b1792c33: DURABLE SEQ WATERMARK — chosen over a wire epoch/reset
+field, because the never-reuse promise is the contract clients honour TODAY
+and a watermark makes it true across a bounce with zero client change, while
+an epoch field leaves the reuse on the wire and fixes nothing until a client
+consumes it. Consumed seq values checkpoint to `~/.hscc/api_seq/<project>.seq`
+(same-dir tmp + replace + fsync, monotone) and `get_store` seeds a rebuilt
+store's `first_seq` above what disk says. Mechanism + rationale: the "Durable
+seq watermark" section of `session_event.py`.).
+LEFT: **F6** (needs a tmux-turn tracking + interrupt
 subsystem — mechanism designed in `docs/DESIGN-tmux-turn-stop.md`, awaiting
 an implementation card). F9 stays docs-only (UNVERIFIED).
 
