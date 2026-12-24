@@ -32,10 +32,6 @@ class _FakeEngine:
         return {"ok": True}
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 A: dry_run=true "
-                                       "reaches only the speak branch; the "
-                                       "backing is invoked dry_run=False "
-                                       "regardless")
 def test_cluster_up_dry_run_reaches_the_backing(monkeypatch):
     eng = _FakeEngine()
     monkeypatch.setattr(routes_ops, "_load_cluster_engine", lambda: eng)
