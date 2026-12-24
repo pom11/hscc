@@ -152,8 +152,9 @@ DESCRIPTIONS = [
      "fails."),
     ("Apply a template (--confirm executes; --force-recreate stops+reruns "
      "units so changed serve flags reach vLLM)"),
-    "streams: dgx gateway local heartbeat nas watchdog triggers",
-    "Run one check cycle now (default: all)",
+    ("streams: dgx gateway local heartbeat nas watchdog triggers idle "
+     "workers engine_wedge dispatcher | all"),
+    "Run one check cycle now (no stream = dgx)",
     "Commit-time address-guard posture for that checkout",
     "Fleet activity — completions & tool usage over N days (default 7)",
     "Show autoscale decision from current queue depth (read-only)",
