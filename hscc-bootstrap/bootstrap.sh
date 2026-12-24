@@ -825,16 +825,28 @@ else
   CHK=$("$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes --check 2>"$_PCHK_ERR")
   if echo "$CHK" | grep -q '"ok": true'; then
     if "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HERMES_DIR" --set hermes >"$_PAPP_OUT" 2>"$_PAPP_ERR"; then
-      # applied_count: 0 means the skip-everything path — "this checkout is
-      # current" is a different fact from "N patches applied", so say which.
-      NNEW=$(grep -o '"applied_count": [0-9][0-9]*' "$_PAPP_OUT" | grep -o '[0-9][0-9]*$')
-      if [ "${NNEW:-0}" -gt 0 ]; then ok "hermes patches applied ($NNEW new)"; else ok "hermes patches: none missing, this checkout is current"; fi
+      # BD-3: render the apply REPORT, not the exit code and not an inferred
+      # count. apply_patches.py now names the state itself (applied / already
+      # applied (skipped) / empty set), and a zero-apply re-install must not
+      # print 'applied' — that claim is exactly what hid the 0014 gap.
+      # RT-6b's law stands untouched: the FAILED branch below still reports
+      # apply_patches.py's own stderr, never a bare "reported issues".
+      ok "hermes patches: $("$PYBIN" -c "import sys,json;print(json.load(open(sys.argv[1])).get('status','unknown'))" "$_PAPP_OUT" 2>/dev/null || echo 'applied (status unreadable)')"
     else
       warn "hermes patch apply FAILED at $HERMES_DIR — apply_patches.py gave:"
       patch_err_report "$_PAPP_ERR"
     fi
-    [ -d "$HOME/sparkrun" ] && { "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HOME/sparkrun" --set sparkrun >/dev/null 2>&1 \
-      && ok "sparkrun patches applied" || warn "sparkrun patch apply reported issues"; }
+    if [ -d "$HOME/sparkrun" ]; then
+      # Same law for the sparkrun leg: its documented-empty set reports
+      # 'empty set — nothing to apply', which is not 'applied'.
+      _PSPK_OUT="$(mktemp "${TMPDIR:-/tmp}/hscc-patch-apply-sparkrun.XXXXXX")"
+      if "$PYBIN" "$BOOT_DIR/apply_patches.py" --target "$HOME/sparkrun" --set sparkrun >"$_PSPK_OUT" 2>&1; then
+        ok "sparkrun patches: $("$PYBIN" -c "import sys,json;print(json.load(open(sys.argv[1])).get('status','unknown'))" "$_PSPK_OUT" 2>/dev/null || echo 'applied (status unreadable)')"
+      else
+        warn "sparkrun patch apply reported issues"
+      fi
+      rm -f "$_PSPK_OUT"
+    fi
   else
     warn "patches NOT applicable at $HERMES_DIR — apply_patches.py gave:"
     patch_err_report "$_PCHK_ERR"
