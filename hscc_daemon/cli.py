@@ -741,6 +741,10 @@ def cmd_check(stream=None, *rest):
     line the operator asked to see: config advertises protection, this checkout
     resolves no runnable hook) and ``not-a-repo`` are all non-zero so
     scripts/cron can key off it. ``--json`` carries the posture dict verbatim.
+
+    A plain (non-repo) check keeps the same rc discipline: 0 only when the
+    checked stream(s) pass — a FAIL or an exploding probe exits 1
+    (AUDIT t_95a306d6 F2).
     """
     from .state import persist_disabled
 
@@ -895,11 +899,14 @@ def _cmd_check_impl(stream=None):
                       else "[error]FAIL[/error]")
             table.add_row(esc(name), status)
         console.print(table)
-        return
+        # F2 (AUDIT t_95a306d6): a failed table is a failed run — scripts and
+        # cron chain `hscc check all && …` and key on the rc.
+        return 0 if all(results.values()) else 1
 
     if stream and stream in check_map:
         fn = check_map[stream]
         console.print(f"Running {stream} check...")
+        ok = False
         try:
             ok = fn()
             state = read_state(stream)
@@ -912,14 +919,19 @@ def _cmd_check_impl(stream=None):
                     console.print(f"  Detail: {esc(msg)}")
         except Exception as e:
             console.print(f"  Error: {esc(e)}")
-        return
+            ok = False
+        # F2: FAIL/Error must be process-visible, not just printed (same
+        # contract as the --repo lane's rc table and `hscc verify`).
+        return 0 if ok else 1
 
     console.print("Running DGX check...")
+    ok = False
     try:
         ok = check_dgx()
         console.print(f"  Result: {'[ok]OK[/ok]' if ok else '[error]FAIL[/error]'}")
     except Exception as e:
         console.print(f"  Error: {esc(e)}")
+    return 0 if ok else 1
 
 
 def cmd_watch(stream=None):
