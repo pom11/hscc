@@ -5046,11 +5046,17 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                                               runner=gh_runner)
     if not guard_ok:
         if final_info is None:
+            # AUDIT-merge-queue F1: the lag sha is THIS function's parameter,
+            # not an entry field. The direct caller (`process_entry` after the
+            # push) passes a FIFO entry that never has the field, so reading it
+            # off `entry` dropped the one value `_pushed_head_read_state` needs
+            # to call a lagging re-read "stale" — a held claim then false-
+            # released as a foreign push. On the resume path the entry IS the
+            # claim, where the parameter already carries the same value.
             _hold_ci_pending(state_path, project, entry, head_sha=head_sha,
                              base=base, since=ci_since or _now_iso(),
                              log=log,
-                             pre_push_sha=str(entry.get("pre_push_sha")
-                                              or ""))
+                             pre_push_sha=pre_push_sha)
             log(f"merge-queue {project}: PR #{pr} draft state unreadable at "
                 "the merge step; merge withheld — holding the claim", "WARN")
             return {"pr": pr, "result": CI_PENDING_STAGE,
