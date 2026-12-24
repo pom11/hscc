@@ -503,6 +503,11 @@ enum AppThemeSelection {
 //     (404) or a server error (5xx). Pinning a broken/older address after a 404
 //     or 500 is how a healthy fallback never got tried (audit W20). Auth
 //     answers (401/403) still stop the loop: the token is the same everywhere.
+//   * RE-SENT REQUESTS MUST BE IDEMPOTENT (audit PR 1067 F-4): a client
+//     carrying a mutating request classifies its unknown-outcome failures as
+//     `mustNotRetry` and the loop stops there — a POST that timed out may
+//     already have run, and replaying it to the next address is an
+//     at-least-once mutation with no idempotency key.
 //   * All addresses down produces ONE failure (the last transport error), or
 //     the last unusable HTTP answer when every address answered but none was
 //     usable.
@@ -520,6 +525,14 @@ enum HostFailover {
         case answered(Value)
         case answeredUnusable(Value)
         case transport(Error?)
+        /// A failure/answer for a request that MUST NOT be re-issued to the
+        /// next address (audit PR 1067 F-4): a mutating request whose
+        /// transport outcome is unknown (it may already have run) or whose
+        /// 5xx may be the tail of a half-applied mutation. Stop the loop
+        /// immediately and surface it — never replay a non-idempotent body.
+        /// `value` carries the HTTP answer when one exists (reachable,
+        /// surface the status); `error` when the request died in transport.
+        case mustNotRetry(error: Error?, value: Value?)
     }
 
     /// The loop's aggregate: one value + the host that produced it, or one
@@ -607,6 +620,11 @@ enum HostFailover {
                 lastValue = value
             case .transport(let error):
                 lastError = error
+            case .mustNotRetry(let error, let value):
+                // A non-idempotent request stops HERE: whatever we know is
+                // the honest end-state (an HTTP answer, or the transport
+                // error). The loop must never re-run this request.
+                return .failed(lastError: error ?? lastError, lastValue: value ?? lastValue)
             }
         }
         return .failed(lastError: lastError, lastValue: lastValue)

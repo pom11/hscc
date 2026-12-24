@@ -129,23 +129,70 @@ struct HSCCClient {
 
     /// The ONE transport loop every request in this client goes through.
     ///
-    /// Returns the first HTTP ANSWER (any status) and the address that gave it.
-    /// Only transport failures advance to the next address — a reachable
-    /// daemon's 401/404/5xx is an answer, never a reason to try another host.
-    private func send(_ build: (String) throws -> URLRequest)
+    /// Two laws, both proven by `scripts/client_failover_check.sh`:
+    ///
+    ///   * READS walk the full W20 failover (same as WidgetDataClient): a 404
+    ///     or 5xx from one address is an answer this address cannot serve —
+    ///     try the next, never pin it. Auth answers (401/403) stop the loop.
+    ///   * MUTATING requests (`idempotent: false`, i.e. `post`) are NEVER
+    ///     re-issued after an unknown outcome (audit PR 1067 F-4): a request
+    ///     that timed out may already have run, and a 5xx may be the tail of a
+    ///     half-applied mutation — re-sending the same `confirm: true` body to
+    ///     the next address is an at-least-once mutation with no idempotency
+    ///     key. Only a 404 — the route itself is absent, so nothing ran — may
+    ///     move to the next address. And a mutating request keeps its OWN
+    ///     timeout: the 4 s per-attempt cap exists to leave budget for the
+    ///     next address, and a mutation that gets no next address must not be
+    ///     cut at 4 s (the orchestrator chat POST has a measured 16.8 s
+    ///     floor — the old clamp made a healthy answer impossible).
+    ///
+    /// An HTTP answer is REACHABLE even when unusable: the unreachable alarm
+    /// fires only when every address died at transport (ConnectionMonitor's
+    /// own passive rule).
+    private func send(idempotent: Bool = true,
+                      _ build: (String) throws -> URLRequest)
         async throws -> (data: Data, http: HTTPURLResponse, host: String) {
-        let outcome = await HostFailover.run(hosts: hosts) { host -> HostFailover.Attempt<(Data, HTTPURLResponse)> in
+        let hostCount = hosts.count
+        // Value carries the answering host so a terminal `.failed` can still
+        // name the address that reached the API (banner honesty).
+        let outcome = await HostFailover.run(hosts: hosts)
+            { host -> HostFailover.Attempt<(Data, HTTPURLResponse, String)> in
             do {
                 var req = try build(host)
-                req.timeoutInterval = HostFailover.attemptTimeout(base: req.timeoutInterval,
-                                                                 hostCount: hosts.count)
+                if idempotent {
+                    req.timeoutInterval = HostFailover.attemptTimeout(base: req.timeoutInterval,
+                                                                     hostCount: hostCount)
+                }
                 let (data, response) = try await session.data(for: req)
                 guard let http = response as? HTTPURLResponse else {
-                    return .transport(URLError(.badServerResponse))
+                    // "We never got to the API" — a transport-class outcome.
+                    let error = URLError(.badServerResponse)
+                    return idempotent ? .transport(error) : .mustNotRetry(error: error, value: nil)
                 }
-                return .answered((data, http))
+                let status = http.statusCode
+                if status == 404 {
+                    // Route absent here ⇒ the request cannot have RUN. Safe
+                    // to try the next address; this one is never pinned.
+                    return .answeredUnusable((data, http, host))
+                }
+                if status >= 500 {
+                    // READ: a broken/older address must not shadow a healthy
+                    // one (W20). MUTATION: it may already have run — surface,
+                    // never replay (F-4).
+                    return idempotent ? .answeredUnusable((data, http, host))
+                                      : .mustNotRetry(error: nil, value: (data, http, host))
+                }
+                // 2xx, and every other 4xx (401/403 token-everywhere, 409
+                // confirm refused, 400 bad request): a real answer, stop here.
+                return .answered((data, http, host))
             } catch {
-                return .transport(error)
+                // URL construction failed for this host (`invalidURL`) or a
+                // transport error. A bad URL is deterministic and safe to
+                // re-try per host; anything else is unknown-outcome.
+                if error is HSCCError {
+                    return .transport(error)
+                }
+                return idempotent ? .transport(error) : .mustNotRetry(error: error, value: nil)
             }
         }
         switch outcome {
@@ -154,9 +201,18 @@ struct HSCCClient {
                 ConnectionMonitor.shared.requestSucceeded(host: host)
             }
             return (pair.0, pair.1, host)
-        case .failed(let lastError, _):
-            // Every address failed the TRANSPORT: one honest unreachable alarm.
+        case .failed(let lastError, let lastValue):
+            if let answered = lastValue {
+                // Some address ANSWERED — just never usefully. It is still
+                // reachability (the passive rule), and the caller surfaces
+                // the last real HTTP status, not "unreachable".
+                if monitorsConnection {
+                    ConnectionMonitor.shared.requestSucceeded(host: answered.2)
+                }
+                return (answered.0, answered.1, answered.2)
+            }
             if monitorsConnection {
+                // Every address failed the TRANSPORT: one honest unreachable alarm.
                 ConnectionMonitor.shared.requestFailed()
             }
             if let error = lastError as? HSCCError, error == .invalidURL {
@@ -168,8 +224,18 @@ struct HSCCClient {
 
     /// Perform a GET and decode into `T` (a Decodable read response).
     ///
+    /// `cache` (default `true`) persists the body as last-known state. Pass
+    /// `false` for PER-RESOURCE reads (a card, a job, a diff): the
+    /// 40-entry StateCache exists for the offline last-known state of
+    /// endpoint reads, and a per-resource body keyed by its id is never read
+    /// back — it only EVICTS the canonical state the offline feature depends
+    /// on (audit PR 1067 F-2). Reads that DO have a read-back consumer
+    /// (`projectDetail`, `profileEditor` — their views pass the same path as
+    /// `Offline.load(cacheKey:)`) keep the default.
+    ///
     /// - Throws: `HSCCError` on transport failure, HTTP error, or decoding failure.
-    func get<T: Decodable>(_ path: String, as type: T.Type = T.self) async throws -> T {
+    func get<T: Decodable>(_ path: String, as type: T.Type = T.self,
+                           cache: Bool = true) async throws -> T {
         let (data, http, _) = try await send { host in
             try self.request(for: path, host: host)
         }
@@ -181,8 +247,11 @@ struct HSCCClient {
                 let decoded = try Self.decoder.decode(T.self, from: data)
                 // Persist as last-known state so an unreachable cluster can
                 // still surface this data, clearly marked stale (offline
-                // feature). Only successful reads are cached — never a failure.
-                StateCache.store(data, for: path)
+                // feature). Only successful reads are cached — never a
+                // failure, and never an id-path read nothing will re-read.
+                if cache {
+                    StateCache.store(data, for: path)
+                }
                 return decoded
             } catch {
                 throw HSCCError.decoding(String(describing: error))
@@ -216,7 +285,8 @@ struct HSCCClient {
     /// (that harness explains why no live gate can force a real cursor).
     func get<T: Decodable>(path: String,
                            queryItems: [URLQueryItem],
-                           as type: T.Type = T.self) async throws -> T {
+                           as type: T.Type = T.self,
+                           cache: Bool = true) async throws -> T {
         let (data, http, _) = try await send { host in
             try self.request(for: try self.url(for: path, host: host,
                                                queryItems: queryItems))
@@ -230,8 +300,12 @@ struct HSCCClient {
                 // paging (`before`) read which must not overwrite the freshest
                 // page. Query single-shot reads cache here so their offline
                 // fallback (Offline.load → .stale) actually has a value to show.
+                // `cache: false` opts the read out entirely — the rule
+                // `cardDiff`'s comment has always claimed (diffs are read-once
+                // review data); before this parameter it was only true because
+                // the branch was missing (audit PR 1067 F-2).
                 let isPaging = queryItems.contains { $0.name == "before" }
-                if !isPaging {
+                if !isPaging && cache {
                     StateCache.store(data, for: path)
                 }
                 return decoded
@@ -260,7 +334,7 @@ struct HSCCClient {
                             body: [String: Any],
                             as type: T.Type = T.self,
                             timeout: TimeInterval? = nil) async throws -> T {
-        let (data, http, _) = try await send { host in
+        let (data, http, _) = try await send(idempotent: false) { host in
             var req = try self.request(for: path, host: host, timeout: timeout)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -284,7 +358,9 @@ struct HSCCClient {
         // Non-2xx (409 confirm missing/refused, 502 merge/apply/stop failed):
         // surface the real error. Never a success value. We DID reach the API,
         // so this is not a reachability failure — `send` already kept the
-        // banner honest (any HTTP answer is reachable).
+        // banner honest (any HTTP answer is reachable). A POST that died at
+        // transport or was answered 5xx was NEVER re-sent to another address
+        // (F-4) — surface that honestly rather than double-applying it.
         throw Self.error(from: data, status: status)
     }
 
@@ -366,9 +442,12 @@ struct HSCCClient {
     }
 
     /// GET /v1/cards/{card_id} — one card's full detail (B3).
+    ///
+    /// `cache: false` — a per-card body keyed by its id is never read back;
+    /// caching it only evicts the canonical offline state (F-2).
     func cardDetail(_ cardID: String) async throws -> CardDetailResponse {
         try await get("/v1/cards/\(cardID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardID)",
-                      as: CardDetailResponse.self)
+                      as: CardDetailResponse.self, cache: false)
     }
 
     /// GET /v1/standup — the daily digest (B3).
@@ -386,7 +465,7 @@ struct HSCCClient {
     /// can mutate, and no view here calls it.
     func reviewDetail(_ cardID: String) async throws -> ReviewDetailResponse {
         try await get("/v1/review/\(cardID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardID)",
-                      as: ReviewDetailResponse.self)
+                      as: ReviewDetailResponse.self, cache: false)
     }
 
     /// GET /v1/review/{card_id}/diff — one card's per-file diff (read-only).
@@ -394,7 +473,9 @@ struct HSCCClient {
     /// hunks; file-level paging via `offset`/`limit` so a large diff is loaded
     /// one window at a time. 404 when the card does not resolve to a
     /// reviewable branch. Query GETs are not persisted to the StateCache —
-    /// diffs are read-once review data, so that's correct here.
+    /// diffs are read-once review data, and since F-2 that is ENFORCED, not
+    /// just claimed: `cache: false` is what the comment used to promise the
+    /// helper would do on its own.
     func cardDiff(_ cardID: String,
                   offset: Int? = nil,
                   limit: Int? = nil) async throws -> DiffDetailResponse {
@@ -402,7 +483,8 @@ struct HSCCClient {
         if let offset { items.append(URLQueryItem(name: "offset", value: String(offset))) }
         if let limit { items.append(URLQueryItem(name: "limit", value: String(limit))) }
         let path = "/v1/review/\(cardID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cardID)/diff"
-        return try await get(path: path, queryItems: items, as: DiffDetailResponse.self)
+        return try await get(path: path, queryItems: items, as: DiffDetailResponse.self,
+                             cache: false)
     }
 
     /// GET /v1/qa/queue — the pre-merge QA queue + manual-QA store (B3).
@@ -806,7 +888,11 @@ struct HSCCClient {
     /// state (`timeout`/`unavailable`/`error`) carrying a unified `error`.
     /// Unknown job id → 404 throws.
     func orchestratorChatPoll(jobID: String) async throws -> OrchestratorChatJobStatus {
-        try await get("/v1/orchestrator/chat/\(jobID)", as: OrchestratorChatJobStatus.self)
+        // `cache: false` — a per-job poll is the chattiest id-path read there
+        // is (polled to terminal state); caching each job id under its own key
+        // would cycle the 40-entry offline cache on its own (F-2).
+        try await get("/v1/orchestrator/chat/\(jobID)", as: OrchestratorChatJobStatus.self,
+                      cache: false)
     }
 
     // MARK: - C6 mutations (confirm-gated)
