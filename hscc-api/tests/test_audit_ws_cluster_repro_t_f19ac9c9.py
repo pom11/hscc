@@ -123,11 +123,6 @@ def test_drain_socket_drops_malformed_close_without_raising():
 #     gates on _valid_profile_name at :344)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xfail(strict=True, reason="AUDIT t_f19ac9c9 E: an option-looking "
-                                       "or path-bearing source/name is passed "
-                                       "verbatim into ['hermes', 'profile', "
-                                       "'install', source, ...] — no "
-                                       "validation, unlike the export path")
 def test_profile_install_rejects_option_like_source_and_name(monkeypatch):
     seen = {}
 
@@ -142,9 +137,10 @@ def test_profile_install_rejects_option_like_source_and_name(monkeypatch):
     monkeypatch.setattr(routes_profile, "_run_hermes", _fake_run)
     body = json.dumps({"confirm": True, "source": "--force",
                        "name": "../outside"}).encode()
-    routes_profile.handle_profile_install(None, None, {}, body)
-    args = seen["args"]
-    # Business rule: the two user strings must land as VALUES, never as
-    # options/paths the CLI re-interprets (export gates names the same way).
-    assert not str(args[2]).startswith("-")   # source consumed as an option
-    assert "/" not in args[args.index("--name") + 1]  # name accepted verbatim
+    # Correct law: the handler REFUSES before argv-building — an
+    # option-looking source or a path-bearing name must never reach the
+    # hermes CLI argv at all (export gates names the same way).
+    with pytest.raises(routes_profile.ApiError) as ei:
+        routes_profile.handle_profile_install(None, None, {}, body)
+    assert ei.value.status == 400
+    assert "args" not in seen  # no argv was ever built
