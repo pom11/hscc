@@ -43,6 +43,8 @@ import pin_settings
 
 STAGE = "Install: pin Hermes settings"
 
+_sentinel = object()
+
 
 def _mk_home(tmp_path, root_cfg=_sentinel, profiles=None):
     """Build a throwaway Hermes home. ``root_cfg=None`` means: no config.yaml."""
@@ -53,17 +55,15 @@ def _mk_home(tmp_path, root_cfg=_sentinel, profiles=None):
     for name, cfg in (profiles or {}).items():
         pdir = home / "profiles" / name
         pdir.mkdir(parents=True)
-        _write_cfg(pdir / "config.yaml", cfg)
+        if cfg is not _sentinel:
+            _write_cfg(pdir / "config.yaml", cfg)
     return home
 
 
-_sentinel = object()
-
-
 def _write_cfg(path, cfg):
-    if cfg is None:
-        path.write_text("", encoding="utf-8")
-    elif isinstance(cfg, str):
+    if cfg is _sentinel or cfg is None:
+        return                           # no config.yaml at all
+    if isinstance(cfg, str):
         path.write_text(cfg, encoding="utf-8")
     else:
         path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
