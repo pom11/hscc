@@ -125,11 +125,22 @@ def _host_answers_ping():
         return None
     if not host or host == "192.0.2.20":
         return None
-    r = run_cmd(["ping", "-c", "1", "-t", str(int(NAS_PING_TIMEOUT)), host],
-                timeout=NAS_PING_TIMEOUT + 1)
-    if not r.get("ok"):
-        return False
-    return " 0% packet loss" in r.get("output", "")
+    try:
+        r = run_cmd(["ping", "-c", "1", "-t", str(int(NAS_PING_TIMEOUT)), host],
+                    timeout=NAS_PING_TIMEOUT + 1)
+    except Exception:
+        # The exec itself died (e.g. missing binary) — that is "could not
+        # ask", not a statement about the host: the same unclassified
+        # posture as an unresolved host. It must never propagate —
+        # check_nas has no catch on this timeout path.
+        return None
+    # Answer from the exit code, exactly like scripts/hscc_nas_watchdog.sh
+    # (`if ! /sbin/ping -c 1 -t 2 …`): `ping -c 1` exits 0 IFF a reply came
+    # back, on every platform, whatever its summary line prints. The old
+    # parse keyed on the GNU string " 0% packet loss"; the macOS ping this
+    # classifier exists for prints "0.0% packet loss", so a host that
+    # ANSWERED read as down and the wedge was never named (PR 1078 F1).
+    return bool(r.get("ok"))
 
 
 def _nas_timeout_verdict(which):
