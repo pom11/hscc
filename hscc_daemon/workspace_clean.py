@@ -538,6 +538,16 @@ def _scan_git(ws: Path) -> tuple:
     would otherwise pin every worktree of a repo with any local-only branch
     anywhere — 106 of 109 ``unpushed`` keeps on this host were that false
     positive.
+
+    The repo-wide scope does not fit the one ref a removal genuinely destroys,
+    so t_3974e71b added a HEAD-anchored probe for BOTH shapes:
+    ``log HEAD --not --branches --remotes --tags`` names commits reachable
+    only from HEAD — a detached tip. ``--branches --not --remotes`` cannot see
+    those at all, and worktrees had no unpushed check whatsoever: four
+    finished workspaces on this host held exactly such commits on the day
+    this shipped and would have been archived-and-removed with them. A
+    branch-tip HEAD is empty by construction (``--branches`` covers it), so
+    the probe does not re-widen the t_e56493c0 false positive.
     """
     worktrees: list[str] = []
     for gitpath in _git_entries(ws):
@@ -550,6 +560,8 @@ def _scan_git(ws: Path) -> tuple:
             probes += [(("log", "--branches", "--not", "--remotes",
                          "--oneline"), "unpushed"),
                        (("stash", "list"), "stashed")]
+        probes.append((("log", "HEAD", "--not", "--branches", "--remotes",
+                        "--tags", "--oneline"), "unpushed"))
         for argv, reason in probes:
             ok, out = _git(repo, *argv)
             if not ok:
