@@ -37,11 +37,12 @@ class Harness:
         self.prior = {}
 
     def add_minutes(self, n, host="node-a", util=HEALTHY_UTIL,
-                    clock=HEALTHY_CLOCK, minutes_start=0):
+                    clock=HEALTHY_CLOCK, minutes_start=0, power=None):
         for i in range(n):
             self.rows.append({
                 "tier": 1, "ts": BASE + (minutes_start + i) * 60,
                 "host": host, "gpu_util_pct": util, "gpu_clock_mhz": clock,
+                "gpu_power_w": power,
                 "n": 30, "error": None,
             })
 
@@ -321,3 +322,105 @@ def test_ten_rows_span_six_hundred_seconds():
     assert run is not None
     assert run["span_s"] == 600.0               # the 10-minute gate, exact
     assert run["since_ts"] == BASE and run["until_ts"] == BASE + 9 * 60
+
+
+# ── the SURFACE data + wording (t_b3264d8c) ────────────────────────────────
+
+def _wedged_harness(power=12.0):
+    """Ten contiguous incident-shaped minutes on node-a, ticked to a verdict."""
+    h = Harness()
+    h.add_minutes(10, util=WEDGED_UTIL, clock=WEDGED_A, power=power)
+    h.tick(10)
+    return h
+
+
+def test_alert_body_carries_the_verbatim_fix():
+    h = _wedged_harness()
+    assert len(h.alerts) == 1
+    body = h.alerts[0]["body"]
+    # The content requirement, ONE verbatim unit: an alert that omits it is
+    # how a wedge dies as an unanswered "restart the service?" ticket.
+    assert "shut down, pull the power for a minute" in body
+    assert "a reboot is NOT enough, per community reports" in body
+
+
+def test_measured_numbers_land_in_the_stamp():
+    h = _wedged_harness()
+    m = h.last["measured"]["node-a"]
+    assert m["clock_mhz"] == 513.0
+    assert m["power_w"] == 12.0
+    assert m["util_pct"] == 95.0
+    assert m["window_min"] == 10
+
+
+def test_measured_refreshes_on_every_tick_of_a_long_episode():
+    h = Harness()
+    h.add_minutes(10, util=WEDGED_UTIL, clock=WEDGED_A, power=12.0)
+    h.add_minutes(2, util=WEDGED_UTIL, clock=WEDGED_A, power=18.0,
+                  minutes_start=10)
+    h.tick(10)                          # latches
+    h.tick(12)                          # still wedged, window grew
+    m = h.last["measured"]["node-a"]
+    # (10*12.0 + 2*18.0) / 12 — the stamp shows the CURRENT episode mean,
+    # never the numbers frozen at latch time.
+    assert m["power_w"] == round((10 * 12.0 + 2 * 18.0) / 12, 1)
+    assert m["window_min"] == 12
+
+
+def test_measured_absent_power_reads_as_none_not_zero():
+    h = _wedged_harness(power=None)
+    assert h.last["measured"]["node-a"]["power_w"] is None
+
+
+def test_healthy_stamp_carries_no_measured():
+    h = Harness()
+    h.add_minutes(12)
+    h.tick(12)
+    assert h.last["measured"] == {}
+
+
+# ── the surface readers, pinned directly ───────────────────────────────────
+
+def test_wedge_message_formats_digits_and_questions():
+    line = gw.wedge_message("node-a", {"clock_mhz": 513.0, "power_w": 12.4,
+                                       "util_pct": 95.0, "window_min": 10})
+    assert "513 MHz" in line and "12.4 W" in line and "95% " in line
+    assert "held 10 min" in line
+    assert gw.REMEDY in line
+    # A measurement never reported renders '?', NEVER a fabricated 0 —
+    # "0 W" would read as idle, the exact misreading this condition kills.
+    line2 = gw.wedge_message("node-a", {})
+    assert "? MHz @ ? W" in line2
+    assert "0 MHz" not in line2 and "0 W" not in line2
+
+
+def test_wedge_fields_defends_against_hand_edited_stamps():
+    # declared host without a measured entry: still named, digitless.
+    fs = gw.wedge_fields({"wedged": ["node-b"], "measured": {}})
+    assert fs == [{"host": "node-b"}]
+    # junk measured map, junk state: no raise, only the honest answers.
+    assert gw.wedge_fields({"wedged": ["node-b"], "measured": "oops"}) == \
+        [{"host": "node-b"}]
+    assert gw.wedge_fields(None) == []
+
+
+def test_wedge_lines_use_the_one_wording():
+    lines = gw.wedge_lines({"wedged": ["node-a"],
+                            "measured": {"node-a": {"clock_mhz": 513.0,
+                                                   "power_w": 12.0,
+                                                   "util_pct": 95.0,
+                                                   "window_min": 10}}})
+    assert lines == [gw.wedge_message("node-a", {"clock_mhz": 513.0,
+                                                 "power_w": 12.0,
+                                                 "util_pct": 95.0,
+                                                 "window_min": 10})]
+    assert gw.wedge_lines({}) == []
+
+
+def test_read_wedge_state_never_raises():
+    def raising(_stream):
+        raise RuntimeError("unreadable state dir")
+    assert gw.read_wedge_state(read_state_fn=raising) == {}
+    assert gw.read_wedge_state(read_state_fn=lambda _s: None) == {}
+    assert gw.read_wedge_state(read_state_fn=lambda _s: {"wedged": ["x"]}) \
+        == {"wedged": ["x"]}

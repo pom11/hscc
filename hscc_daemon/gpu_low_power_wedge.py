@@ -85,6 +85,39 @@ LOOKBACK_S = TIER1_WINDOW_S
 
 WEDGE, CLEAR, UNKNOWN = "wedge", "clear", "unknown"
 
+#: THE FIX, verbatim on every surface (t_b3264d8c's content requirement).
+#: A wedged part does NOT recover on a reboot — the advice is part of the
+#: alert, not an afterthought, so it lives HERE and every surface quotes it.
+REMEDY = ("Fix is to shut down, pull the power for a minute — a reboot is NOT "
+          "enough, per community reports.")
+
+
+def _fmt(v) -> str:
+    """"513", "12.4" — display digits for a measured value; "?" when absent.
+
+    A measurement the node never reported renders as ``?``, never as ``0``:
+    a fabricated 0 W on the alert line would read as "idle", which is the
+    exact misreading this whole condition exists to prevent.
+    """
+    try:
+        return f"{float(v):g}"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def wedge_message(host: str, m: dict) -> str:
+    """THE wording for one wedged node — identical on every surface (p1/p2/p3).
+
+    Plain text; a Rich caller passes an ``esc()``-ed host and escapes nothing
+    else (the rest of the line is static). ``m`` is one ``measured`` entry
+    from the stamp (``clock_mhz``/``power_w``/``util_pct``/``window_min``);
+    absent fields render as ``?``.
+    """
+    return (f"{CONDITION}: {host} — clock {_fmt(m.get('clock_mhz'))} MHz @ "
+            f"{_fmt(m.get('power_w'))} W under load, gpu_util "
+            f"{_fmt(m.get('util_pct'))}% held {_fmt(m.get('window_min'))} min. "
+            f"{REMEDY} Read-only detection — no automatic action was taken.")
+
 
 def classify(row: dict) -> str:
     """One stored minute -> WEDGE / CLEAR / UNKNOWN, the two thresholds only.
@@ -122,6 +155,30 @@ def _runs(rows: list, bucket_s: int) -> list:
     if cur:
         runs.append(cur)
     return runs
+
+
+def _measure(run: dict, hrows: list) -> dict:
+    """The MEASURED numbers behind one confirmed run — what the surfaces show.
+
+    Averages over the run's own stored minutes (the SAME rows that made the
+    verdict, so the alert never quotes a number the detector did not use).
+    ``window_min`` is the run's full span in whole minutes. Unreported fields
+    stay ``None`` — the display seam turns those into ``?``.
+    """
+    def avg(key):
+        vals = []
+        for r in hrows:
+            if run["since_ts"] <= r["ts"] <= run["until_ts"]:
+                v = r.get(key)
+                try:
+                    vals.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+        return round(sum(vals) / len(vals), 1) if vals else None
+
+    return {"clock_mhz": avg("gpu_clock_mhz"), "power_w": avg("gpu_power_w"),
+            "util_pct": avg("gpu_util_pct"),
+            "window_min": int(run["span_s"] // 60)}
 
 
 def tail_wedge_run(rows: list, bucket_s: int = TIER1_BUCKET_S):
@@ -205,7 +262,7 @@ def check_gpu_low_power_wedge(now=None, hscc_dir=None, host_rows_fn=None,
             wfn = write_state_fn or _default_write_state()
             wfn(STREAM, {"ok": True, "status": "detector-error",
                          "condition": CONDITION, "wedged": [], "watching": [],
-                         "suppressed": [], "latched": {},
+                         "suppressed": [], "latched": {}, "measured": {},
                          "degradation": f"detector_error: {type(exc).__name__}",
                          "last_check": now_iso(),
                          "message": "detector error — fail open (no alert)"})
@@ -250,6 +307,10 @@ def _tick(now, hscc_dir, host_rows_fn, alerts_fn, write_state_fn,
             "watching": watching,
             "suppressed": suppressed,
             "latched": latched,
+            # Per-host measured numbers for the CURRENT wedged episodes
+            # (t_b3264d8c): the surfaces render "513 MHz @ 12 W" straight from
+            # the stamp, so no surface needs a second SQL reader.
+            "measured": measured,
             "thresholds": {"util_gt": UTIL_GT, "clock_lt": CLOCK_LT,
                            "sustain_s": SUSTAIN_S},
             "history": history,
@@ -261,6 +322,7 @@ def _tick(now, hscc_dir, host_rows_fn, alerts_fn, write_state_fn,
     wedged: list = []
     watching: list = []
     suppressed: list = []
+    measured: dict = {}
 
     rows = host_rows_fn(now - LOOKBACK_S)
     if rows is None:
@@ -297,6 +359,9 @@ def _tick(now, hscc_dir, host_rows_fn, alerts_fn, write_state_fn,
 
         if run is not None and run["span_s"] >= SUSTAIN_S:
             # ── confirmed wedge episode ──
+            # Measured every tick, latched or not: a 6-day episode's alert
+            # line must show TODAY's numbers, not the ones it first raised on.
+            measured[host] = _measure(run, hrows)
             if host in latched:
                 wedged.append(host)      # latched: ONE alert per episode
                 continue
@@ -305,7 +370,8 @@ def _tick(now, hscc_dir, host_rows_fn, alerts_fn, write_state_fn,
                 body=(f"gpu_util > {UTIL_GT:g} AND gpu_clock < {CLOCK_LT:g} MHz "
                       f"held for {int(run['span_s'] // 60)} contiguous minutes "
                       f"({_iso(run['since_ts'])} .. {_iso(run['until_ts'])}). "
-                      "Read-only detection — no automatic action was taken."),
+                      f"{REMEDY} Read-only detection — no automatic action "
+                      "was taken."),
                 level="critical",
                 key=f"{CONDITION}/{host}",
                 node=host,
@@ -350,3 +416,64 @@ def _tick(now, hscc_dir, host_rows_fn, alerts_fn, write_state_fn,
     _stamp("wedge" if wedged else ("watching" if watching else "healthy"),
            ok, message)
     return ok
+
+
+# ── the SURFACE readers (t_b3264d8c) ───────────────────────────────────────
+#
+# `hscc status`, the monitor node views, and the doctor clock-cap row all
+# quote this condition; they quote it through THESE functions, never by
+# re-opening the metrics DB or re-deriving a verdict. One stamp, one
+# wording, one measured source.
+
+def read_wedge_state(read_state_fn=None):
+    """This stream's stamp, or ``{}`` — the never-raising surface read.
+
+    Render paths call it (status table, one monitor frame every 2 s, a
+    doctor pass). An absent/corrupt/unreadable stamp means NO DECLARED
+    CONDITION and is honestly ``{}`` — never a raise: a render surface
+    must not wrap its own data read in exception ritual, and a missing
+    stamp is the common case, not an error.
+    """
+    try:
+        if read_state_fn is None:
+            from .state import read_state
+            read_state_fn = read_state
+        st = read_state_fn(STREAM)
+        return st if isinstance(st, dict) else {}
+    except Exception:
+        return {}
+
+
+def wedge_fields(state) -> list:
+    """Declared-wedge hosts of a stamp, in stamp order: ``[{host, …measured}]``.
+
+    Pure and defensive against a hand-edited stamp (the same rule the tick
+    applies to its own latches). A host without a ``measured`` entry still
+    surfaces — declared-but-digitless is named with ``?`` values, never
+    quietly dropped (the wedge itself is the signal; the digits are garnish).
+    """
+    if not isinstance(state, dict):
+        return []
+    measured = state.get("measured")
+    measured = measured if isinstance(measured, dict) else {}
+    out = []
+    for host in state.get("wedged") or []:
+        h = str(host)
+        m = measured.get(h)
+        out.append({"host": h, **(m if isinstance(m, dict) else {})})
+    return out
+
+
+def wedge_lines(state=None, *, read_state_fn=None, escape=None) -> list:
+    """The named lines for every declared wedge — the wording of all surfaces.
+
+    ``escape`` is applied to the HOST only (Rich callers pass
+    ``rich.markup.escape``; plain-text callers pass nothing). Returns a list
+    of strings, empty when there is nothing to say.
+    """
+    st = read_wedge_state(read_state_fn) if state is None else state
+    lines = []
+    for f in wedge_fields(st):
+        host = f["host"]
+        lines.append(wedge_message(escape(host) if escape else host, f))
+    return lines
