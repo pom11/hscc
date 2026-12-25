@@ -7,12 +7,17 @@ db handle — it hands the ``_session_db`` / ``_default_db`` seams straight to
 ``session_discovery`` / ``project_lifecycle``. These tests are the regression
 gate for that verdict, plus the measured proof of the premise it rests on.
 
-Why the premise needs re-measuring rather than quoting: Hermes 1.0.2 retired the
-non-guide ``SessionDB`` surface, and every call site this audit points at
-(``session_discovery``, ``project_lifecycle``) lives in another file — if the
-fence or the guide verb list ever moves, the files that CALL it go red, but this
-gate is what stops the command layer from re-importing the internals that made
-them a problem in the first place.
+t_09ef54c3 re-probed that premise onto the door production ACTUALLY opens
+since t_85aadd36: ``project_lifecycle.SessionDBHandle`` (public
+``persistence_assembly`` doors), not the removal-scheduled
+``hermes_state.SessionDB`` compat shim the pre-port runtime tests measured.
+Two consequences, both measured: the guide verbs the flow needs are callable
+on the door (unchanged verdict, re-measured), and the door's OWN fail-closed
+fences are the live ones — a write verb on a read-only handle, or any verb on
+a closed one, refuses. The compat-era "fenced verbs raise AttributeError"
+premise retired with the shim: ``message_count``/``get_session_title`` ARE
+carried by the door, so they stay FORBIDDEN at the command layer by the
+static rule, not by a runtime fence nobody can lean on.
 
 Nothing here reads the operator's ``~/.hermes`` tree: the static tests parse
 this repo's own source, and the runtime tests build a throw-away store in
@@ -21,10 +26,11 @@ this repo's own source, and the runtime tests build a throw-away store in
 
 import argparse
 import ast
-import warnings
 from pathlib import Path
 
 import pytest
+
+from hermes_gap import require_hermes_state
 
 from flightdeck.commands import project as project_cmd
 
@@ -41,8 +47,12 @@ FORBIDDEN_ROOTS = {
     "persistence", "persistence_assembly", "sqlite3",
 }
 
-# Verbs measured (below) to be OUTSIDE the 1.0.2 compat surface, i.e. the ones
-# that read as ordinary accessors and fail only at runtime.
+# Verbs that read as ordinary accessors and once failed only at runtime (the
+# compat-era fence). The production door CARRIES both now (t_09ef54c3
+# measured), which is precisely why the command layer still may not reach
+# them: an un-fenced accessor at the command layer fails silently-to-wrong,
+# not loudly. The static ban below is the rule; the runtime re-measure lives
+# at the bottom of this file.
 FENCED_VERBS = {"message_count", "get_session_title"}
 
 # The 1.0.2 plugin-guide verbs the flightdeck flow depends on. If Hermes renames
@@ -140,61 +150,89 @@ def test_seams_default_to_none_so_production_uses_the_real_opener():
 # --------------------------------------------------------------------------- #
 # Runtime premise (temp-dir store only; skipped on a thin pytest interpreter)
 # --------------------------------------------------------------------------- #
-# Same posture as tests/test_session_discovery.py::_require_hermes_state
-# (t_02c98915): importing hermes_state needs Hermes' own runtime deps, so the
-# sanctioned thin sibling skips rather than hard-fails.
-
-try:
-    from hermes_state import SessionDB  # noqa: F401  (the probe IS the import)
-    _HERMES_STATE_ERROR = None
-except Exception as _exc:  # noqa: BLE001 — the exception IS the report
-    _HERMES_STATE_ERROR = f"{type(_exc).__name__}: {_exc}"
-
-
-def _require_hermes_state():
-    if _HERMES_STATE_ERROR is not None:
-        pytest.skip("hermes_state not importable on this interpreter "
-                    f"({_HERMES_STATE_ERROR}) — needs the hermes-agent runtime, "
-                    "not just pytest (t_02c98915)")
-
+# The gate is the leg's owner module, tests/hermes_gap.py (folded out of this
+# file's private copy by t_09ef54c3, t_02c98915 posture): a REAL eager open of
+# a throwaway store decides, so the sanctioned thin sibling skips rather than
+# hard-fails.
 
 @pytest.fixture()
-def temp_session_db(tmp_path):
-    """A REAL 1.0.2 SessionDB over a throw-away, temp-dir state.db."""
-    _require_hermes_state()
-    with warnings.catch_warnings():
-        # 1.0.2 raises DeprecationWarning on the class itself; the gate is about
-        # the fence, and pytest turns the warning into noise (or an error).
-        warnings.simplefilter("ignore", DeprecationWarning)
-        db = SessionDB(db_path=tmp_path / "state.db")
-    try:
-        db.create_session("20261212_gate", source="cli")
-        yield db
-    finally:
-        db.close()
+def temp_session_door(tmp_path):
+    """A production 1.0.2 session door (``SessionDBHandle``, write posture)
+    over a throw-away, temp-dir profile — the handle production's
+    ``_open_profile_session_db`` builds, class for class.
 
-
-def test_fenced_verbs_really_raise_on_a_temp_store(temp_session_db):
-    """The audit's premise, measured: the fence is real, per verb.
-
-    If Hermes ever restores one of these as a guide method, this goes red and
-    the audit is re-read — a green here means the AttributeError we route
-    around in ``session_discovery`` is the 1.0.2 fence and not an accident.
+    ``tmp_path`` is the profile HOME; the door owns ``<home>/state.db`` and
+    an eager write open of a fresh home creates it (hermes' own native
+    behaviour — see ``project_lifecycle`` ``create_db`` docs).
     """
-    for verb in sorted(FENCED_VERBS):
-        with pytest.raises(AttributeError) as exc:
-            getattr(temp_session_db, verb)
-        assert "storage interface" in str(exc.value), (
-            f"{verb} raised, but not from the 1.0.2 fence: {exc.value}"
-        )
+    require_hermes_state()
+    import persistence_assembly as pa
+    from flightdeck.core.project_lifecycle import SessionDBHandle
+    handle = SessionDBHandle(pa, tmp_path)
+    try:
+        handle.create_session("20261212_gate", source="cli")
+        yield handle
+    finally:
+        handle.close()
 
 
-def test_guide_verbs_the_flow_needs_are_callable(temp_session_db):
-    """The verbs the flightdeck flow DOES call are still on the compat surface.
+def test_door_fail_closed_fences_are_real(tmp_path, temp_session_door):
+    """The audit's premise, measured on the door that replaced the shim.
+
+    The compat fence (AttributeError for non-guide names) retired with the
+    compat class; the LIVE fences are the door's own fail-closed refusals,
+    and the audit leans on THOSE — a green here means a caller that ignores
+    the seam discipline gets a loud refusal, not plausible wrong data.
+
+    If a future door ever lets a write through on a read-only or closed
+    handle, this goes red and the audit is re-read.
+    """
+    import persistence_assembly as pa
+    from flightdeck.core.project_lifecycle import SessionDBHandle
+
+    # 1. A read-only handle refuses every write verb.
+    ro = SessionDBHandle(pa, tmp_path, read_only=True)
+    try:
+        with pytest.raises(RuntimeError, match="read-only"):
+            ro.set_session_title("20261212_gate", "should-fail")
+        with pytest.raises(RuntimeError, match="read-only"):
+            ro.append_message("20261212_gate", "user", "should-fail")
+        with pytest.raises(RuntimeError, match="read-only"):
+            ro.create_session("20261212_other", source="cli")
+    finally:
+        ro.close()
+
+    # 2. A closed handle refuses everything, read or write — one arg-per-verb
+    # table would TypeError inside some signatures before the fence speaks,
+    # so each guide verb is exercised with a legal call.
+    closed_calls = {
+        "create_session": lambda db: db.create_session("20261212_other"),
+        "set_session_title":
+            lambda db: db.set_session_title("20261212_gate", "t"),
+        "resolve_session_by_title":
+            lambda db: db.resolve_session_by_title("t"),
+        "append_message": lambda db: db.append_message(
+            "20261212_gate", "user", "should-fail"),
+        "get_messages": lambda db: db.get_messages("20261212_gate"),
+        "list_sessions_rich": lambda db: db.list_sessions_rich(),
+        "get_session": lambda db: db.get_session("20261212_gate"),
+    }
+    # The loop must cover the WHOLE guide set or the audit silently shrinks.
+    assert set(closed_calls) == GUIDE_VERBS - {"close"}
+    temp_session_door.close()
+    for verb in sorted(closed_calls):
+        with pytest.raises(RuntimeError, match="closed"):
+            closed_calls[verb](temp_session_door)
+
+
+def test_guide_verbs_the_flow_needs_are_callable(temp_session_door):
+    """The verbs the flightdeck flow DOES call are carried by the door.
 
     The audit closed as sanctioned because the reads/writes that survive are
-    guide-listed; that is only true while Hermes keeps them listed.
+    guide-listed on the handle production opens; that is only true while the
+    door keeps them. Re-measured t_09ef54c3 onto ``SessionDBHandle`` (was:
+    the compat shim's importable surface).
     """
     missing = sorted(v for v in GUIDE_VERBS if not callable(getattr(
-        temp_session_db, v, None)))
-    assert not missing, f"1.0.2 guide verbs no longer callable: {missing}"
+        temp_session_door, v, None)))
+    assert not missing, f"door verbs no longer callable: {missing}"

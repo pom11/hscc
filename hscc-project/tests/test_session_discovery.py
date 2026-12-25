@@ -7,9 +7,11 @@ the DEFAULT profile and surfaces the Telegram history. Two layers are tested:
 - Core discovery (``list_project_sessions``) via injected fake DB seams, so
   mapping/newest-first/unmapped logic is deterministic and never touches a
   real file.
-- A REAL ``hermes_state.SessionDB`` read-only test (the ``mode=ro`` proof):
-  we create a temp state.db read-write, seed it, then open the SAME file read
-  only via ``SessionDB(..., read_only=True)`` and assert discovery sees the
+- A REAL store read-only test (the ``mode=ro`` proof, t_09ef54c3): we create
+  a temp state.db through the public 1.0.2 write door, seed it, then open the
+  SAME file read-only through production's own door
+  (``project_lifecycle.SessionDBHandle(read_only=True)`` — the owned-reader
+  successor of the hermes-native ``mode=ro``) and assert discovery sees the
   rows — proving the production path never writes.
 
 No test writes to, or even opens, the operator's real ``~/.hermes`` state.db
@@ -24,31 +26,23 @@ from pathlib import Path
 
 import pytest
 
+from hermes_gap import require_hermes_state
+
 from flightdeck.commands import project as project_cmd
 from flightdeck.core import registry
 from flightdeck.core import session_discovery
 
-# t_02c98915 — the three `mode=ro` proofs below build a REAL
-# ``hermes_state.SessionDB``, which needs HERMES' own runtime deps in the
-# *test* interpreter (hermes_state -> hermes_yaml -> ruamel). The canonical
+# t_02c98915 — the real-store proofs below open a REAL session store, which
+# needs HERMES' own runtime deps in the *test* interpreter. The canonical
 # runner selects its interpreter through ``HSCC_TEST_PY`` and the sanctioned
-# sibling is deliberately a thin pytest env, so those tests skip there with the
-# import error as their reason instead of hard-failing it — the posture
-# ``hscc-api``'s ``hs_state`` fixture already uses, and the measurement + the
+# sibling is deliberately a thin pytest env, so those tests skip there with
+# the door's own failure as their reason instead of hard-failing it — the
+# posture ``hscc-api``'s owner gate already uses, and the measurement + the
 # decision behind it are in docs/audits/sibling-interpreter-hermes-gap_t_02c98915.md.
-try:
-    from hermes_state import SessionDB  # noqa: F401  (the probe IS the import)
-    _HERMES_STATE_ERROR = None
-except Exception as _exc:  # noqa: BLE001 — the exception IS the report
-    _HERMES_STATE_ERROR = f"{type(_exc).__name__}: {_exc}"
-
-
-def _require_hermes_state():
-    """Skip the calling test when this interpreter cannot run hermes' SessionDB."""
-    if _HERMES_STATE_ERROR is not None:
-        pytest.skip("hermes_state not importable on this interpreter "
-                    f"({_HERMES_STATE_ERROR}) — needs the hermes-agent runtime, "
-                    "not just pytest (t_02c98915)")
+# t_09ef54c3 folded this leg's two private gate copies into
+# ``tests/hermes_gap.py`` — one capability, one owner module, and the probe is
+# a real eager open of a throwaway store (a pure-import probe under-gates the
+# public doors; measured in docs/audits/sessiondb-port-enumeration-t_711a587a.md).
 
 
 # --------------------------------------------------------------------------- #
@@ -56,30 +50,34 @@ def _require_hermes_state():
 # --------------------------------------------------------------------------- #
 
 class FenceDB:
-    """Base that mirrors the runtime handle's name fence.
+    """Base that mirrors the production session door's name fence.
 
-    ``hermes_state.SessionDB`` on v1.0.2 is a compatibility class carrying only
-    the names the plugin guide lists; every other name raises
-    ``AttributeError("...use the storage interface instead")``. A fake that
-    answered anything — as this file's fakes did — lets a call to a verb the
-    runtime removed pass CI and die in production, which is exactly how
-    ``message_count`` survived here after the runtime stopped carrying it. So
+    Production hands out :class:`flightdeck.core.project_lifecycle.SessionDBHandle`
+    (in-process) or ``RemoteSessionHandle`` (delegated) — both declare exactly
+    the 1.0.2 door surface below (measured 2026-12-25: the two classes carry
+    the SAME method names). A fake that answered anything else — as this
+    file's fakes once did — lets a call to a name no door answers pass CI
+    and die in production, which is exactly how ``message_count`` survived
+    here after the runtime stopped carrying it on the handle of that era. So
     the fakes refuse too, and they name the carried set they were measured
-    against (t_7ede4fdd, read-only introspection of v1.0.2+7).
+    against (t_7ede4fdd posture, re-measured onto the door by t_09ef54c3).
     """
 
-    #: Names the v1.0.2 compat handle actually declares, of the ones a fake here
-    #: may ever be asked for. Measured, not guessed.
-    CARRIED = ("get_session", "list_sessions_rich", "close",
-               "resolve_session_by_title", "set_session_title",
-               "create_session", "get_messages", "session_count")
+    #: Names BOTH production doors declare (``vars()``-measured, not guessed).
+    #: Pin: ``test_carried_verb_set_is_measured_not_asserted``.
+    CARRIED = ("append_message", "close", "create_session", "get_messages",
+               "get_session", "get_session_title", "list_sessions_rich",
+               "message_count", "resolve_session_by_title",
+               "set_session_title")
 
     def __getattr__(self, name):
         raise AttributeError(
-            f"{type(self).__name__} has no attribute {name!r}: the 1.0.2 "
-            f"session handle carries only {', '.join(self.CARRIED)} of these; "
-            "calling anything else is the dead-verb class this fence exists "
-            "to catch (hermes_state.__getattr__ raises at runtime)"
+            f"{type(self).__name__} has no attribute {name!r}: the fake "
+            f"answers only what the flow reads, and the production session "
+            f"door carries only {', '.join(self.CARRIED)}; calling anything "
+            "else is the dead-verb class this fence exists to catch "
+            "(a door answers no other name — the compat shim it replaced "
+            "raised AttributeError from its own __getattr__)"
         )
 
 
@@ -87,11 +85,12 @@ class FakeOrchDB(FenceDB):
     """DEFAULT-less state.db stand-in for the <name>-orch profile.
 
     Implements ``get_session`` (id lookup) and ``list_sessions_rich`` (the
-    title scan fallback) — the two reads discovery performs, both carried by
-    the runtime handle — and refuses every other name via :class:`FenceDB`.
-    ``message_count`` deliberately has NO method: the row's own stored column
-    is the reported count, and a fake that answered the removed verb would hide
-    it again (see :class:`FenceDB`).
+    title scan fallback) — the two reads discovery performs — and refuses
+    every other name via :class:`FenceDB`. ``message_count`` deliberately has
+    NO method even though the door carries it: the row's own stored column is
+    the reported count (``session_discovery._session_row_summary``), and a
+    fake that answered the verb would let a second count read sneak back in
+    unnoticed (see :class:`FenceDB`).
     """
 
     def __init__(self, rows, full_counts=None):
@@ -285,13 +284,18 @@ def test_discovery_orchestrator_reports_the_stored_message_count(tmp_path):
     reached for.
 
     This replaces the 2026-11 compaction case, which asserted 1819 over 123 by
-    way of `SessionDB.message_count`. That verb is not carried by the 1.0.2
-    session handle (measured: absent from the compat class, so the runtime's
-    own __getattr__ raises), and the fail-soft wrapped around it turned every
-    call into a silent no-op — so the assertion was pinned to a fake that
-    answered a verb production could not call. Reporting the active segment as
-    the whole thread was the OLD bug this test now pins the other way: a wrong
-    number, confidently.
+    way of the count verb on the handle of that era. The compat handle in use
+    then did not carry it (measured at the time: absent from the compat class,
+    so its __getattr__ raised), and the fail-soft wrapped around it turned
+    every call into a silent no-op — so the assertion was pinned to a fake
+    that answered a verb production could not call. The production door
+    DOES carry the verb now (t_09ef54c3 re-measure), which only sharpens the
+    old lesson: the decision lives in one place
+    (``_session_row_summary``: the stored column, the cell
+    ``hermes sessions`` prints) and this fake still refuses the verb, so no
+    second count read can return a number unnoticed. Reporting the active
+    segment as the whole thread was the OLD bug this test now pins the other
+    way: a wrong number, confidently.
     """
     reg = _reg(tmp_path, "ecofire", topic=8891, session="hscc")
     orch = _cli(
@@ -327,31 +331,42 @@ def test_discovery_reaches_no_verb_the_runtime_fence_refuses(tmp_path):
     assert result["orchestrator"]["message_count"] == 3
     assert [r["id"] for r in result["telegram"]] == ["tg-a"]
 
-    # And the fence bites on BOTH handles: a dead verb raises exactly like the
-    # runtime's own __getattr__ does.
+    # And the fence bites on BOTH handles: a name no door answers raises
+    # right here, exactly like a dead verb did on the compat shim.
     for fake in (FakeOrchDB([_cli("hscc", "hscc")]),
                  FakeDefaultDB([_tg("tg-a", "8891")])):
-        for verb in ("message_count", "get_session_title", "compact_session"):
-            with pytest.raises(AttributeError, match="1.0.2 session handle"):
+        # ``session_count`` is the compat-shim name the DOOR dropped —
+        # pinned absent by test_carried_verb_set_is_measured_not_asserted.
+        # ``compact_session`` was never anything's verb.
+        for verb in ("session_count", "compact_session"):
+            with pytest.raises(AttributeError,
+                               match="production session door carries only"):
                 getattr(fake, verb)
 
 
-def test_carried_verb_set_is_measured_not_asserted(tmp_path):
-    """Pin the carried set against the REAL runtime when this interpreter has it.
+def test_carried_verb_set_is_measured_not_asserted():
+    """Pin the carried set against BOTH production doors, everywhere.
 
-    The fence fakes hard-code what v1.0.2 declares. If a future runtime carries
-    MORE, this stays green (the fakes only refuse what is not listed); if it
-    carries FEWER, this goes red instead of discovery discovering it live.
+    The fence fakes hard-code what the doors declare. No gate is needed —
+    the doors are this repo's own classes and the import pulls no Hermes
+    runtime (their persistence imports are per-call) — so this pin runs
+    green-or-red on EVERY interpreter, gated or not. If a future door
+    carries MORE, this stays green (the fakes only refuse what is not
+    listed); if it carries FEWER, this goes red instead of discovery
+    discovering it live.
     """
-    _require_hermes_state()
-    from hermes_state import SessionDB
+    from flightdeck.core.project_lifecycle import (RemoteSessionHandle,
+                                                   SessionDBHandle)
 
     for name in FakeOrchDB.CARRIED:
-        assert name in vars(SessionDB), (
-            f"the 1.0.2 compat handle no longer declares {name!r}: the fence "
-            "fakes and every caller of it need re-measuring")
-    # The dead verb stays dead until the runtime says otherwise.
-    assert "message_count" not in vars(SessionDB)
+        assert name in vars(SessionDBHandle), (
+            f"the in-process session door no longer declares {name!r}: the "
+            "fence fakes and every caller of it need re-measuring")
+        assert name in vars(RemoteSessionHandle), (
+            f"the delegated session door no longer declares {name!r}: the "
+            "two doors must keep one name set")
+    # The compat-shim name the public door never carried stays dead.
+    assert "session_count" not in vars(SessionDBHandle)
 
 
 def test_discovery_orchestrator_read_failure_is_surfaced_not_swallowed(tmp_path):
@@ -565,48 +580,65 @@ def test_discovery_malformed_mapping_behaves_as_today(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# REAL hermes SessionDB, read-only — the `mode=ro` proof
+# REAL session store, read-only through the production door — the `mode=ro` proof
 # --------------------------------------------------------------------------- #
 
 def _real_sdb_seed(tmp_path):
-    """Create a temp state.db, seed it read-write, return (path, orch_row).
+    """Create a temp state.db, seed it through the public WRITE door, return
+    the ``state.db`` path (``tmp_path`` is that store's profile home).
 
-    The gate is here rather than on each test because every real-``SessionDB``
-    case in this file passes through this seed — a new one cannot appear
-    ungated.
+    The gate is here rather than on each test because every real-store case
+    in this file passes through this seed — a new one cannot appear ungated.
+
+    t_09ef54c3: the old door was ``hermes_state.SessionDB(db_path=...)`` —
+    the compat shim, itself removal-scheduled. The public replacement is
+    ``open_persistence(profile_scope(home=tmp_path), eager=True)`` +
+    repository verbs (``docs/audits/sessiondb-port-enumeration-t_711a587a.md``
+    verb map), with full-field fidelity: ``NewSession`` carries
+    ``thread_id``/``chat_id``/``display_name`` (measured 2026-12-25), the
+    exact fields the telegram mapping depends on.
     """
-    _require_hermes_state()
-    from hermes_state import SessionDB
+    require_hermes_state()
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.sessions import NewSession
 
     db_path = Path(tmp_path) / "state.db"
-    rw = SessionDB(db_path=db_path)
-    # telegram sessions on thread 8891 (the project's topic)
-    rw.create_session("tg-a", source="telegram", thread_id="8891",
-                      chat_id="-1001", display_name="real tg a")
-    rw.create_session("tg-b", source="telegram", thread_id="8891",
-                      chat_id="-1001", display_name="real tg b")
-    # unthreaded telegram + a cli session
-    rw.create_session("tg-null", source="telegram", chat_id="-1002",
-                      display_name="no thread")
-    rw.create_session("cli-c", source="cli", display_name="real cli")
-    rw.close()
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    try:
+        # telegram sessions on thread 8891 (the project's topic)
+        store.sessions.create(NewSession(
+            session_id="tg-a", source="telegram", thread_id="8891",
+            chat_id="-1001", display_name="real tg a"))
+        store.sessions.create(NewSession(
+            session_id="tg-b", source="telegram", thread_id="8891",
+            chat_id="-1001", display_name="real tg b"))
+        # unthreaded telegram + a cli session
+        store.sessions.create(NewSession(
+            session_id="tg-null", source="telegram", chat_id="-1002",
+            display_name="no thread"))
+        store.sessions.create(NewSession(
+            session_id="cli-c", source="cli", display_name="real cli"))
+    finally:
+        store.close()
     return db_path
 
 
-def test_real_sessiondb_read_only_discovers_telegram(tmp_path):
-    """The `mode=ro` requirement, proven with a REAL hermes SessionDB.
+def test_real_store_read_only_door_discovers_telegram(tmp_path):
+    """The `mode=ro` requirement, proven through the REAL production door.
 
-    We seed a temp state.db read-write (setup only, not the code under test),
-    then open the SAME file through ``SessionDB(..., read_only=True)`` — the
-    hermes-native ``mode=ro`` — and run the production function. It must find
-    the mapped telegram rows and nothing else, and it must close the handle.
+    We seed a temp state.db through the public write door (setup only, not
+    the code under test), then open the SAME file through
+    ``SessionDBHandle(read_only=True)`` — exactly what production's
+    ``_open_profile_session_db`` hands discovery — and run the production
+    function. It must find the mapped telegram rows and nothing else, and it
+    must close the handle.
     """
     db_path = _real_sdb_seed(tmp_path)
     reg = _reg(tmp_path, "ecofire", topic=8891)
 
-    # Point the DEFAULT seam at the temp file by monkeypatching the read-only
-    # opener's target, not by passing a fake (we want the REAL hermes code).
-    real_ro = _list_telegram_via_real_sessiondb(db_path)
+    # Point the DEFAULT seam at the temp file by handing the seam the real
+    # door class, not a fake (we want the REAL hermes code under the seam).
+    real_ro = _list_telegram_via_real_door(db_path)
     result = session_discovery.list_project_sessions(
         "ecofire", path=reg,
         _session_db=FakeOrchProvider([_cli("20260921_abc", "ecofire", msgs=1)]),
@@ -621,7 +653,7 @@ def test_real_sessiondb_read_only_discovers_telegram(tmp_path):
     # Read-only guarantee: a SECOND read-only open of the same file still works
     # (the first close did not corrupt or lock anything), and the session count
     # is unchanged — nothing was written.
-    fresh = _list_telegram_via_real_sessiondb(db_path)
+    fresh = _list_telegram_via_real_door(db_path)
     again = session_discovery.list_project_sessions(
         "ecofire", path=reg,
         _session_db=FakeOrchProvider([_cli("20260921_abc", "ecofire", msgs=1)]),
@@ -630,31 +662,43 @@ def test_real_sessiondb_read_only_discovers_telegram(tmp_path):
     assert sorted(r["id"] for r in again["telegram"]) == ["tg-a", "tg-b"]
 
 
-def _list_telegram_via_real_sessiondb(db_path):
-    """Return a `_default_db` seam that opens ``db_path`` with the REAL hermes
-    ``SessionDB(read_only=True)`` for every default-profile open."""
-    from hermes_state import SessionDB
+def _list_telegram_via_real_door(db_path):
+    """Return a `_default_db` seam that opens ``db_path`` with production's
+    OWN door — ``SessionDBHandle(pa, home, read_only=True)`` — for every
+    default-profile open.
+
+    The card law of this port: never hand the seam a raw public store (whose
+    verbs are ``sessions.get`` etc., not ``get_session``) — production reads
+    the ``SessionDBHandle`` verb surface, so that is exactly what the seam
+    answers (t_711a587a decision: production's own door class is the final
+    door shape).
+    """
+    import persistence_assembly as pa
+    from flightdeck.core.project_lifecycle import SessionDBHandle
 
     class RealReadOnlyProvider:
         def __call__(self, profile):
-            return SessionDB(db_path=db_path, read_only=True)
+            return SessionDBHandle(pa, Path(db_path).parent,
+                                   read_only=True)
 
     return RealReadOnlyProvider()
 
 
 def test_real_readonly_connection_is_truly_read_only(tmp_path):
-    """Sanity: a ``SessionDB(read_only=True)`` connection cannot mutate — the
-    discovery path literally cannot write, even if a bug tried to."""
+    """Sanity: a read-only door cannot mutate — the discovery path literally
+    cannot write, even if a bug tried to. The door's own fail-closed posture:
+    every write verb refuses a read-only handle with RuntimeError."""
     db_path = _real_sdb_seed(tmp_path)
-    from hermes_state import SessionDB
-    ro = SessionDB(db_path=db_path, read_only=True)
-    with pytest.raises(Exception):
+    import persistence_assembly as pa
+    from flightdeck.core.project_lifecycle import SessionDBHandle
+    ro = SessionDBHandle(pa, db_path.parent, read_only=True)
+    with pytest.raises(RuntimeError, match="read-only"):
         ro.set_session_title("tg-a", "should-fail")
     ro.close()
 
 
-def test_real_sessiondb_readonly_with_binding_store(tmp_path):
-    """The binding store works through the REAL read-only SessionDB path, and
+def test_real_store_readonly_door_with_binding_store(tmp_path):
+    """The binding store works through the REAL read-only door path, and
     reading mapping.json never touches state.db (a session bound via the store
     on another thread is discovered; state.db is unchanged)."""
     db_path = _real_sdb_seed(tmp_path)  # tg-a/tg-b on thread 8891, tg-null
@@ -665,7 +709,7 @@ def test_real_sessiondb_readonly_with_binding_store(tmp_path):
         tmp_path, **{"tg-null": {"project": "ecofire", "method": "manual",
                                  "confidence": 1.0, "evidence": "hand"}}
     )
-    real_ro = _list_telegram_via_real_sessiondb(db_path)
+    real_ro = _list_telegram_via_real_door(db_path)
     result = session_discovery.list_project_sessions(
         "ecofire", path=reg,
         _session_db=FakeOrchProvider([_cli("20260921_abc", "ecofire", msgs=1)]),
@@ -681,7 +725,7 @@ def test_real_sessiondb_readonly_with_binding_store(tmp_path):
 
     # Read-only invariant: reopening the SAME file read-only proves nothing was
     # written; the bound session came from the store, not from a state.db edit.
-    fresh = _list_telegram_via_real_sessiondb(db_path)
+    fresh = _list_telegram_via_real_door(db_path)
     again = session_discovery.list_project_sessions(
         "ecofire", path=reg,
         _session_db=FakeOrchProvider([_cli("20260921_abc", "ecofire", msgs=1)]),
