@@ -1689,6 +1689,127 @@ def _proxy_completion_streak_carry(data, streak=None):
     return data
 
 
+# ── SLOW-under-load: the pre-HUNG load guard (t_8a3f6823) ──────────────────
+#
+# WHY. The HUNG threshold counts completion TIMEOUTS, and a timeout cannot
+# tell "the proxy never answers" from "the fleet is saturated and the proxy
+# queues behind its own backends". Measured 2026-12-24 (reviewer 22:00-22:1x
+# evidence): 19 dispatches against a cap of 10, nodes queued, litellm
+# answered slowly, the daemon read 3 x 10 s as HUNG — and EVERY relaunch
+# killed the calls in flight, deepening the very queue it was meant to cure.
+#
+# THE GUARD. Before the streak may name HUNG, ask the engines themselves:
+# vLLM /metrics `num_requests_running` + `num_requests_waiting` — the SAME
+# busy signal check_engine_wedge trusts, via throughput.fetch_node_metrics
+# (no second Prometheus parser). Requests running or waiting = the fleet is
+# ALIVE and BUSY: never relaunch; the stream carries the NAMED
+# `SLOW-under-load` state, logged ONCE per episode, re-checked every tick.
+# All engines PROVEN idle (0 running + 0 waiting) keeps the HUNG path
+# exactly as it was. Unreadable engines prove nothing and also keep the
+# HUNG path — the guard must never become a mute button for a proxy that
+# truly never answers, so "busy" is claimed only on positive evidence
+# (one busy engine wins; a single unreadable sibling with the rest idle is
+# NO PROOF of an empty fleet and keeps the current path too, logged).
+PROXY_SLOW_UNDER_LOAD_ALARM = "proxy SLOW-under-load"
+#: Key inside the proxy stream state holding the episode record
+#: {"active", "since", "streak", "detail"}. Absent or inactive = no episode.
+#: Same durability rule as the streak itself: the outage class this guards
+#: outlives daemon restarts, and a restart must not re-shout the episode.
+PROXY_SLOW_LOAD_STATE_KEY = "slow_under_load"
+#: Per-node budget for the /metrics read, at CALL time so rigs zero it.
+PROXY_SLOW_LOAD_METRICS_TIMEOUT = float(
+    os.environ.get("HSCC_PROXY_SLOW_LOAD_METRICS_TIMEOUT", "2"))
+
+
+def _proxy_node_load_signals(serving_data):
+    """Tri-state busy signal for the engines behind the proxy.
+
+    Returns ``{"busy": True | False | None, "detail": str}``:
+      True  — a readable engine reports running + waiting > 0
+      False — at least one engine readable and EVERY readable one reports
+              0 running + 0 waiting, none unreadable
+      None  — nothing readable, or a mix of idle and unreadable (no proof
+              either way)
+    Never raises: an unreachable engine is an unreadable signal, not a
+    fault — by the time this runs the completion probe is the fault
+    evidence, and a slow /metrics may not add a second timeout budget.
+    """
+    from . import throughput
+    units = [u for u in ((serving_data or {}).get("units") or [])
+             if isinstance(u, dict) and (u.get("nodes") or [])]
+    seen, busy_hp, idle_hp, unknown_hp = set(), [], [], []
+    for u in units:
+        node = (u.get("nodes") or ["?"])[0]
+        port = u.get("port")
+        hp = f"{node}:{port}"
+        if hp in seen:
+            continue
+        seen.add(hp)
+        m = throughput.fetch_node_metrics(
+            f"http://{node}:{port}/metrics",
+            timeout=PROXY_SLOW_LOAD_METRICS_TIMEOUT)
+        if m is None:
+            unknown_hp.append(hp)
+            continue
+        try:
+            n = int(m.get("running") or 0) + int(m.get("waiting") or 0)
+        except (TypeError, ValueError):
+            unknown_hp.append(hp)
+            continue
+        (busy_hp if n > 0 else idle_hp).append(
+            f"{hp}:{m.get('running', 0)}r/{m.get('waiting', 0)}w")
+    if busy_hp:
+        return {"busy": True,
+                "detail": "engines with work in flight: "
+                          + ", ".join(busy_hp)
+                          + (f"; idle: {', '.join(idle_hp)}" if idle_hp else "")
+                          + (f"; unreadable: {', '.join(unknown_hp)}"
+                             if unknown_hp else "")}
+    if unknown_hp:
+        return {"busy": None,
+                "detail": "no engine reported work in flight but "
+                          f"{len(unknown_hp)} unreadable: "
+                          + ", ".join(unknown_hp)
+                          + (f" (idle: {', '.join(idle_hp)})" if idle_hp else "")}
+    if seen:
+        return {"busy": False,
+                "detail": f"all {len(seen)} engine(s) idle (0 running + 0 "
+                          "waiting)"
+                          + (f": {', '.join(idle_hp)}" if idle_hp else "")}
+    return {"busy": None, "detail": "no serving units configured to ask"}
+
+
+def _proxy_slow_under_load_prev_active():
+    """True when the LAST written proxy row carries an open episode."""
+    from .state import read_state
+    prev = read_state("proxy")
+    rec = prev.get(PROXY_SLOW_LOAD_STATE_KEY) if isinstance(prev, dict) else None
+    return isinstance(rec, dict) and bool(rec.get("active"))
+
+
+def _proxy_slow_under_load_note(streak, detail):
+    """Open (or carry) a slow-under-load episode; log it ONCE per episode.
+
+    Returns the state record to write onto this tick's healthy row. The
+    `since` stamp is carried from the open episode so an audit can measure
+    its length across ticks and daemon restarts (same durability rule as
+    the timeout streak itself).
+    """
+    from .state import read_state
+    prev = read_state("proxy")
+    prev_rec = prev.get(PROXY_SLOW_LOAD_STATE_KEY) if isinstance(prev, dict) else None
+    since = (prev_rec or {}).get("since") if isinstance(prev_rec, dict) else None
+    if not (isinstance(prev_rec, dict) and prev_rec.get("active")):
+        log(f"{PROXY_SLOW_UNDER_LOAD_ALARM} — {streak} consecutive completion "
+            f"timeouts through :{PROXY_PORT} while engines still report work "
+            f"in flight ({detail}). The proxy is ALIVE and BUSY, not HUNG: a "
+            "relaunch would kill the calls in flight and deepen the queue it "
+            "was meant to cure. No relaunch — re-checked every tick until the "
+            "engines drain.", "WARN")
+    return {"active": True, "since": since or now_iso(), "streak": streak,
+            "detail": detail}
+
+
 # ── TCC proxy blackout (t_15be1560, 4th sighting of the class) ──────────────
 #
 # WHY this names ONE macOS condition instead of widening the red bucket:
@@ -4422,6 +4543,9 @@ def check_proxy(pause_directory=None):
     # :func:`_proxy_completion_streak_carry`).
     completion_streak = None
     hung = False
+    # Set only on a suppressed (busy) threshold tick — the episode record
+    # written onto this tick's healthy row (t_8a3f6823).
+    slow_under_load = None
     if healthy:
         completion = _proxy_completion_probe(
             model=_proxy_completion_model(expected, probe.get("models")),
@@ -4439,14 +4563,44 @@ def check_proxy(pause_directory=None):
                 f"{PROXY_COMPLETION_HUNG_STREAK}): {completion_detail}",
                 "WARN")
             if completion_streak >= PROXY_COMPLETION_HUNG_STREAK:
-                # (PIN e) N consecutive never-answers is no longer SLOW.
-                # The verdict is the NAMED HUNG — never TCC: a timeout
-                # produced no denial, and the repair it needs is
-                # stop->clear->start, taken in the repair branch below.
-                hung = True
-                completion_ok = False
-                completion_detail = _proxy_completion_hung_detail(
-                    completion_streak)
+                # (t_8a3f6823) SLOW ≠ HUNG under load: a timeout streak
+                # cannot tell a never-answer from a proxy queueing behind
+                # saturated engines — and relaunching the busy shape kills
+                # the calls in flight, the 2026-12-24 incident class.
+                # Consult the engines' own running/waiting counters FIRST;
+                # only a fleet with NO proven work in flight may be named
+                # HUNG below.
+                load = _proxy_node_load_signals(serving_data)
+                if load["busy"] is True:
+                    # Alive and busy: the tick stays green, the episode is
+                    # NAMED once, the streak keeps counting, and every
+                    # later tick re-asks — suppression is load-scoped,
+                    # never permanent.
+                    slow_under_load = _proxy_slow_under_load_note(
+                        completion_streak, load["detail"])
+                else:
+                    if load["busy"] is False:
+                        # Proven-empty fleet: the never-answer stands. Name
+                        # the episode end when one was open, so the log
+                        # reads busy -> drained -> HUNG, not a silent flip.
+                        if _proxy_slow_under_load_prev_active():
+                            log(f"{PROXY_SLOW_UNDER_LOAD_ALARM} episode "
+                                f"ended — engines drained ({load['detail']}); "
+                                f"the completion still never answers, so the "
+                                f"verdict is {PROXY_HUNG_ALARM}.", "WARN")
+                    elif not _proxy_slow_under_load_prev_active():
+                        log(f"{PROXY_HUNG_ALARM} guard: no engine load signal "
+                            f"readable ({load['detail']}) — nothing proves "
+                            "work in flight, the timeout streak stands as "
+                            "HUNG.", "WARN")
+                    # (PIN e) N consecutive never-answers is no longer SLOW.
+                    # The verdict is the NAMED HUNG — never TCC: a timeout
+                    # produced no denial, and the repair it needs is
+                    # stop->clear->start, taken in the repair branch below.
+                    hung = True
+                    completion_ok = False
+                    completion_detail = _proxy_completion_hung_detail(
+                        completion_streak)
         elif completion.get("skipped"):
             # "could not ask" is neither a timeout nor an answer — the
             # count rides through unchanged, same no-evidence rule as
@@ -4489,7 +4643,7 @@ def check_proxy(pause_directory=None):
     # are the check's own values and the return value below is untouched by it.
     verdict_block = _proxy_verdict_tick(healthy, reason)
     if healthy:
-        write_state("proxy", _proxy_completion_streak_carry({
+        healthy_row = {
             "ok": True, "port": PROXY_PORT,
             "last_check": now_iso(), "message": reason,
             "router_drift": drift["detail"],
@@ -4498,8 +4652,16 @@ def check_proxy(pause_directory=None):
             PROXY_VERDICT_STATE_KEY: verdict_block,
             "completion_ok": completion_ok,
             "completion": completion_detail,
-            "models": sorted(probe.get("models") or [])},
-            completion_streak))
+            "models": sorted(probe.get("models") or [])}
+        if slow_under_load is not None:
+            # The NAMED state on the durable row (t_8a3f6823): the row
+            # reads ok=True WITH the reason the guard is holding — a
+            # reader (CLI, verify row, audit) sees SLOW-under-load without
+            # re-deriving it. A non-timeout answer rebuilds this row fresh,
+            # so an episode record never outlives the streak it names.
+            healthy_row[PROXY_SLOW_LOAD_STATE_KEY] = slow_under_load
+        write_state("proxy", _proxy_completion_streak_carry(
+            healthy_row, completion_streak))
         if drift["warn"]:
             log(f"proxy router drift ({drift['detail']})", "WARN")
         return True
