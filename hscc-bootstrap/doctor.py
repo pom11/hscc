@@ -2444,6 +2444,13 @@ def _refused_orchpad_check() -> dict:
 _HERMES_RUNTIME_PIN_CHECK_NAME = "hermes runtime pin (pinned tag + carrier patches)"
 _MEMORI_ENVS_CHECK_NAME = "memori SDK in every env (managed installs + runtime venv)"
 _GATEWAY_PLIST_ENV_CHECK_NAME = "gateway plist HSCC env block (caps + memori augment)"
+#: t_2b16f873 — fourth gate over the same plist: would HERMES accept the job
+#: at all (supervised-child var + verifier-allowed argv). Must stay
+#: byte-identical to ``doctor_hermes_runtime.CHECK_NAME_IDENTITY`` (pinned by
+#: test_doctor_hermes_runtime_t_ca46414d.py, same convention as the other
+#: three).
+_GATEWAY_SERVICE_IDENTITY_CHECK_NAME = (
+    "gateway plist Hermes service identity (supervised child + argv)")
 
 #: Fallback for the MT-5 row name when its feature module cannot be imported
 #: (t_b4d646e7). Must stay equal to ``doctor_memori.CHECK_NAME`` — pinned by
@@ -2547,6 +2554,24 @@ def _refused_gateway_plist_env_check() -> dict:
                    "plist_path=<tmp plist>), or pass "
                    "_gateway_plist_env_check=lambda: {...}; a suite must never "
                    "read ~/Library/LaunchAgents."}
+
+
+def _refused_gateway_service_identity_check() -> dict:
+    """In-suite stand-in for the service-identity check when no seam is
+    injected (t_2b16f873).
+
+    Its real target is the operator's ``~/Library/LaunchAgents``; an
+    uninjected suite must never read it (``doctor_process_posture`` rule).
+    """
+    return {"name": _GATEWAY_SERVICE_IDENTITY_CHECK_NAME, "ok": False,
+            "fatal": False,
+            "detail": "gateway service-identity check refused inside a "
+                      "pytest process — inject "
+                      "_gateway_service_identity_check",
+            "fix": "Call doctor_hermes_runtime.check_gateway_service_identity"
+                   "(plist_path=<tmp plist>), or pass "
+                   "_gateway_service_identity_check=lambda: {...}; a suite "
+                   "must never read ~/Library/LaunchAgents."}
 
 
 # ---------------------------------------------------------------------------
@@ -2918,6 +2943,27 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "env block cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
+    # t_2b16f873 (the gateway-restart kills workers incident): the LIVE
+    # gateway job breaks Hermes' service-identity rules — no
+    # HERMES_SUPERVISED_CHILD, and a `--replace` argv tail
+    # verify_gateway_argv refuses — so the moment a restart leaves no ready
+    # owner attachable, every worker connect dies
+    # service_identity_unverified. DETECT-ONLY row: it names whichever of the
+    # two rules the installed plist breaks; the repair is
+    # ensure_gateway_plist.py --apply plus an operator reload (the 2.22.3
+    # window), never a doctor-side write.
+    doctor_rows.FeatureCheckRow(
+        key="gateway_service_identity",
+        seam_kwarg="_gateway_service_identity_check",
+        row_kwargs=("identity_row",),
+        loader="_load_doctor_hermes_runtime",
+        refusal="_refused_gateway_service_identity_check",
+        fallback_name="_GATEWAY_SERVICE_IDENTITY_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_hermes_runtime.py not importable "
+                       "— whether Hermes would accept the gateway job at all "
+                       "cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
     # MT-5 (t_b4d646e7): is memori's capture/augmentation/prefetch pipeline
     # actually producing? Three measurements over a 24 h window — facts written
     # (memori_entity_fact), augmentation ok/no-list/failed (the gateway agent
@@ -3053,7 +3099,8 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
         # doctor's own CHECK_NAME constants (no new string vocabulary).
         pin_row=_HERMES_RUNTIME_PIN_CHECK_NAME,
         memori_row=_MEMORI_ENVS_CHECK_NAME,
-        plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME)
+        plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME,
+        identity_row=_GATEWAY_SERVICE_IDENTITY_CHECK_NAME)
     if fleet_checks:
         # A pytest process must never acquire sparkrun's production ssh
         # transport, even when a test forces fleet_checks=True: the transport
