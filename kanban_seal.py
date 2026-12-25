@@ -151,8 +151,10 @@ def _env_targets(env) -> list[tuple[str, Path]]:
     resolution lets them outrank the default), and the default pair only
     when neither pin is set — ``kanban_home()`` consults
     ``get_default_hermes_root`` ONLY then, and that resolver reads
-    ``HERMES_HOME`` (F2, r2 review): a profiles spelling
-    ``<root>/profiles/<p>`` maps to ``<root>`` and an under-native-home
+    ``HERMES_HOME`` (F2, r2 review) or — ONLY when it is empty, never as a
+    second target (r3: HERMES_HOME WINS, and a dispatched child always
+    carries the real account HOME) — the ``HOME`` default. A profiles
+    spelling ``<root>/profiles/<p>`` maps to ``<root>`` and an under-native-home
     spelling maps to the native home — in every branch the child's board
     root is ``HERMES_HOME`` itself, an ancestor of it, or the ``HOME``
     default, so naming the raw ``HERMES_HOME`` here closes the mapping
@@ -169,13 +171,21 @@ def _env_targets(env) -> list[tuple[str, Path]]:
     if not requested and not pin:
         hermes_home = (env.get("HERMES_HOME") or "").strip()
         if hermes_home:
+            # r3 (PR #1111 send-back): HERMES_HOME WINS in the real
+            # resolver — HOME is consulted only when it is empty, and a
+            # dispatched child always carries the real account HOME.
+            # Reading both unconditionally refused every safe
+            # HERMES_HOME-under-tmp child.
             targets.append(("HERMES_HOME default kanban root",
                             _resolved(hermes_home)))
-        home = (env.get("HOME") or "").strip()
-        if home:
-            targets.append(("HOME default kanban root", _resolved(home) / ".hermes"))
         else:
-            targets.append(("bare-HOME default kanban root", live_hermes_root()))
+            home = (env.get("HOME") or "").strip()
+            if home:
+                targets.append(("HOME default kanban root",
+                                _resolved(home) / ".hermes"))
+            else:
+                targets.append(("bare-HOME default kanban root",
+                                live_hermes_root()))
     return targets
 
 
