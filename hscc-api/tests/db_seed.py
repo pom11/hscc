@@ -28,6 +28,8 @@ was written for:
 """
 from typing import Any, Dict, Iterable, List
 
+from hermes_gap import require_hermes_state
+
 # Exactly the message-dict keys ``NewMessage.from_live`` reads (persistence/
 # conversation/messages.py, measured on the runtime), minus ``role``, which is
 # required-by-contract (``from_live`` defaults it to "unknown" — a seeded row
@@ -50,7 +52,14 @@ def append_messages(store: Any, session_id: str,
     same dicts the test files already build (``role`` required, everything
     else optional). An unknown key is a ``KeyError`` naming the offending
     message, never a silent omission.
+
+    Gated here (t_2f46401d) even though callers route through the seam's own
+    gate: this loop is the ONE place rows are written, so the gate belongs on
+    the loop, not on one of its several callers — a fresh caller that
+    hand-rolls its own door cannot then skip the gate with it. The owner
+    caches a successful probe, so the repeat costs nothing on the rich venv.
     """
+    require_hermes_state()
     from persistence.conversation.messages import NewMessage
     ids: List[int] = []
     for index, message in enumerate(messages):
