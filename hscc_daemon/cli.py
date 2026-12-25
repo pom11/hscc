@@ -600,7 +600,23 @@ def cmd_status():
                 "(tracked PID dead), the measured recovery is "
                 "`sparkrun proxy stop` then `sparkrun proxy start` with the "
                 "fleet hosts.[/error]")
-        console.print()
+
+    # GPU LOW-POWER WEDGE (t_b3264d8c): a declared episode gets its OWN
+    # named node lines, measured — the 2026-12 incident class ran SEVEN
+    # DAYS with every surface reading OK, so "a row somewhere in a table"
+    # is not enough; each wedged node is named with its clock/W and the
+    # fix. Reads the states dict ALREADY loaded above — no new IO, and
+    # membership of _STATUS_STREAMS is the registration card's move.
+    try:
+        from . import gpu_low_power_wedge as _gw
+        for _line in _gw.wedge_lines(states.get("gpu_low_power_wedge") or {},
+                                     escape=esc):
+            console.print(f"[error]  ! {_line}[/error]")
+    except Exception:
+        # Same silence contract as the twin-loop diagnostic: a broken
+        # extra must never take the status surface down.
+        pass
+    console.print()
 
     wd_state = states.get("watchdog")
     if wd_state:
