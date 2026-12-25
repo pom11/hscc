@@ -87,15 +87,19 @@ def test_shipped_default_ref_declares_its_own_opt_in_set():
 # ---------------------------------------------------------------------------
 
 STUB_PLUGINS_LOADER = '''\
-"""Stub of the hermes loader with the 2026-12-25 failure shape:
-its import chain drags asyncio (hence ssl -> ``class SSLSocket(socket)``),
-and a plugin load then CONSTRUCTS a socket — which must trip."""
-import asyncio  # noqa: F401  — ssl -> class SSLSocket(socket): the killer
+"""Stub of the hermes loader with the two failure shapes, in order:
+its import chain drags asyncio (hence ssl -> ``class SSLSocket(socket)``)
+which kills a function-replaced class at IMPORT, and a plugin load then
+constructs + USES a socket — the urllib3 IPv6-probe law
+(``util/connection.py: sock = socket.socket(AF_INET6)`` then ``close()``) —
+which kills a neutralized ``__init__`` at USE."""
+import asyncio  # noqa: F401  — ssl -> class SSLSocket(socket): the first killer
 import socket
 
 
 def load_package(plugin_dir, module_name):
-    socket.socket()
+    sock = socket.socket()
+    sock.close()  # a non-STRICT recorded construction must still be USABLE
     raise LookupError("STUB-REACHED")
 '''
 
@@ -122,9 +126,12 @@ def test_class_tripwires_survive_a_class_inheriting_import(tmp_path):
     """THE 2026-12-25 pin: importing asyncio under the armed tripwires must
     not raise — the load reaches the stub instead of dying at
     'function() argument code must be code, not str'."""
-    verdict = _run_probe(tmp_path, "memori_byodb")  # non-STRICT: socket() neutralized
+    verdict = _run_probe(tmp_path, "memori_byodb")  # non-STRICT: socket recorded, passes through
     assert "TypeError" not in verdict.get("error", ""), verdict
     assert verdict["error"] == "LookupError: STUB-REACHED", verdict
+    # THE run-4 PIN (urllib3): the construction is RECORDED and the object
+    # stays USABLE — a non-STRICT class tripwire calls base.__init__.
+    assert any(v.startswith("socket.socket") for v in verdict["violations"]), verdict
 
 
 def test_class_tripwires_still_trip_under_strict_slug(tmp_path):

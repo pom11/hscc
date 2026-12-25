@@ -300,12 +300,18 @@ def _trip(kind):
     return hook
 
 def _trip_class(kind, base):
-    def _blocked(self, *args, **kwargs):
+    # Non-STRICT slugs RECORD and CALL THROUGH: a constructed-but-dead
+    # object poisons the very import being proved (run-4, 2026-12-25:
+    # urllib3's module-level IPv6 probe, util/connection.py
+    # ``sock = socket.socket(AF_INET6)`` then ``close()``, died with
+    # "'Tripwire...' object has no attribute '_io_refs'").
+    def _record(self, *args, **kwargs):
         record = f"{kind}: {str(args[:2])[:160]}"
         violations.append(record)
         if STRICT:
             raise RuntimeError(f"plugin load side effect blocked ({record})")
-    return type(f"Tripwire{base.__name__}", (base,), {"__init__": _blocked})
+        base.__init__(self, *args, **kwargs)
+    return type(f"Tripwire{base.__name__}", (base,), {"__init__": _record})
 
 for mod_name, funcs in {
     subprocess: ("run", "call", "check_call", "check_output", "spawnl", "posix_spawn"),
