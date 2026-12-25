@@ -10,7 +10,10 @@ operator's fix (post-restart: 850 MB, 40 threads) but nobody was watching
 the growth curve, so the host reached swap exhaustion unannounced. This
 stream closes the loop: sample every tick, and when the process has
 clearly leaked, restart it *drained* — no new dispatch, running workers
-given a bounded grace, kickstart, verify the gateway check is GREEN,
+given a bounded grace, kickstart ONLY once a final running-count reads
+0 (a grace TIMEOUT or an UNKNOWN board read REFUSES the kickstart —
+the 2026-12-24 11:43 kill proved a timed-out restart is a worker kill),
+verify the gateway check is GREEN,
 re-enable dispatch — then report (status row + event log).
 
 It is a GUARD, not a fix: the leak is upstream. Deliberate design lines
@@ -854,7 +857,10 @@ def run_restart(cfg, record, reason, *, now, ceiling,
          one both this guard and dispatcher_wedge exist to prevent);
       2. engage the dispatch gate (hold READY cards — never RUNNING);
       3. drain: wait for RUNNING -> 0, bounded by ``drain_timeout_s``.
-         A hard ceiling SKIPS this step;
+         A hard ceiling SKIPS this step. The bound expires the WAIT, not
+         the gate: only a final, positive 0 releases the kickstart —
+         a timeout (``workers-still-running``) or an unreadable board
+         (``workers-unknown``) REFUSES it (t_c5a05226).
       4. kickstart via the operator-approved path (fenced under pytest);
       5. verify the EXISTING gateway health check is GREEN (bounded poll
          of the same probe the daemon's gateway stream uses);
@@ -926,8 +932,10 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         # 3. drain. The loop keeps its own VIRTUAL clock (each sleep_fn
         # call advances the budget by one poll): a real-time race has no
         # place in a bound we must be able to prove hermetically.
+        refused = None
         if not ceiling:
             waited = 0.0
+            n = None
             while True:
                 n = running_fn()
                 if n == 0:
@@ -940,6 +948,26 @@ def run_restart(cfg, record, reason, *, now, ceiling,
                     break
                 sleep_fn(cfg["drain_poll_s"])
                 waited += cfg["drain_poll_s"]
+            # THE GATE (t_c5a05226, the 2026-12-24 11:43 fleet-kill): the
+            # grace bounds the WAIT, never the workers' right to finish.
+            # Only a FINAL, POSITIVE running-count of 0 releases the
+            # kickstart. n > 0 means workers ran past the grace; n None
+            # means we never saw the boards at all (the 11:43 kill had
+            # drain=unknown from poll #0 — the restart went out blind).
+            # UNKNOWN is not "drained": the module's own doctrine — a
+            # failed scan may never read as drained — now gates the
+            # kickstart itself, not just the reading. The emergency
+            # ceiling above is the ONE sanctioned bypass, unchanged.
+            if n != 0:
+                refused = ("workers-unknown" if n is None
+                           else "workers-still-running")
+                log(f"gateway-leak: kickstart REFUSED ({refused}): last "
+                    f"running-count {n!r} past the "
+                    f"{cfg['drain_timeout_s']} s grace — NOT restarting "
+                    "(workers hold the floor; the leak stays actionable "
+                    "next rate window)", "ERROR")
+                return {"action": "kickstart-refused", "drain": drain,
+                        "refused": refused, "running": n, "held": held}
 
         # 4. kickstart
         outcome = kickstart_fn() or {}
@@ -1200,7 +1228,13 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
     action = (outcome or {}).get("action", "restart-failed")
     stamp["action"] = action
     stamp["drain"] = (outcome or {}).get("drain")
-    if action in ("confirmed-restart", "unconfirmed-restart"):
+    if action == "kickstart-refused":
+        # Leak unaddressed => RED, but NAMED: a refusal is not a failed
+        # kick (none was attempted) — workers held the floor (t_c5a05226).
+        stamp["status"] = "kickstart-refused"
+        stamp["ok"] = False
+        stamp["refused"] = (outcome or {}).get("refused")
+    elif action in ("confirmed-restart", "unconfirmed-restart"):
         stamp["status"] = "restarted"
         stamp["ok"] = True if action == "confirmed-restart" else False
         stamp["unconfirmed"] = action == "unconfirmed-restart"
