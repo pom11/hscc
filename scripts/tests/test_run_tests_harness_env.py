@@ -193,7 +193,7 @@ def _hermes():
 
 
 @pytest.mark.parametrize("pin", PATH_PINS)
-def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeypatch):
+def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeypatch, request):
     """The leak, then the fix — same armed env, only the scrub differs.
 
     ``fixture-board`` is the caller's explicit intent, which is precisely what a
@@ -202,7 +202,7 @@ def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeyp
     kb = _hermes()
     root = tempfile.mkdtemp(prefix="fixture-kanban-home-")
     # t_176572a3: fixture-kanban-home-* leaked one dir per parametrised case.
-    monkeypatch.addfinalizer(lambda: shutil.rmtree(root, ignore_errors=True))
+    request.addfinalizer(lambda: shutil.rmtree(root, ignore_errors=True))
     monkeypatch.setenv("HERMES_KANBAN_HOME", root)      # what the conftest pins
     monkeypatch.setenv(MARKER, root)                    # the dispatched-worker fence
     for var, value in _PINNED_VALUE.items():
@@ -223,7 +223,7 @@ def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeyp
     assert fixed != leaked
 
 
-def test_the_slug_pin_decides_which_board_a_boardless_call_opens(monkeypatch):
+def test_the_slug_pin_decides_which_board_a_boardless_call_opens(monkeypatch, request):
     """``HERMES_KANBAN_BOARD`` is scrubbed for a different reason than the paths.
 
     A fixture root neutralises it only while the pinned slug does not exist
@@ -235,7 +235,7 @@ def test_the_slug_pin_decides_which_board_a_boardless_call_opens(monkeypatch):
     kb = _hermes()
     root = tempfile.mkdtemp(prefix="fixture-kanban-home-")
     # t_176572a3: fixture-kanban-home-* leaked here too (second site).
-    monkeypatch.addfinalizer(lambda: shutil.rmtree(root, ignore_errors=True))
+    request.addfinalizer(lambda: shutil.rmtree(root, ignore_errors=True))
     monkeypatch.setenv("HERMES_KANBAN_HOME", root)
     for var in LOCATION_PINS:
         monkeypatch.delenv(var, raising=False)
