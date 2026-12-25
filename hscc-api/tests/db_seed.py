@@ -1,38 +1,37 @@
-"""Seeding a real 1.0.2 ``state.db`` from a test, through the public surface.
+"""Seeding a real ``state.db`` from a test, through the public surface.
 
-On Hermes 1.0.2 ``hermes_state.SessionDB`` is a thin stand-in over the storage
-interface that carries ONLY the methods the plugin guide lists. Its
-``__getattr__`` raises ``AttributeError`` for every other name, so the batch
-write the gateway tests used to seed with — ``append_messages_batch`` — is gone
-(retired private verb). The guide's public write verb is the single-row
-``append_message(session_id, role, content=..., ...) -> int``.
+t_711a587a: this loop used to call the deprecated ``hermes_state.SessionDB``
+shim's ``append_message`` — the one row verb that shim still carried. The shim
+is removal-scheduled and forwards here anyway (``store.messages.append
+(session_id, NewMessage.from_live(...))``), so the loop now walks that public
+path DIRECTLY and takes a raw ``persistence_assembly`` store handle, not a
+shim handle. Row-shape law unchanged (measured again on the port,
+``docs/audits/sessiondb-port-enumeration-t_711a587a.md``): a fixed epoch
+``timestamp`` round-trips (returned as a float), ``tool_name`` /
+``tool_call_id`` / ``tool_calls`` round-trip verbatim, and ``append`` returns
+the int row id, so a history seeded this way reads back identically to one
+the shim wrote.
 
-So a "batch" is a loop over that verb. This module is the one place in the leg
-that does it, for three reasons:
+This module stays the ONE place in the leg that loops rows, for the reasons it
+was written for:
 
-  * Three gateway test files seed the same shape of history; three hand-rolled
-    loops is three chances to drift (and the retired-verb AttributeError is a
-    leg-wide failure mode, which is exactly what this file exists to end).
-  * The accepted keyword set is the 1.0.2 verb's own signature. A message dict
-    carrying a key the verb does not accept is refused LOUDLY here rather than
-    silently dropped by a hand-written ``**kwargs`` filter — a silently dropped
+  * Several gateway test files seed the same shape of history; several
+    hand-rolled loops is several chances to drift.
+  * The accepted keyword set is exactly what ``NewMessage.from_live`` reads
+    off a message dict. A message carrying a key it does not read is refused
+    LOUDLY here rather than silently dropped — a silently dropped
     ``tool_calls`` would seed a history that no longer has a tool call in it,
-    and the backfill assertions would then be reading a store that never had
-    the thing they claim to prove.
-  * A caller that wants the row ids back (the tail tests track a high-water id)
-    gets them from the same call, in order.
-
-Measured on the 1.0.2 runtime (`hermes_state.append_message` ->
-``store.messages.append(session_id, NewMessage.from_live(...))``): a fixed epoch
-``timestamp`` round-trips (returned as a float), and ``tool_name`` /
-``tool_call_id`` / ``tool_calls`` round-trip verbatim, so a history seeded this
-way is read back identically to one the retired batch verb wrote.
+    and the assertions would then be reading a store that never had the thing
+    they claim to prove.
+  * A caller that wants the row ids back (the tail tests track a high-water
+    id) gets them from the same call, in order.
 """
 from typing import Any, Dict, Iterable, List
 
-# Exactly the ``append_message`` keyword surface (1.0.2), minus ``role``, which
-# is a positional and is required. Keep this in sync with the guide's verb —
-# anything else is refused below rather than quietly dropped.
+# Exactly the message-dict keys ``NewMessage.from_live`` reads (persistence/
+# conversation/messages.py, measured on the runtime), minus ``role``, which is
+# required-by-contract (``from_live`` defaults it to "unknown" — a seeded row
+# with no role is a fixture bug, so this loop keeps demanding it).
 _MESSAGE_KEYS = (
     "content", "tool_name", "tool_calls", "tool_call_id", "token_count",
     "finish_reason", "reasoning", "reasoning_content", "reasoning_details",
@@ -42,23 +41,31 @@ _MESSAGE_KEYS = (
 )
 
 
-def append_messages(db: Any, session_id: str,
+def append_messages(store: Any, session_id: str,
                     messages: Iterable[Dict[str, Any]]) -> List[int]:
     """Append each message dict as its own row; return the row ids in order.
 
-    ``messages`` entries are the same dicts the test files already build
-    (``role`` required, everything else optional). An unknown key is a
-    ``KeyError`` naming the offending message, never a silent omission.
+    ``store`` is a raw handle from ``state_db_seam.open_state_store`` (the
+    public ``persistence_assembly`` write door); ``messages`` entries are the
+    same dicts the test files already build (``role`` required, everything
+    else optional). An unknown key is a ``KeyError`` naming the offending
+    message, never a silent omission.
     """
+    from persistence.conversation.messages import NewMessage
     ids: List[int] = []
     for index, message in enumerate(messages):
         extra = sorted(set(message) - set(_MESSAGE_KEYS) - {"role"})
         if extra:
             raise KeyError(
-                f"message #{index} carries key(s) the 1.0.2 append_message "
-                f"verb does not accept: {extra}; seed the field the tests "
-                f"actually mean, or drop it from the fixture"
+                f"message #{index} carries key(s) the public append path "
+                f"(NewMessage.from_live) does not read: {extra}; seed the "
+                f"field the tests actually mean, or drop it from the fixture"
             )
-        kwargs = {key: message[key] for key in _MESSAGE_KEYS if key in message}
-        ids.append(db.append_message(session_id, message["role"], **kwargs))
+        if "role" not in message:
+            raise KeyError(
+                f"message #{index} has no 'role' — a seeded row with no role "
+                f"is a fixture bug (from_live would default it to 'unknown')"
+            )
+        ids.append(store.messages.append(
+            session_id, NewMessage.from_live(dict(message))))
     return ids

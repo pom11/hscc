@@ -46,38 +46,62 @@ import sys
 
 import pytest
 
-try:
-    from hermes_state import SessionDB  # noqa: F401  (the probe IS the import)
-    _IMPORT_ERROR = None
-except Exception as _exc:  # noqa: BLE001 — the exception IS the report
-    _IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
-
-
 def hermes_state_import_error():
-    """``None`` when ``hermes_state`` imports here, else the error as text.
+    """``None`` when this interpreter can ASSEMBLE AND OPEN a real session
+    store through the public 1.0.2 doors, else the failure as text.
 
-    The module-level attempt above is the fast path. A failure is re-tried at
-    call time on purpose: the hermes-agent tree can reach ``sys.path`` later
-    than this module's import (the production resolvers insert it themselves),
-    and a stale "not available" would silently skip tests that could have run —
-    a false-green of the kind GAP-D-1 was written against.
+    t_711a587a re-probed this capability: the pre-port probe was
+    ``from hermes_state import SessionDB``, and importing the shim happened to
+    pull ``hermes_yaml -> ruamel``, which is what made a thin interpreter fail
+    it. The public surface does NOT import that chain — every public name
+    (``persistence_assembly``, ``NewSession``, ``NewMessage``…) imports fine on
+    the thin p313 sibling, and only ``open_persistence(..., eager=True)``
+    reaches the missing dependency (measured 2026-12-25, both interpreters,
+    ``docs/audits/sessiondb-port-enumeration-t_711a587a.md``). So the honest
+    probe ATTEMPTS A REAL EAGER OPEN of a throwaway profile: anything weaker
+    under-gates, and under-gating is the exact drift GAP-D-1 exists to
+    prevent (a gated case RED on the sibling, not skipped).
+
+    A SUCCESS is cached at module level — a door that opened once cannot
+    un-open for this process. A FAILURE is never cached: the hermes-agent tree
+    can reach ``sys.path`` later than any one attempt (the production
+    resolvers insert it themselves), and a stale "not available" would
+    silently skip tests that could have run.
+
+    The function name keeps the pre-port spelling as the fence's stable
+    handle (renaming it is a card of its own); nothing imports
+    ``hermes_state`` anymore.
     """
-    if _IMPORT_ERROR is None:
+    global _OPEN_OK
+    if _OPEN_OK:
         return None
     try:
-        import hermes_state  # noqa: F401  (re-check, do not cache the failure)
+        import tempfile
+        from pathlib import Path
+        from persistence_assembly import open_persistence, profile_scope
+        with tempfile.TemporaryDirectory() as td:
+            probe_home = Path(td) / "profile-gap-probe"
+            probe_home.mkdir()
+            store = open_persistence(profile_scope(home=probe_home),
+                                     eager=True)
+            store.close()
+        _OPEN_OK = True
         return None
     except Exception as exc:  # noqa: BLE001 — the exception IS the report
         return f"{type(exc).__name__}: {exc}"
 
 
+_OPEN_OK = False
+
+
 def require_hermes_state():
-    """Skip the calling test when this interpreter cannot run ``SessionDB``."""
+    """Skip the calling test when no real store can be opened here."""
     error = hermes_state_import_error()
     if error is not None:
-        pytest.skip("hermes_state not importable on this interpreter "
+        pytest.skip("hermes session store not openable on this interpreter "
                     f"({error}) — needs the hermes-agent runtime / "
-                    "hermes venv, not just pytest (t_02c98915)")
+                    "hermes venv, not just pytest (t_02c98915, re-probed "
+                    "t_711a587a)")
 
 
 # --------------------------------------------------------------------------- #

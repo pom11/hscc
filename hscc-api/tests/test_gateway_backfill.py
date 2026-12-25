@@ -44,7 +44,7 @@ from gateway_driver import GatewayConfig, GatewayDriver, backfill_named_session
 # of the gap and cannot drift to three postures (three copies, one skip reason
 # each, was exactly how the resolver's six tests ended up hard-failing).
 from hermes_gap import require_hermes_state
-from db_seed import append_messages
+from state_db_seam import append_to_state_db, seed_state_db
 
 
 @pytest.fixture
@@ -75,11 +75,11 @@ def _write_registry(tmp_path: Path, projects):
 
 
 def _make_state_db(state_path: Path):
-    # Every real-SessionDB case in this file opens through here, so the gate is
+    # Every real-store case in this file opens through here, so the gate is
     # on the helper, not on each test (t_02c98915).
     require_hermes_state()
-    from hermes_state import SessionDB
-    return SessionDB(db_path=state_path)
+    import state_db_seam
+    return state_db_seam.open_profile_store(state_path)
 
 
 def _seed_history(state_path: Path, session_id: str, title: str,
@@ -87,19 +87,13 @@ def _seed_history(state_path: Path, session_id: str, title: str,
     """Create a populated named session: session row + a known message history.
 
     ``messages`` are real Hermes message rows (role/content/timestamp + tool
-    fields where relevant), written via SessionDB so ``backfill_named_session``
-    reads a genuine store — the same seam ``hermes -p <profile> chat`` persists
-    to. Closes the DB afterwards (mirrors _seed_session).
+    fields where relevant), written through the public seam so
+    ``backfill_named_session`` reads a genuine store — the same seam
+    ``hermes -p <profile> chat`` persists to. Closes the DB afterwards
+    (mirrors _seed_session).
     """
-    db = _make_state_db(state_path)
-    try:
-        db.create_session(session_id, source="cli", model="orchestrator-model",
-                          profile_name=profile)
-        db.set_session_title(session_id, title)
-        if messages:
-            append_messages(db, session_id, messages)
-    finally:
-        db.close()
+    seed_state_db(state_path, session_id, title, profile, messages=messages,
+                  model="orchestrator-model")
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):

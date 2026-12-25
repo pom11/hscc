@@ -32,7 +32,7 @@ import pytest
 import gateway_driver as gd
 from gateway_driver import (backfill_named_session, tail_named_session)
 from hermes_gap import require_hermes_state
-from db_seed import append_messages
+import state_db_seam
 from session_event import get_store, reset_stores
 
 
@@ -79,24 +79,21 @@ def _write_registry(tmp_path: Path, projects):
 
 
 def _make_state_db(state_path: Path):
-    # Every real-SessionDB case in this file opens through here, so the gate is
-    # on the helper, not on each test (t_02c98915).
+    # Production-shaped door (ApiSessionStore, t_711a587a). Every real-store
+    # case in this file opens through here or the seam's seeders, so the gate
+    # is on the helper, not on each test (t_02c98915).
     require_hermes_state()
-    from hermes_state import SessionDB
-    return SessionDB(db_path=state_path)
+    import state_db_seam
+    return state_db_seam.open_profile_store(state_path)
 
 
 def _seed_history(state_path: Path, session_id: str, title: str,
                   profile: str, messages: list) -> None:
-    db = _make_state_db(state_path)
-    try:
-        db.create_session(session_id, source="cli", model="orchestrator-model",
-                          profile_name=profile)
-        db.set_session_title(session_id, title)
-        if messages:
-            append_messages(db, session_id, messages)
-    finally:
-        db.close()
+    require_hermes_state()
+    import state_db_seam
+    state_db_seam.seed_state_db(state_path, session_id, title, profile,
+                                messages=messages,
+                                model="orchestrator-model")
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):
@@ -168,12 +165,10 @@ def test_tail_appends_cli_driven_frames_after_backfill(tmp_path, monkeypatch,
 
 
 def _append_real(state_path: Path, session_id: str, messages: list) -> None:
-    """Write NEW on-disk messages as the CLI REPL does (a fresh SessionDB)."""
-    db = _make_state_db(state_path)
-    try:
-        append_messages(db, session_id, messages)
-    finally:
-        db.close()
+    """Write NEW on-disk messages as the CLI REPL does (a fresh public
+    write door — the seam's own append path, t_711a587a)."""
+    require_hermes_state()
+    state_db_seam.append_to_state_db(state_path, session_id, messages)
 
 
 # --------------------------------------------------------------------------- #
