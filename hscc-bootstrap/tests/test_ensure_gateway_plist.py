@@ -559,22 +559,29 @@ def test_hermes_verifier_accepts_the_merged_doc():
 
 
 def test_hermes_verifier_refuses_each_broken_variant():
-    """Pin BOTH violations against Hermes itself, naming the message each
-    branch gives — the incident named only one of the two, and that asymmetry
-    is why the doctor row has to name whichever is missing."""
+    """Pin BOTH violations against Hermes itself, naming the rule each arm
+    breaks — Hermes' Unverified keeps `str()` a stable reason code
+    (service_identity_unverified, what a worker's death string carries) and
+    the broken RULE on `.check`. The incident surfaced only one of the two
+    arms, and that asymmetry is why the doctor row has to name whichever of
+    the two is missing."""
     v = _verifier()
     home = pathlib.Path(HERMES_HOME)
 
     no_var = copy.deepcopy(_healthy_doc())
     del no_var["EnvironmentVariables"][egp.SUPERVISED_CHILD_KEY]
-    with pytest.raises(ValueError, match="HERMES_SUPERVISED_CHILD"):
+    with pytest.raises(v.Unverified) as ei:
         v.verify_launchd_plist(no_var, "ai.hermes.gateway", home)
+    assert str(ei.value) == "service_identity_unverified"
+    assert "HERMES_SUPERVISED_CHILD" in ei.value.check
 
     with_replace = copy.deepcopy(_healthy_doc())
     with_replace["ProgramArguments"] = \
         with_replace["ProgramArguments"] + ["--replace"]
-    with pytest.raises(ValueError, match="not gateway run"):
+    with pytest.raises(v.Unverified) as ei2:
         v.verify_launchd_plist(with_replace, "ai.hermes.gateway", home)
+    assert "--replace" in ei2.value.check
+    assert "not gateway run" in ei2.value.check
 
 
 # ── failure paths ───────────────────────────────────────────────────────────
