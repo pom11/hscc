@@ -76,17 +76,23 @@ _KANBAN_SEAL_PATH = os.path.join(
 
 def _load_kanban_seal():
     """Repo-root ``kanban_seal.py`` under the SHARED sys.modules key — the
-    root conftest's recipe; two loads = two refusal classes = missed pins."""
-    if "hscc_kanban_seal" not in sys.modules:
+    root conftest's recipe; two loads = two refusal classes = missed pins.
+
+    NOTE (F1, r2 review): THIS leg's module imports sys ONLY as
+    ``_spawn_guard_sys`` above — a bare ``sys`` here is a NameError in every
+    test's fixture setup (hscc-project leg 100% red at ce6dc259d5; collect-
+    smoke never executes fixture bodies, so only a real run catches it).
+    """
+    if "hscc_kanban_seal" not in _spawn_guard_sys.modules:
         _spec = _spawn_guard_ilu.spec_from_file_location(
             "hscc_kanban_seal", _KANBAN_SEAL_PATH)
         if _spec is None or _spec.loader is None:
             raise ImportError(
                 f"kanban_seal.py not loadable at {_KANBAN_SEAL_PATH}")
         _mod = _spawn_guard_ilu.module_from_spec(_spec)
-        sys.modules["hscc_kanban_seal"] = _mod      # first, for self-imports
+        _spawn_guard_sys.modules["hscc_kanban_seal"] = _mod  # first, for self-imports
         _spec.loader.exec_module(_mod)
-    return sys.modules["hscc_kanban_seal"]
+    return _spawn_guard_sys.modules["hscc_kanban_seal"]
 
 
 @pytest.fixture(autouse=True)
