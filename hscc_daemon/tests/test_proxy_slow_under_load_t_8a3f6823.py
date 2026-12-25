@@ -163,7 +163,7 @@ def test_busy_and_slow_never_relaunches_and_names_the_state(
         f"the stream must carry the NAMED slow-under-load state, got {st}")
     joined = _joined(rig)
     assert "SLOW-under-load" in joined
-    assert "HUNG" not in joined, "a busy proxy is never HUNG"
+    assert health.PROXY_HUNG_ALARM not in joined, "a busy proxy is never HUNG"
     assert _no_real_alerts["notifications"] == []
 
 
