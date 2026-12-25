@@ -327,7 +327,7 @@ def check_service_identity(doc: dict) -> dict:
     elif filtered is not None:
         if filtered[:2] != ["gateway", "run"]:
             problems.append("not-gateway-run: "
-                            " ".join(filtered[:2]) or "no command")
+                            + (" ".join(filtered[:2]) or "no command"))
         problems.extend(t for t in filtered[2:]
                         if t not in VERIFIER_ALLOWED_FLAGS)
     return {

@@ -700,3 +700,16 @@ def test_main_missing_plist_is_a_failure(tmp_path, capsys):
     assert egp.main(["--path", str(tmp_path / "none.plist")]) == egp.RC_ERROR
     assert capsys.readouterr().out.strip().splitlines()[-1].startswith(
         "ERROR|")
+
+
+def test_identity_names_the_command_that_is_not_gateway_run():
+    """The problem text carries the offending command, readable as written."""
+    doc = {"ProgramArguments": ["/v/bin/python", "-m", "hermes_cli.main",
+                                "gateway", "status"],
+           "EnvironmentVariables": {"HERMES_SUPERVISED_CHILD": "1"}}
+    module = __import__("ensure_gateway_plist")
+    got = module.check_service_identity(doc)
+    assert got["problems"] == ["not-gateway-run: gateway status"]
+    doc["ProgramArguments"] = ["/v/bin/python", "-m", "hermes_cli.main"]
+    assert module.check_service_identity(doc)["problems"] == [
+        "not-gateway-run: no command"]
