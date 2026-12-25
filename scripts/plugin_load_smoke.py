@@ -27,8 +27,10 @@ sequence ``hermes_cli/plugin_host_child.op_load`` runs in the plugin host):
 
 Hermetic law (the reason a fresh venv is mandatory):
   * The live Hermes install, its venvs and ``~/.hermes`` are NEVER touched —
-    this script clones the tag, provisions its own venv via
-    ``uv sync --frozen``, and runs every probe under a private fake HOME.
+    this script clones the tag, provisions its own venv via the runtime's
+    sync posture (``uv sync --frozen --all-packages --all-extras`` minus the
+    clone's opt-in extras — the exact PM drive, see ``make_venv``), and runs
+    every probe under a private fake HOME.
   * Every plugin import runs in a throwaway child process, so a plugin that
     writes, spawns, or wedges can do it only inside the run's workdir.
   * The clone is verified pristine (detached at the exact tag, clean
@@ -148,9 +150,41 @@ def ensure_clone(workdir: Path, ref: str) -> Path:
     return clone
 
 
+def _opt_in_extras(clone: Path) -> list[str]:
+    """The extras a runtime build omits — READ from the clone's own
+    ``[tool.hermes] opt-in-extras``, the rule ``pm/features.py opt_in_extras``
+    applies at bundle time. Never a name hardcoded here: the set belongs to
+    the ref under proof (pinned by tests/test_plugin_load_smoke.py)."""
+    import tomllib  # noqa: PLC0415 — stdlib, one call site, reads one manifest
+
+    with (clone / "pyproject.toml").open("rb") as fh:
+        data = tomllib.load(fh)
+    return sorted(data.get("tool", {}).get("hermes", {}).get("opt-in-extras", []))
+
+
+def _sync_argv(uv: str, opt_ins: list[str]) -> list[str]:
+    """The runtime sync posture, exactly as PM drives it
+    (scripts/bundles/native.py -> pm/operations.build_environment ->
+    pm/environment.sync): ``--frozen --all-packages --all-extras`` minus the
+    opt-in extras. When the root is skipped it must be NAMED
+    (``--no-install-package hermes-agent``): in an ``--all-packages`` sync
+    ``--no-install-project`` alone does not exclude it (pm/environment.py).
+
+    WHY not a bare ``uv sync --frozen``: that is not what ships. Measured
+    2026-12-25 on a pristine v1.1.0 — the bare (non-dev) sync carries no
+    ``botocore``, ``import memori`` dies on it, and the rig blamed the
+    plugin for a dependency the runtime ships via the extras closure
+    (pinned by tests/test_plugin_load_smoke.py)."""
+    argv = [uv, "sync", "--frozen", "--all-packages", "--all-extras"]
+    for extra in opt_ins:
+        argv += ["--no-extra", extra]
+    return argv + ["--no-install-project", "--no-install-package", "hermes-agent"]
+
+
 def make_venv(clone: Path, reuse: bool) -> Path:
     """A FRESH venv from the tag's own uv.lock (``--frozen``: never a solved
-    today set). ``--no-install-project`` because the probes import Hermes from
+    today set), synced in the RUNTIME'S posture — see ``_sync_argv``. The
+    root project is left uninstalled because the probes import Hermes from
     the clone root via cwd/PYTHONPATH, exactly as the plugin host child does."""
     venv = clone / ".venv"
     uv = shutil.which("uv")
@@ -159,7 +193,7 @@ def make_venv(clone: Path, reuse: bool) -> Path:
     if not reuse and venv.exists():
         shutil.rmtree(venv)
     if not venv.exists():
-        res = _run([uv, "sync", "--frozen", "--no-dev", "--no-install-project"], cwd=clone)
+        res = _run(_sync_argv(uv, _opt_in_extras(clone)), cwd=clone)
         if res.returncode != 0:
             raise RuntimeError(f"uv sync failed: {res.stderr.strip()[-400:]}")
     python = venv / "bin" / "python"
@@ -246,6 +280,14 @@ out_path, slug, plugin_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 # RECORDS; only hscc_daemon additionally BLOCKS, because "the daemon package
 # stays inert at import" is ITS law. For the others the record still lands in
 # the verdict, so a new spawn on their load path is visible, not silent.
+#
+# Function targets are replaced; CLASS targets are SUBCLASSED. A function
+# standing where a class was is a bomb, not a tripwire: stdlib modules
+# INHERIT some of these names at import time (``ssl.py``:
+# ``class SSLSocket(socket)``, and asyncio drags ssl in on every plugin
+# load), and inheriting from a function dies with "TypeError: function()
+# argument 'code' must be code, not str" — measured 2026-12-25, where that
+# is what made all three plugins LOOK broken (the rig was).
 STRICT = (slug == "hscc_daemon")
 violations = []
 
@@ -257,17 +299,32 @@ def _trip(kind):
             raise RuntimeError(f"plugin load side effect blocked ({record})")
     return hook
 
+def _trip_class(kind, base):
+    def _blocked(self, *args, **kwargs):
+        record = f"{kind}: {str(args[:2])[:160]}"
+        violations.append(record)
+        if STRICT:
+            raise RuntimeError(f"plugin load side effect blocked ({record})")
+    return type(f"Tripwire{base.__name__}", (base,), {"__init__": _blocked})
+
 for mod_name, funcs in {
-    subprocess: ("Popen", "run", "call", "check_call", "check_output", "spawnl", "posix_spawn"),
+    subprocess: ("run", "call", "check_call", "check_output", "spawnl", "posix_spawn"),
     os: ("system", "fork", "execv", "execve", "execvp", "posix_spawn", "kill", "killpg",
          "makedirs", "removedirs", "unlink", "rename", "replace"),
     signal: ("signal", "pthread_kill"),
-    socket: ("socket", "create_connection"),
+    socket: ("create_connection",),
     shutil: ("rmtree", "move", "copytree", "copy2"),
 }.items():
     for fname in funcs:
         if getattr(mod_name, fname, None) is not None:
             setattr(mod_name, fname, _trip(f"{mod_name.__name__}.{fname}"))
+
+for mod_name, classes in {subprocess: ("Popen",), socket: ("socket",)}.items():
+    for cname in classes:
+        base = getattr(mod_name, cname, None)
+        if base is not None:
+            setattr(mod_name, cname,
+                    _trip_class(f"{mod_name.__name__}.{cname}", base))
 
 _start = threading.Thread.start
 def _start_hook(self, *a, **k):
