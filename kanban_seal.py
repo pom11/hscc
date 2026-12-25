@@ -14,8 +14,10 @@ gets created through, not a stand-in:
       all route through that one module global). The rule reads the CHILD
       ENV the exec would inherit (the ``env=`` kwarg, else ``os.environ``):
       a requested ``HERMES_KANBAN_HOME`` root, a ``HERMES_KANBAN_DB`` pin,
-      or — with no pin — the ``HOME`` default that carried the incident
-      (HOME unset means the child resolves ``~`` via pwd: the account
+      or — with no pin — the defaults ``get_default_hermes_root`` reads:
+      a ``HERMES_HOME`` (profile-mode or custom-root pin), else the
+      ``HOME`` default that carried the incident (HOME unset means the
+      child resolves ``~`` via pwd: the account
       home) — any of them resolving under the live Hermes root is refused
       BEFORE the fork.
 
@@ -146,9 +148,16 @@ def _env_targets(env) -> list[tuple[str, Path]]:
     """What kanban path the child's env would write through, in resolver order.
 
     Same shape as the ported refuse clause: explicit pins first (production
-    resolution lets them outrank the default), and the bare-HOME default only
-    when neither pin is set — an unset HOME resolves to the ACCOUNT home
-    (pwd), exactly what an unsealed dispatched child walks onto.
+    resolution lets them outrank the default), and the default pair only
+    when neither pin is set — ``kanban_home()`` consults
+    ``get_default_hermes_root`` ONLY then, and that resolver reads
+    ``HERMES_HOME`` (F2, r2 review): a profiles spelling
+    ``<root>/profiles/<p>`` maps to ``<root>`` and an under-native-home
+    spelling maps to the native home — in every branch the child's board
+    root is ``HERMES_HOME`` itself, an ancestor of it, or the ``HOME``
+    default, so naming the raw ``HERMES_HOME`` here closes the mapping
+    cases from above. An unset HOME resolves ``~`` via pwd: the ACCOUNT
+    home (pwd), exactly what an unsealed dispatched child walks onto.
     """
     targets = []
     requested = (env.get(_KANBAN_HOME_VAR) or "").strip()
@@ -158,6 +167,10 @@ def _env_targets(env) -> list[tuple[str, Path]]:
     if pin:
         targets.append(("kanban DB pin", _resolved(pin)))
     if not requested and not pin:
+        hermes_home = (env.get("HERMES_HOME") or "").strip()
+        if hermes_home:
+            targets.append(("HERMES_HOME default kanban root",
+                            _resolved(hermes_home)))
         home = (env.get("HOME") or "").strip()
         if home:
             targets.append(("HOME default kanban root", _resolved(home) / ".hermes"))

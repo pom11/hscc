@@ -96,6 +96,18 @@ def _synthetic_live(tmp_path):
         ["hermes", "kanban", "create", "t"],
         {"HOME": "LIVE_PARENT"},
         "HOME default", id="home-default-refused"),
+    # F2 (r2 review): the reviewer's probe-proven bypass shape — a
+    # dispatched-worker env with the kanban pins stripped but HERMES_HOME
+    # still under the live root; get_default_hermes_root maps the
+    # <root>/profiles/<p> spelling to <live> and the card lands live.
+    pytest.param(
+        ["hermes", "kanban", "create", "t"],
+        {"HOME": "SANDBOX", "HERMES_HOME": "LIVE_PROFILES"},
+        "HERMES_HOME default", id="live-hermes-home-profiles-refused"),
+    pytest.param(
+        ["hermes", "kanban", "create", "t"],
+        {"HOME": "SANDBOX", "HERMES_HOME": "SANDBOX_HERMES_HOME"},
+        None, id="sandbox-hermes-home-free"),
     pytest.param(
         ["hermes", "kanban", "--board", "hscc", "show", "t_1"],
         {"HOME": "LIVE_PARENT"},
@@ -117,6 +129,8 @@ def test_spawn_reason_table(tmp_path, argv, env, expect):
     live = _synthetic_live(tmp_path)
     subst = {"LIVE": str(live), "LIVE_PARENT": str(live.parent),
              "LIVE_DB": str(live / "kanban.db"), "SANDBOX": str(tmp_path),
+             "LIVE_PROFILES": str(live / "profiles" / "rig"),
+             "SANDBOX_HERMES_HOME": str(tmp_path / "sandbox" / ".hermes"),
              "SANDBOX_ROOT": str(tmp_path / "sandbox" / ".hermes"),
              "SANDBOX_DB": str(tmp_path / "sandbox" / "kanban.db")}
     env = {k: subst.get(v, v) for k, v in env.items()}
