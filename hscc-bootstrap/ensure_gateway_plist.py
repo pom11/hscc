@@ -12,14 +12,30 @@ generator does NOT produce:
      ``hscc-cluster/gateway_restart.py``, ``install/hscc-skills/hscc/SKILL.md``,
      ``docs/FLEET.md``). A profile-scoped Label orphans the job they all kick.
   2. a runtime-venv ProgramArguments — ``<venv>/bin/python -m hermes_cli.main
-     gateway run --replace``. That is the argv shape
+     gateway run``. That is the argv shape
      ``gateway_liveness.argv_is_gateway`` recognises and the shape
-     ``hscc_daemon`` has always read back off the live job.
+     ``hscc_daemon`` has always read back off the live job. Since
+     t_2b16f873 it is additionally the shape Hermes' OWN verifier accepts —
+     the historical ``--replace`` tail is NOT (see invariant 4).
   3. the HSCC ``EnvironmentVariables`` block — the concurrency caps and the
      memori-augment pair the gateway's own children inherit, plus
      ``VIRTUAL_ENV``. ``flightdeck/commands/doctor.py`` READS that pair out of
      this plist to answer whether memory augmentation is wired, so a dropped
      block is a silently-degraded fleet, not just a cosmetic diff.
+  4. Hermes' service identity (t_2b16f873) — two rules Hermes' verifier
+     (:mod:`hermes_cli.gateway_runtime_service_identity`, measured
+     929eeefd902) enforces on this job before it lets ANY client attach:
+     the unsuffixed root job must set ``HERMES_SUPERVISED_CHILD``
+     (``verify_launchd_loaded`` / ``verify_launchd_plist``), and the command
+     must be exactly ``gateway run`` plus ``{--quiet, --external-supervisor}``
+     after an optional ``--profile`` selector (``verify_gateway_argv``
+     :162-165). While either rule breaks, a worker's ``connect_gateway``
+     dies with ``service_identity_unverified`` the moment no ready owner is
+     attachable — the window a gateway restart opens (parent t_dfaa5a75
+     reproduced both arms on a throwaway label, live job never touched).
+     This invariant is a deliberate SYNTACTIC mirror of those two rules:
+     Hermes additionally resolves a ``--profile`` value against the job's
+     home, a runtime question that stays Hermes' to answer.
 
 As of the 1.0.2 deps cutover this plist is a pre-1.0.2 artifact left in place
 deliberately: regenerating it with the shipped generator was measured to swap
@@ -86,6 +102,20 @@ PRESERVED_ENV_KEYS = (
 #: Keys whose value this module is allowed to derive and therefore restore.
 DERIVED_ENV_KEYS = ("HERMES_HOME", "VIRTUAL_ENV")
 
+#: Hermes' verifier demands this variable on the unsuffixed root job before
+#: any client may attach (both of its branches; this job IS the unsuffixed
+#: label, so the gate at ``home.parent.name != "profiles"`` always applies).
+#: The value is the literal Hermes' own generator writes
+#: (``gateway_launchd.py:439``): a "1", never anything this module invents.
+SUPERVISED_CHILD_KEY = "HERMES_SUPERVISED_CHILD"
+SUPERVISED_CHILD_VALUE = "1"
+#: The COMPLETE flag set ``verify_gateway_argv`` permits after ``gateway run``
+#: (:162-165, measured 929eeefd902). The mirror never widens without Hermes
+#: moving first; that is the point of the two literal entries.
+VERIFIER_ALLOWED_FLAGS = frozenset({"--quiet", "--external-supervisor"})
+#: Selectors Hermes consumes (selector + value) before the allow-set check.
+_VERIFIER_SELECTORS = ("--profile", "-p")
+
 _LAUNCHD_PLIST_RELPATH = ("Library", "LaunchAgents", "ai.hermes.gateway.plist")
 _GITHUB_SAFE_TS = "%Y%m%d-%H%M%S"
 
@@ -145,11 +175,16 @@ def _venv_from(doc: dict, hermes_home: str) -> str:
 
 
 def expected_program_arguments(doc: dict) -> list:
-    """The runtime-venv argv the fleet launches, derived from the live doc."""
+    """The runtime-venv argv the fleet launches, derived from the live doc.
+
+    Deliberately identity-clean: no ``--replace`` (t_2b16f873 —
+    ``verify_gateway_argv`` refuses it; Hermes' own generator never writes
+    it), so a full-argv repair can never re-introduce the violation.
+    """
     home = _hermes_home_from(doc)
     venv = _venv_from(doc, home)
     return [os.path.join(venv, "bin", "python"),
-            "-m", "hermes_cli.main", "gateway", "run", "--replace"]
+            "-m", "hermes_cli.main", "gateway", "run"]
 
 
 # ── invariant checks ────────────────────────────────────────────────────────
@@ -236,6 +271,107 @@ def check_env(doc: dict) -> dict:
     }
 
 
+def _verifier_command(argv):
+    """Hermes' filter over our argv shape, or None if unparseable to it.
+
+    Hermes' ``verify_gateway_argv`` sees the args AFTER the entry
+    executable/module, with ``--profile``/``-p`` selectors consumed
+    selector-and-value. This mirror only parses the module-invocation shape
+    (``-m hermes_cli.main``) — a wrapper argv is the ``program_arguments``
+    invariant's to report, never this one's to guess at.
+
+    Returns ``(filtered, error)``; a dangling selector is the one input that
+    Hermes calls an unverified command rather than a consumed pair, and it
+    arrives as ``error`` naming it.
+    """
+    toks = _argv_tokens(argv)
+    if toks[1:3] != ["-m", "hermes_cli.main"]:
+        return None, None
+    filtered, rest, i = [], toks[3:], 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("--profile="):
+            i += 1                             # consumed whole
+            continue
+        if tok in _VERIFIER_SELECTORS:
+            if i + 1 >= len(rest):
+                return None, f"{tok} has no value"
+            i += 2
+            continue
+        filtered.append(tok)
+        i += 1
+    return filtered, None
+
+
+def check_service_identity(doc: dict) -> dict:
+    """Invariant 4: Hermes' service-identity verifier would accept this job.
+
+    Two problems are reportable, and the point of ONE invariant for both is
+    that the repair fixes both — Hermes' branches check them in opposite
+    order (loaded: var first; disk: argv first), so an operator reading one
+    message does not know the other rule is ALSO broken (t_dfaa5a75 measured
+    exactly that asymmetry on the live job).
+
+    Deliberately no ``manual`` face: both surfaces are fully restorable here
+    (the value is Hermes' own literal; the argv repair only DROPS tokens),
+    so an identity drift is a repair this module can always complete.
+    """
+    problems = []
+    env = doc.get("EnvironmentVariables") or {}
+    if not (env.get(SUPERVISED_CHILD_KEY) or "").strip():
+        problems.append(SUPERVISED_CHILD_KEY)
+
+    filtered, error = _verifier_command(doc.get("ProgramArguments"))
+    if error:
+        problems.append(error)
+    elif filtered is not None:
+        if filtered[:2] != ["gateway", "run"]:
+            problems.append("not-gateway-run: "
+                            " ".join(filtered[:2]) or "no command")
+        problems.extend(t for t in filtered[2:]
+                        if t not in VERIFIER_ALLOWED_FLAGS)
+    return {
+        "invariant": "service_identity",
+        "ok": not problems,
+        "problems": problems,
+    }
+
+
+def _identity_clean_argv(argv):
+    """Strip exactly the identity-disallowed tokens; keep everything else.
+
+    An identity-only drift must not rewrite a whole valid argv — the same
+    "only the drifted surface" rule as the Label repair: an operator
+    ``--quiet`` or a consumed ``-p`` pair rides along byte-identical, and the
+    disallowed tokens (``--replace`` et al.) are the only things removed.
+    Idempotent by construction: a clean argv is returned token-identical.
+    """
+    toks = _argv_tokens(argv)
+    filtered, error = _verifier_command(toks)
+    if filtered is None:
+        return toks                      # not this invariant's shape to fix
+    out = toks[:3]                       # python, -m, hermes_cli.main
+    rest, i = toks[3:], 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("--profile="):
+            out.append(tok)              # consumed selector: keep verbatim
+            i += 1
+            continue
+        if tok in _VERIFIER_SELECTORS:
+            if i + 1 >= len(rest):
+                break                    # dangling selector: drop it, and stop
+            out.extend((tok, rest[i + 1]))
+            i += 2
+            continue
+        if tok == "gateway" or tok == "run" or tok in VERIFIER_ALLOWED_FLAGS:
+            out.append(tok)
+            i += 1
+            continue
+        i += 1                           # the disallowed token: dropped
+    return out
+
+
 def _derived_env(doc: dict) -> dict:
     home = _hermes_home_from(doc)
     return {
@@ -250,7 +386,7 @@ def check_document(doc: dict) -> dict:
     Returns ``{"ok": bool, "invariants": [...], "manual": [...]}``.
     """
     invariants = [check_label(doc), check_program_arguments(doc),
-                  check_env(doc)]
+                  check_env(doc), check_service_identity(doc)]
     manual = []
     for inv in invariants:
         manual.extend(inv.get("manual") or [])
@@ -286,6 +422,17 @@ def _apply_repairs(doc: dict, checked: dict) -> dict:
             from_env = (os.environ.get(key) or "").strip()
             if from_env:
                 env[key] = from_env
+    if "service_identity" in drifted:
+        # Both faces are fully restorable (see check_service_identity): the
+        # variable takes Hermes' own literal, and the argv repair is a
+        # SURGICAL strip of the disallowed tokens — never a rewrite — unless
+        # the program_arguments invariant already decided the whole argv is
+        # wrong, in which case expected_program_arguments (identity-clean by
+        # construction) replaced it above and there is nothing to strip.
+        env[SUPERVISED_CHILD_KEY] = SUPERVISED_CHILD_VALUE
+        if "program_arguments" not in drifted:
+            out["ProgramArguments"] = _identity_clean_argv(
+                out.get("ProgramArguments"))
     if env:
         out["EnvironmentVariables"] = env
     return out
