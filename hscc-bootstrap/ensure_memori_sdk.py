@@ -1,10 +1,12 @@
-"""Keep the memori SDK in every Hermes-managed Python environment (t_4b0e7956).
+"""Keep the memori SDK in the Hermes-managed environment the live launcher runs.
 
-Hermes runs its gateway, REPLs and workers from package-manager environments
-(``$HERMES_HOME/installs/<id>/environments/<env>/venv``), not from
-``hermes-agent/venv``. Those environments are rebuilt on update and never carry
-the memori SDK, so the memori_byodb memory provider failed to start on every
-session ("Memori SDK dependency missing: memori") and no profile had memory.
+Hermes runs its gateway, REPLs and workers from the dependency generation its
+launcher selects for the runtime checkout — ``$HERMES_HOME/installs/<install_key
+(checkout)>/environments/<env>/venv``, recorded in that install's
+``facts.json`` — not from ``hermes-agent/venv``. Those environments are rebuilt
+on update and never carry the memori SDK, so the memori_byodb memory provider
+failed to start on every session ("Memori SDK dependency missing: memori") and
+no profile had memory.
 
 The SDK cannot be declared in the plugin manifest: memori 3.3.6 (the latest)
 pins ``protobuf<6`` while Hermes's Google libraries need ``protobuf>=6.33.5``,
@@ -25,6 +27,7 @@ an install failure: it does not move ``ok`` or the exit code.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -45,14 +48,83 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=600)  # noqa: S603
 
 
-def environments(hermes_home: Path) -> list[Path]:
-    """Interpreters of every managed environment, current and side generations.
+def _launcher_venv(install_root: Path) -> Path | None:
+    """The venv the launcher selects from this install root, or ``None``.
 
-    Install roots marked ``test-environment`` belong to Hermes's own test runs
-    (worktrees, CI checkouts), not to the live install: they are left alone.
+    Hermes's launcher resolves its interpreter from the install's
+    ``facts.json`` (``packages.venv.environment``), the same record
+    ``pm.environments._read_recorded_venv`` follows: an absolute path inside
+    the install's ``environments/``, its ``pyvenv.cfg`` present. That record,
+    not the ``test-environment`` marker, is what a live gateway/REPL process
+    actually runs — the v1.0.8 cutover put the marker on the LIVE install
+    while facts.json still named a working env, and trusting the marker lost
+    memori everywhere. A missing/corrupt record is simply "no launcher env":
+    repair is idempotent, and the next real selection rewrites it.
     """
-    found = sorted(hermes_home.glob("installs/*/environments/*/venv/bin/python"))
-    return [p for p in found if p.exists() and not (p.parents[4] / "test-environment").exists()]
+    try:
+        data = json.loads((install_root / "facts.json").read_text(encoding="utf-8-sig"))
+        value = data["packages"]["venv"]["environment"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(value, str):
+        return None
+    try:
+        venv = Path(value).resolve()
+        generations = (install_root / "environments").resolve()
+    except OSError:
+        return None
+    if not venv.is_relative_to(generations) or not (venv / "pyvenv.cfg").is_file():
+        return None
+    return venv
+
+
+def _install_state_dir(hermes_home: Path, agent_dir: Path) -> Path:
+    """``installs/<install_key(checkout)>`` — the state folder pm resolves for
+    a checkout (pm.environments.install_key: sha256 of the resolved checkout
+    path, first 16 hex digits)."""
+    key = hashlib.sha256(str(Path(agent_dir).resolve()).encode("utf-8")).hexdigest()[:16]
+    return hermes_home / "installs" / key
+
+
+def _launched_agent_dir(env: dict | None = None) -> Path | None:
+    """The runtime checkout a published launcher exists for, via the shared
+    homes ladder (same candidates as ``apply_patches.agent_dir_candidates``;
+    a raw ``$HERMES_HOME`` join is not a ladder — it resolves nothing from a
+    profile session, t_8579fba4)."""
+    import apply_patches
+
+    for cand in apply_patches.agent_dir_candidates(env):
+        if (Path(cand) / ".hermes" / "bin" / "hermes").is_file():
+            return Path(cand)
+    return None
+
+
+def environments(hermes_home: Path, *, agent_dir: Path | None = None,
+                 env: dict | None = None) -> list[Path]:
+    """The interpreter the live launcher actually runs, or ``[]``.
+
+    Resolution mirrors pm for the RUNTIME CHECKOUT only: a published
+    ``<checkout>/.hermes/bin/hermes``, then that checkout's install state
+    ``installs/<install_key(checkout)>/facts.json`` and pm's own checks on the
+    record (see ``_launcher_venv``). Every other install stays out — a
+    ``test-environment`` marker never has to be consulted, because a second
+    install's launcher record describes a launcher no process on this machine
+    executes. On the real home, 19 installs each carry a valid record and
+    exactly 1 of them is the checkout's; globbing them was the 1076
+    over-broadening this scope closes.
+    """
+    if agent_dir is None:
+        agent_dir = _launched_agent_dir(env)
+    if agent_dir is None:
+        return []
+    agent_dir = Path(agent_dir)
+    if not (agent_dir / ".hermes" / "bin" / "hermes").is_file():
+        return []
+    venv = _launcher_venv(_install_state_dir(hermes_home, agent_dir))
+    if venv is None:
+        return []
+    python = venv / "bin" / "python"
+    return [python] if python.exists() else []
 
 
 def has_sdk(python: Path, run: Runner = _run) -> bool:
@@ -137,8 +209,11 @@ def install(python: Path, run: Runner = _run, uv: str | None = None) -> subproce
 
 
 def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None = None,
-           smoke: bool = False) -> dict:
-    """Report (and with ``apply``, repair) every managed environment.
+           smoke: bool = False, agent_dir: Path | None = None) -> dict:
+    """Report (and with ``apply``, repair) the live launcher's environment.
+
+    ``agent_dir`` names the runtime checkout; omit it to resolve one through
+    the homes ladder (see :func:`_launched_agent_dir`).
 
     ``smoke=True`` runs the write+recall smoke for every environment whose
     import check passes; failures are appended to ``report["warnings"]`` and
@@ -149,7 +224,7 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
     report: dict = {"environments": [], "ok": True}
     if smoke:
         report["warnings"] = []
-    for python in environments(hermes_home):
+    for python in environments(hermes_home, agent_dir=agent_dir):
         env = {"python": str(python)}
         if has_sdk(python, run):
             env["status"] = "present"
