@@ -79,10 +79,12 @@ def _load_kanban_seal():
     """Repo-root ``kanban_seal.py`` under the SHARED sys.modules key — the
     root conftest's recipe; two loads = two refusal classes = missed pins.
 
-    NOTE (F1, r2 review): THIS leg's module imports sys ONLY as
-    ``_spawn_guard_sys`` above — a bare ``sys`` here is a NameError in every
-    test's fixture setup (hscc-project leg 100% red at ce6dc259d5; collect-
-    smoke never executes fixture bodies, so only a real run catches it).
+    NOTE (F1, r2 review): this twin once referenced a ``sys`` the module had
+    not imported yet — a NameError in EVERY test's fixture setup (the
+    hscc-project leg went 100% red, 1608 errors; collect-smoke never
+    EXECUTES fixture bodies, so only a real leg run catches it). The module
+    now imports sys at top (577b477bff); the twin body stays on this file's
+    own ``_spawn_guard_sys`` alias convention.
     """
     if "hscc_kanban_seal" not in _spawn_guard_sys.modules:
         _spec = _spawn_guard_ilu.spec_from_file_location(
