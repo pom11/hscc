@@ -127,8 +127,23 @@ chooses to carry it rather than upstream it.
 
 ## Findings — C2 (unattended auto-apply)
 
-_See card report section below (in progress)._
+Delivered hermes-side at `pom11/hermes-agent` branch
+`fix/memori-unattended-gate-t_2ce24614`, commit `7612705e5f0` (base
+`5abc6e4a311`): the named switch `plugins.auto_apply` keeps its name, surfaces and
+scan/consent pipeline, but its DEFAULT flips **on → off** (`config_defaults.py`,
+`auto_apply_enabled`'s unset default). An unset tick checks (read-only), logs ONE
+actionable line, and never reaches `Venv.apply`. Red-first: two `t_2ce24614` tests in
+`tests/hermes_cli/test_plugins_cadence.py` measured red on base, green at the tip;
+`scripts/check --base <merge-base>`: 21 checks ok.
 
 ## Findings — C3 (re-sync visibility alert)
 
-_In progress._
+Delivered hscc-side on this branch: new daemon stream `env_republish`
+(`hscc_daemon/env_republish.py`, registered in `daemon_ops` PERIODIC_INTERVALS/CHECKS,
+60 s). On a selection transition it publishes ONE named alert (`HSCC
+Managed-Env Republish`) naming old -> new generation, the facts.json publication
+timestamp, and the survival probe (`import memori.embeddings` + `import orchpad`);
+a DEAD verdict names `ensure_memori_sdk.py --apply` — the hook the repair lane
+(t_5c2b05c9) consumes. Latched per (old, new) transition + a 6 h re-alert cooldown on
+the exact-lost-stamp retry; baseline silent; unreadable selection is a named fault
+stamp, never a raise. 9 hermetic tests + the stream-registry suites green.
