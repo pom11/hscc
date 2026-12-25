@@ -296,6 +296,81 @@ def test_gateway_plist_env_refuses_uninjected_under_pytest():
 
 
 # ---------------------------------------------------------------------------
+# 4. gateway plist Hermes service identity (t_2b16f873)
+# ---------------------------------------------------------------------------
+
+_IDENTITY_ARGS = ["/sandbox/venv/bin/python", "-m", "hermes_cli.main",
+                  "gateway", "run"]
+_IDENTITY_ENV = {"HERMES_HOME": "/sandbox/home/.hermes",
+                 "HERMES_SUPERVISED_CHILD": "1"}
+
+
+def _write_identity_plist(path, args=None, env=None):
+    path.write_bytes(plistlib.dumps({
+        "Label": "ai.hermes.gateway",
+        "ProgramArguments": _IDENTITY_ARGS if args is None else args,
+        "EnvironmentVariables": (_IDENTITY_ENV if env is None else env)}))
+    return path
+
+
+def test_service_identity_ok(tmp_path):
+    p = _write_identity_plist(tmp_path / "gw.plist")
+    res = dhr.check_gateway_service_identity(plist_path=str(p))
+    assert res["ok"] is True and res["fatal"] is False, res
+    assert res["name"] == dhr.CHECK_NAME_IDENTITY
+
+
+def test_service_identity_names_each_violation(tmp_path):
+    """var-missing, --replace, and BOTH at once — the row names whichever of
+    the two is missing, always both when both are (Hermes' own branches check
+    them in opposite order and each hides the other; a worker's death string
+    names only one)."""
+    r1 = dhr.check_gateway_service_identity(plist_path=str(
+        _write_identity_plist(
+            tmp_path / "a.plist",
+            env={"HERMES_HOME": "/sandbox/home/.hermes"})))
+    assert r1["ok"] is False and "HERMES_SUPERVISED_CHILD" in r1["detail"]
+
+    r2 = dhr.check_gateway_service_identity(plist_path=str(
+        _write_identity_plist(tmp_path / "b.plist",
+                              args=_IDENTITY_ARGS + ["--replace"])))
+    assert r2["ok"] is False and "--replace" in r2["detail"]
+
+    r3 = dhr.check_gateway_service_identity(plist_path=str(
+        _write_identity_plist(
+            tmp_path / "c.plist", args=_IDENTITY_ARGS + ["--replace"],
+            env={})))
+    assert r3["ok"] is False
+    assert "HERMES_SUPERVISED_CHILD" in r3["detail"]
+    assert "--replace" in r3["detail"]
+    # The fix names the repair OWNER and the reload that lands it — this
+    # row is detect-only and never touches launchd or writes the plist.
+    assert "ensure_gateway_plist.py --apply" in r3["fix"]
+    assert "reload" in r3["fix"]
+    assert "launchctl" not in r3["fix"]
+
+
+def test_service_identity_skips_absent_plist(tmp_path):
+    # No job installed is not a failure — the env-block row owns that alarm
+    # (doctor_supervision fail-open rule).
+    res = dhr.check_gateway_service_identity(
+        plist_path=str(tmp_path / "absent.plist"))
+    assert res["ok"] is True and "skipped" in res["detail"]
+
+
+def test_service_identity_fail_unparseable(tmp_path):
+    p = tmp_path / "bad.plist"
+    p.write_bytes(b"not a plist at all")
+    res = dhr.check_gateway_service_identity(plist_path=str(p))
+    assert res["ok"] is False and "cannot parse" in res["detail"]
+
+
+def test_service_identity_refuses_uninjected_under_pytest():
+    res = dhr.check_gateway_service_identity()
+    assert res["ok"] is False and "refused" in res["detail"]
+
+
+# ---------------------------------------------------------------------------
 # registry wiring
 # ---------------------------------------------------------------------------
 
@@ -303,6 +378,8 @@ def test_doctor_constants_equal_feature_check_names():
     assert doctor._HERMES_RUNTIME_PIN_CHECK_NAME == dhr.CHECK_NAME_PIN
     assert doctor._MEMORI_ENVS_CHECK_NAME == dhr.CHECK_NAME_MEMORI
     assert doctor._GATEWAY_PLIST_ENV_CHECK_NAME == dhr.CHECK_NAME_PLIST
+    assert doctor._GATEWAY_SERVICE_IDENTITY_CHECK_NAME == \
+        dhr.CHECK_NAME_IDENTITY
 
 
 def test_rows_inject_verdicts_through_run_doctor_seams(tmp_path, monkeypatch):
@@ -311,7 +388,8 @@ def test_rows_inject_verdicts_through_run_doctor_seams(tmp_path, monkeypatch):
     import inspect
     params = inspect.signature(doctor.run_doctor).parameters
     for seam in ("_hermes_runtime_pin_check", "_memori_envs_check",
-                 "_gateway_plist_env_check"):
+                 "_gateway_plist_env_check",
+                 "_gateway_service_identity_check"):
         assert seam not in params
 
     injected = {
@@ -324,6 +402,9 @@ def test_rows_inject_verdicts_through_run_doctor_seams(tmp_path, monkeypatch):
         "_gateway_plist_env_check": lambda: {
             "name": dhr.CHECK_NAME_PLIST, "ok": True, "fatal": False,
             "detail": "seam plist", "fix": ""},
+        "_gateway_service_identity_check": lambda: {
+            "name": dhr.CHECK_NAME_IDENTITY, "ok": True, "fatal": False,
+            "detail": "seam identity", "fix": ""},
     }
     # Render the registry directly (run_doctor's fleet legs shell out); the
     # render path is the same one run_doctor() calls.
@@ -332,6 +413,7 @@ def test_rows_inject_verdicts_through_run_doctor_seams(tmp_path, monkeypatch):
     assert by_name[dhr.CHECK_NAME_PIN].detail == "seam pin"
     assert by_name[dhr.CHECK_NAME_MEMORI].detail == "seam memori"
     assert by_name[dhr.CHECK_NAME_PLIST].detail == "seam plist"
+    assert by_name[dhr.CHECK_NAME_IDENTITY].detail == "seam identity"
 
 
 def doctor_rows_render(seams):
@@ -349,7 +431,9 @@ def test_registry_entry_point_dispatches_per_row_and_refuses():
         == dhr.CHECK_NAME_PIN
     res_m = dhr.doctor_check(memori_row=dhr.CHECK_NAME_MEMORI)
     res_p = dhr.doctor_check(plist_row=dhr.CHECK_NAME_PLIST)
-    for res in (res_m, res_p):
+    res_i = dhr.doctor_check(identity_row=dhr.CHECK_NAME_IDENTITY)
+    for res in (res_m, res_p, res_i):
         assert res["ok"] is False and "refused" in res["detail"], res
     assert res_m["name"] == dhr.CHECK_NAME_MEMORI
     assert res_p["name"] == dhr.CHECK_NAME_PLIST
+    assert res_i["name"] == dhr.CHECK_NAME_IDENTITY
