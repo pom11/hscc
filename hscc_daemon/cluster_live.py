@@ -616,7 +616,13 @@ def _plain_table(**kw) -> Table:
     return Table(box=None, pad_edge=False, header_style="accent", padding=(0, 2, 0, 0), **kw)
 
 
-def host_table(frame: dict | None) -> Table:
+def host_table(frame: dict | None, wedge=None) -> Table:
+    """The node rows. ``wedge`` = iterable of hosts with a DECLARED
+    ``gpu-low-power-wedge`` (t_b3264d8c; ``None``/empty = exactly the old
+    view). A wedged host's name carries the condition — a 97% GPU% row at
+    12 W must not read as a busy healthy machine.
+    """
+    wedged = set(wedge or ())
     t = _plain_table()
     for col in ("Host", "Jobs", "CPU%", "RAM%", "Swap%", "GPU%",
                 "CPU Temp", "GPU Temp", "GPU Power"):
@@ -627,7 +633,10 @@ def host_table(frame: dict | None) -> Table:
             t.add_row(esc(h.get("host")), "-", Text(esc(h["error"]), style="error"),
                       *["-"] * 6)
             continue
-        t.add_row(esc(h.get("host")), _cell(s.get("sparkrun_jobs"), "{:.0f}"),
+        label = esc(h.get("host"))
+        if h.get("host") in wedged:
+            label = f"{label} [error]gpu-low-power-wedge[/error]"
+        t.add_row(label, _cell(s.get("sparkrun_jobs"), "{:.0f}"),
                   _cell(s.get("cpu_usage_pct"), "{:.1f}"),
                   _cell(s.get("mem_used_pct"), "{:.1f}"), _swap_pct(s),
                   _cell(s.get("gpu_util_pct"), "{:.0f}"),
@@ -764,22 +773,35 @@ def serving_table(rows: list, width: int | None = None,
 
 
 def render(frame, rows, interval, proxy_error=None, host_error=None,
-           snapshot=False, width=None, pauses=None) -> Group:
+           snapshot=False, width=None, pauses=None, wedge=None) -> Group:
     """The whole monitor view.
 
     ``pauses`` follows :func:`serving_table`'s rule: ``None`` means "no pause
     knowledge", so the view is exactly what it rendered before (and the offline
     golden generator stays hermetic). The live surfaces pass the overlay, and a
-    parked machine then reads ``paused (…)`` in the grid plus this block under it
-    — the grid's Model column caps at 26 characters, so the block is where the
-    full ``paused (reason, since <t>)`` string reaches a terminal that can hold
-    it. Below that width it folds, which is what Rich does to every long line
-    here; it is never truncated mid-stamp.
+    parked machine then reads ``paused (…)`` in the grid plus this block under
+    it — the grid's Model column caps at 26 characters, so the block is where
+    the full ``paused (reason, since <t>)`` string reaches a terminal that can
+    hold it. Below that width it folds, which is what Rich does to every long
+    line here; it is never truncated mid-stamp.
+
+    ``wedge`` is the same seam for the GPU-wedge stamp (t_b3264d8c):
+    ``None``/empty renders EXACTLY the old view; a stamp with declared
+    episodes marks the wedged rows and names each node, measured, with the
+    fix, directly under the host table.
     """
+    from hscc_daemon import gpu_low_power_wedge as _gw
+    wedge_fields_ = _gw.wedge_fields(wedge) if wedge else []
     n = len((frame or {}).get("hosts") or [])
     when = "snapshot (use --live to refresh)" if snapshot else f"every {interval}s"
     parts = [Text(f"hscc cluster monitor — {n} host(s) — {when}", style="title"),
-             host_table(frame)]
+             host_table(frame, {f["host"] for f in wedge_fields_})]
+    if wedge_fields_:
+        parts.append(Text(""))
+        for f in wedge_fields_:
+            # Text() does not parse markup — the host is raw DATA and stays
+            # literal; the line is the SAME wording every surface quotes.
+            parts.append(Text(_gw.wedge_message(f["host"], f), style="error"))
     if host_error:
         parts.append(Text(esc(host_error), style="error"))
     parts.append(Text(""))
@@ -817,6 +839,7 @@ def run_live(console, interval: int = DEFAULT_INTERVAL, cluster: str | None = No
     from rich.live import Live
 
     from hscc_daemon.cluster_render import pause_overlay
+    from hscc_daemon import gpu_low_power_wedge as _gw
 
     hosts = HostStream(interval, cluster)
     serving = ServingPoller()
@@ -832,7 +855,12 @@ def run_live(console, interval: int = DEFAULT_INTERVAL, cluster: str | None = No
                 # backend without calling it a fault.
                 live.update(render(hosts.frame, rows, interval, serving.proxy_error,
                                    hosts.error, width=console.width,
-                                   pauses=pause_overlay()), refresh=True)
+                                   pauses=pause_overlay(),
+                                   # Same per-frame read rule as the overlay:
+                                   # a declared wedge shows on the NEXT frame
+                                   # (one small state file, cheapest read on
+                                   # the tick — and it never opens the DB).
+                                   wedge=_gw.read_wedge_state()), refresh=True)
                 time.sleep(interval)
     except KeyboardInterrupt:
         return 0
