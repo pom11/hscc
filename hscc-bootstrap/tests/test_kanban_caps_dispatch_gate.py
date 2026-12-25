@@ -52,8 +52,11 @@ from hermes_cli import kanban_db_dispatch as kbd
 kb.init_db()
 conn = kbc.connect()
 for i in range(5):
-    kb.create_task(conn, title=f"cap-gate-{i}", assignee="eng",
-                   initial_status="ready")
+    tid = kb.create_task(conn, title=f"cap-gate-{i}", assignee="eng")
+    # create_task's initial_status has no "ready" spelling (['blocked',
+    # 'running']); hermes' own dispatcher tests seed readiness by UPDATE.
+    conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
+conn.commit()
 
 caps = kbd.resolve_dispatch_caps()
 
@@ -99,11 +102,24 @@ def test_capped_manual_dispatch_spawns_at_most_cap_and_defers_the_rest(tmp_path)
     home = _fabricate_home(tmp_path)
     probe = tmp_path / "_caps_probe.py"
     probe.write_text(_PROBE, encoding="utf-8")
+    env = {**os.environ, "HERMES_HOME": str(home),
+           # The fabricated home IS the account home for the child — hermes'
+           # own profile tests monkeypatch Path.home(); a subprocess has only
+           # HOME/USERPROFILE. Without this the child's _get_profiles_root()
+           # stays on the REAL ~/.hermes and the probe dispatches the live
+           # board's ready rows as skipped_nonspawnable (measured).
+           "HOME": str(tmp_path), "USERPROFILE": str(tmp_path),
+           "HERMES_DISABLE_LAZY_INSTALLS": "1"}
+    # A gate child is NOT a board worker: a kanban-bound parent (this leg can
+    # run inside one) would otherwise hand its HERMES_KANBAN_TASK /
+    # delegation marker to the probe, and kanban_db fails the seeding closed.
+    for fence in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_DB",
+                  "HERMES_DELEGATED_CHILD_CONTEXT"):
+        env.pop(fence, None)
     out = subprocess.run(
         [str(venv_python), str(probe), str(agent_dir)],
         capture_output=True, text=True, timeout=180, cwd=str(home),
-        env={**os.environ, "HERMES_HOME": str(home),
-             "HERMES_DISABLE_LAZY_INSTALLS": "1"})
+        env=env)
     assert out.returncode == 0, f"probe failed: {out.stderr[-1200:]}"
     payload = json.loads(out.stdout.strip().splitlines()[-1])
 
