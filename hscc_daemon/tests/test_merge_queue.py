@@ -3924,6 +3924,117 @@ def test_ci_red_on_the_pushed_head_hands_the_card_back(tmp_path):
             "resolve"]
 
 
+def _red_drop_one_tick(tmp_path, pr, handback_ok=None):
+    """One tick to a genuine `red-ci` drop of a gate-passing PR.
+
+    The 1076 incident shape: the queue pushed the head, GitHub graded it
+    red, the claim was terminal — the PR is OUT of every list. Returns
+    ``(registry, gh, watched_record)`` with the checks still pinned RED,
+    so the caller flips the green transition deliberately.
+    """
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    green = [{"__typename": "CheckRun", "status": "COMPLETED",
+              "conclusion": "SUCCESS"}]
+    red = [{"__typename": "CheckRun", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    # The drop rides the SAME 2-read path the existing red-ci test proves:
+    # a green intake read, then a red read on the pushed head. `rollup`
+    # holds every LATER read red too (views are consumed); the caller
+    # flips `gh.rollup = None` for the green transition.
+    gh = FakeGh({pr: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={pr: [{"statusCheckRollup": green}]}, rollup=red)
+    mq.add_to_queue("alpha", pr, card="t_red_drop", assignee="worker",
+                    path=_state(tmp_path))
+    result = mq.tick(state_path=_state(tmp_path), root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run,
+                     handback=handback_ok or (lambda c, a, b: True))
+    assert result["processed"][0]["result"] == "red-ci", result
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["in_flight"] is None and ps["queue"] == [] and \
+        ps["waiting"] == [], "the drop is real: the PR is out of every list"
+    watched = ps.get("red_dropped") or []
+    assert [w.get("pr") for w in watched] == [pr], ps
+    return pair, registry, gh, watched[0]
+
+
+def test_ci_red_drop_records_the_head_on_the_self_heal_watch(tmp_path):
+    """A red-ci drop is not just a verdict — it is a WATCHED head."""
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 31)
+    assert record["head_sha"], "identity without a SHA cannot be re-checked"
+    assert record["card"] == "t_red_drop"
+    assert record["branch"] == pair["branch"]
+
+
+def test_red_ci_drop_self_heals_back_to_the_fifo_when_green(tmp_path):
+    """1076: a re-run turned a dropped PR green and nobody re-added it.
+
+    The watch is the somebody: unchanged head + green checks on a later
+    tick re-admits the PR to the FIFO, and the ordinary queue path then
+    gates and lands it.
+    """
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 32)
+
+    gh.rollup = None                       # a human re-ran the killed jobs
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == [32], second       # re-admitted AND landed
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["red_dropped"] == [], "a resolved watch is no longer owed"
+    assert ps["last"]["result"] == "merged"
+
+
+def test_red_dropped_watch_never_re_admits_a_moved_head(tmp_path):
+    """The head-must-equal identity guard: a new head was never gated.
+
+    An author push makes the watched green-when-it-happens-true answer
+    meaningless — the new code has not been gated. Such a PR STAYS OUT
+    (and stops being watched: the identity that justified the watch is
+    gone; re-adding is an explicit act).
+    """
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 33)
+
+    repo, branch = pair["repo"], pair["branch"]
+    _git(repo, "fetch", "origin", branch)
+    _git(repo, "checkout", "-B", branch, f"origin/{branch}")
+    (repo / "author-fix.txt").write_text("new work\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "author fix")
+    _git(repo, "push", "origin", branch)
+
+    gh.rollup = None                       # green, but on a head never gated
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == [], "a moved head must NOT re-admit"
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["queue"] == [] and ps["waiting"] == []
+    assert ps["red_dropped"] == [], "dead identity: the watch is forgotten"
+
+
+def test_red_dropped_watch_holds_a_still_red_pr(tmp_path):
+    """Still red = still watched: no re-admission, no forgetting."""
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 34)
+
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == []
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["queue"] == [] and ps["waiting"] == []
+    assert [w.get("pr") for w in ps["red_dropped"]] == [34]
+    assert ps["red_dropped"][0]["head_sha"] == record["head_sha"]
+
+
 def test_ci_pending_timeout_releases_to_the_rechecked_wait_list(tmp_path):
     """A CI that never answers is not terminal: the wait list is rechecked."""
     pair = _repo_pair(tmp_path)
