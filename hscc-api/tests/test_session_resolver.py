@@ -8,8 +8,9 @@ gateway driver) resolve a project's session through this primitive so they
 always agree on which session a project is.
 
 These tests are hermetic but REAL where it matters: they build an actual
-``hermes_state.SessionDB`` against a temp state.db (a genuine sqlite sessions
-table with a known session title -> id), and a real temp flightdeck registry
+session store (``state_db_seam`` over the 1.0.2 public doors, t_2f46401d) at
+a temp state.db — a genuine sqlite sessions table with a known session title
+-> id — and a real temp flightdeck registry
 describing a project, then exercise :func:`resolve_named_session_id` and the
 ``GET /v1/projects/{name}/session`` endpoint over loopback HTTP. No test
 touches the operator's real registry, profile tree, or hermes serve.
@@ -37,6 +38,7 @@ import routes_session  # noqa: F401  (registers the new /session route)
 # resolver's owner of the main-orchestrator identity — the thing the three
 # project-less cases below derive their expectation from instead of restating.
 import main_orch
+import state_db_seam
 from hermes_gap import require_hermes_state
 from routes_orchestrator import (
     OrchestratorError,
@@ -46,7 +48,7 @@ from routes_orchestrator import (
 
 
 # --------------------------------------------------------------------------- #
-# Helpers: build a real temp registry + a real temp SessionDB state.db
+# Helpers: build a real temp registry + a real temp session store
 # --------------------------------------------------------------------------- #
 
 def _write_registry(tmp_path: Path, projects):
@@ -67,36 +69,44 @@ def _write_registry(tmp_path: Path, projects):
 def _state_db(tmp_path: Path, name: str) -> Path:
     """Return ``<tmp_path>/<name>/state.db`` — a temp store with its own home.
 
-    The 1.0.2 writable ``SessionDB`` ctor REFUSES any ``db_path`` whose basename
-    is not ``state.db`` (``hermes_state.py:213``, measured 2026-12-12: "opens a
-    profile's state.db only, not ...; open the profile folder's store with
-    persistence_assembly.open_persistence(profile_scope(home=...))"), and it
-    treats that parent directory as the profile home. So a store holding an
-    EMPTY sessions table can no longer be spelled ``empty.db`` — the emptiness
-    is in the data (no rows), never in the file name — and it gets its own dir
-    so it cannot be confused with a sibling store in the same tmp_path.
+    The DOOR law (t_711a587a, ported from the retired shim's ctor rule): the
+    public write door takes a profile HOME — the parent directory of a real
+    ``state.db`` — so an EMPTY sessions table can no longer be spelled
+    ``empty.db``; the emptiness is in the data (no rows), never in the file
+    name. Each store still gets its own dir so it cannot be confused with a
+    sibling store in the same tmp_path.
     """
     home = tmp_path / name
     home.mkdir(parents=True, exist_ok=True)
     return home / "state.db"
 
 
-def _make_state_db(state_path: Path, read_only: bool = False):
-    """Return a fresh hermes_state.SessionDB against ``state_path``.
+def _make_empty_store(state_path: Path) -> None:
+    """Create an existing-but-EMPTY store at ``state_path`` (then close).
 
-    Gated (t_02c98915) here rather than on each test because every real-DB case
-    in this file — the four resolver tests and the two endpoint tests — opens its
-    state.db through this helper, so a new one cannot appear ungated. The three
-    tests that never touch a state.db (unknown project, no board, read failure)
-    are unaffected and keep running on a thin interpreter.
-
-    ``read_only`` is a real pass-through, not decoration: the resolver reads
-    through a read-only handle, and only this helper's caller decides which of
-    the two 1.0.2 opens a case exercises.
+    Gated (t_02c98915) here rather than on each test because every real-DB
+    case in this file — the four resolver tests and the two endpoint tests —
+    opens its state.db through these helpers, so a new one cannot appear
+    ungated. The three tests that never touch a state.db (unknown project,
+    no board, read failure) are unaffected and keep running on a thin
+    interpreter.
     """
     require_hermes_state()
-    from hermes_state import SessionDB
-    return SessionDB(db_path=state_path, read_only=read_only)
+    store = state_db_seam.open_state_store(state_path)  # eager
+    store.close()
+
+
+def _open_store(state_path: Path, read_only: bool = False):
+    """A production-shaped door (``ApiSessionStore``) over ``state_path``.
+
+    t_711a587a part 2: the retired ``SessionDB(read_only=...)`` here became
+    ``state_db_seam.open_profile_store`` — production's OWN door class,
+    which owns the ``open_persistence_reader`` door on a read-only open
+    (never creates/migrates/repairs) and the process-shared write door
+    otherwise.
+    """
+    require_hermes_state()
+    return state_db_seam.open_profile_store(state_path, read_only=read_only)
 
 
 def _assert_store_answers_no_row(state_path: Path, title: str) -> None:
@@ -107,10 +117,10 @@ def _assert_store_answers_no_row(state_path: Path, title: str) -> None:
     covers on purpose. So an outer ``sid is None`` cannot by itself tell "no such
     row" apart from "the store could not be read at all", and a case that only
     checks the former goes green on a broken store. Read the SAME title through
-    the same read-only seam the resolver uses and pin that it ANSWERS ``None``
-    instead of raising: that is the "no session yet" state under test.
+    the same seam the resolver uses and pin that it ANSWERS ``None`` instead of
+    raising: that is the "no session yet" state under test.
     """
-    db = _make_state_db(state_path, read_only=True)
+    db = _open_store(state_path)  # read-only, as the resolver reads
     try:
         assert db.resolve_session_by_title(title) is None
     finally:
@@ -119,14 +129,14 @@ def _assert_store_answers_no_row(state_path: Path, title: str) -> None:
 
 def _seed_session(state_path: Path, title: str, session_id: str,
                   profile: str) -> None:
-    """Create + title a real session in the temp state.db, then close it."""
-    db = _make_state_db(state_path)
-    try:
-        db.create_session(session_id, source="cli", model="orchestrator-model",
-                          profile_name=profile)
-        db.set_session_title(session_id, title)
-    finally:
-        db.close()
+    """Create + title a real session in the temp state.db, then close it.
+
+    The leg's ONE seeder shape (``state_db_seam.seed_state_db``): public
+    write door + ``NewSession`` (full fields — ``profile_name`` stamped) +
+    ``set_title``, no rows.
+    """
+    require_hermes_state()
+    state_db_seam.seed_state_db(state_path, session_id, title, profile)
 
 
 def _point_profile_db_at(monkeypatch, state_path: Path):
@@ -134,14 +144,15 @@ def _point_profile_db_at(monkeypatch, state_path: Path):
 
     The real ``_open_profile_session_db`` resolves the profile's directory via
     ``hermes_cli.profiles`` — the operator's tree, which tests must not touch.
-    We swap it for a SessionDB bound to ``state_path`` (the same live seam the
-    resolver uses; that boundary function is itself covered by the rest of the
-    suite). ``read_only`` is passed through, so the resolver reads through a
-    read-only handle exactly as production does — never a writable one that
-    could mask a store the real read path could not open.
+    We swap it for an :class:`state_store.ApiSessionStore` bound to
+    ``state_path`` — production's own door class, the same live seam shape
+    the resolver consumes (that boundary function is itself covered by the
+    rest of the suite). ``read_only`` is passed through, so the resolver
+    reads through the reader door exactly as production does — never a
+    writable door that could mask a store the real read path could not open.
     """
     def _open(profile, read_only=False):
-        return _make_state_db(state_path, read_only=read_only)
+        return _open_store(state_path, read_only=read_only)
     monkeypatch.setattr(routes_orchestrator, "_open_profile_session_db", _open)
 
 
@@ -195,7 +206,7 @@ def test_resolve_no_session_honest_none(tmp_path, monkeypatch):
     honest no-session (None), never a fake id, never a crash.
 
     The store lives at ``<tmp>/profile-empty/state.db``, not ``empty-state.db``:
-    1.0.2 refuses a writable ``SessionDB`` on any other basename (see
+    the public write door takes a profile HOME (see
     :func:`_state_db`), and an honest no-session case is exactly that — a real
     store whose sessions table happens to be empty.
     """
@@ -203,7 +214,7 @@ def test_resolve_no_session_honest_none(tmp_path, monkeypatch):
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
     state = _state_db(tmp_path, "profile-empty")
-    _make_state_db(state).close()   # an existing but empty sessions table
+    _make_empty_store(state)   # an existing but empty sessions table
     _assert_store_answers_no_row(state, "hscc")
     _point_profile_db_at(monkeypatch, state)
 
@@ -244,7 +255,7 @@ def test_resolve_projectless_identity_is_the_stored_main_orchestrator(
     """
     reg = _write_registry(tmp_path, [])
     state = tmp_path / "state.db"
-    _make_state_db(state).close()
+    _make_empty_store(state)
     _point_profile_db_at(monkeypatch, state)
 
     # The precondition the fallback case stands on (the fixture sealed it).
@@ -270,7 +281,7 @@ def test_resolve_projectless_identity_follows_a_stored_main_name(
     """
     reg = _write_registry(tmp_path, [])
     state = tmp_path / "state.db"
-    _make_state_db(state).close()
+    _make_empty_store(state)
     _point_profile_db_at(monkeypatch, state)
 
     main_orch.store_name("ops", hscc_dir=str(sealed_hscc_dir),
@@ -309,7 +320,7 @@ def test_resolve_explicit_legacy_general_orch_still_resolves_catch_all(
     """
     reg = _write_registry(tmp_path, [])
     state = tmp_path / "state.db"
-    _make_state_db(state).close()
+    _make_empty_store(state)
     _point_profile_db_at(monkeypatch, state)
 
     profile, title, sid = resolve_named_session_id("general-orch",
@@ -426,7 +437,7 @@ def test_endpoint_no_session_honest(tmp_path, running, token, monkeypatch):
     ])
     _configure_registry(running, str(tmp_path / "registry.yaml"))
     state = _state_db(tmp_path, "profile-empty")
-    _make_state_db(state).close()
+    _make_empty_store(state)
     _assert_store_answers_no_row(state, "hscc")
     _point_profile_db_at(monkeypatch, state)
 
