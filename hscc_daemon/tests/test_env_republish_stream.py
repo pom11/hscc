@@ -174,6 +174,33 @@ def test_probe_that_raises_is_dead(sealed):
     assert len(notes) == 1
 
 
+def test_fault_tick_carries_state_and_a_move_during_the_fault_still_alerts(sealed):
+    """Reviewer 18:50 regression (t_fefd4bdb): the fault stamp used to drop the
+    baseline, so a re-sync that briefly left facts.json unreadable silenced the
+    next move. Sequence: A->B alerts, one unreadable tick, then the re-sync
+    lands B->C during the fault window — the move must STILL alert."""
+    facts = _seed(sealed)
+    er.tick(hermes_home=sealed, notify=lambda *_: None, run=_run_factory(0), now=100.0)
+    _move(facts, "genB")
+    notes, notify = _notify_recorder()
+    er.tick(hermes_home=sealed, notify=notify, run=_run_factory(0), now=110.0)
+    assert len(notes) == 1  # A -> B alerted
+
+    # A re-sync mid-write: facts.json is unreadable for exactly one tick.
+    facts.write_text("{truncated by an interrupted re-sync", encoding="utf-8")
+    out = er.tick(hermes_home=sealed, notify=notify, run=_run_factory(0), now=120.0)
+    assert out["stream_ok"] is False and len(notes) == 1  # a NAMED fault, no alert
+    assert out["env"]  # the baseline must SURVIVE the fault stamp
+    assert "genB" in out["env"]
+    assert out["alerted_transition"] and out["alerted_ts"] == 110.0
+
+    # The re-sync completes: facts.json readable again, selection moved B -> C.
+    _seed(sealed, env_id="genC")
+    er.tick(hermes_home=sealed, notify=notify, run=_run_factory(0), now=130.0)
+    assert len(notes) == 2  # B -> C must alert, not re-baseline into silence
+    assert "genB -> genC" in notes[1][1]
+
+
 def test_check_wrapper_reports_stream_ok(sealed):
     _seed(sealed)
     import hscc_daemon.env_republish as mod
