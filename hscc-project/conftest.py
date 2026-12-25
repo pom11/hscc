@@ -2,6 +2,7 @@
 # works without installing the package.
 
 import os
+import sys
 
 import pytest
 
