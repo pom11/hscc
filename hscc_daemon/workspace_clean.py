@@ -132,6 +132,20 @@ PYTEST_TEMP_PREFIX = "pytest-of-"
 #: ``$HOME/.cache/hscc-uitest*`` — the UI-test caches.
 UITEST_CACHE_PREFIX = "hscc-uitest"
 
+#: The fixed prefixes of the leftover-test-folder incident (t_176572a3:
+#: 434,623 leaked dirs on one host). An OLD, USER-OWNED directory directly
+#: under the RESOLVED TMPDIR whose name starts with one of these is a test
+#: run's leftover: rebuildable by definition, safe tier by decision. The list
+#: is FIXED on purpose — a name not on it is never a candidate, and a
+#: wildcard would sweep other people's temp trees.
+TEST_LEFTOVER_PREFIXES = ("scripts-tests-state-", "fixture-kanban-home",
+                          "harness-env", "hscc-bootstrap-tests",
+                          "live-deny-refresh", "hscc-site", "hscc-pidguard",
+                          "hscc-route-shape", "memori-prefetch-shim")
+
+#: Leftovers age out on the same one-day rule as a pytest temp dir.
+LEFTOVER_TEST_AGE_SECONDS = PYTEST_TEMP_AGE_SECONDS
+
 #: The names the engine puts on its own cache actions. They are part of the
 #: removal contract below (an action's ``name`` says which directory it may
 #: remove), so they are constants, not report strings.
@@ -143,6 +157,7 @@ PIP_NAME = "pip cache"
 SIMCTL_NAME = "simulators"
 PYTEST_TEMP_NAME = "pytest temp dir"
 UITEST_NAME = "hscc UI-test cache"
+TEST_LEFTOVER_NAME = "leftover test folders"
 DERIVED_DATA_NAME = "Xcode DerivedData"
 SIMULATOR_CACHE_NAME = "simulator caches"
 TRASH_NAME = "Trash"
@@ -523,6 +538,16 @@ def _scan_git(ws: Path) -> tuple:
     would otherwise pin every worktree of a repo with any local-only branch
     anywhere — 106 of 109 ``unpushed`` keeps on this host were that false
     positive.
+
+    The repo-wide scope does not fit the one ref a removal genuinely destroys,
+    so t_3974e71b added a HEAD-anchored probe for BOTH shapes:
+    ``log HEAD --not --branches --remotes --tags`` names commits reachable
+    only from HEAD — a detached tip. ``--branches --not --remotes`` cannot see
+    those at all, and worktrees had no unpushed check whatsoever: four
+    finished workspaces on this host held exactly such commits on the day
+    this shipped and would have been archived-and-removed with them. A
+    branch-tip HEAD is empty by construction (``--branches`` covers it), so
+    the probe does not re-widen the t_e56493c0 false positive.
     """
     worktrees: list[str] = []
     for gitpath in _git_entries(ws):
@@ -535,6 +560,8 @@ def _scan_git(ws: Path) -> tuple:
             probes += [(("log", "--branches", "--not", "--remotes",
                          "--oneline"), "unpushed"),
                        (("stash", "list"), "stashed")]
+        probes.append((("log", "HEAD", "--not", "--branches", "--remotes",
+                        "--tags", "--oneline"), "unpushed"))
         for argv, reason in probes:
             ok, out = _git(repo, *argv)
             if not ok:
@@ -810,6 +837,58 @@ def _path_entry(name, path, root, *, tier, size=0, note="") -> dict:
             "status": "planned", "reason": "", "note": note}
 
 
+def _leftover_candidate(child: Path, older_than: int) -> bool:
+    """One TMPDIR folder's eligibility — asked at plan time AND at delete time,
+    so the executor re-verifies what the planner counted.
+
+    Directory, not a symlink, owned by THIS user, mtime older than
+    ``older_than``; an entry that cannot be stat'd is not a candidate.
+    """
+    try:
+        if child.is_symlink() or not child.is_dir():
+            return False
+        st = os.lstat(child)
+    except OSError:
+        return False                        # vanished mid-listing
+    return (st.st_uid == os.getuid()
+            and st.st_mtime < older_than)
+
+
+def _leftover_test_dirs(tmp_root: Path, now_s: int) -> dict:
+    """``{prefix: count}`` for leftover test folders directly under the
+    RESOLVED ``tmp_root``.
+
+    Counted, never sized: this host has measured 434,623 such folders, so a
+    ``du`` per prefix would cost hours to report a number nobody decides on.
+    """
+    resolved = Path(os.path.realpath(str(tmp_root)))
+    try:
+        names = sorted(os.listdir(resolved))
+    except OSError:
+        return {}
+    older_than = now_s - LEFTOVER_TEST_AGE_SECONDS
+    counts = {}
+    for name in names:
+        for prefix in TEST_LEFTOVER_PREFIXES:
+            if name.startswith(prefix):
+                if _leftover_candidate(resolved / name, older_than):
+                    counts[prefix] = counts.get(prefix, 0) + 1
+                break
+    return counts
+
+
+def _leftover_entry(prefix: str, root: Path, count: int) -> dict:
+    """One counted row for one prefix. ``path``/``root`` are DISPLAY ONLY —
+    the executor re-derives both (see :func:`_remove_leftover_test_dirs`), so
+    a plan that arrived through ``--json`` cannot retarget this tier."""
+    resolved = Path(os.path.realpath(str(root)))
+    return {"kind": KIND_PATH, "name": TEST_LEFTOVER_NAME, "tier": TIER_SAFE,
+            "argv": [], "path": str(resolved / f"{prefix}*"),
+            "root": str(resolved), "prefix": prefix, "count": int(count),
+            "size_bytes": 0, "status": "planned", "reason": "",
+            "note": f"{count} folder(s) older than 1 day; counted, not sized"}
+
+
 def _cache_roots_for(name: str, home: Path, tmp_root: Path) -> tuple:
     """``(allowed parent, the one target under it or None)`` for a ``name``.
 
@@ -892,6 +971,14 @@ def _plan_cache(home: Path, tmp_root: Path, now_s: int, deep: bool) -> tuple:
         actions.append(_path_entry(UITEST_NAME, child, uitest_root,
                                    tier=TIER_SAFE, size=_size(child)))
 
+    # One counted line per prefix — never one line per folder (there have
+    # been 430,000+ of them; the row says how many, the folder says nothing).
+    leftovers = _leftover_test_dirs(tmp_root, now_s)
+    for prefix in TEST_LEFTOVER_PREFIXES:
+        count = leftovers.get(prefix)
+        if count:
+            actions.append(_leftover_entry(prefix, tmp_root, count))
+
     if deep:
         for name in (DERIVED_DATA_NAME, SIMULATOR_CACHE_NAME):
             parent, target = _cache_roots_for(name, home, tmp_root)
@@ -960,7 +1047,13 @@ def _execute_cache(plan: dict, *, apply: bool, home: Path, tmp_root: Path,
             continue                       # already explained by the planner
         if not apply:
             continue                       # a report is not a run
-        if entry["kind"] == KIND_COMMAND:
+        if entry["name"] == TEST_LEFTOVER_NAME:
+            # Its own removal: the row names a PREFIX, not a path — nothing on
+            # it may be trusted as a target, so this half re-derives TMPDIR
+            # and re-checks every condition before each rmtree.
+            status, detail = _remove_leftover_test_dirs(
+                entry, home=home, tmp_root=tmp_root)
+        elif entry["kind"] == KIND_COMMAND:
             status, detail = _run_cache_command(entry["argv"])
         else:
             status, detail = _remove_cache_path(entry, home=home,
@@ -972,6 +1065,8 @@ def _execute_cache(plan: dict, *, apply: bool, home: Path, tmp_root: Path,
         elif status == "ran":
             entry["status"], entry["reason"] = "ran", ""
             freed += int(entry["size_bytes"] or 0)
+            if entry["name"] == TEST_LEFTOVER_NAME:
+                entry["removed"] = int(detail or 0)
         else:
             entry["status"], entry["reason"] = status, detail
             errors.append(f"cache {entry['name']}: {status} ({detail})")
@@ -988,6 +1083,8 @@ def _cache_entry(raw: dict) -> dict:
             "path": str(raw.get("path") or ""),
             "root": str(raw.get("root") or ""),
             "size_bytes": _as_int(raw.get("size_bytes")),
+            "prefix": str(raw.get("prefix") or ""),
+            "count": _as_int(raw.get("count")),
             "status": status if status in ("planned", "skipped") else "planned",
             "reason": str(raw.get("reason") or ""),
             "note": str(raw.get("note") or "")}
@@ -1013,6 +1110,43 @@ def _run_cache_command(argv: list) -> tuple:
     if rc != 0:
         return "failed", detail or f"exit {rc}"
     return "ran", ""
+
+
+def _remove_leftover_test_dirs(entry: dict, *, home: Path,
+                               tmp_root: Path) -> tuple:
+    """Delete-time half of the ``leftover test folders`` row.
+
+    Returns ``("ran", removed_count)``. The row's own ``path`` is a display
+    wildcard, never a target: this re-derives the resolved TMPDIR from the
+    caller's ``tmp_root``, re-walks it, and re-checks EVERY condition the
+    planner applied — same re-verify-before-removal discipline as the other
+    cache paths (:func:`_cache_path_blocker`). The owner check has no
+    :func:`_children` equivalent, so it is re-applied here per candidate.
+    """
+    prefix = str(entry.get("prefix") or "")
+    if prefix not in TEST_LEFTOVER_PREFIXES:
+        return "skipped", "outside-root"
+    resolved = Path(os.path.realpath(str(tmp_root)))
+    for protected in _protected_roots(home):
+        root = Path(os.path.realpath(str(protected)))
+        if resolved == root or root in resolved.parents:
+            return "skipped", "protected"
+    if not _strictly_inside(resolved.parent if resolved.parent != resolved
+                            else resolved, resolved):
+        # A TMPDIR that is its own parent ("/" on a broken host) is not a root
+        # we will sweep; a normal one always clears this test.
+        return "skipped", "outside-root"
+    older_than = time.time() - LEFTOVER_TEST_AGE_SECONDS
+    removed = 0
+    for child in _children(resolved, prefix=prefix, older_than=older_than):
+        try:
+            if os.lstat(child).st_uid != os.getuid():
+                continue                  # not ours to delete: keep it
+            shutil.rmtree(child)
+        except OSError:
+            continue                      # vanished mid-walk: not a deletion
+        removed += 1
+    return "ran", removed
 
 
 def _remove_cache_path(entry: dict, *, home: Path, tmp_root: Path) -> tuple:

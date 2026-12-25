@@ -667,10 +667,13 @@ def test_a_worktree_leaves_through_git_and_the_main_repo_forgets_it(lib, tmp_pat
     _git("clone", str(origin), str(main), cwd=tmp_path)
     lib.add_task("hscc", "t_wt")
     ws = lib.workspace("hscc", "t_wt")
-    _git("worktree", "add", "--detach", str(ws), "HEAD", cwd=main)
+    # A BRANCH, not a detached HEAD: a detached commit is exactly what
+    # removal used to swallow (t_3974e71b) and is protected below; a branch
+    # and its commit stay in the shared common dir when the checkout leaves.
+    _git("worktree", "add", "-b", "wt-card", str(ws), "HEAD", cwd=main)
     (ws / "DECISION.md").write_text("decision made here\n")
     _git("add", "-A", cwd=ws)
-    _git("commit", "-m", "t_wt: decision", cwd=ws)   # a clean worktree, detached
+    _git("commit", "-m", "t_wt: decision", cwd=ws)
 
     plan = wc.plan_clean(now=NOW, kanban_db=lib)
     (action,) = plan["actions"]
@@ -792,6 +795,77 @@ def test_a_plain_clone_is_not_treated_as_a_worktree(lib, tmp_path):
     make_ws(lib, "hscc", "t_clone", mode="clean", tmp_path=tmp_path)
     plan = wc.plan_clean(now=NOW, kanban_db=lib)
     assert plan["actions"][0]["worktrees"] == []
+
+
+# --------------------------------------------------------------------------- #
+# the detached-HEAD data-loss gap (t_3974e71b) — clones AND worktrees
+# --------------------------------------------------------------------------- #
+
+DETACHED = ("log", "HEAD", "--not", "--branches", "--remotes", "--tags",
+            "--oneline")
+
+
+def test_a_detached_unpushed_commit_in_a_clone_is_kept(lib, tmp_path):
+    """``log --branches --not --remotes`` cannot see a commit on a DETACHED
+    HEAD — the old probe called this workspace removable."""
+    lib.add_task("hscc", "t_det")
+    origin = _bare_origin(tmp_path)
+    ws = lib.workspace("hscc", "t_det")
+    _clone(origin, ws)
+    _git("checkout", "--detach", cwd=ws)
+    (ws / "DECISION.md").write_text("the only copy\n")
+    _git("add", "-A", cwd=ws)
+    _git("commit", "-m", "t_det: unpushed, detached", cwd=ws)
+    assert _git(*DETACHED, cwd=ws).stdout.strip(), "fixture lost its gap"
+
+    plan = wc.plan_clean(now=NOW, kanban_db=lib)
+    assert plan["actions"] == []
+    (skipped,) = plan["skipped"]
+    assert skipped["reason"] == "unpushed" and skipped["path"] == str(ws)
+    assert wc.execute(plan, apply=True, kanban_db=lib)["removed"] == 0
+    assert ws.is_dir(), "the detached commit would have died with the archive"
+
+
+def test_a_detached_unpushed_commit_in_a_worktree_is_kept(lib, tmp_path):
+    """WORKTREES got no unpushed check at all. This exact shape — finished
+    workspaces holding commits reachable only from a detached HEAD — was
+    measured on four live workspaces the day this probe shipped."""
+    lib.add_task("hscc", "t_detwt")
+    origin = _bare_origin(tmp_path)
+    main = tmp_path / "main-checkout"
+    _git("clone", str(origin), str(main), cwd=tmp_path)
+    ws = lib.workspace("hscc", "t_detwt")
+    _git("worktree", "add", "--detach", str(ws), "HEAD", cwd=main)
+    (ws / "DECISION.md").write_text("the only copy\n")
+    _git("add", "-A", cwd=ws)
+    _git("commit", "-m", "t_detwt: unpushed, detached", cwd=ws)
+    assert _git(*DETACHED, cwd=ws).stdout.strip(), "fixture lost its gap"
+
+    plan = wc.plan_clean(now=NOW, kanban_db=lib)
+    assert plan["actions"] == []
+    (skipped,) = plan["skipped"]
+    assert skipped["reason"] == "unpushed" and skipped["path"] == str(ws)
+    assert wc.execute(plan, apply=True, kanban_db=lib)["removed"] == 0
+    assert ws.is_dir()
+
+
+def test_a_detached_head_at_a_pushed_commit_is_still_removable(lib, tmp_path):
+    """Anti-vacuity: the probe names commits, not detachment. A worktree
+    detached at a commit the remote already has loses nothing on removal."""
+    origin = _bare_origin(tmp_path)
+    main = tmp_path / "main-checkout"
+    _git("clone", str(origin), str(main), cwd=tmp_path)
+    lib.add_task("hscc", "t_pushed_det")
+    ws = lib.workspace("hscc", "t_pushed_det")
+    _git("worktree", "add", "--detach", str(ws), "HEAD", cwd=main)
+    assert _git(*DETACHED, cwd=ws).stdout.strip() == ""
+
+    plan = wc.plan_clean(now=NOW, kanban_db=lib)
+    (action,) = plan["actions"]
+    assert action["task_id"] == "t_pushed_det"
+    res = wc.execute(plan, apply=True, kanban_db=lib)
+    assert res["removed"] == 1 and res["errors"] == []
+    assert not ws.exists()
 
 
 # --------------------------------------------------------------------------- #
