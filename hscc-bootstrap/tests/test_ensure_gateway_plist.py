@@ -13,8 +13,10 @@ mechanisms enforce that:
     is why the path-level guards below carry the real weight.
 """
 
+import copy
 import json
 import os
+import pathlib
 import plistlib
 import subprocess
 import sys
@@ -31,12 +33,26 @@ HERMES_HOME = "/sandbox/home/.hermes"
 # ── fixtures ────────────────────────────────────────────────────────────────
 
 def _healthy_doc():
-    """A plist in the posture HSCC runs (no real paths, no real values)."""
+    """A plist that passes BOTH lenses: the three HSCC invariants AND Hermes'
+    service-identity verifier (t_2b16f873).
+
+    Two deltas from the pre-card 'healthy' shape, each a violation Hermes'
+    own verifier measures on the live job (parent t_dfaa5a75, Hermes
+    929eeefd902, its functions over the live document):
+
+      * no ``--replace`` — ``verify_gateway_argv`` (gateway_runtime_service_
+        identity.py:162-165) allows only ``gateway run`` plus
+        ``{--quiet, --external-supervisor}`` (after a --profile/-p selector,
+        which is consumed, not allowed as a value);
+      * ``HERMES_SUPERVISED_CHILD`` set — Hermes' verifier demands it for the
+        unsuffixed root job (both its branches; this job is by definition
+        root-scoped, it is the unsuffixed label itself).
+    """
     return {
         "Label": "ai.hermes.gateway",
         "ProgramArguments": [
             f"{VENV}/bin/python", "-m", "hermes_cli.main",
-            "gateway", "run", "--replace",
+            "gateway", "run",
         ],
         "WorkingDirectory": "/sandbox/home/.hermes/hermes-agent",
         "RunAtLoad": True,
@@ -47,6 +63,7 @@ def _healthy_doc():
             "HERMES_HOME": HERMES_HOME,
             "VIRTUAL_ENV": VENV,
             "PATH": "/sandbox/bin:/usr/bin:/bin",
+            "HERMES_SUPERVISED_CHILD": "1",
             "HSCC_MAX_IN_PROGRESS": "10",
             "HSCC_MAX_IN_PROGRESS_PER_PROFILE": "3",
             "HSCC_MEMORI_AUGMENT_URL": "http://sandbox.invalid:4000/v1/chat/completions",
@@ -158,7 +175,7 @@ class TestArgvIsRuntimeVenvGateway:
              "gateway", "--verbose", "run"], VENV)
 
 
-# ── the three invariants ────────────────────────────────────────────────────
+# ── the four invariants ─────────────────────────────────────────────────────
 
 def test_healthy_doc_is_in_sync():
     checked = egp.check_document(_healthy_doc())
@@ -217,7 +234,7 @@ def test_drift_without_apply_writes_nothing(tmp_path, real_plist_untouched):
     assert res["ok"] is False
     assert res["backup"] is None
     assert {i["invariant"] for i in res["invariants"] if not i["ok"]} == \
-        {"label", "program_arguments", "env_block"}
+        {"label", "program_arguments", "env_block", "service_identity"}
     assert open(path, "rb").read() == before
     assert os.listdir(tmp_path) == ["ai.hermes.gateway.plist"]
 
@@ -238,8 +255,7 @@ def test_apply_restores_invariants_and_keeps_the_rest(tmp_path,
         doc = plistlib.load(f)
     assert doc["Label"] == "ai.hermes.gateway"
     assert doc["ProgramArguments"] == [f"{VENV}/bin/python", "-m",
-                                       "hermes_cli.main", "gateway", "run",
-                                       "--replace"]
+                                       "hermes_cli.main", "gateway", "run"]
     env = doc["EnvironmentVariables"]
     assert env["HERMES_HOME"] == HERMES_HOME
     assert env["VIRTUAL_ENV"] == VENV
@@ -359,6 +375,208 @@ def test_a_root_hermes_home_from_the_environment_is_accepted(monkeypatch):
     assert egp._hermes_home_from({}) == HERMES_HOME
 
 
+# ── invariant 4: Hermes service identity (t_2b16f873) ───────────────────────
+# WHY this invariant is HSCC's to hold: a worker's connect_gateway runs
+# Hermes' service-identity verifier over the loaded job, and Hermes refuses
+# the whole connect when either rule breaks (parent t_dfaa5a75 reproduced
+# both arms on a throwaway label). The two branches check the two rules in
+# opposite order, so an operator seeing one message does not know the other
+# is also broken — the point of pinning BOTH here is that a repair fixes
+# both at once, and the doctor row names whichever of the two is missing.
+
+def test_missing_supervised_child_var_is_caught():
+    doc = _healthy_doc()
+    del doc["EnvironmentVariables"][egp.SUPERVISED_CHILD_KEY]
+    checked = egp.check_document(doc)
+    assert [i["invariant"] for i in checked["invariants"] if not i["ok"]] == \
+        ["service_identity"]
+    ident = checked["invariants"][-1]
+    assert ident["problems"] == [egp.SUPERVISED_CHILD_KEY]
+
+
+def test_empty_supervised_child_var_counts_as_missing():
+    doc = _healthy_doc()
+    doc["EnvironmentVariables"][egp.SUPERVISED_CHILD_KEY] = "  "
+    assert egp.check_document(doc)["ok"] is False
+
+
+def test_replace_flag_is_caught_and_named_by_name():
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = doc["ProgramArguments"] + ["--replace"]
+    checked = egp.check_document(doc)
+    ident = [i for i in checked["invariants"]
+             if i["invariant"] == "service_identity"][0]
+    assert ident["ok"] is False
+    assert ident["problems"] == ["--replace"]
+
+
+def test_verifier_allowed_flags_pass_identity_check():
+    # The FULL set verify_gateway_argv permits (gateway_runtime_service_
+    # identity.py:162-165, measured 929eeefd902): --quiet and
+    # --external-supervisor. Anything past these two is drift — that is the
+    # whole grammar, so this pin never widens without Hermes moving first.
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = doc["ProgramArguments"] + [
+        "--quiet", "--external-supervisor"]
+    assert egp.check_document(doc)["ok"] is True, doc
+
+
+def test_verifier_consumed_profile_selector_passes():
+    # Hermes strips a --profile/-p selector (and its value) before the
+    # allow-set check; a syntactically well-formed selector is not a
+    # disallowed flag. (Hermes additionally resolves the VALUE against the
+    # job's home — home.parent.name/'profiles' — which is a runtime
+    # question this syntactic mirror deliberately does not own.)
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = doc["ProgramArguments"] + ["-p", "default"]
+    assert egp.check_document(doc)["ok"] is True
+
+
+def test_dangling_profile_selector_is_caught():
+    # Hermes: `--profile has no value` is an UNVERIFIED command, not a
+    # stripped pair.
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = doc["ProgramArguments"] + ["--profile"]
+    checked = egp.check_document(doc)
+    assert checked["ok"] is False
+
+
+def test_expected_argv_is_identity_clean_by_construction():
+    # The argv this module WRITES must itself pass the identity invariant —
+    # the fleet-shipped shape can never re-introduce the violation this
+    # card exists to remove.
+    argv = egp.expected_program_arguments(_healthy_doc())
+    assert "--replace" not in argv
+    assert argv[-2:] == ["gateway", "run"]
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = argv
+    ident = [i for i in egp.check_document(doc)["invariants"]
+             if i["invariant"] == "service_identity"][0]
+    assert ident["ok"] is True, ident
+
+
+def test_apply_upgrades_an_existing_install_red_first(tmp_path,
+                                                      real_plist_untouched):
+    """THE card's red-first case: existing plist with the HSCC env block IN,
+    the two Hermes violations in (no supervised-child var, `--replace` on the
+    argv), correct merged plist OUT.
+
+    OUT = var set to the value Hermes' own generator writes (1), `--replace`
+    gone, every HSCC/operator value byte-preserved, and idempotent: a second
+    call finds nothing to do.
+    """
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = doc["ProgramArguments"] + ["--replace"]
+    del doc["EnvironmentVariables"][egp.SUPERVISED_CHILD_KEY]
+    path = _write(tmp_path, doc)
+    res = egp.ensure_gateway_plist(path=path, apply=True)
+    assert res["action"] == "repaired" and res["ok"] is True, res
+
+    with open(path, "rb") as f:
+        out = plistlib.load(f)
+    assert out["ProgramArguments"] == _healthy_doc()["ProgramArguments"]
+    env = out["EnvironmentVariables"]
+    assert env[egp.SUPERVISED_CHILD_KEY] == "1"
+    # The HSCC block is preserved, not re-derived — values are statements.
+    for key in egp.PRESERVED_ENV_KEYS:
+        assert env[key] == _healthy_doc()["EnvironmentVariables"][key]
+    assert env["PATH"] == "/sandbox/bin:/usr/bin:/bin"
+    # Hermes-owned keys ride along untouched.
+    assert out["WorkingDirectory"] == "/sandbox/home/.hermes/hermes-agent"
+    assert res["reload_required"] is True
+
+    # Idempotent: the write is a fixed point, no second backup, no rewrite.
+    before = open(path, "rb").read()
+    res2 = egp.ensure_gateway_plist(path=path)
+    assert res2["action"] == "in-sync" and res2["ok"] is True
+    assert open(path, "rb").read() == before
+    assert [p for p in os.listdir(tmp_path) if ".bak-" in p] == \
+        [os.path.basename(res["backup"])]
+
+
+def test_identity_only_repair_keeps_allowed_operator_flags(tmp_path,
+                                                           real_plist_untouched):
+    """An identity drift strips exactly the disallowed token — it does not
+    rewrite a whole valid argv and silently drop `--quiet`."""
+    doc = _healthy_doc()
+    doc["ProgramArguments"] = doc["ProgramArguments"] + [
+        "--quiet", "--replace"]
+    del doc["EnvironmentVariables"][egp.SUPERVISED_CHILD_KEY]
+    path = _write(tmp_path, doc)
+    res = egp.ensure_gateway_plist(path=path, apply=True)
+    assert res["action"] == "repaired" and res["ok"] is True, res
+    with open(path, "rb") as f:
+        out = plistlib.load(f)
+    assert out["ProgramArguments"] == _healthy_doc()["ProgramArguments"] + \
+        ["--quiet"]
+
+
+def test_expected_argv_still_reads_as_gateway_to_liveness():
+    """The restart/liveness surface hscc itself runs: `gateway_liveness`
+    token-scans `ps` argv and kickstarts `gui/<uid>/ai.hermes.gateway`
+    (gateway_restart.py pins that exact route). Dropping `--replace` must
+    not make the fleet's own liveness scan blind to the gateway it launches.
+    """
+    import gateway_liveness as gl
+    argv = egp.expected_program_arguments(_healthy_doc())
+    assert gl.argv_is_gateway(" ".join(argv))
+    assert not gl.argv_is_gateway(" ".join(
+        argv[:1] + ["-m", "something.else", "gateway", "run"]))
+
+
+# ── cross-check against Hermes' verifier itself ─────────────────────────────
+# The card's "red-first with the verifier itself": these tests import Hermes'
+# OWN functions and run them over the fixture docs — never over the live
+# plist, never over a loaded job (no launchd in the suite at all). If
+# hermes_cli is not importable on this runner they skip, loudly in
+# --collect-only but honestly.
+
+def _verifier():
+    return pytest.importorskip(
+        "hermes_cli.gateway_runtime_service_identity")
+
+
+def test_hermes_verifier_accepts_expected_argv():
+    v = _verifier()
+    argv = egp.expected_program_arguments(_healthy_doc())
+    v.verify_gateway_argv(list(argv), pathlib.Path(HERMES_HOME))
+
+
+def test_hermes_verifier_refuses_replace_flag():
+    v = _verifier()
+    argv = egp.expected_program_arguments(_healthy_doc()) + ["--replace"]
+    with pytest.raises(ValueError):
+        v.verify_gateway_argv(argv, pathlib.Path(HERMES_HOME))
+
+
+def test_hermes_verifier_accepts_the_merged_doc():
+    # The whole-document disk branch (verify_launchd_plist) over the healthy
+    # fixture: Label, home, env var and argv in one pass — this is the exact
+    # function that refused the live job pre-card.
+    v = _verifier()
+    v.verify_launchd_plist(copy.deepcopy(_healthy_doc()),
+                           "ai.hermes.gateway", pathlib.Path(HERMES_HOME))
+
+
+def test_hermes_verifier_refuses_each_broken_variant():
+    """Pin BOTH violations against Hermes itself, naming the message each
+    branch gives — the incident named only one of the two, and that asymmetry
+    is why the doctor row has to name whichever is missing."""
+    v = _verifier()
+    home = pathlib.Path(HERMES_HOME)
+
+    no_var = copy.deepcopy(_healthy_doc())
+    del no_var["EnvironmentVariables"][egp.SUPERVISED_CHILD_KEY]
+    with pytest.raises(ValueError, match="HERMES_SUPERVISED_CHILD"):
+        v.verify_launchd_plist(no_var, "ai.hermes.gateway", home)
+
+    with_replace = copy.deepcopy(_healthy_doc())
+    with_replace["ProgramArguments"] = \
+        with_replace["ProgramArguments"] + ["--replace"]
+    with pytest.raises(ValueError, match="not gateway run"):
+        v.verify_launchd_plist(with_replace, "ai.hermes.gateway", home)
+
+
 # ── failure paths ───────────────────────────────────────────────────────────
 
 def test_absent_plist_reports_and_creates_nothing(tmp_path,
@@ -414,13 +632,16 @@ def test_repair_leaves_an_untargeted_operator_flag_alone(tmp_path,
                                                          real_plist_untouched):
     """Only the drifted surface is rewritten.
 
-    A runtime-venv argv carrying an extra operator flag is VALID
-    ProgramArguments, so a Label-only drift must not touch it.
+    A runtime-venv argv carrying an extra flag the Hermes verifier ALLOWS
+    (`--quiet`, a `-p <profile>` selector — gateway_runtime_service_identity.py
+    :162-165) is VALID ProgramArguments, so a Label-only drift must not touch
+    it. (`--replace` can no longer ride along: it is the second violation this
+    card removes, and an identity-only drift strips exactly that token.)
     """
     doc = _healthy_doc()
     doc["ProgramArguments"] = [f"{VENV}/bin/python", "-m",
-                               "hermes_cli.main", "--replace", "gateway",
-                               "run", "-p", "qa"]
+                               "hermes_cli.main", "gateway", "run",
+                               "--quiet", "-p", "qa"]
     doc["Label"] = "ai.hermes.gateway-someprofile"     # only Label drifted
     path = _write(tmp_path, doc)
     egp.ensure_gateway_plist(path=path, apply=True)
