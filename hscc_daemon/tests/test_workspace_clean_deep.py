@@ -31,6 +31,7 @@ since this card ``--apply`` means "run the cache commands" — an unsandboxed
 import io
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -960,12 +961,26 @@ class TestLeftoverTestFolders:
         box = cache_sandbox
         plant_leftovers(box, "scripts-tests-state-a", "scripts-tests-state-b")
         plant_leftovers(box, "harness-env-1")
+        # Structure first: one entry per prefix, each carrying its own count.
+        plan = plan_for(lib, box)
+        rows = named(plan, wc.TEST_LEFTOVER_NAME)
+        assert {r["prefix"]: r["count"] for r in rows} == {
+            "scripts-tests-state-": 2, "harness-env": 1}
         rc, out = run_clean([], lib)
         assert rc == 0, out
-        lines = [ln for ln in out.splitlines() if "scripts-tests-state-" in ln]
-        assert len(lines) == 1 and "2 folder(s)" in lines[0], out
-        lines = [ln for ln in out.splitlines() if "harness-env*" in ln]
-        assert len(lines) == 1 and "1 folder(s)" in lines[0], out
+        # The render assertion must NOT depend on terminal width: the report
+        # renders at min(COLUMNS, 78) and these sandbox row paths run ~97
+        # chars, so a mid-token break is the NORMAL shape here. Flatten
+        # newlines (re-joins a token Rich broke) and let \s* cover the spot
+        # where a wrap ate the space between a count and its unit.
+        flat = out.replace("\n", "")
+        assert "scripts-tests-state-*" in flat, out
+        assert "harness-env*" in flat, out
+        assert sorted(re.findall(r"(\d+)\s*folder\(s\)", flat)) == ["1", "2"], out
+        # One line per PREFIX, never one per folder: no folder name is ever
+        # rendered.
+        assert "scripts-tests-state-a" not in flat, out
+        assert "scripts-tests-state-b" not in flat, out
 
     def test_the_rows_are_json_safe(self, lib, cache_sandbox):
         box = cache_sandbox
