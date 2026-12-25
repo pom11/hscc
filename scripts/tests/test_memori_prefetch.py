@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -66,6 +67,8 @@ def memori_byodb():
         yield importlib.import_module("memori_byodb")
     finally:
         sys.path.remove(str(shim))
+        # t_176572a3: memori-prefetch-shim-* leaked per session.
+        shutil.rmtree(shim, ignore_errors=True)
 
 
 class FakeClient:
