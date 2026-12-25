@@ -108,6 +108,14 @@ def _synthetic_live(tmp_path):
         ["hermes", "kanban", "create", "t"],
         {"HOME": "SANDBOX", "HERMES_HOME": "SANDBOX_HERMES_HOME"},
         None, id="sandbox-hermes-home-free"),
+    # r3 (PR #1111 send-back): the real resolver lets HERMES_HOME WIN over
+    # HOME, so a dispatched child with HERMES_HOME under tmp and the real
+    # account HOME — every dispatched worker — must stay free. The HOME
+    # default is consulted ONLY when HERMES_HOME is empty.
+    pytest.param(
+        ["hermes", "kanban", "create", "t"],
+        {"HOME": "LIVE_PARENT", "HERMES_HOME": "SANDBOX_HERMES_HOME"},
+        None, id="hermes-home-set-wins-over-real-home-free"),
     pytest.param(
         ["hermes", "kanban", "--board", "hscc", "show", "t_1"],
         {"HOME": "LIVE_PARENT"},
