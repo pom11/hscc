@@ -170,6 +170,28 @@ def test_check_never_raises_even_when_the_writer_fails():
     assert st["watermark"] == "warn"    # the verdict still returns to the caller
 
 
+def test_no_arg_daemon_tick_stamps_a_real_utc_since():
+    # Reviewer regression (PR 1110 send-back): the daemon loop calls the
+    # check with NO arguments — daemon_ops._run_periodic runs a bare
+    # ``check_fn()`` — so a tick that does not default ``now`` to wall-clock
+    # UTC stamps watermark_since = None forever: every episode has a start
+    # but never a time, on exactly the only path production takes.
+    import datetime
+    st = dp.check_disk_pressure(
+        free_bytes_fn=lambda path=None: 10 * GB,
+        write_state_fn=lambda stream, data: {**data, "stream": stream},
+        read_state_fn=lambda stream: None,
+        log_fn=lambda m, lvl="INFO": None,
+    )
+    assert st["watermark"] == "warn"
+    since = st["watermark_since"]
+    assert since, "no-arg tick left watermark_since null (the daemon path)"
+    ts = datetime.datetime.fromisoformat(since)
+    assert ts.tzinfo is not None, "watermark_since must be UTC-aware"
+    drift = abs((datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds())
+    assert drift < 300
+
+
 # ── registration: the stream runs and verify can age it ───────────────────
 
 def test_disk_stream_is_registered_like_every_stream():
