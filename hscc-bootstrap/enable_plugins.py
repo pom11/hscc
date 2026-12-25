@@ -1329,6 +1329,207 @@ def ensure_tuning_everywhere(home=None, dry_run=False):
     return report
 
 
+# ── kanban cap propagation (card t_100699c2) ────────────────────────────────
+# The 2026-12-25 incident: a manual ``hermes kanban dispatch`` run from a
+# profile path spawned 19 workers against the fleet's slots. Hermes resolves
+# ``kanban.max_in_progress`` / ``max_in_progress_per_profile`` from the config
+# of the home the dispatch RUNS UNDER — and only the ROOT config carried
+# them: ``enable()`` wires the kanban section into exactly the one config it
+# is handed, and the tree sweeps here (memory provider, 1.0.2 tuning, goal
+# judge) never touched the kanban section. A dispatch from any profile was
+# therefore UNCAPPPED by config — every entry point (CLI, dashboard,
+# standalone loop, gateway tick) honestly resolved "no cap" from the profile
+# file it could see.
+#
+# Profiles get DIFFERENT semantics than the tuning sweep above, on purpose:
+# a per-profile cap that disagrees with root is not an operator statement to
+# preserve, it is a silent widening (or narrowing) of the fleet-wide gate —
+# the same boot-snapshot-vs-live-config disagreement class carrier patch 0009
+# fixed for the gateway, arriving through config instead of code. So root is
+# the SOT and its value OVERWRITES profile drift. Root itself is never
+# rewritten here: the fill-when-absent / stricter-wins law for the root
+# kanban section stays with ``_ensure_kanban_routing``, the single writer.
+KANBAN_CAP_KEYS = ("max_in_progress", "max_in_progress_per_profile")
+
+
+def _root_kanban_caps(root_cfg) -> dict:
+    """``{cap key: int}`` the ROOT config declares — int-like values only.
+
+    Acceptance mirrors :func:`_is_int_like` (``"8"`` and ``8.0`` are
+    statements); the value is COERCED to a plain int so profiles always
+    receive the canonical form — hermes' own ``_positive_int`` accepts the
+    loose shapes, but a doctor diff and every equality assert do not.
+    Absent, non-positive, bool, or unparseable is "root declares no intent"
+    for that key: nothing propagates, and filling the root's own defaults is
+    ``_ensure_kanban_routing``'s job, not this sweep's.
+    """
+    k = root_cfg.get("kanban") if isinstance(root_cfg, dict) else None
+    out = {}
+    if not isinstance(k, dict):
+        return out
+    for key in KANBAN_CAP_KEYS:
+        v = k.get(key)
+        if isinstance(v, bool) or not _is_int_like(v):
+            continue
+        try:
+            iv = int(float(v))
+        except (TypeError, ValueError):        # digit-strings only get here; belt
+            continue
+        if iv >= 1:
+            out[key] = iv
+    return out
+
+
+def _ensure_kanban_caps_profile(cfg, want: dict):
+    """Assert ``want`` (root's caps) on ONE profile config, in place.
+
+    Returns ``(changed, asserted, skipped)`` — changed entries carry
+    ``key=<old>-><new>`` so a drifted profile is named with BOTH sides of the
+    overwrite; a missing kanban section is a hole, so it is created; a
+    non-mapping kanban section is an operator statement we cannot edit
+    safely — skipped, named, file untouched.
+    """
+    changed, asserted, skipped = [], [], []
+    if "kanban" not in cfg:
+        cfg["kanban"] = {}
+    sec = cfg["kanban"]
+    if not isinstance(sec, dict):
+        return [], [], [f"kanban={sec!r} (section is {type(sec).__name__}, "
+                        "not a mapping)"]
+    for key, wv in want.items():
+        cur = sec.get(key)
+        if cur is None:                        # absent or explicit null: a hole
+            sec[key] = wv
+            changed.append(f"kanban.{key}={'-' if cur is None else 'null'}->{wv}")
+        elif type(cur) is int and cur == wv:   # type-strict: "8" is drift to fix
+            asserted.append(f"kanban.{key}")
+        else:
+            sec[key] = wv
+            changed.append(f"kanban.{key}={cur!r}->{wv}")
+    return changed, asserted, skipped
+
+
+def ensure_kanban_caps_everywhere(home=None, dry_run=False):
+    """Propagate the root config's kanban caps into EVERY profile config.
+
+    Tree walk and discipline per the family above: the root is resolved from
+    the ARGUMENT, never ambient ``HERMES_HOME`` (t_267f9d88); a config that
+    does not exist is Hermes' to create; a file is backed up and rewritten
+    ONLY when a key actually changes, so the steady state writes nothing.
+    Profiles are enumerated through ``skill_guard.discover_profiles`` —
+    ``profiles/.deleted`` is a recycle dir and a config under it must stay
+    byte-identical (skill hscc-doctor-row: a finding there can never be
+    fixed).
+
+    Reports ``{config_path: {"changed": [...], "asserted": [...],
+    "skipped": [...]}}`` for the profiles EXAMINED (root is the source,
+    never rewritten, so it is not a row). Overwritten drift also warns to
+    stderr naming profile + key + both values: silent widening was the
+    incident. ``dry_run`` writes nothing and prints one plan line each.
+    """
+    from skill_guard import discover_profiles
+
+    root = backup_util._hermes_root(home or os.environ.get("HERMES_HOME")
+                                    or os.path.expanduser("~/.hermes"))
+    root_cfg, _ = _load_config_preserving(os.path.join(root, "config.yaml")) \
+        if os.path.isfile(os.path.join(root, "config.yaml")) else (None, None)
+    want = _root_kanban_caps(root_cfg)
+    report = {}
+    if not want:
+        print("[WARN] kanban caps: the root config declares no positive "
+              "kanban.max_in_progress / max_in_progress_per_profile — nothing "
+              f"to propagate (checked {os.path.join(root, 'config.yaml')})",
+              file=sys.stderr)
+        return report
+    for _name, pdir in discover_profiles(root):
+        path = os.path.join(str(pdir), "config.yaml")
+        if not os.path.isfile(path):
+            continue                           # Hermes owns config creation
+        cfg, write = _load_config_preserving(path)
+        if cfg is None or write is None or not isinstance(cfg, dict):
+            continue                           # unreadable/corrupt: not ours
+        changed, asserted, skipped = _ensure_kanban_caps_profile(cfg, want)
+        report[path] = {"changed": changed, "asserted": asserted,
+                        "skipped": skipped}
+        label = os.path.basename(str(pdir))
+        for note in skipped:
+            print(f"[WARN] {label}: {note} — left as the operator set it",
+                  file=sys.stderr)
+        for note in changed:
+            if dry_run:
+                print(f"[dry-run] {label}: would set {note} ({path})")
+            else:
+                print(f"[WARN] {label}: {note} — root config is the source for "
+                      "dispatch caps", file=sys.stderr)
+        if dry_run or not changed:
+            continue
+        backup_util.backup_file(path)
+        write(path, cfg)
+    return report
+
+
+def kanban_caps_doctor_check(hermes_home=None) -> dict:
+    """Doctor verdict: does every profile carry root's dispatch caps?
+
+    The check bootstrap's propagation exists to make true, so a fleet that
+    never ran the new bootstrap step reads RED here by design. Reads through
+    the same seams as the sweep (root from the ARGUMENT — an injected
+    ``hermes_home`` seam, t_267f9d88; profiles via
+    ``skill_guard.discover_profiles``), never re-derives a path.
+
+    Returns the doctor five fields. GREEN only when root declares positive
+    caps AND every on-disk profile config carries them, equal and int.
+    """
+    name = "kanban dispatch caps synced to every profile"
+    from skill_guard import discover_profiles
+    home = hermes_home or os.environ.get("HERMES_HOME") \
+        or os.path.expanduser("~/.hermes")
+    root = backup_util._hermes_root(home)
+    root_path = os.path.join(root, "config.yaml")
+    if not os.path.isfile(root_path):
+        return {"name": name, "ok": False, "fatal": False,
+                "detail": f"no root config at {root_path}",
+                "fix": "run bootstrap (hscc-bootstrap/bootstrap.sh)"}
+    root_cfg, _ = _load_config_preserving(root_path)
+    want = _root_kanban_caps(root_cfg)
+    if not want:
+        return {"name": name, "ok": False, "fatal": False,
+                "detail": "root config declares no positive "
+                          "kanban.max_in_progress / max_in_progress_per_profile "
+                          "— every dispatch from a profile path is uncapped by "
+                          "config (the 2026-12-25 incident posture)",
+                "fix": "set kanban.max_in_progress (+ per-profile) in the ROOT "
+                       "config.yaml, then re-run bootstrap"}
+    bad = []
+    checked = 0
+    for pname, pdir in discover_profiles(root):
+        path = os.path.join(str(pdir), "config.yaml")
+        if not os.path.isfile(path):
+            continue                            # no config declares nothing
+        checked += 1
+        cfg, _ = _load_config_preserving(path)
+        k = cfg.get("kanban") if isinstance(cfg, dict) else None
+        k = k if isinstance(k, dict) else {}
+        for key, wv in want.items():
+            cur = k.get(key)
+            if type(cur) is not int or cur != wv:
+                bad.append(f"{pname}: kanban.{key}="
+                           f"{'missing' if cur is None else repr(cur)}"
+                           f" (root: {wv})")
+    if bad:
+        return {"name": name, "ok": False, "fatal": False,
+                "detail": f"{len(bad)} profile cap(s) missing or drifting: "
+                          + "; ".join(bad[:6])
+                          + (f" (+{len(bad) - 6} more)" if len(bad) > 6 else ""),
+                "fix": "re-run bootstrap (enable_plugins.py) — "
+                       "ensure_kanban_caps_everywhere writes root's caps into "
+                       "every profile"}
+    return {"name": name, "ok": True, "fatal": False,
+            "detail": f"{checked} profile(s) carry root's caps "
+                      + "(" + ", ".join(f"{k}={v}" for k, v in sorted(want.items())) + ")",
+            "fix": ""}
+
+
 def _ensure_fallback(cfg):
     """Seed a fallback provider = the worker LB (M5), so a wedged orchestrator
     degrades to the worker tier instead of hanging. Only fills an EMPTY
@@ -2044,6 +2245,13 @@ def main(argv=None):
     # the count visible through bootstrap.sh's stdout capture.
     tune_report = ensure_tuning_everywhere(
         home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
+    # kanban dispatch caps (t_100699c2): root config is the SOT and every
+    # profile must carry it — a dispatch run under a profile resolves its caps
+    # from THAT home's config, and 2026-12-25 proved an uncapped profile file
+    # means an uncapped dispatch. Same root-from-argument rule as the sweeps
+    # above; drift is overwritten and each overwrite already WARNs to stderr.
+    caps_report = ensure_kanban_caps_everywhere(
+        home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
     missing = res.get("config_missing")
     parts = [f"{k}: {', '.join(v)}" for k, v in res.items()
              if v and isinstance(v, (list, tuple))]
@@ -2078,6 +2286,15 @@ def main(argv=None):
                          if not r["changed"] and not r["skipped"])
         parts.append(f"tuning {n_changed} changed, {n_asserted} asserted, "
                      f"{n_skipped} skipped-stricter")
+    # The caps sweep is per-profile changed/asserted/skipped lists too; the
+    # count that matters through bootstrap's capture is "how many profiles
+    # were still uncapped-by-config until now".
+    if caps_report:
+        n_caps_changed = sum(1 for r in caps_report.values() if r["changed"])
+        n_caps_ok = sum(1 for r in caps_report.values()
+                        if not r["changed"] and not r["skipped"])
+        parts.append(f"kanban caps: {n_caps_changed} profile(s) capped, "
+                     f"{n_caps_ok} already in sync")
     # The hook-script install status is a dict, not a "changed" section; report
     # it separately as a status line if it failed so it is never silent.
     hf = res.get("hooks_file") or {}

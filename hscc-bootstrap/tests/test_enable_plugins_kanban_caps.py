@@ -88,7 +88,7 @@ def test_in_sync_tree_is_idempotent_and_writes_nothing(tmp_path):
     assert rec["changed"] == []
     assert set(rec["asserted"]) == {"kanban.max_in_progress",
                                     "kanban.max_in_progress_per_profile"}
-    assert first[str(_prof(home, "dev"))]["changed"] != []   # first did change
+    assert first[str(_prof(home, "dev"))]["changed"] == []   # never was out of sync
 
 
 def test_root_is_never_rewritten_even_if_root_changes_later(tmp_path):
@@ -105,7 +105,7 @@ def test_root_without_caps_propagates_nothing(tmp_path):
                  profiles={"dev": "plugins:\n  enabled: [hscc-cluster]\n"})
     rep = ep.ensure_kanban_caps_everywhere(home=str(home))
     assert "kanban" not in _cfg(_prof(home, "dev"))
-    assert rep[str(_prof(home, "dev"))]["changed"] == []
+    assert rep == {}   # no intent at root: nothing examined, nothing written
 
 
 def test_int_like_root_values_propagate_as_ints(tmp_path):
