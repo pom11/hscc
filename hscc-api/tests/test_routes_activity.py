@@ -429,27 +429,23 @@ def test_feed_real_store_populates_tool_calls(tmp_path, monkeypatch):
     state_db = tmp_path / "state.db"
     session_id = "20261212_activity_aaa"
 
-    # Seed the session row through the compat context (same posture as the
-    # gateway suite), then the rows through the public write door.
-    from hermes_state import SessionDB
-    with SessionDB(db_path=state_db) as db:
-        db.create_session(session_id, source="cli",
-                          model="worker-model", profile_name="tmp-profile")
-        db.set_session_title(session_id, "activity-seed")
-
-    from persistence.conversation.messages import NewMessage
-    from persistence_assembly import open_persistence, profile_scope
-    with open_persistence(profile_scope(home=tmp_path)) as store:
-        store.messages.append_batch(session_id, [
-            NewMessage.from_live({"role": "assistant", "content": "calling",
-                                  "tool_name": "terminal",
-                                  "timestamp": 1700000000.0}),
-            NewMessage.from_live({"role": "assistant", "content": "next",
-                                  "tool_calls": [
-                                      {"function": {"name": "kanban_show"}}],
-                                  "timestamp": 1700000001.0}),
-            NewMessage.from_live({"role": "user", "content": "no tool here",
-                                  "timestamp": 1700000002.0}),
+    # t_711a587a part 2: the ONE seeder shape the leg shares — session row +
+    # title + rows through state_db_seam/db_seed's public doors (the retired
+    # posture was a SessionDB context for the two session verbs plus a hand-
+    # rolled append_batch; seed_state_db stamps profile_name too, which the
+    # create_exclusive path drops, so the fixture stays a CLI-faithful store).
+    import state_db_seam
+    state_db_seam.seed_state_db(
+        state_db, session_id, "activity-seed", "tmp-profile",
+        model="worker-model",
+        messages=[
+            {"role": "assistant", "content": "calling",
+             "tool_name": "terminal", "timestamp": 1700000000.0},
+            {"role": "assistant", "content": "next",
+             "tool_calls": [{"function": {"name": "kanban_show"}}],
+             "timestamp": 1700000001.0},
+            {"role": "user", "content": "no tool here",
+             "timestamp": 1700000002.0},
         ])
 
     monkeypatch.setattr(routes_activity, "_backing_resolve_state_db",
