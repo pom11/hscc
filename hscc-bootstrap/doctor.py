@@ -1511,6 +1511,50 @@ def _load_orch_waker():
 _ORCH_WAKER_CHECK_NAME = "orch-waker (orchestrator waker)"
 
 
+def _load_gpu_low_power_wedge():
+    """Import ``hscc_daemon/gpu_low_power_wedge.py`` for the clock-cap row.
+
+    Same rule as :func:`_load_orch_waker`: the verdict and the ONE wording
+    live with the feature; doctor only quotes them. Returns the module or
+    None (the clock-cap row then reports the wedge dimension UNCHECKED —
+    never a silent "no wedges" dressed from an unreadable detector).
+    """
+    try:
+        from hscc_daemon import gpu_low_power_wedge
+        return gpu_low_power_wedge
+    except Exception:
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from hscc_daemon import gpu_low_power_wedge
+        return gpu_low_power_wedge
+    except Exception:
+        return None
+
+
+def _gpu_wedge_report():
+    """``{"status", ...}`` for the clock-cap row's wedge dimension (t_b3264d8c).
+
+    Reads ONLY the detector's own stamp through the detector's own reader —
+    no second SQL path, no re-derived verdict. The in-suite fence is the
+    orch-waker rule: a pytest process never reads the operator's daemon
+    state, and says so as ``unchecked`` instead of claiming an all-clear.
+    """
+    gw = _load_gpu_low_power_wedge()
+    if gw is None:
+        return {"status": "unchecked",
+                "detail": "gpu_low_power_wedge.py not importable — "
+                          "wedge dimension cannot be verified"}
+    if doctor_rows.under_pytest():
+        return {"status": "unchecked",
+                "detail": "refused inside a pytest process — inject wedge_fn"}
+    return {"status": "ok",
+            "wedges": [(f["host"], gw.wedge_message(f["host"], f))
+                       for f in gw.wedge_fields(gw.read_wedge_state())]}
+
+
 def _refused_orch_waker_check() -> dict:
     """In-suite stand-in for the orch-waker check when no seam was injected.
 
@@ -3264,6 +3308,12 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
     # GPU clock cap — same shape as the notifier block: own module, own check,
     # the transport refuses to exist inside pytest (inject via
     # install_gpu_clock_cap.doctor_check(ssh_factory=...)).
+    #
+    # wedge_fn (t_b3264d8c): a node wedged LOW passes the cap check (SM clock
+    # UNDER the cap is a PASS), so this row must also carry the detector's
+    # declared-episode lines — the real clock observed UNDER LOAD plus the
+    # fix — or a 513 MHz wedge reads as a benign 2200 cap, which is exactly
+    # how the 2026-12 incident class stayed green for a week.
     try:
         import install_gpu_clock_cap
     except ImportError:
@@ -3275,7 +3325,8 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
                             fatal=False))
     else:
         if fleet_checks:
-            gc = install_gpu_clock_cap.doctor_check(_node_hosts(_cluster_runner))
+            gc = install_gpu_clock_cap.doctor_check(_node_hosts(_cluster_runner),
+                                                    wedge_fn=_gpu_wedge_report)
             checks.append(Check(name=gc["name"], ok=gc["ok"], detail=gc["detail"],
                                 fix=gc["fix"], fatal=gc["fatal"]))
         else:
