@@ -176,6 +176,10 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
 ### 2026-12/
 
 - `docs/audit/2026-12/AUDIT-guards.md` — read-only audit of the public-repo guard family (`address_guard` / `ai_name_guard` / `commit_identity_guard`, the #1032 names-file work, the advisory-wall design question, `.githooks` path integrity): class×gate coverage matrix, live ENFORCE posture, 7 reproduced misses (commit-msg fail-open, names-scan blind to file paths, ACMR-vs-ACMRT staged asymmetry, cwd-scoped `--tracked`, `#`-line strip premise, hatch-tier skip divergence, one-hook posture check) + 2 informational; repros in `scripts/tests/test_audit_guards_repros_t_ccb2b95c.py`. **record** (t_ccb2b95c)
+- `docs/audit/2026-12/AUDIT-cli.md` — CLI + argparse audit (t_95a306d6):
+  command truth (dispatch tables vs `COMMAND_HELP` vs reality), hand-rolled
+  arg handling + the `flightdeck.cli` argparse lane, exit codes vs reality.
+  Read-only; repros live under `tests/` with subprocess stubs. **record**
 
 ## template-examples/
 

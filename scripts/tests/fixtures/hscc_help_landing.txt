@@ -1,4 +1,4 @@
-HSCC — Hermes Spark Cluster Control   v2.22.0
+HSCC — Hermes Spark Cluster Control   v2.22.2
 Turn a DGX Spark GPU cluster into a self-running fleet of AI agents.
 Usage:  hscc <command> [args]        hscc help <command>   for details
 Daemon control
@@ -12,10 +12,11 @@ Daemon control
   start-daemon         Foreground daemon loop (used by launchd)
 
 Health & monitoring
-  check [stream]       Run one check cycle now (default: all)
-      streams: dgx gateway local heartbeat nas watchdog triggers
+  check [stream]       Run one check cycle now (no stream = dgx)
+      streams: dgx gateway local heartbeat nas watchdog triggers idle workers
+      engine_wedge dispatcher | all
   check --repo <path>  Commit-time address-guard posture for that checkout
-                       (default cwd; --json; exit 0 only when 'armed')
+                       (--json; exit 0 only when 'armed')
   watch [stream]       Live-tail check results
   triggers             Show trigger-engine rules and recent firings
   verify
