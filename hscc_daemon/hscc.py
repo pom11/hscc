@@ -3087,7 +3087,8 @@ def _cache_report_lines(plan, result=None):
     one line what it would take to make that tier happen, and the report-only
     rows are listed under a header that says they are never touched.
     """
-    from hscc_daemon.workspace_clean import (KIND_PATH, TIER_DEEP, TIER_SAFE,
+    from hscc_daemon.workspace_clean import (KIND_PATH, TEST_LEFTOVER_NAME,
+                                             TIER_DEEP, TIER_SAFE,
                                              _human_size)
 
     applying = result is not None
@@ -3129,7 +3130,12 @@ def _cache_report_lines(plan, result=None):
             verb, tail = "TIMED OUT", "  (killed on the command timeout)"
         else:
             verb, tail = status.upper(), ""
-        return f"   {verb:<12}  {shown(entry)}  {size_of(entry)}{tail}"
+        label = size_of(entry)
+        if str(entry.get("name") or "") == TEST_LEFTOVER_NAME:
+            # One counted line per prefix: a size would cost a walk of
+            # hundreds of thousands of folders for no decision value.
+            label = f"{_clean_int(entry.get('count'))} folder(s)"
+        return f"   {verb:<12}  {shown(entry)}  {label}{tail}"
 
     body = []
     for tier in (TIER_SAFE, TIER_DEEP):
