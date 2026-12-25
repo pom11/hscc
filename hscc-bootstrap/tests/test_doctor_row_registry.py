@@ -49,6 +49,7 @@ CHECK_NAMES = [
     "daemon scheduling posture (launchd ProcessType=Standard)",
     "orchpad plugin on orchestrator profiles",
     "memori (capture, augmentation, prefetch, last 24h)",
+    "kanban dispatch caps synced to every profile",
 ]
 
 FAKE_CLUSTER = json.dumps([{"name": "hscc", "hosts": ["192.0.2.1"]}])
@@ -97,7 +98,7 @@ def test_registry_exists_and_covers_the_feature_rows():
                     "node_pause_expiry", "main_only_surface",
                     "orch_wake_subs", "process_posture", "orchpad",
                     "hermes_runtime_pin", "memori_envs",
-                    "gateway_plist_env", "memori"], \
+                    "gateway_plist_env", "memori", "kanban_caps"], \
         "registry order is row order"
 
 
@@ -138,6 +139,7 @@ def test_registry_seam_names_match_the_run_doctor_signature():
                                      "_node_pauses_check",
                                      "_node_pause_expiry_check",
                                      "_main_only_surface_check",
+                                     "_kanban_caps_check",
                                      "_orch_wake_subs_check",
                                      "_process_posture_check",
                                      "_orchpad_check",
@@ -507,6 +509,28 @@ def test_rows_receive_only_the_context_they_declare():
     doctor_rows.render_rows(_Hooks(), [spec], {}, hscc_dir="/sandbox/.hscc",
                             hermes_home="/sandbox/.hermes")
     assert calls == ["/sandbox/.hscc"]
+
+
+def test_kanban_caps_row_gets_hermes_home_and_no_hscc_dir():
+    """The row_kwargs carve-out for t_100699c2, pinned with its why.
+
+    Like the budget row and unlike the daemon-state rows, this row's inputs
+    are install-tree files whose WRITERS honour a passed root:
+    ``enable_plugins.ensure_kanban_caps_everywhere(home=…)`` — the very
+    writer this row audits — takes an explicit home, and a doctor run
+    pointed at a named ``--home`` (bootstrap Stage 1) must be able to ask
+    about THAT tree. Refusing the root here would make an install dry-run
+    blind to exactly the posture the row exists to check. No ``hscc_dir``:
+    nothing in this verdict reads ``~/.hscc``.
+    """
+    by_key = {s.key: s for s in doctor.FEATURE_CHECK_ROWS}
+    spec = by_key["kanban_caps"]
+    assert spec.row_kwargs == ("hermes_home",)
+    assert spec.row_fn == "", "the generic builder; no run_doctor() edit"
+    # The fallback constant must equal the feature module's own CHECK_NAME,
+    # or an un-importable module would print a name its writer never uses.
+    import doctor_kanban_caps
+    assert doctor._KANBAN_CAPS_CHECK_NAME == doctor_kanban_caps.CHECK_NAME
 
 
 def test_main_only_row_declares_both_roots_and_says_why():

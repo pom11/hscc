@@ -1468,68 +1468,6 @@ def ensure_kanban_caps_everywhere(home=None, dry_run=False):
     return report
 
 
-def kanban_caps_doctor_check(hermes_home=None) -> dict:
-    """Doctor verdict: does every profile carry root's dispatch caps?
-
-    The check bootstrap's propagation exists to make true, so a fleet that
-    never ran the new bootstrap step reads RED here by design. Reads through
-    the same seams as the sweep (root from the ARGUMENT — an injected
-    ``hermes_home`` seam, t_267f9d88; profiles via
-    ``skill_guard.discover_profiles``), never re-derives a path.
-
-    Returns the doctor five fields. GREEN only when root declares positive
-    caps AND every on-disk profile config carries them, equal and int.
-    """
-    name = "kanban dispatch caps synced to every profile"
-    from skill_guard import discover_profiles
-    home = hermes_home or os.environ.get("HERMES_HOME") \
-        or os.path.expanduser("~/.hermes")
-    root = backup_util._hermes_root(home)
-    root_path = os.path.join(root, "config.yaml")
-    if not os.path.isfile(root_path):
-        return {"name": name, "ok": False, "fatal": False,
-                "detail": f"no root config at {root_path}",
-                "fix": "run bootstrap (hscc-bootstrap/bootstrap.sh)"}
-    root_cfg, _ = _load_config_preserving(root_path)
-    want = _root_kanban_caps(root_cfg)
-    if not want:
-        return {"name": name, "ok": False, "fatal": False,
-                "detail": "root config declares no positive "
-                          "kanban.max_in_progress / max_in_progress_per_profile "
-                          "— every dispatch from a profile path is uncapped by "
-                          "config (the 2026-12-25 incident posture)",
-                "fix": "set kanban.max_in_progress (+ per-profile) in the ROOT "
-                       "config.yaml, then re-run bootstrap"}
-    bad = []
-    checked = 0
-    for pname, pdir in discover_profiles(root):
-        path = os.path.join(str(pdir), "config.yaml")
-        if not os.path.isfile(path):
-            continue                            # no config declares nothing
-        checked += 1
-        cfg, _ = _load_config_preserving(path)
-        k = cfg.get("kanban") if isinstance(cfg, dict) else None
-        k = k if isinstance(k, dict) else {}
-        for key, wv in want.items():
-            cur = k.get(key)
-            if type(cur) is not int or cur != wv:
-                bad.append(f"{pname}: kanban.{key}="
-                           f"{'missing' if cur is None else repr(cur)}"
-                           f" (root: {wv})")
-    if bad:
-        return {"name": name, "ok": False, "fatal": False,
-                "detail": f"{len(bad)} profile cap(s) missing or drifting: "
-                          + "; ".join(bad[:6])
-                          + (f" (+{len(bad) - 6} more)" if len(bad) > 6 else ""),
-                "fix": "re-run bootstrap (enable_plugins.py) — "
-                       "ensure_kanban_caps_everywhere writes root's caps into "
-                       "every profile"}
-    return {"name": name, "ok": True, "fatal": False,
-            "detail": f"{checked} profile(s) carry root's caps "
-                      + "(" + ", ".join(f"{k}={v}" for k, v in sorted(want.items())) + ")",
-            "fix": ""}
-
-
 def _ensure_fallback(cfg):
     """Seed a fallback provider = the worker LB (M5), so a wedged orchestrator
     degrades to the worker tier instead of hanging. Only fills an EMPTY

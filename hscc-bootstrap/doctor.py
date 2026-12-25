@@ -2491,6 +2491,45 @@ def _refused_memori_check() -> dict:
                    "live state.db, memori DB or gateway log."}
 
 
+def _load_doctor_kanban_caps():
+    """Import the kanban-caps-sync row module (t_100699c2).
+
+    The verdict lives with the reader: ``doctor_kanban_caps.py`` reuses the
+    propagation's own readers, so the row cannot drift from the writer it
+    audits. Returns None when the module is not deployed next to bootstrap —
+    the row then reports itself UNVERIFIABLE rather than vanishing.
+    """
+    try:
+        import doctor_kanban_caps
+        return doctor_kanban_caps
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        return None
+
+
+#: Must equal ``doctor_kanban_caps.CHECK_NAME`` — pinned in
+#: test_doctor_kanban_caps.py (a missing check must still print).
+_KANBAN_CAPS_CHECK_NAME = "kanban dispatch caps synced to every profile"
+
+
+def _refused_kanban_caps_check() -> dict:
+    """In-suite refusal when no seam was injected: the row's real target is
+    the operator's config tree (root + every profile ``config.yaml``). An
+    ERROR naming the seam, never a silent pass, never a real read."""
+    mod = _load_doctor_kanban_caps()
+    refused_hook = getattr(mod, "refused", None)
+    if callable(refused_hook):
+        verdict = refused_hook()
+        if isinstance(verdict, dict):
+            return verdict
+    return {"name": _KANBAN_CAPS_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "kanban-caps row refused inside a pytest process — "
+                      "inject _kanban_caps_check",
+            "fix": "Pass _kanban_caps_check=lambda: {...} built from a tmp "
+                   "home fixture, or call doctor_kanban_caps.doctor_check("
+                   "hermes_home=<fixture>) directly; a suite must never read "
+                   "the operator's config tree."}
+
+
 def _load_doctor_hermes_runtime():
     """Import ``hscc-bootstrap/doctor_hermes_runtime.py`` for the t_ca46414d rows.
 
@@ -2940,6 +2979,25 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
         missing_detail="hscc-bootstrap/doctor_memori.py not importable — "
                        "whether memori capture, augmentation and prefetch are "
                        "producing cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # t_100699c2: the 2026-12-25 incident class — a profile config without
+    # kanban.max_in_progress* is a dispatch entry with NO cap, config-legal
+    # and silent. Root's caps are the fleet's only dispatch gate; this row is
+    # the standing proof bootstrap's propagation stayed true. hermes_home
+    # ONLY: its inputs are the install-tree configs the installers write
+    # honouring a passed home (the row_kwargs carve-out, pinned by
+    # test_kanban_caps_row_gets_hermes_home_and_no_hscc_dir); nothing here
+    # reads ~/.hscc, so no hscc_dir.
+    doctor_rows.FeatureCheckRow(
+        key="kanban_caps", seam_kwarg="_kanban_caps_check",
+        row_kwargs=("hermes_home",),
+        loader="_load_doctor_kanban_caps",
+        refusal="_refused_kanban_caps_check",
+        fallback_name="_KANBAN_CAPS_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_kanban_caps.py not importable — "
+                       "whether every profile carries root's dispatch caps "
+                       "cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
 ]
