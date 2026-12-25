@@ -24,7 +24,8 @@ Scope discipline (deliberate, per C1):
 * One alert per observed transition, keyed by (old, new) and persisted — a DEAD probe every
   60 s must not nag; a NEW transition always alerts even if the old one was never healed.
 * Reads only, and every path stamps ``state/env_republish.json`` (the per-stream rule verify
-  enforces). The tick never raises.
+  enforces). The tick never raises. A fault stamp CARRIES the last known ``env``/alert state
+  (t_fefd4bdb): a brief unreadable window must not re-baseline and silence the next move.
 """
 
 from __future__ import annotations
@@ -145,7 +146,16 @@ def tick(hermes_home=None, notify=None, run=None, hscc_dir=None, now=None) -> di
         cur = live_selection(home)
     except Exception as exc:  # health: allow BLE001 -- an unreadable selection is a NAMED fault, not a silence
         LOG.warning("env-republish: selection unreadable: %s", exc)
-        return stamp({"stream_ok": False, "fault": f"selection unreadable: {exc}"})
+        # Carry the state THROUGH the fault (t_fefd4bdb): a re-sync that briefly
+        # leaves facts.json unreadable must not wipe the baseline — the move
+        # that lands during the fault window still has to compare against the
+        # last known env, or it re-baselines into silence.
+        prev = _state.read_state(STREAM_NAME) or {}
+        carried = {k: prev[k] for k in
+                   ("env", "stamp", "alerted_transition", "alerted_ts")
+                   if prev.get(k) is not None}
+        return stamp({"stream_ok": False, "fault": f"selection unreadable: {exc}",
+                      **carried})
 
     prev = _state.read_state(STREAM_NAME) or {}
     prev_env = prev.get("env")
