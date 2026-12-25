@@ -66,6 +66,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/bootstrap-audit-3-preserve-serve-template.md` — bootstrap audit 3/3: preserve_autodown / serving_gen / suggest_template / install_triggers. **record**
 - `docs/dispatch-assignee-validation.md` — t_d3c929aa: validation guard for dispatch `--assignee`. **record**
 - `docs/hermeticity-audit-t_2985e00b.md` — hermeticity audit of the test suite. **record**
+- `docs/load-smoke-reds-t_17c46ab9.md` — from-red ledger for the 2.23.0 plugin load smoke (PR #1118): the three run-red faces, one line each (symptom / root cause / fix location) — all three rig-side, none caused by v1.1.0 — plus the tag-identity and memori-protobuf-PINS faces. **record**
 - `docs/qrscanner-audit.md` — QRScannerView screen audit (t_8320013b). **record**
 - `docs/review_part2_5_READMEs.md` — README review part 2/5 (hscc_daemon, scripts, ios-app, templates, install), 2026-09-25. **superseded** by `docs/audits/README_REVIEW_2026-10-15.md`. **record**
 - `docs/review_t_8ac9e87c.md` — README review (bootstrap, cluster, roles, api, commands), 2026-09-25. **superseded** by `docs/audits/README_REVIEW_2026-10-15.md`. **record**
