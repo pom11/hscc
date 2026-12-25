@@ -33,6 +33,12 @@ PERIODIC_INTERVALS = {
     "dgx": 60, "gateway": 60, "local": 60, "heartbeat": 300,
     "nas": 900, "idle": 300, "workers": 60, "proxy": 60, "engine_wedge": 60,
     "dispatcher": 60,
+    # t_a51cbbed (incident 2026-12-25): the disk-watermark tick (disk_pressure.
+    # check_disk_pressure). One statvfs per tick, so the cadence costs nothing;
+    # 60 s keeps the surface honest against the REFUSE watermark the
+    # dispatcher enforces carrier-side. Stamps on every path (unknown is a
+    # stamped verdict), so verify's per-stream rule ages it like any stream.
+    "disk": 60,
     # t_576964d5: post-boot relaunch adjudication. Coarse on purpose — its
     # only real work is one sparkrun boot sweep + health probes per tick, and
     # post-crash recovery tolerates minutes, not seconds (fast per-repair
@@ -755,6 +761,7 @@ def run_daemon_loop():
     from . import node_pause_exec
     from . import gateway_leak
     from .proxy_stall import check_proxy_stall
+    from .disk_pressure import check_disk_pressure
     from .stream_silence import check_stream_silence
     from .metrics_history import check_metrics_history
     from .merge_queue import check_merge_queue
@@ -869,6 +876,13 @@ def run_daemon_loop():
         # proxy_stall.json. The tick never raises (fail-open wrapper), so the
         # respawn path is a belt-and-braces guarantee, not the design.
         "proxy_stall": check_proxy_stall,
+        # t_a51cbbed (incident 2026-12-25): the disk-watermark stream. A full
+        # data volume silently crashed ~7 workers before anything named it —
+        # this tick measures free space (statvfs, read-only) and names the
+        # warn/refuse episode ONCE per edge. 60 s is the dispatch-critical
+        # class (dgx/gateway/proxy): the REFUSE watermark gates dispatcher
+        # starts, so the surface must not lag the volume by minutes.
+        "disk": check_disk_pressure,
         # t_291ced43 (incident 2026-11-05): alive-but-starved model streams.
         # Same supervised thread machinery as every stream above; the tick
         # stamps stream_silence.json on every path and never raises.
