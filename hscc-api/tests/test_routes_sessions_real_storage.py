@@ -5,9 +5,9 @@ cannot prove that the storage-interface calls ``routes_sessions`` now makes
 exist, resolve, and write on the runtime the 500 was measured on. These
 cases therefore construct genuine 1.0.2 objects:
 
-  * a real ``hermes_state.SessionDB`` over a temp ``state.db`` seeds the
-    rows (the supported constructor form — the same one
-    ``test_gateway_store_tail`` uses);
+  * a real public write door (``state_db_seam.open_state_store``) seeds the
+    rows through the repository verbs — t_711a587a part 2 retired the last
+    ``hermes_state.SessionDB`` here; the same rows, one door earlier;
   * the compaction latch is armed through real store verbs
     (``messages.record_compression_cooldown``,
     ``lineage.set_compression_fallback_streak`` /
@@ -16,10 +16,16 @@ cases therefore construct genuine 1.0.2 objects:
     handles over the SAME temp home, so GET /v1/sessions, retire and
     compact run the shipped code against the real engine.
 
-The regression's own tripwire is asserted first: on 1.0.2 a SessionDB
-carries no ``_conn`` — the exact AttributeError that took
-``GET /v1/sessions`` down — so a future re-introduction of a private-attr
-reach has a named, failing test to fall back on.
+The regression's original tripwire — the shim refusing ``_conn`` — was
+DELETED with this port (deliberate, not oversight): it asserted a fact
+about a compat module this lane exists to erase, and its gate could not
+honestly cover it once ``require_hermes_state`` stopped probing that
+module's importability (a probe of "does this runtime still ship the
+shim?" would be a second private capability probe — the exact posture the
+hermes_gap fence exists to prevent). The durable guard against the 500's
+shape is structural: production opens only ``ApiSessionStore`` /
+``SessionDBHandle``, which expose no raw connection, and
+``test_state_store.py`` pins that surface.
 
 The live install is never touched: every path here lives under pytest's
 ``tmp_path`` (no real profile dir, no production ``state.db``).
@@ -90,14 +96,24 @@ def real_profile(tmp_path, monkeypatch):
     home.mkdir()
     db_path = home / "state.db"
 
-    from hermes_state import SessionDB
-    with SessionDB(db_path=db_path) as db:
-        db.create_session("sess-parent", source="cli", model="m-real")
-        db.set_session_title("sess-parent", "parent")
-        db.create_session("sess-child", source="cli",
-                          parent_session_id="sess-parent")
-        db.create_session("sess-arch", source="cli")
-        db.set_session_title("sess-arch", "archived-one")
+    # t_711a587a part 2: the same three rows through the public door the
+    # seam owns — NewSession carries parent_session_id, so the hidden-child
+    # fixture survives the port unchanged.
+    import state_db_seam
+    from persistence.conversation.sessions import NewSession
+    store = state_db_seam.open_state_store(db_path)
+    try:
+        store.sessions.create(NewSession(session_id="sess-parent",
+                                         source="cli", model="m-real"))
+        store.sessions.set_title("sess-parent", "parent")
+        store.sessions.create(NewSession(session_id="sess-child",
+                                         source="cli",
+                                         parent_session_id="sess-parent"))
+        store.sessions.create(NewSession(session_id="sess-arch",
+                                         source="cli"))
+        store.sessions.set_title("sess-arch", "archived-one")
+    finally:
+        store.close()
     # Archive it through the real store verb (seed-time only).
     _write_through_store(home, lambda store:
                          store.sessions.set_archived("sess-arch", True))
@@ -152,23 +168,6 @@ def _read_state_row(home, session_id):
             (session_id,)).fetchone()
     finally:
         conn.close()
-
-
-# --------------------------------------------------------------------------- #
-# The regression's own tripwire
-# --------------------------------------------------------------------------- #
-
-def test_real_sessiondb_refuses_private_conn(tmp_path):
-    """The exact AttributeError the 500 was: ``_conn`` is gone on 1.0.2."""
-    require_hermes_state()
-    from hermes_state import SessionDB
-    db = SessionDB(db_path=tmp_path / "state.db")
-    try:
-        with pytest.raises(AttributeError) as excinfo:
-            db._conn  # noqa: B018 — the assertion IS the attribute access
-        assert "storage interface" in str(excinfo.value)
-    finally:
-        db.close()
 
 
 # --------------------------------------------------------------------------- #
