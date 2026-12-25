@@ -36,6 +36,7 @@ kanban path appears in any assertion or is opened by this file.
 """
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -129,7 +130,8 @@ def test_leg_invocation_actually_uses_the_scrub_list():
 
 def _child_env(extra=None):
     """Run `/usr/bin/env` through the runner's OWN scrub block with `extra` armed."""
-    script = Path(tempfile.mkdtemp(prefix="harness-env-")) / "leg.sh"
+    d = tempfile.mkdtemp(prefix="harness-env-")
+    script = Path(d) / "leg.sh"
     script.write_text(
         "#!/usr/bin/env bash\nset -u\n" + _shipped_block() +
         '\nenv "${ENV_UNSET_ARGS[@]}" /usr/bin/env\n',
@@ -146,9 +148,13 @@ def _child_env(extra=None):
         "HERMES_KANBAN_ATTACHMENTS_ROOT": "/live/board/attachments",
     }
     env.update(extra or {})
-    out = subprocess.run(
-        ["bash", str(script)], env=env, capture_output=True, text=True, check=True,
-    ).stdout
+    try:
+        out = subprocess.run(
+            ["bash", str(script)], env=env, capture_output=True, text=True, check=True,
+        ).stdout
+    finally:
+        # t_176572a3: this helper used to leak its dir per call (harness-env-*).
+        shutil.rmtree(d, ignore_errors=True)
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
@@ -187,7 +193,7 @@ def _hermes():
 
 
 @pytest.mark.parametrize("pin", PATH_PINS)
-def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeypatch):
+def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeypatch, request):
     """The leak, then the fix — same armed env, only the scrub differs.
 
     ``fixture-board`` is the caller's explicit intent, which is precisely what a
@@ -195,6 +201,8 @@ def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeyp
     """
     kb = _hermes()
     root = tempfile.mkdtemp(prefix="fixture-kanban-home-")
+    # t_176572a3: fixture-kanban-home-* leaked one dir per parametrised case.
+    request.addfinalizer(lambda: shutil.rmtree(root, ignore_errors=True))
     monkeypatch.setenv("HERMES_KANBAN_HOME", root)      # what the conftest pins
     monkeypatch.setenv(MARKER, root)                    # the dispatched-worker fence
     for var, value in _PINNED_VALUE.items():
@@ -215,7 +223,7 @@ def test_a_path_pin_outranks_an_explicit_board_until_the_scrub_runs(pin, monkeyp
     assert fixed != leaked
 
 
-def test_the_slug_pin_decides_which_board_a_boardless_call_opens(monkeypatch):
+def test_the_slug_pin_decides_which_board_a_boardless_call_opens(monkeypatch, request):
     """``HERMES_KANBAN_BOARD`` is scrubbed for a different reason than the paths.
 
     A fixture root neutralises it only while the pinned slug does not exist
@@ -226,6 +234,8 @@ def test_the_slug_pin_decides_which_board_a_boardless_call_opens(monkeypatch):
     """
     kb = _hermes()
     root = tempfile.mkdtemp(prefix="fixture-kanban-home-")
+    # t_176572a3: fixture-kanban-home-* leaked here too (second site).
+    request.addfinalizer(lambda: shutil.rmtree(root, ignore_errors=True))
     monkeypatch.setenv("HERMES_KANBAN_HOME", root)
     for var in LOCATION_PINS:
         monkeypatch.delenv(var, raising=False)
@@ -260,7 +270,8 @@ def _child_env_no_scrub(extra):
     The non-vacuity half of claim 5 — without it the assertion below also passes
     on a runner that scrubs nothing at all.
     """
-    script = Path(tempfile.mkdtemp(prefix="harness-env-")) / "leg.sh"
+    d = tempfile.mkdtemp(prefix="harness-env-")
+    script = Path(d) / "leg.sh"
     script.write_text(
         "#!/usr/bin/env bash\nset -u\n" + _shipped_block() +
         '\nenv /usr/bin/env\n',
@@ -268,9 +279,13 @@ def _child_env_no_scrub(extra):
     )
     env = {"PATH": os.environ["PATH"]}
     env.update(extra)
-    out = subprocess.run(
-        ["bash", str(script)], env=env, capture_output=True, text=True, check=True,
-    ).stdout
+    try:
+        out = subprocess.run(
+            ["bash", str(script)], env=env, capture_output=True, text=True, check=True,
+        ).stdout
+    finally:
+        # t_176572a3: this helper used to leak its dir per call (harness-env-*).
+        shutil.rmtree(d, ignore_errors=True)
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
