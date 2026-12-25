@@ -32,6 +32,15 @@ STATE_DIR = os.path.expanduser("~/.hscc/state")
 PERIODIC_INTERVALS = {
     "dgx": 60, "gateway": 60, "local": 60, "heartbeat": 300,
     "nas": 900, "idle": 300, "workers": 60, "proxy": 60, "engine_wedge": 60,
+    # t_5c2b05c9: memory repair-on-check. Two `python -I -c import` probes
+    # of the launcher-resolved env per tick (the 1076 launcher-truth path);
+    # 900 s matches the nas class — the breakage it catches (a silent
+    # Venv.apply re-sync dropping the hand-installed memori/orchpad
+    # packages) already lasted HOURS undetected, so 15 min is three orders
+    # of magnitude better, at two subprocesses' cost. Repair, when needed,
+    # is the bootstrap installer itself (expensive but rare, and only ever
+    # on the broken path).
+    "memori_env": 900,
     "dispatcher": 60,
     # t_576964d5: post-boot relaunch adjudication. Coarse on purpose — its
     # only real work is one sparkrun boot sweep + health probes per tick, and
@@ -857,6 +866,7 @@ def run_daemon_loop():
     from .stream_silence import check_stream_silence
     from .metrics_history import check_metrics_history
     from .merge_queue import check_merge_queue
+    from . import memori_env as _memori_env_stream
     from .state import now_iso, write_state
     from . import sparkrun_bin
 
@@ -988,6 +998,12 @@ def run_daemon_loop():
         # other stream; the tick never raises and stamps merge_queue.json on
         # every path, so a disabled queue is visibly alive, not dark.
         "merge_queue": check_merge_queue,
+        # t_5c2b05c9: the memory repair-on-check (see memori_env module
+        # docstring). Same supervised-thread machinery as every stream
+        # above; the tick stamps memori_env.json on every path and never
+        # raises, so a host with no launcher env is a visibly-unresolved
+        # stream, not a dark one.
+        "memori_env": _memori_env_stream.check_memori_env,
         # t_110adc1a: the node-pause expiry tick — the seam that makes
         # `hscc node pause --until 2h` a SCHEDULE instead of a note. Same
         # supervised-thread machinery as every stream above; the tick body is in
