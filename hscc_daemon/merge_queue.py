@@ -240,6 +240,11 @@ CI_PENDING_TIMEOUT_KEY = "ci_pending_timeout_s"
 WAITING_MAX_AGE_S = 24 * 3600
 WAITING_MAX_AGE_KEY = "waiting_max_age_s"
 
+#: Rows the red-drop self-heal watch (:func:`_watch_red_dropped`) keeps at
+#: most, newest first. The 24 h budget already ages rows out; this bounds
+#: the ledger against one project whose branch is red forever.
+WATCH_RED_DROPPED_KEPT = 20
+
 #: The gate runs at the daemon's OWN scheduling posture: no `taskpolicy` prefix.
 #:
 #: There used to be one.  The daemon's launchd job set `ProcessType =>
@@ -582,6 +587,15 @@ def _project_state(doc, project):
     # gate drops the PR), so a later failure of the same PR reuses the card
     # instead of cutting a duplicate one.
     ps.setdefault("fix_cards", {})
+    # PRs the queue dropped on a terminal `red-ci` verdict, WATCHED for a
+    # self-heal: `[{pr, card, assignee, branch, head_sha, dropped_at}]`.
+    # The 1076 incident: a 0-step kill graded the pushed head red, the
+    # verdict released the claim, and a green re-run later NOTHING brought
+    # the PR back — every existing self-heal path re-drives only an
+    # IN-FLIGHT claim. The watch re-admits on an UNCHANGED green head only;
+    # a moved head was never gated and stays out (see
+    # :func:`_watch_red_dropped`).
+    ps.setdefault("red_dropped", [])
     ps.setdefault("in_flight", None)
     ps.setdefault("last", None)
     return ps
@@ -3821,6 +3835,8 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
                     f"{resolve_instructions(entry.get('branch'), base)}\n")
                 _finish(None, project, state_path, None, "red-ci", entry,
                         head_sha=pushed_sha, log=log)
+                _record_red_drop(state_path, project, entry, pushed_sha,
+                                 log=log)
                 _handback(entry, cfg, body, handback, gh_runner, log=log,
                           reason="CI red", state_path=state_path,
                           project=project)
@@ -4804,6 +4820,181 @@ def _drain_waiting(project, cfg, *, state_path, git_runner=None,
     return moved
 
 
+def _red_drop_record(entry, head_sha):
+    """One row of the ``red_dropped`` watch, or None when it is unprovable.
+
+    Identity without a SHA cannot be re-checked later, so a red-ci verdict
+    that never learned the head it fell on records NOTHING rather than a
+    watch that would re-admit on faith.
+    """
+    pr = _entry_pr(entry)
+    head_sha = str(head_sha or "")
+    if pr is None or not head_sha:
+        return None
+    return {"pr": pr,
+            "card": entry.get("card"),
+            "assignee": entry.get("assignee"),
+            "branch": entry.get("branch"),
+            "head_sha": head_sha,
+            "dropped_at": _now_iso()}
+
+
+def _record_red_drop(state_path, project, entry, head_sha, *, log=None,
+                     keep=WATCH_RED_DROPPED_KEPT):
+    """Park a red-ci-dropped PR on the self-heal watch.
+
+    Called from every terminal ``red-ci`` exit. Re-reads under the file
+    lock like every other writer, and de-dupes by PR: a re-gated PR that
+    falls red again REPLACES its row (the fresh ``head_sha`` is the one
+    the next tick must match). The list is capped to the newest
+    ``keep`` rows so a chronically red branch cannot grow the ledger
+    forever; a row that ages out is forgotten, exactly as a moved head
+    is (re-adding is then an explicit act).
+    """
+    log = log or (lambda *a, **k: None)
+    record = _red_drop_record(entry, head_sha)
+    if record is None:
+        return
+    pr = record["pr"]
+    with _file_lock():
+        doc = load_state(state_path)
+        ps = _project_state(doc, project)
+        watch = [r for r in (ps.get("red_dropped") or [])
+                 if isinstance(r, dict) and r.get("pr") != pr]
+        watch.append(record)
+        if len(watch) > keep:
+            dropped = watch[:-keep]
+            watch = watch[-keep:]
+            log(f"merge-queue {project}: red-drop watch kept its newest "
+                f"{keep} row(s); forgot "
+                f"{', '.join('#' + str(r.get('pr')) for r in dropped)}",
+                "INFO")
+        ps["red_dropped"] = watch
+        save_state(doc, state_path)
+
+
+def _watch_red_dropped(project, cfg, *, state_path, now_s=None,
+                       gh_runner=None, log=None):
+    """Re-read PRs the queue dropped red; return the ones it re-admitted.
+
+    The 1076 self-heal. An entry returns to the FIFO ONLY when GitHub still
+    reports the head THIS row was dropped on (identity law, the same
+    head-must-equal guard the in-flight re-drive obeys — a stale read is a
+    reason to skip, never a reason to guess) AND the checks on that
+    unchanged head are now green. A human re-ran a killed job and nothing
+    else; the queue's own 1073 capacity re-run only exists INSIDE a live
+    claim, so a PR this function does not re-admit is a PR nobody re-adds.
+
+    Everything else that resolves a row for gets, and FORGETS it:
+
+    * the head moved (an author push, a rebase, anything) — the new head
+      has never been gated, so it stays out and the queue says nothing;
+      re-adding it is an explicit ``merge-queue add``.
+    * the PR is merged or closed — the queue has no claim on it.
+    * the row aged past ``WAITING_MAX_AGE_S`` — the watch is bounded by the
+      same budget the wait list uses, so a permanently-red PR eventually
+      stops costing a ``gh pr view`` every tick.
+
+    Green is read exactly as the drain reads it, so the PR that lands here
+    is the PR the FIFO would have landed anyway: this only moves it back
+    INTO the FIFO. The next tick gates and merges it through the ordinary
+    path; nothing here pushes, gates or merges.
+    """
+    log = log or (lambda *a, **k: None)
+    gh_runner = gh_runner or _default_runner
+    with _file_lock():
+        ps = _project_state(load_state(state_path), project)
+        watch = [dict(r) for r in (ps.get("red_dropped") or [])
+                 if isinstance(r, dict) and _entry_pr(r) is not None]
+    if not watch:
+        return []
+    now_s = now_s if now_s is not None else _epoch(_now_iso())
+    admitted, forgotten = [], []
+    for row in watch:
+        pr = _entry_pr(row)
+        recorded = str(row.get("head_sha") or "")
+        if not recorded:
+            forgotten.append((row, "no recorded head"))
+            continue
+        age_s = _age_seconds(row.get("dropped_at"), now_s)
+        if _waiting_expired(age_s, WAITING_MAX_AGE_S):
+            forgotten.append((row, f"watch budget {_age_span(age_s)}"))
+            continue
+        info = pr_view(cfg["repo"], pr, runner=gh_runner)
+        if not isinstance(info, dict):
+            continue                                   # ask again next tick
+        gone = _pr_gone(info)
+        if gone is not None:
+            forgotten.append((row, gone))
+            continue
+        head = str(info.get("headRefOid") or "")
+        if head != recorded:
+            forgotten.append((row, "head moved"))
+            continue
+        if not _pr_ready(info):
+            continue                                   # still red/pending
+        admitted.append(row)
+    for row, why in forgotten:
+        _forget_red_drop(state_path, project, row, why, log=log)
+    moved = []
+    for row in admitted:
+        if _readmit_red_dropped(state_path, project, row, log=log):
+            moved.append(row["pr"])
+    return moved
+
+
+def _forget_red_drop(state_path, project, row, why, log):
+    """Drop one watch row once its identity or claim is gone."""
+    pr = _entry_pr(row)
+    with _file_lock():
+        doc = load_state(state_path)
+        ps = _project_state(doc, project)
+        watch = ps.get("red_dropped") or []
+        remaining = [r for r in watch
+                     if not (isinstance(r, dict) and r.get("pr") == pr
+                             and str(r.get("head_sha") or "")
+                             == str(row.get("head_sha") or ""))]
+        if len(remaining) != len(watch):
+            ps["red_dropped"] = remaining
+            save_state(doc, state_path)
+            log(f"merge-queue {project}: PR #{pr} left the red-drop watch "
+                f"({why})", "INFO")
+
+
+def _readmit_red_dropped(state_path, project, row, *, log):
+    """Return a green, unchanged-head PR to the FIFO. Idempotent by PR.
+
+    The fresh-read discipline of ``add_to_queue``: a CLI ``add`` or a
+    drain that moved this PR in the meantime wins, and this writes nothing.
+    """
+    pr = _entry_pr(row)
+    with _file_lock():
+        doc = load_state(state_path)
+        ps = _project_state(doc, project)
+        if _hold_of(ps, pr) is not None:
+            return False
+        if (_find_entry(ps["queue"], pr) is not None
+                or _find_entry(ps["waiting"], pr) is not None):
+            return False
+        entry = {
+            "pr": pr,
+            "card": row.get("card"),
+            "assignee": row.get("assignee"),
+            "branch": row.get("branch"),
+            "enqueued_at": _now_iso(),
+            "attempts": 0,
+        }
+        ps["queue"].append(entry)
+        ps["red_dropped"] = [r for r in (ps.get("red_dropped") or [])
+                             if not (isinstance(r, dict)
+                                      and r.get("pr") == pr)]
+        save_state(doc, state_path)
+    log(f"merge-queue {project}: PR #{pr} checks went green on the dropped "
+        f"head {str(row.get('head_sha'))[:12]} — re-admitted to the FIFO "
+        "(no hand-back: this is the 1076 self-heal)", "INFO")
+    return True
+
+
 def _capped_error(error):
     """Cap a retry error while keeping its first line and traceback tail."""
     error = str(error)
@@ -5286,6 +5477,7 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                      "to the reviewer.\n")
         _finish(None, project, state_path, None, "red-ci", entry,
                 head_sha=head_sha, log=log)
+        _record_red_drop(state_path, project, entry, head_sha, log=log)
         _handback(entry, cfg, body, handback, gh_runner, log=log,
                   reason="CI red", state_path=state_path, project=project)
         log(f"merge-queue {project}: PR #{pr} CI red on pushed head "
@@ -6121,6 +6313,20 @@ def tick(*, state_path=None, root=None, registry_path=None,
             if not drained:
                 continue
             doc = load_state(state_path)
+
+            # The 1076 self-heal, on the SAME per-tick cadence as the drain:
+            # a PR the queue dropped on a terminal red-ci has no other way
+            # back — the 1073 capacity re-run only exists inside a live
+            # claim, and auto-enqueue never sees a PR whose card left the
+            # ready set. Contained like the drain: one repo's watch failing
+            # costs that repo this tick only.
+            for name in active:
+                try:
+                    _watch_red_dropped(name, cfgs[name],
+                                       state_path=state_path,
+                                       gh_runner=gh_runner, log=log)
+                except Exception as exc:
+                    _tick_failure(log, result, name, "red-drop watch", exc)
 
             # Auto-enqueue only when this repo's whole FIFO is empty, so a
             # shared repo never stacks new work in front of queued entries.

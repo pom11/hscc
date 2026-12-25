@@ -3934,10 +3934,17 @@ def _red_drop_one_tick(tmp_path, pr, handback_ok=None):
     """
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    green = [{"__typename": "CheckRun", "status": "COMPLETED",
+              "conclusion": "SUCCESS"}]
     red = [{"__typename": "CheckRun", "status": "COMPLETED",
             "conclusion": "FAILURE"}]
+    # The drop rides the SAME 2-read path the existing red-ci test proves:
+    # a green intake read, then a red read on the pushed head. `rollup`
+    # holds every LATER read red too (views are consumed); the caller
+    # flips `gh.rollup = None` for the green transition.
     gh = FakeGh({pr: {"headRefName": pair["branch"],
-                      "headRefOid": pair["head"]}}, rollup=red)
+                      "headRefOid": pair["head"]}},
+                views={pr: [{"statusCheckRollup": green}]}, rollup=red)
     mq.add_to_queue("alpha", pr, card="t_red_drop", assignee="worker",
                     path=_state(tmp_path))
     result = mq.tick(state_path=_state(tmp_path), root=str(tmp_path / "queue"),
