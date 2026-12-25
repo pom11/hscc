@@ -398,7 +398,11 @@ def cmd_stop():
 # plane entrypoint outage must never be representable as "all streams OK".
 _STATUS_STREAMS = ["dgx", "gateway", "local", "heartbeat", "nas", "watchdog",
                    "triggers", "engine_wedge", "dispatcher", "gateway_leak",
-                   "proxy"]
+                   "proxy",
+                   # t_a51cbbed: the disk watermarks. A full volume is the
+                   # one fault that kills EVERY worker class identically and
+                   # leaves no per-stream fingerprint — it earns its own row.
+                   "disk"]
 
 
 def _open_proxy_alarm(proxy_state):
@@ -573,8 +577,18 @@ def cmd_status():
             # the table's FAIL alone buried the 2026-12-21 outage for 1h44m.
             alarm = (_open_proxy_alarm(state)
                      if stream_name == "proxy" else None)
+            # t_a51cbbed: the disk watermark is a NAMED condition, never a
+            # FAIL — the check is healthy, the volume is low. The row names
+            # which watermark is current so `hscc status` reads as the same
+            # episode the daemon log named once.
+            wm = (state.get("watermark") if stream_name == "disk"
+                  and isinstance(state, dict) else None)
             if alarm:
                 row_status = "[error]FAIL (stall alarm)[/error]"
+            elif wm in ("warn", "refuse"):
+                row_status = f"[warn]WARN ({esc(wm)})[/warn]"
+            elif wm == "unknown":
+                row_status = "[warn]UNKNOWN (probe failed)[/warn]"
             elif status_str == "FAIL":
                 row_status = f"[error]{status_str}[/error]"
             elif status_str == "BLOCKED":
@@ -600,6 +614,16 @@ def cmd_status():
                 "(tracked PID dead), the measured recovery is "
                 "`sparkrun proxy stop` then `sparkrun proxy start` with the "
                 "fleet hosts.[/error]")
+
+        # t_a51cbbed: the disk line is printed on EVERY posture, green
+        # included — both watermarks belong on the surface BEFORE they bite
+        # (an operator who first learns the trip points from a red row has
+        # learned them one incident late).
+        disk_state = states.get("disk")
+        if disk_state:
+            from . import disk_pressure as _dp
+            console.print(f"[dim]{esc(_dp.status_detail(disk_state))}[/dim]")
+        console.print()
 
     # GPU LOW-POWER WEDGE (t_b3264d8c): a declared episode gets its OWN
     # named node lines, measured — the 2026-12 incident class ran SEVEN
