@@ -132,6 +132,15 @@ def check_disk_pressure(now=None, free_bytes_fn=None, write_state_fn=None,
         from .state import read_state as read_state_fn  # noqa: PLC0415
     if log_fn is None:
         log_fn = _default_log
+    if now is None:
+        # The daemon loop calls the check with NO arguments
+        # (daemon_ops._run_periodic runs a bare ``check_fn()``); a None `now`
+        # would stamp every episode's start as None forever — the defect the
+        # PR 1110 send-back named. Default to wall-clock UTC (the same
+        # now_iso() every other stream stamp uses) so the stamp always
+        # carries WHEN the episode opened. Injectable for tests.
+        from .state import now_iso as _now_iso  # noqa: PLC0415
+        now = _now_iso()
 
     try:
         free_bytes = free_bytes_fn()
