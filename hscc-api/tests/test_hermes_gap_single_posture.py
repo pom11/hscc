@@ -25,10 +25,12 @@ What counts as a second posture (each caught by its own test below):
   * the owner's skip REASONS — a file that skips with a hermes-capability
     reason without calling the owner has its own wording, and a wording drift is
     how a leg stops telling the operator which import is actually missing;
-  * a file that imports the REAL ``hermes_state`` (so it builds a real
-    ``SessionDB``) without importing the owner — the inverse drift: an ungated
-    real-DB case does not skip on the thin sibling, it goes RED, which the
-    runner's stamp rule calls a regression;
+  * a file that opens a REAL session store — importing the removal-scheduled
+    ``hermes_state`` compat module, or (t_2f46401d re-arm) the 1.0.2 public
+    doors: the ``persistence_assembly`` opener or a write-path dataclass
+    (``NewSession`` / ``NewMessage``) — without importing the owner: the
+    inverse drift — an ungated real-store case does not skip on the thin
+    sibling, it goes RED, which the runner's stamp rule calls a regression;
   * the same drift one capability over: a file that imports the REAL
     ``hermes_cli`` (so it reaches a real hermes symbol) without either seam —
     the owner, or a synthetic module it installs in ``sys.modules`` itself.
@@ -86,19 +88,24 @@ OWNER_PROBES = ("hermes_state_import_error", "require_hermes_state",
                 "persistence_doors_import_error",
                 "require_hermes_persistence_doors")
 
-#: Files that must obtain the gate from the owner (the four real-state-DB
-#: families the audit's roster lists for this leg).
+#: Files that must obtain the gate from the owner — the leg's real-store
+#: families (the audit's roster lists the three gateway files + the resolver;
+#: t_2f46401d adds the two api-leg families that opened stores directly).
 GATED_FILES = ("hscc-api/tests/test_gateway_backfill.py",
                "hscc-api/tests/test_gateway_degraded_tail.py",
                "hscc-api/tests/test_gateway_store_tail.py",
-               "hscc-api/tests/test_session_resolver.py")
+               "hscc-api/tests/test_session_resolver.py",
+               "hscc-api/tests/test_routes_activity.py",
+               "hscc-api/tests/test_routes_sessions_real_storage.py")
 
 #: One entry per capability: what the skip REASON looks like when the owner
 #: writes it. A private copy has to say something, and that something is the
-#: fingerprint.
+#: fingerprint. Capability 1's wording moved with the t_711a587a re-probe —
+#: the probe is a real store OPEN now, so the reason says
+#: "not openable", not "not importable" (kept in sync with hermes_gap.py).
 CAPABILITY_REASONS = (
-    ("hermes_state",
-     "".join(("hermes", "_state not importable on this interpreter"))),
+    ("store open",
+     "".join(("hermes session store ", "not openable on this interpreter"))),
     ("hermes_cli.profiles",
      "".join(("hermes", "_cli.profiles not importable on this interpreter"))),
     ("persistence.conversation doors",
@@ -108,6 +115,16 @@ CAPABILITY_REASONS = (
 
 #: The real session-DB module (assembled: this file sweeps for it).
 REAL_STATE_DB = "".join(("hermes", "_state"))
+#: The 1.0.2 public store doors (assembled for the same reason — t_2f46401d
+#: re-armed this sweep onto them once the last REAL_STATE_DB import retired;
+#: they are its successor, not its exception).
+STORE_ASSEMBLY = "".join(("persistence", "_assembly"))
+STORE_PKG = "".join(("persistence", ".conversation"))
+#: The WRITE-path dataclass names: a file importing one of these builds
+#: rows/sessions against a real store. Read-request names (TranscriptRead,
+#: RecentBrowseQuery) carry no open — capability 3 already owns those, and
+#: they import fine on the thin sibling (measured, t_711a587a).
+STORE_WRITE_NAMES = ("NewSession", "NewMessage")
 #: The real hermes CLI package (assembled for the same reason).
 REAL_CLI = "".join(("hermes", "_cli"))
 #: The owner's module name, as it appears in an import statement.
@@ -146,6 +163,26 @@ def _reaches_real_hermes_cli(tree):
     """
     return [(mod, name) for mod, name in _imports_of(tree)
             if mod == REAL_CLI or mod.startswith(REAL_CLI + ".")]
+
+
+def _opens_real_store_doors(tree):
+    """The public-store-door imports a file performs (module-level or not).
+
+    t_2f46401d re-arm: the pre-port predicate keyed on the removal-scheduled
+    compat module (``REAL_STATE_DB``), whose last import in this leg died with
+    the four t_711a587a-part-2 sites — leaving the rule's antecedent EMPTY.
+    The successor question is not "imports the shim" but "opens a real store":
+    an import of the assembly door (only ``open_persistence(..., eager=True)``
+    reaches the missing deps on the thin sibling — pure imports of the public
+    names all pass there, measured t_711a587a) or of a WRITE-path dataclass
+    (``NewSession`` / ``NewMessage``) is the shape that, ungated, goes RED on
+    the sibling instead of skipping.
+    """
+    return [pair for pair in _imports_of(tree)
+            if pair[0] == STORE_ASSEMBLY
+            or pair[0].startswith(STORE_ASSEMBLY + ".")
+            or (pair[0].startswith(STORE_PKG)
+                and pair[1] in STORE_WRITE_NAMES)]
 
 
 def _callee_name(func):
@@ -203,10 +240,12 @@ def _installs_synthetic_cli(tree):
 def test_the_sweep_sweeps_the_owner_and_the_gated_files():
     """A guard whose predicate is vacuously true is worse than no guard.
 
-    Pins the two things every test below depends on: the owner is in the swept
-    set, and the four real-state-DB files really do import it. If one of them
-    stops importing it, THIS fails before the structural tests can quietly pass
-    on an empty set.
+    Pins three things every test below depends on: the owner is in the swept
+    set, the real-store files really do import it, and the DOOR predicate —
+    re-armed onto the 1.0.2 doors by t_2f46401d — has LIVE REFERENTS among
+    non-owner files. If one GATED_FILE stops importing the owner, or every
+    door import vanishes from the leg, THIS fails before the structural
+    tests can quietly pass on an empty set.
     """
     files = _tracked_py_files()
     assert OWNER in files
@@ -215,6 +254,54 @@ def test_the_sweep_sweeps_the_owner_and_the_gated_files():
         tree = ast.parse((REPO / rel).read_text())
         assert any(mod == OWNER_MODULE for mod, _ in _imports_of(tree)), (
             f"{rel} no longer imports the gate from {OWNER}")
+    referents = [rel for rel in files
+                 if rel != OWNER
+                 and _opens_real_store_doors(ast.parse((REPO / rel).read_text()))]
+    assert referents, (
+        "no non-owner file under the sweep opens a real store any more — the "
+        "re-armed door predicate has no referent left, so it must be deleted, "
+        "not left green on an empty set")
+
+
+def test_the_door_rule_fires_on_the_shape_it_polices():
+    """Anti-vacuity for the door predicate, on source strings not on hope.
+
+    Same idiom as ``test_the_cli_rule_fires_on_the_shape_it_polices`` (the
+    rule that re-armed it, t_2f46401d): the offender shape must MATCH, the
+    seam must SATISFY, a read-request import must NOT match (or capability
+    3's cheaply-importable names would strand every fake-reader case), and
+    the owner itself must still open the door — a capability nobody opens
+    anymore has no business carrying a gate.
+    """
+    offender = ast.parse(f"from {STORE_ASSEMBLY} import open_persistence\n")
+    assert _opens_real_store_doors(offender), (
+        "the bare assembly-door import is EXEMPT — the door rule is "
+        "vacuously green")
+    assert not any(mod == OWNER_MODULE for mod, _ in _imports_of(offender))
+
+    write_dc = ast.parse(f"from {STORE_PKG}.sessions import NewSession\n")
+    assert _opens_real_store_doors(write_dc), (
+        "a write-path dataclass import no longer counts as opening a real "
+        "store — the second half of the predicate is dead")
+
+    read_only_shape = ast.parse(
+        f"from {STORE_PKG}.messages import TranscriptRead\n"
+        f"from {STORE_PKG}.sessions import RecentBrowseQuery\n")
+    assert not _opens_real_store_doors(read_only_shape), (
+        "read-request names match the door rule — the fake-reader cases "
+        "(capability 3's own) would be over-gated")
+
+    gated = ast.parse(
+        f"from {OWNER_MODULE} import require_hermes_state\n"
+        f"from {STORE_ASSEMBLY} import open_persistence\n")
+    assert _opens_real_store_doors(gated)
+    assert any(mod == OWNER_MODULE for mod, _ in _imports_of(gated)), (
+        "the seam no longer satisfies the rule it exists to satisfy")
+
+    owner = ast.parse((REPO / OWNER).read_text())
+    assert _opens_real_store_doors(owner), (
+        f"{OWNER} no longer opens the real store itself, so the capability "
+        "this rule polices has no owner left to compare against")
 
 
 # --------------------------------------------------------------------------- #
@@ -293,15 +380,27 @@ def test_no_other_file_skips_with_a_hermes_capability_reason():
         "(call the probe instead):\n" + "\n".join(hits))
 
 
-def test_every_file_that_touches_a_real_hermes_state_db_gates_through_owner():
-    """The inverse drift: an ungated real-``SessionDB`` case goes RED, not soft.
+def test_every_file_that_opens_a_real_store_gates_through_owner():
+    """The inverse drift: an ungated real-store case goes RED, not soft.
 
-    A file that imports the real ``hermes_state`` builds a real session DB, and
-    on the thin sibling that import cannot succeed — so if the file does not
-    also import the owner it has no gate, and the leg loses its "a FAILED in a
-    sibling leg is a regression" property. ``_FakeSessionDB`` stand-ins
-    (``test_routes_sessions``, ``test_routes_activity``) never import the real
-    module, so they are correctly absent rather than exempted.
+    TWO predicates answer "does this file open a real store?":
+    ``REAL_STATE_DB`` (the removal-scheduled compat module — still policed
+    until hermes v1.3.0 retires it, so a re-introduction is caught, not
+    blessed) and ``_opens_real_store_doors`` (its 1.0.2-successor surface:
+    the assembly door or a write-path dataclass). Either one means the
+    work only succeeds on an interpreter that can run hermes' runtime — so
+    a file carrying it without importing the owner has no gate, and the leg
+    loses its "a FAILED in a sibling leg is a regression" property.
+
+    t_2f46401d re-armed this rule when the four last-shim sites died: the
+    shim half's antecedent had become empty on its own, but a rule that
+    quietly sweeps nothing reads as coverage — so the door half is
+    anti-vacuity-pinned twice over, by
+    ``test_the_sweep_sweeps_the_owner_and_the_gated_files`` (live referents)
+    and ``test_the_door_rule_fires_on_the_shape_it_polices`` (the synthetic
+    offender, the read-name non-hit, and the owner still owning the door).
+    Pure ``_Fake*`` stand-ins import no door and no shim — correctly absent
+    rather than exempted.
     """
     offenders = []
     for rel in _tracked_py_files():
@@ -309,14 +408,15 @@ def test_every_file_that_touches_a_real_hermes_state_db_gates_through_owner():
             continue
         tree = ast.parse((REPO / rel).read_text())
         pairs = list(_imports_of(tree))
-        needs_gate = any(mod == REAL_STATE_DB for mod, _ in pairs)
+        needs_gate = (any(mod == REAL_STATE_DB for mod, _ in pairs)
+                      or bool(_opens_real_store_doors(tree)))
         has_gate = any(mod == OWNER_MODULE for mod, _ in pairs)
         if needs_gate and not has_gate:
             offenders.append(rel)
     assert not offenders, (
-        "these files build a real hermes_state.SessionDB without the shared "
-        f"gate (they will FAIL, not skip, on a thin interpreter): "
-        f"{offenders} — import the probe from {OWNER}")
+        "these files open a real session store (shim door or 1.0.2 door) "
+        f"without the shared gate (they will FAIL, not skip, on a thin "
+        f"interpreter): {offenders} — import the probe from {OWNER}")
 
 
 def test_every_file_that_reaches_real_hermes_cli_carries_the_seam():

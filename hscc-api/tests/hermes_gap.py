@@ -4,8 +4,11 @@ t_b66740cd).
 
 THREE capabilities, one module, one posture each way:
 
-* ``require_hermes_state()`` — can this interpreter build a real
-  ``hermes_state.SessionDB`` (the gateway / session-resolver family);
+* ``require_hermes_state()`` — can this interpreter OPEN a real session
+  store through the 1.0.2 public doors (the gateway / session family;
+  t_711a587a re-probed it from "imports the compat shim" to "a real eager
+  open" — the shim it is named after is itself removal-scheduled and no
+  longer imported anywhere on this leg);
 * ``require_hermes_profile_library()`` — can this interpreter reach
   ``hermes_cli.profiles`` at all (the ``HSCC_API_PROFILES_ROOT`` family in
   ``test_profile_root.py``);
@@ -20,9 +23,11 @@ a capability probe, never ``sys.version_info``, and a real ``pytest.skip()``
 carrying the import error itself.
 
 The suite's real-state-DB tests (``test_gateway_store_tail``,
-``test_session_resolver``) build a genuine ``hermes_state.SessionDB``, which
-needs HERMES' own runtime deps in the *test* interpreter — ``hermes_state``
-pulls ``hermes_yaml``, which pulls ``ruamel.yaml``.
+``test_session_resolver``) build a genuine session store through the public
+doors, which needs HERMES' own runtime deps in the *test* interpreter — the
+eager open reaches ``hermes_yaml -> ruamel.yaml`` at call time (measured,
+t_711a587a), which is why the probe performs that open rather than an
+import.
 
 ``scripts/run_tests.sh`` selects its interpreter through ``HSCC_TEST_PY`` and the
 sanctioned sibling (``~/miniconda3/envs/p313/bin/python``) is deliberately a thin

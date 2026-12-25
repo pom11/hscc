@@ -63,7 +63,11 @@ PY="${HSCC_TEST_PY:-$HOME/.hermes/hermes-agent/venv/bin/python}"
 #                                        through) / require_hermes_cli_config_writer
 #                                        (``hermes_cli.config``: the round-trip
 #                                        writer generator.py delegates to)
-#   hscc-api      tests/hermes_gap.py    require_hermes_state (SessionDB) /
+#   hscc-api      tests/hermes_gap.py    require_hermes_state (a real session
+#                                        store OPEN through the 1.0.2 public
+#                                        doors — the SessionDB shim it was
+#                                        named for is retired on this leg,
+#                                        t_711a587a) /
 #                                        require_hermes_profile_library
 #                                        (``hermes_cli.profiles``: resolver +
 #                                        writer, test_profile_root.py) /
