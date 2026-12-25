@@ -38,7 +38,7 @@ Scope decisions (stated, not hidden):
 
   * The sweep is ``hscc-api/tests/*.py`` — the leg the owner belongs to. The
     other legs have their own owners (``hscc_daemon/tests/real_hermes.py``,
-    ``hscc-project/tests/test_session_discovery.py::_require_hermes_state``) and
+    ``hscc-project/tests/hermes_gap.py``) and
     ``scripts/run_tests.sh``'s roster block above is the authority for who owns
     what; ``test_the_live_roster_...`` pins that block against the code.
   * ``hscc-roles/tests/test_profile_root_assert.py`` once carried its own
@@ -457,7 +457,7 @@ def test_the_live_roster_in_the_runner_names_exactly_the_probes_that_exist():
     # ``require_*`` / ``_require_*`` names the roster block advertises as gates.
     advertised = set(re.findall(r"\b_?require_[a-z_]+\b", roster))
     owners = (OWNER, "hscc_daemon/tests/real_hermes.py",
-              "hscc-project/tests/test_session_discovery.py",
+              "hscc-project/tests/hermes_gap.py",
               # This leg's guard does not police another leg's probe modules, so
               # an hscc-roles gate the roster advertises would otherwise read here
               # as "a gate no probe owner defines". Its own guard

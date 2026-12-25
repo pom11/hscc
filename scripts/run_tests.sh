@@ -55,7 +55,11 @@ PY="${HSCC_TEST_PY:-$HOME/.hermes/hermes-agent/venv/bin/python}"
 #
 #   hscc_daemon   tests/real_hermes.py   require_real_hermes /
 #                                        real_predicate_or_skip
-#   hscc-project  tests/test_session_discovery.py::_require_hermes_state,
+#   hscc-project  tests/hermes_gap.py    require_hermes_state (a REAL eager
+#                                        store-open through the 1.0.2 doors,
+#                                        t_711a587a — pure imports pass on
+#                                        the thin sibling; only the open
+#                                        reaches the missing dep) /
 #                 tests/test_mcp_server.py::_hermes_kanban_error
 #   hscc-roles    tests/hermes_gap.py    require_hermes_cli_profiles (hermes'
 #                                        own profile resolver — what

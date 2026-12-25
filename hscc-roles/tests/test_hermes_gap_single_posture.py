@@ -34,7 +34,8 @@ Scope decisions (stated, not hidden):
 
   * The sweep is ``hscc-roles/tests/*.py``. ``hscc-api/tests`` has its own owner
     and its own guard; ``hscc_daemon`` has ``tests/real_hermes.py``;
-    ``hscc-project`` has ``_require_hermes_state`` in its own file. Who owns what
+    ``hscc-project`` has its own ``tests/hermes_gap.py`` (t_09ef54c3 folded its
+    two private gate copies into it). Who owns what
     is ``scripts/run_tests.sh``'s roster block, and ``test_the_live_roster_...``
     pins that block against the code from BOTH directions.
   * ``generator.py`` / ``rolelib.py`` are out of scope: they are PRODUCTION code,
@@ -73,7 +74,7 @@ SWEEP_ROOT = "hscc-roles/tests"
 ALL_OWNERS = (OWNER,
               "hscc-api/tests/hermes_gap.py",
               "hscc_daemon/tests/real_hermes.py",
-              "hscc-project/tests/test_session_discovery.py",
+              "hscc-project/tests/hermes_gap.py",
               # hscc-cluster grew its own probe module and its own guard in
               # t_b884497b, so its gates are advertised by the block and defined
               # by ITS owner, not here. The pin stays roster-vs-owners, not a
