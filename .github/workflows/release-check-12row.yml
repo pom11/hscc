@@ -1,0 +1,72 @@
+name: release-check-12row
+
+# The 12-row release check (docs/design/2026-12-24-nested-projects.md,
+# "Full check (release blocker)"), executed by scripts/release_check.py.
+#
+# WHY THIS IS ITS OWN WORKFLOW. The 12-row table is not the pytest gate: it
+# installs RELEASED artifacts into throwaway homes, runs bootstrap twice /
+# killed / rolled back, and asserts byte-identity of user state. It is hours
+# of work, it needs network to fetch tag tarballs, and a PR that edits one
+# plugin must not pay for it. It runs ON DEMAND and on a SCHEDULE — a
+# release-window step the human triggers, exactly as the design intends
+# ("release blocker" = blocked-for-you, not blocked-from-you).
+#
+# MACHINES. Every row runs on macOS AND ubuntu, per the design's law; the
+# matrix exists so "verified on macOS only" cannot happen quietly. Rows
+# print their own evidence lines; the job log IS the release evidence and is
+# kept un-trimmed (no -q anywhere).
+#
+# POSTURE. The run executes the 2.23.0 gate rows (2,3,4,5,6,9,11) by default;
+# a non-green blocker reddens the job — the script's exit code is the gate,
+# this file adds no second policy. `rows=all` runs the full table (rows
+# 1,7,8,10,12 report but do not decide until 2.24.0).
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: "rows to run: empty=gate rows, or e.g. 1,4 / all"
+        required: false
+        default: ""
+      current-tag:
+        description: "release under review (default: latest tag)"
+        required: false
+        default: ""
+  schedule:
+    # Weekly pre-window run so a release window never meets a first-run row.
+    # It reports; the release window itself re-runs via workflow_dispatch.
+    - cron: "0 3 * * 6"
+
+permissions:
+  contents: read
+
+jobs:
+  rows:
+    runs-on: ${{ matrix.os }}
+    # The harness installs artifacts, fetches tarballs and builds a venv;
+    # a full gate pass is well over the default 10 min.
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: uv (fabricated-venv builder)
+        run: |
+          python -m pip install --quiet uv
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: run rows (evidence printed, nothing trimmed)
+        env:
+          ROWS: ${{ github.event.inputs.rows }}
+          CURRENT_TAG: ${{ github.event.inputs.current-tag }}
+        run: |
+          ARGS=""
+          [ -n "$ROWS" ] && [ "$ROWS" != "all" ] && ARGS="--rows $ROWS"
+          [ "$ROWS" = "all" ] && ARGS="--all"
+          [ -n "$CURRENT_TAG" ] && ARGS="$ARGS --current-tag $CURRENT_TAG"
+          python scripts/release_check.py $ARGS \
+            --cache "${{ runner.temp }}/hscc-release-check"
