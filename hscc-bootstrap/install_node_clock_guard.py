@@ -186,18 +186,30 @@ count_rtcsync() {
   say "$n"
 }
 
+dropin_want() { printf '%s' "__DROPIN_B64__" | base64 -d; }
+
 emit_state() {
   say "HSCC_CHRONYD: $(command -v chronyd || true)"
   say "HSCC_CHRONY_ENABLED: $(is_enabled "$UNIT_CH")"
   say "HSCC_CHRONY_ACTIVE: $(is_active "$UNIT_CH")"
   say "HSCC_TIMESYNCD_ENABLED: $(is_enabled "$UNIT_TS")"
   say "HSCC_TIMESYNCD_ACTIVE: $(is_active "$UNIT_TS")"
-  [ -f "$DROPIN_PATH" ] && say "HSCC_DROPIN_PRESENT: 1" || say "HSCC_DROPIN_PRESENT: 0"
+  if [ -f "$DROPIN_PATH" ]; then
+    say "HSCC_DROPIN_PRESENT: 1"
+    if [ "$(cat "$DROPIN_PATH")" = "$(dropin_want)" ]; then
+      say "HSCC_DROPIN_MATCH: 1"
+    else
+      say "HSCC_DROPIN_MATCH: 0"
+    fi
+  else
+    say "HSCC_DROPIN_PRESENT: 0"
+    say "HSCC_DROPIN_MATCH: 0"
+  fi
   say "HSCC_RTCSYNC_ACTIVE: $(count_rtcsync)"
 }
 
 write_dropin() {
-  WANT=$(printf '%s' "__DROPIN_B64__" | base64 -d)
+  WANT=$(dropin_want)
   if [ -f "$DROPIN_PATH" ] && [ "$(cat "$DROPIN_PATH")" = "$WANT" ]; then
     return 1   # already ours, byte for byte — no write
   fi
@@ -215,10 +227,27 @@ write_dropin() {
 case "$MODE" in
   state) emit_state; say "HSCC_RC: 0"; exit 0 ;;
   install)
+    # Early scan — the no-op path. Everything below only runs for a node that
+    # genuinely needs changing, so a node guarded BY HAND (chrony running,
+    # timesyncd masked, rtcsync commented, but no managed drop-in of ours)
+    # exits here with ZERO writes and zero mutations. The managed drop-in is
+    # thus a marker that this layer CHANGED something; the durable guarantee
+    # against a package refresh re-un-commenting rtcsync is this scan itself,
+    # which every bootstrap runs.
+    if command -v chronyd >/dev/null 2>&1; then HASD=1; else HASD=; fi
+    TS_EN0=$(is_enabled "$UNIT_TS")
+    if [ -n "$HASD" ] \
+       && { [ "$TS_EN0" = "masked" ] || [ "$TS_EN0" = "not-found" ]; } \
+       && [ "$(count_rtcsync)" -eq 0 ] \
+       && [ "$(is_enabled "$UNIT_CH")" = "enabled" ] \
+       && [ "$(is_active "$UNIT_CH")" = "active" ]; then
+      say "HSCC_ACTION: unchanged"
+      emit_state; say "HSCC_RC: 0"; exit 0
+    fi
     ACTIONS=""
     CFG_CHANGED=0
     # 1. the time source itself
-    if ! command -v chronyd >/dev/null 2>&1; then
+    if [ -z "$HASD" ]; then
       OUT=$(sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y chrony 2>&1) \
         || fail 7 "apt-get install chrony failed: $OUT"
       ACTIONS="$ACTIONS install-chrony"
@@ -337,6 +366,7 @@ def _state_from(lines: Dict[str, str]) -> Dict[str, Any]:
         "timesyncd_enabled": lines.get("HSCC_TIMESYNCD_ENABLED", ""),
         "timesyncd_active": lines.get("HSCC_TIMESYNCD_ACTIVE", ""),
         "dropin_present": lines.get("HSCC_DROPIN_PRESENT") == "1",
+        "dropin_match": lines.get("HSCC_DROPIN_MATCH") == "1",
         "rtcsync_active": int(raw) if raw.isdigit() else None,
     }
 
@@ -369,24 +399,31 @@ def guard_problems(state: Dict[str, Any]) -> List[str]:
 
 
 def planned_actions(state: Dict[str, Any]) -> List[str]:
-    """The write steps the install script WOULD run for *state* (mirror of
-    its branches, for the dry-run plan and the guard message)."""
+    """The write steps the install script WOULD run for *state* (exact mirror
+    of its branches, incl. the early scan-exit: a guarded node has NO plan)."""
+    ts = state.get("timesyncd_enabled", "")
+    if (state.get("chronyd_path")
+            and ts in ("masked", "not-found")
+            and not (state.get("rtcsync_active") or 0)
+            and state.get("chrony_enabled") == "enabled"
+            and state.get("chrony_active") == "active"):
+        return []  # the script's early scan: unchanged, zero writes
     acts: List[str] = []
     if not state.get("chronyd_path"):
         acts.append("apt-get install -y chrony")
-    ts = state.get("timesyncd_enabled", "")
     if ts not in ("masked", "not-found"):
         acts.append(f"systemctl disable --now {TIMESYNCD_UNIT} && systemctl mask {TIMESYNCD_UNIT}")
     n = state.get("rtcsync_active") or 0
     if n > 0:
         acts.append(f"comment out {n} active rtcsync directive(s) in {MAIN_CONF} / {CONF_D}/*.conf")
-    if (ts not in ("masked", "not-found")) or n > 0:
+    writes_cfg = n > 0 or not state.get("dropin_match")
+    if not state.get("dropin_match"):
         acts.append(f"write {DROPIN_PATH}")
     if state.get("chrony_enabled") != "enabled":
         acts.append(f"systemctl enable {CHRONY_UNIT}")
     if state.get("chrony_active") != "active":
         acts.append(f"systemctl start {CHRONY_UNIT}")
-    elif acts:
+    elif writes_cfg:
         acts.append(f"systemctl restart {CHRONY_UNIT}")
     return acts
 
