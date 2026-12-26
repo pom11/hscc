@@ -67,6 +67,12 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle-but-
     # healthy enforcer.
     "kanban_enforce": 60,
+    # t_2ce24614 (C3): managed-env republish watchdog. 60 s is plenty — the event it
+    # names (facts.json selection change) stands until healed, and the alert is latched
+    # per transition, so a faster cadence buys nothing but earlier first-alert latency.
+    # The tick is pure reads (one small JSON + two probe subprocesses ONLY on a
+    # transition) and stamps on every path.
+    "env_republish": 60,
     # GAP-B-6 (t_2039a319): the two loops the daemon runs OUTSIDE the CHECKS
     # table — pipeline_watchdog (lifecycle.py) and trigger_engine (trigger.py),
     # each with its own dedicated thread in run_daemon_loop. Their cadences used
@@ -752,6 +758,7 @@ def run_daemon_loop():
     from . import orch_waker
     from . import main_wakeups
     from . import kanban_pause
+    from . import env_republish
     from . import node_pause_exec
     from . import gateway_leak
     from .proxy_stall import check_proxy_stall
@@ -860,6 +867,10 @@ def run_daemon_loop():
         # _run_supervised_periodic thread (error isolation + respawn), and its
         # stamp file feeds the same per-stream staleness math in verify.
         "kanban_enforce": kanban_pause.check_kanban_enforce,
+        # t_2ce24614 (C3): the managed-env republish watchdog. Same machinery: its own
+        # supervised thread, stamps state/env_republish.json on every path, never raises.
+        # One named alert per selection transition (see env_republish docstring).
+        "env_republish": env_republish.check_env_republish,
         # t_fc6926fe (incident 2026-11-02): the held-stream proxy STALL
         # watchdog. Same supervised machinery as every stream above — its own
         # _run_supervised_periodic thread and the same per-stream staleness
