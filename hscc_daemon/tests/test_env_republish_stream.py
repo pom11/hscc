@@ -98,6 +98,10 @@ def test_dead_probe_names_the_heal_and_uses_both_witnesses(sealed):
     body = notes[0][1]
     assert "memori=dead" in body and "orchpad=dead" in body
     assert "ensure_memori_sdk.py --apply" in body
+    # 1116 alert-text law: an operator reading this alert must learn the
+    # daemon repairs it THEMSELVES within 15 min (1115 repairs, 1116
+    # reports) — the manual command alone left the auto-heal invisible.
+    assert "automatic" in body and "within 15 min" in body
     probed = [call[-1] for call in run.calls]
     assert probed == ["import memori.embeddings", "import orchpad"]
 
