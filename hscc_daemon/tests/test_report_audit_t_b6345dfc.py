@@ -317,7 +317,8 @@ class TestPersistence:
     def test_round_trip_across_process_boundaries(self, tmp_path):
         # Same-process write→read is only half the contract: the counters
         # are read by the NEXT `hscc status` run, a fresh process. Prove it
-        # through a real subprocess with only PYTHONPATH pointing home.
+        # through a real subprocess whose only route home is the inserted
+        # repo path (no cwd help).
         import subprocess
         import sys
         from hscc_daemon import report_audit as ra
@@ -325,16 +326,26 @@ class TestPersistence:
         assert ra.save_counters(
             {"nas": {"misses": 2, "since": "s", "reason": "r"}},
             path=str(target)) is True
+        # ra.__file__ is <repo>/hscc_daemon/report_audit.py: TWO dirnames
+        # land on the repo root, the import home of `hscc_daemon`. A third
+        # dirname lands on the repo's PARENT and the child import dies
+        # with ModuleNotFoundError (standalone-leg invocation, 2026-12-26).
         repo = os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.abspath(ra.__file__))))
+            os.path.abspath(ra.__file__)))
         probe = (
             "import json,sys;"
             "sys.path.insert(0, %r);"
             "from hscc_daemon import report_audit;"
             "print(json.dumps(report_audit.load_counters(sys.argv[1])))" % repo
         )
+        # cwd must NOT be the repo: a child started from the repo root
+        # imports hscc_daemon from its cwd and never exercises the
+        # inserted path (measured: the leg ran green from the repo root
+        # with a path one dirname too deep). Neutral cwd keeps the probe
+        # honest about what the insert is for.
         cp = subprocess.run([sys.executable, "-B", "-c", probe, str(target)],
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=60,
+                            cwd=str(tmp_path))
         assert cp.returncode == 0, cp.stderr
         assert json.loads(cp.stdout) == {
             "nas": {"misses": 2, "since": "s", "reason": "r"}}
