@@ -176,6 +176,58 @@ if [ -n "${HOME:-}" ]; then
   mkdir -p "$FASTEMBED_CACHE_DIR" 2>/dev/null || true
 fi
 
+# ━━━ raise the fd soft ceiling toward the hard one (t_09d7936c) ─────────────
+# WHY. The merge queue's gate is spawned by the hscc daemon, which inherits
+# launchd's SOFT RLIMIT_NOFILE — `launchctl limit maxfiles` is 256/unlimited on
+# this host — while an operator/worker interactive shell carries a 4096 soft.
+# A leg's fd pressure is per-process and cumulative, and the `hscc_daemon` leg
+# runs ~5.9k spawn-heavy cases, so the same tree can go green from a worker
+# shell (soft 4096) and hit EMFILE inside the queue's 256. Measured, kept as
+# raw evidence (.gate-tails/hscc/pr1116-attempt1-20261226T034650.txt): 1 F at
+# 89 %, ~200 cascading E, and pytest itself dying at sessionfinish inside
+# `_pytest/tmpdir.py::cleanup_dead_symlinks` — `OSError: [Errno 24] Too many
+# open files` — which is why the red rc=1 carried no FAILED line for the
+# digest to anchor on: the short summary never got to print.
+# WHY THE RUNNER. Same argument as the HOME seal and the board-pin scrub
+# below: this is runner-level env normalisation — a monkeypatch cannot reach
+# leg children, and the fix must cover EVERY caller's posture, not just the
+# shell that happens to type first. Best-effort by design (fleet rule): a
+# refused raise keeps today's posture and never fails the gate.
+# CONTRACT (pinned by scripts/tests/test_run_tests_fd_ceiling.py):
+#   a numeric soft below the goal is raised to min(hard, 10240); an
+#   "unlimited"/numeric hard and a refused/no-op raise change nothing; and a
+#   raise that actually moves the limit prints exactly one `fd ceiling:` line,
+#   so a reader of a redirected gate log can attribute the leg outcomes to the
+#   fd posture they ran under (the same honesty rule as `HOME seal:`).
+# NOTE `-Sn`, never bare `-n`: on this bash a bare `ulimit -n V` sets soft AND
+# hard, so a raise to 10240 would permanently cap the leg's hard limit too —
+# and a lowered hard can never be raised back (measured: `ulimit -n 256` in a
+# 4096/unlimited shell leaves 256/256, unraisable even to the original
+# unlimited). This block may only ever RAISE the soft toward the hard, never
+# move the hard.
+FD_GOAL=10240
+FD_SOFT="$(ulimit -Sn 2>/dev/null || true)"
+FD_HARD="$(ulimit -Hn 2>/dev/null || true)"
+case "$FD_SOFT" in
+  ''|*[!0-9]*) ;;  # unlimited or an unparseable shape: leave it alone
+  *)
+    FD_WANT="$FD_GOAL"
+    case "$FD_HARD" in
+      ''|*[!0-9]*) ;;                        # unlimited hard: aim at the goal
+      *) [ "$FD_HARD" -lt "$FD_WANT" ] && FD_WANT="$FD_HARD" ;;
+    esac
+    if [ "$FD_WANT" -gt "$FD_SOFT" ] 2>/dev/null; then
+      if ulimit -Sn "$FD_WANT" 2>/dev/null; then
+        echo "fd ceiling: RLIMIT_NOFILE soft ${FD_SOFT} -> $(ulimit -Sn) (hard=${FD_HARD}, goal=${FD_GOAL})"
+      else
+        echo "fd ceiling: raise of soft ${FD_SOFT} to ${FD_WANT} refused — running at the existing limit"
+      fi
+    fi
+    ;;
+esac
+# fd-ceiling block end — extraction sentinel for
+# scripts/tests/test_run_tests_fd_ceiling.py; keep this line, do not reword it.
+
 # ━━━ roster-wide HOME seal for every leg (t_2b2a6c3b) ━━━━━━━━━━━━━━━━━━━━━━━
 # WHY. A leg that resolves a default path through ``~`` reads the OPERATOR's
 # machine, passes locally, and is red (or silently skipped) on a CI runner whose
