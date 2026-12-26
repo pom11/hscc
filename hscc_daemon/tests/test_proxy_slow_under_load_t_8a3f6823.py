@@ -107,6 +107,10 @@ def _rig(tmp_hfcc_dir, monkeypatch, *, metrics=None):
         raise AssertionError(
             f"test guard: real _proxy_signal called for pid {pid} sig {sig}")
     monkeypatch.setattr(health, "_proxy_signal", _no_real_signal)
+    # 4242 is a stub, but the relaunch path asks the OS whether it is alive:
+    # on a host that happens to run a real pid 4242 the test then reached the
+    # signal guard above. Tests that need a live pid override this.
+    monkeypatch.setattr(health, "_proc_alive", lambda pid: False)
 
     def fetch(url, timeout=4):
         for node, m in (metrics or {}).items():

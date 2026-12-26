@@ -1162,6 +1162,21 @@ class _FakeSubprocess:
         ))
 
 
+@pytest.fixture(autouse=True)
+def _sealed_memori_db(tmp_path, monkeypatch):
+    """Pin the memori store to a path that never exists (t_d1276904).
+
+    ``memory_capture.resolve_db`` reads ``HSCC_MEMORI_DB_PATH`` at CALL time;
+    unsealed, a cmd_status test on the operator's own box would resolve the
+    LIVE ``~/.hermes/memori_byodb.db``, print the memory-capture line, and
+    break the status byte-comparison pins — the exact environment-flakiness
+    class the twin-scan ``_SCAN_OVERRIDE`` pin exists for. Tests that want a
+    store set the env var themselves to a seeded tmp_path db.
+    """
+    monkeypatch.setenv("HSCC_MEMORI_DB_PATH",
+                       str(tmp_path / "memori-sealed-absent.db"))
+
+
 @pytest.fixture
 def tmp_hfcc_dir(tmp_path):
     """Return a path to use as HSCC_DIR / state dir for a single test."""

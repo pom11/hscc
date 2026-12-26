@@ -98,6 +98,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_main_cli.py",
                 "hscc_daemon/tests/test_main_cli_tmux_fence_t_251cd84f.py",
                 "hscc_daemon/tests/test_markup_escape.py",
+                "hscc_daemon/tests/test_memory_capture.py",
                 "hscc_daemon/tests/test_merge_queue.py",
                 "hscc_daemon/tests/test_merge_queue_landing_wake.py",
                 "hscc_daemon/tests/test_metrics_history.py",
