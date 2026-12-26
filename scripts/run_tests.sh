@@ -386,7 +386,12 @@ HEARTBEAT_SECONDS="${HSCC_LEG_HEARTBEAT_SECONDS:-30}"
 # `.github/scripts` is registered for the same reason and by the same argument
 # (t_9a4b7687): it is CI tooling, not a deployed plugin, and its tests are the
 # only thing that executes the address-guard workflow's real step script.
-DIRS=(hscc-bootstrap hscc-commands hscc-roles hscc-cluster hscc-project hscc_daemon sparkrun-hermes hscc-api memori_byodb scripts .github/scripts comfyui-sparkrun)
+# `memori_cloud` joined for the same reason the plugins do, and had to: it is a
+# deployed plugin (install_payload.DEFAULT_PAYLOAD) with its own tests dir, and
+# before t_186a93f5 it had no leg at all — nothing in the roster collected the
+# cloud provider, so its suite was unreachable from the canonical runner and
+# every `ALL GREEN` stamp silently excluded it.
+DIRS=(hscc-bootstrap hscc-commands hscc-roles hscc-cluster hscc-project hscc_daemon sparkrun-hermes hscc-api memori_byodb memori_cloud scripts .github/scripts comfyui-sparkrun)
 
 # ━━━ leg selection — HSCC_TEST_LEGS (t_23bf61f3) ━───────────────────────────
 # WHY THIS EXISTS. The roster above is the repo's only test gate, and until this
