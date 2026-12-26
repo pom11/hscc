@@ -139,6 +139,9 @@ def _rig(tmp_hfcc_dir, monkeypatch, *, completion=None, backend=None,
             f"test guard: real _proxy_signal called for pid {pid} sig {sig} "
             "— stub liveness like the other rigs do")
     monkeypatch.setattr(health, "_proxy_signal", _no_real_signal)
+    # The stubbed pid must not be looked up in the OS: a host that happens to
+    # run a real process with that number would reach the guard above.
+    monkeypatch.setattr(health, "_proc_alive", lambda pid: False)
     health.reset_proxy_verdict_memory()
     return {"logs": logs, "run_cmd": calls}
 
