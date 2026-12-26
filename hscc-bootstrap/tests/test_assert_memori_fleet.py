@@ -84,6 +84,11 @@ def _green_home(tmp_path):
 
 def _verify(home, **kw):
     envs = kw.pop("envs", ["/venv/bin/python"])
+    # Hermetic seal: these trees carry synthetic stub plugins, so pin the
+    # payload source to a path that cannot exist under tmp_path — otherwise
+    # the F1/F2 payload compare would resolve the REAL repo checkout and
+    # every fixture here would read as payload-stale.
+    kw.setdefault("payload_source", home / "no-payload-source")
     report = amf.verify(home, envs=envs, **kw)
     return report
 
@@ -196,7 +201,8 @@ def test_live_recall_faces(tmp_path):
     _profile(missing, "hscc-orch")
     _plugin(missing, "root", {"x.py": "1"})
     _plugin(missing, "hscc-orch", {"x.py": "1"})
-    rep = amf.verify(missing, run=FakeRunner(), envs=["/p"])
+    rep = amf.verify(missing, run=FakeRunner(), envs=["/p"],
+                     payload_source=missing / "no-payload-source")
     assert rep["recall"]["status"] == "db-missing" and not rep["ok"]
 
 

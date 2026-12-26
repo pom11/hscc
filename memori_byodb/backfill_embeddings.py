@@ -16,7 +16,6 @@ Python that has the memori SDK (a Hermes environment).
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import os
 import sqlite3
@@ -86,6 +85,18 @@ def backfill(conn: sqlite3.Connection, embed: Callable[[list[str], str], list[li
     return report
 
 
+def _apply_backup(db: Path) -> Path:
+    """AUDIT-memori-plugin F3: the CLI used to inline its own second-
+    granularity sibling name with NO collision guard — a second --apply
+    within one wall second silently OVERWROTE the first snapshot, and it
+    skipped curation's integrity gate and grew unpruned siblings. One
+    single-source path now: curation._make_backup (collision-safe µs name,
+    verified fail-closed, keep-newest-N retention)."""
+    from . import curation
+
+    return curation._make_backup(db)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--db", help="SQLite DB (default: the plugin's configured DB)")
@@ -108,12 +119,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = backfill(conn, embed, args.model, apply=False, all_rows=args.all)
         if args.apply and report["to_embed"]:
-            # sqlite's online backup, not a file copy: the gateway may hold the
-            # DB open, and a copied file would miss what still sits in its -wal.
-            # Only when there is something to write, so a repeated run is cheap.
-            backup = db.with_name(f"{db.name}.bak-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}")
-            with sqlite3.connect(str(backup)) as dest:
-                conn.backup(dest)
+            # sqlite's online backup (a copied file would miss what still
+            # sits in a live -wal), made VERIFIED and collision-safe by
+            # curation's single-source path — never overwrite a prior
+            # snapshot, never write past an unverified backup.
+            backup = _apply_backup(db)
             report = backfill(conn, embed, args.model, apply=True, all_rows=args.all)
     finally:
         conn.close()
