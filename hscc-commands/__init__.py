@@ -767,11 +767,87 @@ def cmd_cluster_reboot(raw_args):
     return "\n".join(lines)
 
 
+# ── kernel/nvidia refusal gate (t_6d026956) ─────────────────────────────────
+#
+# A plain `apt-get -y upgrade` happily pulls a NEW kernel while the matching
+# nvidia module/dkms package for that kernel lags in the archive — the node
+# reboots into the new kernel and comes back with no GPU. Gate: simulate the
+# transaction on every node first; if a simulated transaction installs a new
+# linux-image without a nvidia package pinned to that exact kernel version,
+# REFUSE the whole run — apt never executes on any node, no package state
+# changes anywhere. The simulate step itself only refreshes apt lists.
+
+#: Simulation transaction (no dpkg mutation): update lists, then -s upgrade.
+APT_SIMULATE_CMD = ("sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
+                    "sudo DEBIAN_FRONTEND=noninteractive apt-get -s upgrade")
+SIM_TIMEOUT = 180
+
+
+def _is_kernel_version(v):
+    """True for a concrete kernel version like 6.8.0-85-generic (not the
+    linux-image-generic metapackage, which never names a version)."""
+    head, dash, tail = v.partition("-")
+    if not dash or not tail:
+        return False
+    parts = head.split(".")
+    return len(parts) == 3 and all(p.isdigit() for p in parts)
+
+
+def _upgrade_target_kernels(sim_output):
+    """Sorted, de-duplicated concrete kernel versions of linux-image packages
+    the simulated transaction would newly install. [] = no new kernel."""
+    targets = set()
+    for tok in (sim_output or "").split():
+        name = tok.rstrip("():,;")
+        for prefix in ("linux-image-unsigned-", "linux-image-"):
+            if name.startswith(prefix):
+                ver = name[len(prefix):]
+                if _is_kernel_version(ver):
+                    targets.add(ver)
+                break
+    return sorted(targets)
+
+
+def _transaction_has_nvidia(sim_output, kernel_version):
+    """True when the simulated transaction names a nvidia module/dkms package
+    pinned to exactly this kernel version (name ends with '-<kernel_version>',
+    e.g. linux-modules-nvidia-535-6.8.0-85-generic). An unversioned
+    nvidia-dkms metapackage is NOT a match — it pins nothing."""
+    suffix = "-" + kernel_version
+    for tok in (sim_output or "").split():
+        name = tok.rstrip("():,;")
+        if "nvidia" in name and name.endswith(suffix):
+            return True
+    return False
+
+
+def _kernel_nvidia_refusals(nodes):
+    """Run the gate. Returns [(node, reason), ...]; empty = every node is
+    safe to apt. A node whose simulation cannot run is REFUSED too —
+    fail-closed: no GPU node upgrades on an unverifiable transaction."""
+    refusals = []
+    for _role, n in nodes:
+        ok, out, err = cmdlib.ssh_exec(n, APT_SIMULATE_CMD, timeout=SIM_TIMEOUT)
+        if not ok:
+            refusals.append((n, "cannot simulate the transaction: "
+                                f"{(err or out or 'ssh failed')[:140]}"))
+            continue
+        for kver in _upgrade_target_kernels(out):
+            if not _transaction_has_nvidia(out, kver):
+                refusals.append((n, f"new kernel {kver} has no matching nvidia "
+                                    "module/dkms package in the transaction"))
+    return refusals
+
+
 def cmd_cluster_apt_upgrade(raw_args):
     """Run apt-get update + upgrade across all cluster nodes. Confirm-first.
     Auto-chains to /cluster-reboot if /var/run/reboot-required appears on any
     node (kernel/critical lib update). Sequential per node so each apt
-    finishes cleanly; parallel risks dpkg lock contention."""
+    finishes cleanly; parallel risks dpkg lock contention.
+
+    Refusal gate (t_6d026956): before ANY node runs apt, each node's
+    transaction is simulated; a new kernel without a matching nvidia
+    module/dkms package in that same transaction refuses the whole run."""
     units = cmdlib.read_units()
     orch = cmdlib.orchestrator_unit(units)
     workers = cmdlib.worker_units(units)
@@ -797,7 +873,24 @@ def cmd_cluster_apt_upgrade(raw_args):
                      "node (sequential — apt lock-safe). If `/var/run/reboot-required` "
                      "appears on any node afterwards, will chain into /cluster-reboot "
                      "automatically.")
+        lines.append("Before any apt runs, every node's transaction is simulated: a "
+                     "new kernel without a matching nvidia module/dkms package in the "
+                     "same transaction REFUSES the whole run, changing nothing.")
         lines.append("Run `/cluster-apt-upgrade confirm` to execute.")
+        return "\n".join(lines)
+
+    # Refusal gate (t_6d026956): every node simulated first; any single bad
+    # transaction refuses ALL nodes — a half-upgraded fleet is the defect.
+    refusals = _kernel_nvidia_refusals(nodes)
+    if refusals:
+        lines = ["⛔ *apt-upgrade REFUSED — new kernel without a matching "
+                 "nvidia module*", ""]
+        for n, reason in refusals:
+            lines.append(f"  ❌ {n}: {reason}")
+        lines.append("")
+        lines.append("No apt ran on any node — nothing changed.")
+        lines.append("Install/pin the nvidia module package for the kernel "
+                     "version above, then re-run `/cluster-apt-upgrade confirm`.")
         return "\n".join(lines)
 
     lines = ["📦 *HSCC apt-upgrade*", ""]
