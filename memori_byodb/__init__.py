@@ -961,9 +961,12 @@ TOOL_SCHEMAS = [
             "keeps the NEWEST of each group (keep=oldest to flip) and drops "
             "the rest, behind a verified timestamped backup. Facts are only "
             "ever merged within one entity. The pure-Python pairwise scan is "
-            "capped at max_facts selected facts per run (default 2000, no "
-            "vector-index dependency); over the cap the run refuses — "
-            "narrow with entity= or raise max_facts."
+            "bounded to max_facts facts PER RUN WINDOW (default 2000, no "
+            "vector-index dependency). A bigger store is NOT refused: the run "
+            "does the first window and reports has_more plus next_cursor — "
+            "re-call with after_id=next_cursor until has_more is false to "
+            "sweep the whole store. Near-dupes on opposite sides of a window "
+            "boundary are not compared in the same pass."
         ),
         "parameters": {
             "type": "object",
@@ -988,9 +991,17 @@ TOOL_SCHEMAS = [
                 "max_facts": {
                     "type": "integer",
                     "description": (
-                        "Cap on facts the pairwise scan may process per run "
-                        "(default 2000); over-cap refuses rather than "
-                        "scanning unbounded."
+                        "Facts processed per run window (default 2000); "
+                        "bounds the O(n^2) pairwise scan of ONE call, not "
+                        "the size of the store it can sweep."
+                    ),
+                },
+                "after_id": {
+                    "type": "integer",
+                    "description": (
+                        "Window cursor: process only facts with id > "
+                        "after_id (pass the previous run's next_cursor to "
+                        "continue a sweep)."
                     ),
                 },
             },
