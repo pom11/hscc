@@ -3,7 +3,7 @@
   "dependencies": {
     "hermes-agent": {
       "repo": "NousResearch/hermes-agent",
-      "tag": "v1.0.8"
+      "tag": "v1.1.1"
     },
     "sparkrun": {
       "repo": "spark-arena/sparkrun",
