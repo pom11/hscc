@@ -14,7 +14,8 @@ old -> new env id, when the selection was published (facts.json mtime — the pl
 that moved it is attributable from the gateway log at that timestamp), and whether the
 package set survives in the NEW env (``import memori.embeddings`` + ``import orchpad``, the
 two witnesses of the five). The repair lane (ensure_memori_sdk --apply, card t_5c2b05c9)
-consumes exactly that alert: a DEAD verdict names the command that heals it.
+consumes exactly that alert: a DEAD verdict names the heal — the daemon's own memori_env
+stream re-installs the named set within 15 min, and the manual command sits beside it.
 
 Scope discipline (deliberate, per C1):
 * Selection is READ, never written — this stream cannot move anything.
@@ -116,8 +117,10 @@ def _alert_body(old_env: str, new: dict, probe: dict) -> str:
         f"package set in new env: {survival}",
     ]
     if dead:
-        lines.append("HEAL: hscc-bootstrap/ensure_memori_sdk.py --apply "
-                     "(repair lane t_5c2b05c9)")
+        lines.append("HEAL: automatic — the memori_env stream repairs the "
+                     "named set in the new env within 15 min (repair lane "
+                     "t_5c2b05c9); manual: hscc-bootstrap/"
+                     "ensure_memori_sdk.py --apply")
     return " | ".join(lines)
 
 

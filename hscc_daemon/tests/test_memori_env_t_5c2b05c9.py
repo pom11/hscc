@@ -8,8 +8,9 @@ with them, and fleet memory died for hours while every stream said OK.
 
 Hermetic by construction: every touchpoint of the tick is an injected
 fake — ``resolver`` (the launcher-env resolution), ``probe`` (a
-``python -c import`` subprocess), ``repair`` (the bootstrap installers),
-``notify``/``clear_alert`` (the operator alert feed) and ``state_dir``
+``python -c import`` subprocess), ``repair`` (the ONE named bootstrap
+installer), ``notify``/``clear_alert`` (the operator alert feed),
+``uv_present`` (the PATH lookup the uv arm turns on) and ``state_dir``
 (the stream stamp). No test here imports memori, execs a real
 interpreter, reads the operator's ``~/.hermes``, or writes a real
 ``~/.hscc``. Fakes name the modules they strip — an assertion that a
@@ -23,6 +24,7 @@ breakage alerts again.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -44,6 +46,7 @@ class Rig:
         self.health = {"memori.embeddings": True, "orchpad": True}
         if health:
             self.health.update(health)
+        self.uv = True  # uv-missing arm flips this
         self.probe_calls = []
         self.repair_calls = []
         self.notified = []
@@ -77,6 +80,7 @@ class Rig:
             repair=self.repair,
             notify=self.notify,
             clear_alert=self.clear_alert,
+            uv_present=lambda: self.uv,
             state_dir=str(self.state_dir),
         )
 
@@ -243,6 +247,92 @@ class TestFailClosedAndNeverRaises:
         rig.run()
         (tmp_path / "memori_env.stamp-ok-count").write_text("ok")
         assert (rig.state_dir / "memori_env.json").is_file()
+
+
+class TestUvMissingArm:
+    """The uv-missing arm (reviewer 16:0x on 1115): installs run through
+    uv and the pip fallback is dead on a uv-managed env, so a repair
+    needed while uv is off PATH can never land. That posture must end
+    'broken' + exactly ONE alert — never 'ok'."""
+
+    def test_uv_missing_stripped_env_ends_broken_never_ok(self, tmp_path):
+        rig = Rig(tmp_path, health={"memori.embeddings": False})
+        rig.uv = False
+        assert rig.run() is False
+        stamp = _read_stamp(rig.state_dir)
+        assert stamp["ok"] is False
+        assert stamp["status"] == "broken"
+        assert stamp["reason"] == "uv-not-on-PATH"
+        assert stamp["missing"] == ["memori.embeddings"]
+
+    def test_uv_missing_attempts_no_repair(self, tmp_path):
+        # The arm is deterministic: no pip-fallback attempt to produce a
+        # misleading error, no repair called — broken with the reason
+        # named is the whole verdict.
+        rig = Rig(tmp_path, health={"memori.embeddings": False, "orchpad": False})
+        rig.uv = False
+        assert rig.run() is False
+        assert rig.repair_calls == []
+        assert len(rig.notified) == 1
+        title, body = rig.notified[0]
+        assert "uv" in body and PY in body
+
+    def test_uv_missing_alerts_exactly_once_per_episode(self, tmp_path):
+        rig = Rig(tmp_path, health={"orchpad": False})
+        rig.uv = False
+        assert rig.run() is False
+        assert len(rig.notified) == 1
+        assert rig.run() is False  # second identical tick — latch holds
+        assert len(rig.notified) == 1
+        # uv back on PATH + import restored -> episode clears.
+        rig.uv = True
+        rig.health["orchpad"] = True
+        assert rig.run() is True
+        assert len(rig.notified) == 1
+        assert rig.cleared == 1
+
+    def test_uv_missing_healthy_env_is_still_ok(self, tmp_path):
+        # uv only matters when a repair would be attempted — a healthy
+        # env must not be dragged red because a PATH entry is absent.
+        rig = Rig(tmp_path)
+        rig.uv = False
+        assert rig.run() is True
+        assert _read_stamp(rig.state_dir)["status"] == "ok"
+        assert rig.notified == []
+
+
+class TestSingleInstaller:
+    """Since 1105 (t_28e86fe7) ensure_memori_sdk owns the five-package
+    ensure set, orchpad included — the in-tick repair calls THAT ONE
+    installer for every missing combination, never a per-package sweep."""
+
+    def test_default_repair_loads_and_calls_only_ensure_memori_sdk(self, monkeypatch):
+        loads, calls = [], []
+
+        class _Fake:
+            pass
+
+        def fake_load(name):
+            loads.append(name)
+            return _Fake()
+
+        def fake_call(mod, attr, *args, **kwargs):
+            calls.append((attr, args, kwargs))
+            return {"ok": True}
+
+        monkeypatch.setattr(memori_env, "_bootstrap_module", fake_load)
+        monkeypatch.setattr(memori_env, "_call_with_bootstrap", fake_call)
+
+        memori_env._default_repair(PY, ["memori.embeddings"], "/hermes-home")
+        memori_env._default_repair(PY, ["orchpad"], "/hermes-home")
+        memori_env._default_repair(PY, ["memori.embeddings", "orchpad"], "/hermes-home")
+
+        # Three repairs, three loads — always the ONE installer; a
+        # per-package second installer (ensure_orchpad) must never load.
+        assert loads == ["ensure_memori_sdk"] * 3
+        assert [c[0] for c in calls] == ["ensure"] * 3
+        assert calls[0][1] == (Path("/hermes-home"),)
+        assert calls[0][2] == {"apply": True}
 
 
 class TestRegistration:

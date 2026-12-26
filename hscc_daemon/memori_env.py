@@ -13,13 +13,22 @@ import`` subprocesses) probe of the env THE LAUNCHER ACTUALLY RUNS —
 resolved through ``ensure_memori_sdk.environments``, the 1076
 launcher-truth path, path-loaded from ``hscc-bootstrap`` exactly like
 verify path-loads the payload manifest, never re-derived here. A missing
-import is repaired inside the tick through the same bootstrap installers
-(``ensure_memori_sdk.ensure(apply=True)`` and ``ensure_orchpad.ensure(apply=True)``);
-only a repair that FAILED to restore the import turns the stream red and
-pages the operator — exactly ONCE per breakage episode (an in-memory
-latch releases on recovery, mirroring the wedge latches here; the alert
-itself is keyed in the durable alert feed, so a daemon restart cannot
-double-page the same unrepaired breakage either).
+import is repaired inside the tick by the ONE named installer —
+``ensure_memori_sdk.ensure(apply=True)``, whose five-package set has
+included orchpad since 1105 (t_28e86fe7) — so the tick never runs a
+second, per-package installer. Only a repair that FAILED to restore the
+import turns the stream red and pages the operator — exactly ONCE per
+breakage episode (an in-memory latch releases on recovery, mirroring the
+wedge latches here; the alert itself is keyed in the durable alert feed,
+so a daemon restart cannot double-page the same unrepaired breakage
+either).
+
+The uv arm: installs run through ``uv`` (the pip fallback is dead on a
+uv-managed env, which ships without pip), so a repair needed while
+``uv`` is not on the daemon's PATH can never succeed. That arm is
+explicit rather than hopeful: no repair is attempted, the tick ends
+``broken`` with a named reason, and the same once-per-episode alert
+fires — never "ok", never a silent pass.
 
 Postures, all stamped every tick, none of which ever raises:
   ok:True  status "ok"          — both imports answer
@@ -27,12 +36,15 @@ Postures, all stamped every tick, none of which ever raises:
   ok:True  status "unresolved"  — no published launcher env on this host
   ok:True  status "unchecked"   — resolution itself failed (never a silent "ok")
   ok:False status "broken"      — stripped and the repair did not fix it
+                                  (reason "uv-not-on-PATH" when uv itself
+                                  is what is missing)
 """
 
 from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -129,18 +141,24 @@ def _default_probe(python: str, module: str) -> bool:
 
 
 def _default_repair(python: str, missing: list, hermes_home: str) -> None:
-    """Run the SAME bootstrap installers the operator runs by hand —
-    report-and-repair is idempotent there, so an over-broad pass (the
+    """Run the ONE named installer the operator runs by hand. Since 1105
+    (t_28e86fe7) ``ensure_memori_sdk`` owns the five-package ensure set,
+    orchpad included — so this single call covers every missing
+    combination and no second, per-package installer is ever run here.
+    Report-and-repair is idempotent there, so an over-broad pass (the
     installer sweeps its own target list) is merely wasted cycles on the
     rare broken tick, never a risk."""
-    if "memori.embeddings" in missing:
-        mod = _bootstrap_module("ensure_memori_sdk")
-        if mod is not None:
-            _call_with_bootstrap(mod, "ensure", Path(hermes_home), apply=True)
-    if "orchpad" in missing:
-        mod = _bootstrap_module("ensure_orchpad")
-        if mod is not None:
-            _call_with_bootstrap(mod, "ensure", Path(hermes_home), apply=True)
+    mod = _bootstrap_module("ensure_memori_sdk")
+    if mod is not None:
+        _call_with_bootstrap(mod, "ensure", Path(hermes_home), apply=True)
+
+
+def _default_uv_present() -> bool:
+    """Is ``uv`` on the PATH this daemon sees? Installs run through it
+    (``shutil.which``, the same lookup the installer itself does); a
+    uv-managed env ships WITHOUT pip, so when this says no, no install
+    can land from inside the daemon."""
+    return shutil.which("uv") is not None
 
 
 def _default_notify(title: str, body: str) -> None:
@@ -162,6 +180,7 @@ def check_memori_env(hermes_home=None,
                      repair: Callable | None = None,
                      notify: Callable | None = None,
                      clear_alert: Callable | None = None,
+                     uv_present: Callable | None = None,
                      state_dir=None) -> bool:
     """One tick: resolve, probe, repair, alert-once-latch, stamp. Never raises."""
     from .state import now_iso, write_state
@@ -172,6 +191,7 @@ def check_memori_env(hermes_home=None,
     repair = repair or _default_repair
     notify = notify or _default_notify
     clear_alert = clear_alert or _default_clear_alert
+    uv_present = uv_present or _default_uv_present
 
     def stamp(**data):
         payload = {"last_check": now_iso()}
@@ -208,18 +228,33 @@ def check_memori_env(hermes_home=None,
     python = str(envs[0])
     missing = probe_all(python, REQUIRED_MODULES)
     repaired = False
+    reason = None
     if missing:
-        log(f"memori_env: {python} cannot import {'/'.join(missing)} — repairing")
         try:
-            repair(python, list(missing), hermes_home)
-        except Exception as e:  # noqa: BLE001 — a repair that explodes is just a repair that failed
-            log(f"memori_env: repair raised ({e})", "WARN")
-        still = probe_all(python, missing)
-        if still:
-            missing = still
+            have_uv = bool(uv_present())
+        except Exception:  # noqa: BLE001 — a broken uv-seam is no verdict;
+            have_uv = True   # attempt the repair, which is itself guarded
+        if not have_uv:
+            # uv-missing arm: installs run through uv and the pip
+            # fallback is dead on a uv-managed env (no pip), so a
+            # repair attempted now could only fail — and pretend.
+            # Do not attempt it: go straight to broken + the once
+            # alert, with the reason named. Never "ok".
+            reason = "uv-not-on-PATH"
+            log(f"memori_env: {'/'.join(missing)} missing AND uv is not on "
+                "this daemon's PATH — repair cannot run", "WARN")
         else:
-            missing = []
-            repaired = True
+            log(f"memori_env: {python} cannot import {'/'.join(missing)} — repairing")
+            try:
+                repair(python, list(missing), hermes_home)
+            except Exception as e:  # noqa: BLE001 — a repair that explodes is just a repair that failed
+                log(f"memori_env: repair raised ({e})", "WARN")
+            still = probe_all(python, missing)
+            if still:
+                missing = still
+            else:
+                missing = []
+                repaired = True
 
     if not missing:
         if _LATCH["alerted"]:
@@ -240,19 +275,38 @@ def check_memori_env(hermes_home=None,
     if not _LATCH["alerted"]:
         _LATCH["alerted"] = True
         alerted_now = True
+        if reason:
+            body = (
+                f"The interpreter the launcher runs ({python}) cannot import "
+                f"{'/'.join(missing)} and uv is not on the daemon's PATH, so "
+                "no install can run from inside the daemon (the pip "
+                "fallback is dead on a uv-managed env — it ships without "
+                "pip). Put uv back on the daemon's PATH; the daemon then "
+                "repairs the env itself within 15 min (this alert fires "
+                "once per breakage, not per tick)."
+            )
+        else:
+            body = (
+                f"The interpreter the launcher runs ({python}) still cannot "
+                f"import {'/'.join(missing)} after ensure_memori_sdk ran "
+                "with --apply. Memory provider startup will fail on every "
+                "session until the next 15-min tick repairs it — this "
+                "alert fires once per breakage, not per tick."
+            )
         try:
             notify(
                 "HSCC memory env: launcher env still broken after repair",
-                f"The interpreter the launcher runs ({python}) still cannot "
-                f"import {'/'.join(missing)} after ensure_memori_sdk / "
-                "ensure_orchpad ran with --apply. Memory provider startup will "
-                "fail on every session until a package lands by hand "
-                "(or the next 15-min tick fixes it — this alert fires once "
-                "per breakage, not per tick).",
+                body,
             )
         except Exception:  # noqa: BLE001 — a dead notify path never un-latches
             pass
+    if reason:
+        msg = (f"{python} cannot import {'/'.join(missing)} — "
+               f"{reason}, repair not attempted")
+    else:
+        msg = (f"{'/'.join(missing)} missing from {python} — "
+               "repair did not restore it")
     stamp(ok=False, status="broken", python=python, missing=missing,
-          alerted=alerted_now,
-          message=f"{'/'.join(missing)} missing from {python} — repair did not restore it")
+          alerted=alerted_now, message=msg,
+          **({"reason": reason} if reason else {}))
     return False
