@@ -3332,6 +3332,26 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
         else:
             checks.append(Check(install_gpu_clock_cap.CHECK_NAME, True,
                                 detail="skipped (fleet checks off)", fatal=False))
+    # node clock guard — same self-contained shape as the notifier / GPU-clock
+    # blocks: own module, own check, the transport refuses to exist inside
+    # pytest (inject via install_node_clock_guard.doctor_check(ssh_factory=...)).
+    try:
+        import install_node_clock_guard
+    except ImportError:
+        checks.append(Check("node clock guard (node-recovery)", not fleet_checks,
+                            detail=("install_node_clock_guard.py missing — the guard cannot "
+                                    "be verified" if fleet_checks
+                                    else "skipped (fleet checks off)"),
+                            fix="Restore hscc-bootstrap/install_node_clock_guard.py (re-run bootstrap).",
+                            fatal=False))
+    else:
+        if fleet_checks:
+            cg = install_node_clock_guard.doctor_check(_node_hosts(_cluster_runner))
+            checks.append(Check(name=cg["name"], ok=cg["ok"], detail=cg["detail"],
+                                fix=cg["fix"], fatal=cg["fatal"]))
+        else:
+            checks.append(Check(install_node_clock_guard.CHECK_NAME, True,
+                                detail="skipped (fleet checks off)", fatal=False))
     # sparkrun execution reservations (t_7dd19947, t_5f419e01, t_1df8accd) —
     # same self-contained shape as the notifier / GPU-clock blocks: own
     # module, own check, and its transport refuses to exist inside pytest. A
