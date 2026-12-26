@@ -37,9 +37,19 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-#: memori's runtime dependencies other than protobuf; every other requirement it
-#: declares (aiohttp, botocore, numpy, requests) is already in a Hermes env.
-PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet==1.0.4")
+#: memori's runtime dependencies a Hermes env may or may not carry. Every
+#: OTHER requirement it declares (aiohttp, botocore, numpy, requests) ships
+#: with the runtime sync itself — PM builds every payload venv with the full
+#: extras closure (``--all-packages --all-extras``, t_36a13d5f), which pulls
+#: botocore via bedrock and protobuf via the google families; measured on
+#: every live memori-carrying environment and a fresh v1.1.0 runtime-posture
+#: sync alike. protobuf still rides pinned at 6.33.6 — the exact version
+#: every live runtime venv ships — because memori's package-init chain
+#: imports google.protobuf and memori's own metadata pins ``protobuf<6``.
+#: Never a range here: a resolver free to move protobuf is a resolver free
+#: to downgrade it past that ``<6`` and break Hermes' google-api-core.
+PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet==1.0.4",
+        "protobuf==6.33.6")
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
