@@ -108,6 +108,36 @@ def spawn_guard():
 
 
 @pytest.fixture(autouse=True)
+def _release_rotating_logs(tmp_path):
+    """Return every rotating-log fd this test opened under its own tmp_path.
+
+    WHY (t_98451317). ``daemon_ops._get_logger`` caches one
+    Logger/handler pair per ABSOLUTE log path, and each pair is pinned
+    three ways (registry dict, Logger.handler list, logging's own
+    manager). Nothing used to release them, so every tmp log path a test
+    opened stayed open for the whole leg — 234 of 243 fds at the leg's
+    end (t_f6db88e9), growing with test count.
+
+    Scope is deliberately narrow: only registry entries whose path lives
+    under THIS test's tmp_path are released, never a global clear. Real
+    long-lived paths (~/.hscc/daemon.log for a non-hermetic process) are
+    not a fixture's to close; a test's tmp dir going away IS. The release
+    helper itself lives in the module (daemon_ops.release_rotating) so
+    non-test callers get the same lifecycle, and
+    ``test_rotating_release_surface_law.py`` fails this leg if the hook
+    here is removed.
+    """
+    yield
+    from hscc_daemon import daemon_ops
+    root = os.path.abspath(str(tmp_path))
+    with daemon_ops._handlers_lock:
+        stale = [p for p in daemon_ops._handlers
+                 if p == root or p.startswith(root + os.sep)]
+    for path in stale:
+        daemon_ops.release_rotating(path)
+
+
+@pytest.fixture(autouse=True)
 def _spawn_guard_live():
     """Install the spawn guard for every test on THIS leg.
 

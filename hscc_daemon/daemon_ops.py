@@ -621,6 +621,87 @@ def append_rotating(log_file, line):
         pass
 
 
+# logging.getLogger() reads dotted names as hierarchies, so the
+# "hscc_daemon.rotating.<absolute path>" names above also plant
+# path-derived PlaceHolder entries (e.g. ".../daemon" for ".../daemon.log")
+# in logging's own manager dict. release_rotating sweeps those too; the
+# "hscc_daemon" / "hscc_daemon.rotating" ancestors are shared tree roots and
+# stay (they are constant, per-path growth is the leak).
+_ROT_PREFIX = "hscc_daemon.rotating."
+
+
+def _rotating_name_ancestors(name):
+    """Dotted-name ancestors of *name* under ``_ROT_PREFIX``, shallow -> deep.
+
+    These are exactly the PlaceHolder names ``logging`` materialises when a
+    log path contains dots — one per dot position, derived from the name
+    alone (no manager scan needed).
+    """
+    parts = name.split(".")
+    out, cur = [], parts[0]
+    for part in parts[1:]:
+        cur = cur + "." + part
+        if cur.startswith(_ROT_PREFIX):
+            out.append(cur)
+    return out  # last entry is name itself
+
+
+def release_rotating(log_file):
+    """Release the Logger + handler bound to *log_file* — the entry's lifecycle end.
+
+    ``_get_logger`` caches per resolved path, and each entry is pinned THREE
+    ways: the ``_handlers`` dict, the Logger's handler list, and logging's
+    own manager (name -> Logger). Clearing any one of them leaks: the fd
+    stays open as long as any reference chain is reachable. That accumulation
+    is the hscc_daemon test leg's fd growth — 234 of 243 open fds at
+    t_f6db88e9 were ``daemon.log`` / ``api.log`` handlers of long-dead
+    tmp_path directories, invisible to a bare ``_handlers.clear()`` because
+    the manager still held the Logger.
+
+    This is the one release point: pop the registry entry (under
+    ``_handlers_lock``), detach + close the handler, then forget the Logger
+    and its path-derived placeholders from the manager. The shared tree
+    roots (``hscc_daemon``, ``hscc_daemon.rotating``) and any node with
+    still-live children are left alone. Returns True when an entry was
+    released, False when the path had none (idempotent, never raises on a
+    missing entry). A later ``append_rotating`` for the same path simply
+    re-registers — append mode, no truncate.
+    """
+    path = os.path.abspath(log_file)
+    with _handlers_lock:
+        entry = _handlers.pop(path, None)
+    if entry is None:
+        return False
+    logger, handler = entry
+    logger.removeHandler(handler)
+    handler.close()
+    name = _ROT_PREFIX + path
+    mgr = logging.Logger.manager.loggerDict
+    # ids() identify what this release owns; `keep` pins them so no live
+    # child can alias a recycled id mid-sweep.
+    keep = [logger]
+    owned = {id(logger)}
+    if mgr.get(name) is logger:
+        del mgr[name]
+    for anc in reversed(_rotating_name_ancestors(name)[:-1]):   # deep -> shallow
+        val = mgr.get(anc)
+        if type(val).__name__ != "PlaceHolder":
+            continue                       # a real Logger of a different path
+        pmap = getattr(val, "loggerMap", None)
+        children = list(pmap) if pmap is not None \
+            else list(getattr(val, "children", ()))
+        if [c for c in children if id(c) not in owned]:
+            continue                       # other registrations hang below
+        parent = mgr.get(anc.rsplit(".", 1)[0])
+        parent_map = getattr(parent, "loggerMap", None) if parent is not None else None
+        if parent_map is not None:
+            parent_map.pop(val, None)      # keep the shared parent's child set clean
+        del mgr[anc]
+        keep.append(val)
+        owned.add(id(val))
+    return True
+
+
 def log(msg, level="INFO", log_file=None, pid_file=None):
     """Write a timestamped log line to the daemon log file.
 
