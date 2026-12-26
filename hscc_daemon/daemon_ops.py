@@ -1134,6 +1134,40 @@ def run_daemon_loop():
                 log(f"merged-PR resolution error: {e}", "ERROR")
             stop_event.wait(_dwe.DISPATCHER_RECOVER_CHECK_INTERVAL)
 
+    def run_report_audit_loop():
+        """RT-1 ledger persistence — the ONLY writer of
+        ``report-audit-counters.json`` (SEND-BACK 1061 law: an observer's
+        read must not mutate the audit ledger, so the status/verify
+        surfaces render from the ledger in memory and never save).
+
+        Cadence: the heartbeat interval, deliberately NOT a new
+        PERIODIC_INTERVALS key — a new key would widen the AUDITED set
+        itself (report_audit.rows_from_states audits exactly that map)
+        and add a stream verify sweeps: the audit auditing itself. Each
+        tick reads the stream state files (the one state SOT read,
+        ``state.read_all_states``), advances blind-row counts once per
+        pass under the RT-1c count law, and persists. A failed write is
+        NAMED (REPORTING-TRUTH: counts restarting silently is the
+        defect); a raising tick must never kill the thread.
+        """
+        from . import report_audit
+        from .state import read_all_states
+        interval = STREAMS["heartbeat"]
+        while not stop_event.is_set():
+            # WAIT FIRST: a cadence tick, not a boot act. A daemon that
+            # persisted before its first heartbeat would also fire one
+            # tick inside every run_daemon_loop boot test that stubs
+            # the module log but cannot stub a NESTED function.
+            stop_event.wait(interval)
+            if stop_event.is_set():
+                break
+            try:
+                if not report_audit.persist_pass(read_all_states()):
+                    log("self-audit: blind-run counters could not be "
+                        "persisted; counts restart next pass", "WARN")
+            except Exception as e:
+                log(f"Report-audit persist error: {e}", "ERROR")
+
     threads = []
     for stream_name, interval in STREAMS.items():
         check_fn = CHECKS.get(stream_name)
@@ -1173,6 +1207,12 @@ def run_daemon_loop():
     te.start()
     threads.append(te)
     log("Started trigger engine thread (interval=%ss)" % STREAMS["triggers"])
+
+    ra_t = threading.Thread(target=run_report_audit_loop, daemon=True)
+    ra_t.start()
+    threads.append(ra_t)
+    log("Started report-audit persist thread (interval=%ss)"
+        % STREAMS["heartbeat"])
 
     log("All threads started, daemon loop running (polling mode)")
 

@@ -684,16 +684,21 @@ def _print_self_audit(console, states):
     surface's whole purpose is to report blindness, and a self-audit that
     goes quietly blind is the exact defect the REPORTING-TRUTH family
     exists to kill. A broken audit prints one warn line naming why.
+
+    READ-ONLY (SEND-BACK 1061, RT-1c taken to its logical end): a status
+    render evaluates IN MEMORY and never saves. An observer's read must
+    not mutate the audit ledger — the daemon's
+    :func:`report_audit.persist_pass` is the ledger's only writer, and a
+    matured finding renders from the persisted ledger UNCHANGED here
+    (rendering is decoupled from counting in ``evaluate``: once a row
+    sits at N it names on every pass, advanced or not).
     """
     try:
         from . import report_audit
         threshold = report_audit.load_config()
         rows = report_audit.rows_from_states(states)
-        findings, counters_next = report_audit.evaluate(
+        findings, _counters_next = report_audit.evaluate(
             rows, report_audit.load_counters(), threshold=threshold)
-        if not report_audit.save_counters(counters_next):
-            console.print("[warn]  ! self-audit: blind-run counters could "
-                          "not be persisted; counts restart next pass[/warn]")
     except Exception as exc:
         console.print(f"[warn]  ! self-audit unavailable: {esc(exc)}[/warn]")
         return
