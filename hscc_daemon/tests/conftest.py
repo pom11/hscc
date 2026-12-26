@@ -1162,6 +1162,48 @@ class _FakeSubprocess:
         ))
 
 
+@pytest.fixture(autouse=True)
+def _purge_rotating_log_handlers():
+    """Close + forget any rotating-log handler a test opened (t_6877cf3e).
+
+    fd-audit t_f6db88e9 measured the full leg: 234 of its 251 session-end fds
+    are ``_GzipRotatingFileHandler`` streams on per-test tmp dirs. The
+    registry ``daemon_ops._handlers`` is keyed by resolved log path and has no
+    eviction — correct for production's bounded 1-2 path keyspace, but every
+    test hands ``append_rotating`` a UNIQUE ``tmp_path`` path, so each
+    log-writing test added +1 permanent fd (a monotonic 12 -> 251 staircase),
+    double-pinned by ``logging.getLogger("hscc_daemon.rotating." + path)`` in
+    the global ``loggerDict``.
+
+    Law: snapshot the registry keys before the test; on teardown pop every NEW
+    key, detach and close its handler, and drop its loggerDict pin so nothing
+    this test opened outlives it. Pre-existing keys are left untouched — the
+    fixture only reaps what the test itself created. Handlers closed here can
+    no longer be reused by a later test on the same path; ``_get_logger``
+    rebuilds lazily, so that is free.
+    """
+    import logging
+
+    from hscc_daemon import daemon_ops
+
+    before = set(daemon_ops._handlers)
+    yield
+    with daemon_ops._handlers_lock:
+        new_keys = [k for k in daemon_ops._handlers if k not in before]
+        for path in new_keys:
+            logger, handler = daemon_ops._handlers.pop(path)
+            try:
+                logger.removeHandler(handler)
+                handler.close()
+            except Exception:
+                pass  # teardown must never fail the test it is cleaning up
+        # Release the second pin: the manager's loggerDict holds the Logger,
+        # which holds the handler, which would hold the fd we just closed.
+        for path in new_keys:
+            logging.Logger.manager.loggerDict.pop(
+                "hscc_daemon.rotating." + path, None)
+
+
 @pytest.fixture
 def tmp_hfcc_dir(tmp_path):
     """Return a path to use as HSCC_DIR / state dir for a single test."""

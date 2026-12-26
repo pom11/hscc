@@ -751,11 +751,33 @@ class TestLogRotation:
         first sees a path, caching the handler forever. Clearing the cache lets
         each test (re)bind the small cap without leaking handlers between
         tests or paths.
+
+        Clearing alone only forgets the handlers — it never closes them, so
+        each cleared entry kept its open fd alive (fd-audit t_f6db88e9). Close
+        every entry, detach it from its logger, and drop the
+        ``logging.getLogger("hscc_daemon.rotating." + path)`` pin in the
+        global loggerDict before each clear().
         """
+        import logging
+
         import hscc_daemon.daemon_ops as d
-        d._handlers.clear()
+
+        def _close_and_clear():
+            with d._handlers_lock:
+                entries = list(d._handlers.items())
+                d._handlers.clear()
+            for path, (logger, handler) in entries:
+                try:
+                    logger.removeHandler(handler)
+                    handler.close()
+                except Exception:
+                    pass  # teardown must never fail the test it is cleaning up
+                logging.Logger.manager.loggerDict.pop(
+                    "hscc_daemon.rotating." + path, None)
+
+        _close_and_clear()
         yield
-        d._handlers.clear()
+        _close_and_clear()
 
     def test_caps_file_size(self, tmp_path):
         from hscc_daemon import daemon_ops as d
