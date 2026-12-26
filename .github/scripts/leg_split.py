@@ -214,6 +214,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_kanban_live_caps.py",
                 "hscc_daemon/tests/test_kanban_pause.py",
                 "hscc_daemon/tests/test_kanban_registry_hermetic.py",
+                "hscc_daemon/tests/test_kanban_seal_refusal_t_07048a53.py",
                 "hscc_daemon/tests/test_launch_guard.py",
                 "hscc_daemon/tests/test_lifecycle_watchdog_node_pause_t_4ecbd9d0.py",
                 "hscc_daemon/tests/test_lifecycle_watchdog_race_20261018.py",
