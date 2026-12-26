@@ -962,8 +962,11 @@ TOOL_SCHEMAS = [
             "the rest, behind a verified timestamped backup. Facts are only "
             "ever merged within one entity. The pure-Python pairwise scan is "
             "capped at max_facts selected facts per run (default 2000, no "
-            "vector-index dependency); over the cap the run refuses — "
-            "narrow with entity= or raise max_facts."
+            "vector-index dependency); over the cap the run refuses with "
+            "per-entity counts of the window — narrow with entity= (only if "
+            "one entity does not hold the bulk) or with before= (date "
+            "curtain: re-run with an earlier date until a window fits; the "
+            "cap is never meant to be raised)."
         ),
         "parameters": {
             "type": "object",
@@ -991,6 +994,16 @@ TOOL_SCHEMAS = [
                         "Cap on facts the pairwise scan may process per run "
                         "(default 2000); over-cap refuses rather than "
                         "scanning unbounded."
+                    ),
+                },
+                "before": {
+                    "type": "string",
+                    "description": (
+                        "Date curtain: only facts with date_created before "
+                        "this ISO datetime (or plain date) are counted, "
+                        "scanned or dropped. The lever for a store over the "
+                        "cap: re-run with an earlier date until a window "
+                        "fits max_facts."
                     ),
                 },
             },
