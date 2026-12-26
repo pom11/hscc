@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import datetime
@@ -915,6 +916,115 @@ def reset_dgx_verdict():
         _DGX_VERDICT = None
 
 
+# ── stuck-GPU-clock detection (2.23.0, READ-ONLY) ────────────────────────────
+# Reviewer law: a stuck GPU draws full power while its clock never climbs.
+# The one honest signal is a window of consecutive samples that are ALL busy
+# (utilisation >= 80 %) yet whose MEDIAN clock sits under 1000 MHz — a busy
+# GPU idling its clock low is not idle behaviour, it is a stuck clock.
+# This block is detection and nothing else: its entire side-effect surface is
+# ONE WARN log line (once per lit edge) and ONE additive details key on the
+# dgx stream. It never reboots, never restarts, never auto-actions — a
+# reboot does not fix this, which is exactly what the WARN tells the operator.
+
+#: Median-clock floor (MHz). Strict `<`: a median of exactly 1000 is healthy.
+STUCK_GPU_CLOCK_MEDIAN_MHZ = 1000
+#: Utilisation floor (%) — a low clock below this is just an idle GPU.
+STUCK_GPU_CLOCK_UTIL_PCT = 80.0
+#: Consecutive samples required before the rule may fire. 2-of-3 never fires.
+STUCK_GPU_CLOCK_WINDOW = 3
+#: WARN text, verbatim per the reviewer (2.23.0). Do not reword, do not
+#: "improve" the grammar — it is a fingerprint an operator greps for.
+STUCK_GPU_CLOCK_WARN = "full power drain needed, a reboot does not help"
+
+#: Per-GPU ring of recent samples {gpu_index: [{"clock_mhz", "util_pct"}]},
+#: each trimmed to STUCK_GPU_CLOCK_WINDOW. A missed read is kept as a
+#: None-valued sample: no evidence breaks a streak, fail-closed to silence.
+_GPU_CLOCK_SAMPLES: dict = {}
+#: GPU indices currently in the WARNed state; a WARN prints only on the
+#: rising edge, so a persistently stuck GPU does not reprint every 60 s tick.
+_STUCK_CLOCK_LIT: set = set()
+_GPU_CLOCK_LOCK = threading.Lock()
+
+
+def detect_stuck_gpu_clock(samples, median_floor_mhz=STUCK_GPU_CLOCK_MEDIAN_MHZ,
+                           util_floor_pct=STUCK_GPU_CLOCK_UTIL_PCT,
+                           window=STUCK_GPU_CLOCK_WINDOW):
+    """True when the LAST `window` samples form a stuck-GPU-clock window:
+    every sample carries utilisation >= `util_floor_pct` AND the median
+    clock is strictly < `median_floor_mhz`.
+
+    Pure and READ-ONLY — no I/O, no action, nothing to auto-fire. Any
+    None/unparseable value inside the window means "no evidence" and
+    answers False; fewer than `window` samples answers False. The median
+    is deliberately tolerant of ONE high-clock outlier (a stuck GPU can
+    glitch one sample high) but two samples at/above the floor push the
+    median up and mean the GPU genuinely ramped."""
+    if not samples or len(samples) < window:
+        return False
+    clocks = []
+    for smp in list(samples)[-window:]:
+        clock = smp.get("clock_mhz")
+        util = smp.get("util_pct")
+        if clock is None or util is None:
+            return False
+        if util < util_floor_pct:
+            return False
+        clocks.append(clock)
+    return statistics.median(clocks) < median_floor_mhz
+
+
+def _gpu_csv_num(text):
+    """Parse a nvidia-smi CSV value: '95 %' -> 95.0, '1200 MHz' -> 1200.0,
+    '[N/A]' / '' / garbage -> None (no evidence, never a guess)."""
+    if not text:
+        return None
+    m = re.search(r"-?\d+(?:\.\d+)?", str(text))
+    return float(m.group(0)) if m else None
+
+
+def _note_gpu_clock_samples(gpus):
+    """Append this tick's per-GPU samples and return the indices whose last
+    window is stuck. Keeps only the last WINDOW samples per GPU; a GPU
+    without the util/clock columns still records a None sample, so a
+    nvidia-smi that stops answering those columns BREAKS the streak rather
+    than silently repeating the last good read."""
+    stuck = []
+    with _GPU_CLOCK_LOCK:
+        for gpu in gpus:
+            idx = gpu.get("index", "?")
+            hist = _GPU_CLOCK_SAMPLES.setdefault(idx, [])
+            hist.append({
+                "clock_mhz": _gpu_csv_num(gpu.get("clock_sm_mhz")),
+                "util_pct": _gpu_csv_num(gpu.get("utilization_gpu")),
+            })
+            del hist[:-STUCK_GPU_CLOCK_WINDOW]
+            if detect_stuck_gpu_clock(hist):
+                stuck.append(idx)
+    return stuck
+
+
+def _report_stuck_gpu_clock(stuck):
+    """WARN on the rising edge, re-arm on recovery. Logging is the ONLY
+    action — the caller decides what (nothing else) to do with the verdict."""
+    with _GPU_CLOCK_LOCK:
+        if not stuck:
+            _STUCK_CLOCK_LIT.clear()
+            return []
+        fresh = [idx for idx in stuck if idx not in _STUCK_CLOCK_LIT]
+        _STUCK_CLOCK_LIT.update(stuck)
+    for idx in fresh:
+        log(f"STUCK GPU CLOCK gpu {idx} — {STUCK_GPU_CLOCK_WARN}", "WARN")
+    return fresh
+
+
+def reset_gpu_clock_state():
+    """Forget the sample rings + lit edges (test isolation; nothing in the
+    daemon path calls this — see the autouse reset in tests/conftest.py)."""
+    with _GPU_CLOCK_LOCK:
+        _GPU_CLOCK_SAMPLES.clear()
+        _STUCK_CLOCK_LIT.clear()
+
+
 def check_dgx():
     """DGX check (every 5s): SSH to primary node, check GPU status, sparkrun workloads."""
     log("Running DGX check")
@@ -925,10 +1035,13 @@ def check_dgx():
     results["ssh_reachable"] = ssh_result.get("ok", False)
     results["ssh_error"] = ssh_result.get("output", "")
     
-    # 2. GPU status
+    # 2. GPU status — the 2.23.0 stuck-clock rule needs utilisation and the
+    # SM clock, so the query gained `utilization.gpu,clocks.sm` (columns 7-8).
+    # Older/other nvidia-smi builds that answer fewer columns simply produce
+    # no samples: the detection reads them as "no evidence" and stays silent.
     gpu_result = ssh_cmd(
         serving.PRIMARY_NODE,
-        "nvidia-smi --query-gpu=index,name,memory.total,memory.used,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null",
+        "nvidia-smi --query-gpu=index,name,memory.total,memory.used,temperature.gpu,power.draw,utilization.gpu,clocks.sm --format=csv,noheader 2>/dev/null",
         timeout=10
     )
     if gpu_result.get("ok") and gpu_result.get("output"):
@@ -937,19 +1050,38 @@ def check_dgx():
         for line in gpu_lines:
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 6:
-                gpus.append({
+                gpu = {
                     "index": parts[0],
                     "name": parts[1],
                     "memory_total_mb": parts[2],
                     "memory_used_mb": parts[3],
                     "temperature": parts[4],
                     "power_watts": parts[5],
-                })
+                }
+                if len(parts) >= 8:
+                    gpu["utilization_gpu"] = parts[6]
+                    gpu["clock_sm_mhz"] = parts[7]
+                gpus.append(gpu)
         results["gpu_count"] = len(gpus)
         results["gpus"] = gpus
     else:
         results["gpu_count"] = 0
         results["gpus"] = []
+
+    # 2b. Stuck-GPU-clock WARN (READ-ONLY, 2.23.0): records this tick's
+    # samples, and on a stuck window adds one additive details key + the
+    # once-per-lit-edge WARN line. Deliberately placed BEFORE write_state so
+    # the stream file and the log describe the same tick, and deliberately
+    # NOT part of `ok`/`publish_ok` below: a stuck clock is a WARN about a
+    # degrading GPU, not a failed read — it must not flip the stream RED or
+    # feed the watchdog's restart/breaker semantics. Nothing here acts.
+    _stuck_clock = _note_gpu_clock_samples(results["gpus"])
+    if _stuck_clock:
+        results["stuck_gpu_clock"] = {
+            "gpus": _stuck_clock,
+            "warn": STUCK_GPU_CLOCK_WARN,
+        }
+    _report_stuck_gpu_clock(_stuck_clock)
     
     # 3. Sparkrun workloads — with the fail-open CLOSED (t_b543e530). When
     # BOTH status paths are dead (venv python unresolvable AND the legacy
