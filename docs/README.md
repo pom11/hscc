@@ -151,6 +151,10 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
 
 ## audit/
 
+- `docs/audit/2026-12/AUDIT-node-recovery.md` — AUDIT t_c8abf13d: node recovery
+  paths (recovery streak counts ticks, not fresh probe verdicts — reproduced),
+  `install_gpu_clock_cap` empty-hosts fix (holds), node pause route-sync PR 1026
+  (holds). **record**
 - `docs/audit/hermes-home-joins.md` — the HERMES_HOME join classification: every
   path join on `$HERMES_HOME` in the tree, marked ROOT-intent / PROFILE-intent /
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
