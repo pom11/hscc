@@ -14,7 +14,6 @@ and each is what one of these tests fails to re-guard:
     comes back.
 """
 import ast
-import inspect
 from pathlib import Path
 
 _HERE = Path(__file__).parent
@@ -51,12 +50,22 @@ def test_no_test_file_clears_the_registry_globally():
 
 def test_release_rotating_closes_and_forgets():
     from hscc_daemon import daemon_ops
-    src = inspect.getsource(daemon_ops.release_rotating)
+    # File-text AST, not inspect.getsource: getsource resolves the function
+    # through the CODE OBJECT's line numbers, which mis-locate the snippet
+    # when a long session's compiled module and the on-disk file drifted
+    # apart (bit t_98451317's own leg when a merge rewrote the file
+    # mid-run). The source-of-truth is the file.
+    text = Path(daemon_ops.__file__).read_text()
+    tree = ast.parse(text)
+    fn = next((n for n in tree.body
+               if isinstance(n, ast.FunctionDef)
+               and n.name == "release_rotating"), None)
+    assert fn is not None, "daemon_ops.release_rotating gone from the source"
+    src = ast.get_source_segment(text, fn) or ""
     assert "_handlers_lock" in src          # pops under the registry lock
     assert "removeHandler" in src           # detaches from the Logger
     assert ".close()" in src                # returns the fd
     assert "loggerDict" in src              # forgets from logging's manager
-    tree = ast.parse(src)
-    calls = {n.func.attr for n in ast.walk(tree)
+    calls = {n.func.attr for n in ast.walk(fn)
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
     assert "pop" in calls                   # registry pop, not clear
