@@ -148,6 +148,20 @@ def make_handler(fake: FakeSGLang):
         def log_message(self, fmt, *args):  # silence per-request stderr spam
             pass
 
+        def _read_body(self):
+            # The real openai SDK POSTs this endpoint chunked (no content-length).
+            if self.headers.get("transfer-encoding", "").lower() == "chunked":
+                raw = b""
+                while True:
+                    size = int(self.rfile.readline().strip(), 16)
+                    if size == 0:
+                        break
+                    raw += self.rfile.read(size)
+                    self.rfile.readline()  # CRLF after chunk data
+                self.rfile.readline()  # stream-terminating CRLF
+                return raw
+            return self.rfile.read(int(self.headers.get("content-length", 0)))
+
         def _record_auth(self):
             auth = self.headers.get("authorization", "")
             fake.auth_seen.add(auth)
@@ -165,7 +179,7 @@ def make_handler(fake: FakeSGLang):
             auth = self._record_auth()
             if self.path == "/v1/videos":
                 ctype = self.headers.get("content-type", "")
-                raw = self.rfile.read(int(self.headers.get("content-length", 0)))
+                raw = self._read_body()
                 if fake.mode == "create400":
                     return self._json(400, {"error": {
                         "message": "Invalid size: 1024x1024 is not supported",

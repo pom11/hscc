@@ -473,6 +473,16 @@ def test_fl2va_follows_configured_model(plugin):
     assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is False
 
 
+def test_fl2va_mirrors_supports_end_image_for_the_tool_surface(plugin):
+    """Core's video_generate tool gates ``end_image_url`` on the capability key
+    ``supports_end_image`` (tools/video_generation_tool.py), so the provider
+    must mirror it from the source of truth it actually honours —
+    ``supports_fl2va``. Non-fl2va models expose neither."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    assert p.model_capabilities("MiniMax-H3")["supports_end_image"] is True
+    assert p.capabilities()["supports_end_image"] is False  # default model is Wan2.2
+
+
 def test_fl2va_config_override_both_directions(plugin):
     """Operator override can deny (licence/rollout) or grant (future served model).
 
@@ -490,3 +500,126 @@ def test_fl2va_config_override_both_directions(plugin):
         "models": {"some-new-model": {"capabilities": {"supports_fl2va": True}}},
     })
     assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is True
+
+
+# ── fl2va request mapping: end_image_url -> task_type + last_frame_url ───────
+# (t_048064f7 / MEDIA-09a). The Hermes tool hands the provider an
+# ``end_image_url`` kwarg (already confined/inlined); a fl2va-capable model
+# turns it into ``task_type=fl2va`` + ``last_frame_url``, both through
+# extra_body — openai SDK videos.create() takes no other extension fields
+# (top-level reference_url is a TypeError on 2.54.0; proven by the e2e leg).
+
+def test_fl2va_sends_task_type_and_last_frame_url(plugin, fake_server):
+    """AC1: end_image_url + fl2va-capable model => outbound body carries
+    task_type=fl2va and the second-image field, first frame untouched."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("cat pans to owl", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task_type"] == "fl2va"
+    assert body["last_frame_url"] == "https://example.org/last.png"
+    assert body["reference_url"] == "https://example.org/first.png"
+    assert res["modality"] == "image"
+
+
+def test_fl2va_needs_a_first_frame(plugin, fake_server):
+    """fl2va is first+last: an end frame alone would be a first-frame-less
+    keyframe pair — refused, never guessed."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("pan", model="MiniMax-H3",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert "image_url" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_end_image_url_on_unsupported_model_is_descriptive_error(plugin, fake_server):
+    """AC2: non-fl2va model + end_image_url => refusal naming the missing
+    capability and the fix (leave it out / pick an fl2va id). No silent drop."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert "fl2va" in res["error"] and "Wan2.2-T2V-A14B" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_end_image_url_respects_config_deny(plugin, fake_server):
+    """A licence denial is effective at request time too: the served id ships
+    True via the family row but the operator override says False => refused."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={
+        "models": {"minimax-h3-eu-edge": {"capabilities": {"supports_fl2va": False}}},
+    })
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("pan", model="minimax-h3-eu-edge",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert not fake_server.create_calls
+
+
+def test_fl2va_data_url_end_frame_is_not_implemented(plugin, fake_server):
+    """The SDK ships exactly one file part (input_reference = first frame), so
+    a data:/local end frame has no wire form yet — refused with the fix, never
+    silently sent as a keyframe pair missing its end."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    png_b64 = base64.b64encode(b"fake-png-bytes").decode()
+    res = p.generate("pan", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url=f"data:image/png;base64,{png_b64}")
+    assert res["success"] is False
+    assert res["error_type"] == "not_implemented"
+    assert "http" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_fl2va_bytes_first_frame_with_url_end_frame(plugin, fake_server):
+    """input_reference multipart + extra_body fields ride the same form: a
+    data:/local FIRST frame with an http(s) end frame ships working."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    png_b64 = base64.b64encode(b"fake-png-bytes").decode()
+    res = p.generate("pan", model="MiniMax-H3",
+                     image_url=f"data:image/png;base64,{png_b64}",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    ctype, raw = fake_server.create_multipart[-1]
+    assert b"fake-png-bytes" in raw and b"last_frame_url" in raw and b"fl2va" in raw
+
+
+def test_no_end_image_url_request_unchanged(plugin, fake_server):
+    """AC3 (regression guard): a call without end_image_url on the SAME model
+    sends no task_type and no second-frame field at all."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("a cat", model="MiniMax-H3",
+                     image_url="https://example.org/first.png")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert "task_type" not in body and "last_frame_url" not in body
+    assert body["reference_url"] == "https://example.org/first.png"

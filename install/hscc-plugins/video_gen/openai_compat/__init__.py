@@ -95,9 +95,26 @@ _AR = {
 # served TODAY by MiniMax-H3 only, as its ``fl2va`` task (first/last/both
 # keyframes, matrix §2 row). Wan2.2 "no FLF2V"; LTX-2.5 upstream-only (✗
 # server-side). Base default is False — nothing is granted without a ✅ row.
+# Honouring it (t_048064f7, MEDIA-09a): a non-null ``end_image_url`` on a model
+# whose model_capabilities() says supports_fl2va goes out as
+# ``task_type=fl2va`` + ``last_frame_url`` through extra_body (the only route
+# the openai SDK videos.create leaves for extension fields — top-level
+# ``reference_url``/``task_type`` kwargs are TypeErrors on 2.54.0, so even the
+# existing first-frame ``reference_url`` now rides extra_body; same top-level
+# body keys either way). The end frame must be an http(s) URL — the SDK's
+# single file part (``input_reference``) is taken by the first frame, so a
+# data:/local end frame is REFUSED with the fix, never silently dropped. Any
+# non-fl2va model is REFUSED with a descriptive error too. Per ruling Q5 the
+# server stays the authority: a model that stops serving the task answers with
+# its 400.
+# ``supports_end_image`` is mirrored from supports_fl2va so core's
+# video_generate schema exposes (and its pre-flight gate judges) the parameter
+# consistently — model_capabilities() remains the source of truth the request
+# honours.
 # Licence note (not a code gate, deployment concern): the MiniMax H3 grant is
 # worldwide EXCEPT EU/UK/KR/US + attribution >$20M/yr — an off-limits operator
-# denies it per served id via the config override below.
+# denies it per served id via the config override below, and the request-time
+# capability check makes that denial effective for fl2va jobs too.
 _RESOLUTIONS = ["480p", "540p", "720p", "768p", "1080p"]
 
 _MODEL_CAPS: Dict[str, Dict[str, Any]] = {
@@ -265,6 +282,10 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         caps = _base_capabilities()
         caps.update(_family_overlay(model_id))
         caps.update(_config_model_overlay(model_id))
+        # Tool-surface mirror (t_048064f7): core's video_generate gates
+        # end_image_url on supports_end_image; we honour it only where we
+        # honour fl2va, so the two never disagree.
+        caps["supports_end_image"] = bool(caps.get("supports_fl2va"))
         return caps
 
     def capabilities(self) -> Dict[str, Any]:
@@ -310,6 +331,7 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
 
     def generate(
         self, prompt: str, *, model: Optional[str] = None, image_url: Optional[str] = None,
+        end_image_url: Optional[str] = None,
         reference_image_urls: Optional[List[str]] = None, duration: Optional[int] = None,
         aspect_ratio: str = "16:9", resolution: str = "720p",
         negative_prompt: Optional[str] = None, audio: Optional[bool] = None,
@@ -350,9 +372,43 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         if not image_url and reference_image_urls:
             image_url = reference_image_urls[0]
         try:
-            call_kwargs.update(self._reference_kwargs(image_url))
+            for field, value in self._reference_kwargs(image_url).items():
+                if field == "reference_url":
+                    # openai SDK videos.create() takes no reference_url parameter
+                    # (TypeError on 2.54.0) — server-extension fields go through
+                    # extra_body, which lands top-level in the request either way.
+                    extra_body["reference_url"] = value
+                else:
+                    call_kwargs[field] = value
         except (ValueError, OSError) as exc:
             return fail(f"image reference could not be read: {exc}", "invalid_request")
+        if end_image_url:
+            # fl2va (t_048064f7): judged against the resolved model's own
+            # capabilities — never a silent drop. Config may move between the
+            # tool's schema-build gate and this call, so re-check here.
+            if not self.model_capabilities(model_id).get("supports_fl2va"):
+                return fail(
+                    f"end_image_url needs a model whose capabilities declare fl2va (served today by "
+                    f"MiniMax-H3); resolved model '{model_id}' does not. Leave end_image_url out, or point "
+                    "video_gen.model at an fl2va-capable id (operators: grant/deny per served id via "
+                    "video_gen.openai_compat.models.<id>.capabilities.supports_fl2va).",
+                    "invalid_request")
+            if not image_url:
+                return fail(
+                    "fl2va is a first+last keyframe task: pass the first frame as image_url "
+                    "alongside end_image_url.", "invalid_request")
+            if not end_image_url.startswith(("http://", "https://")):
+                # openai SDK videos.create carries exactly one file part
+                # (input_reference, already taken by the first frame), so a
+                # second keyframe only has the URL form on this client today.
+                # Refused, never dropped — an inlined end frame would be lost.
+                return fail(
+                    "end_image_url must be an http(s) URL: this client ships the first frame as the only "
+                    "file part, so a data:/local end frame has no wire form yet. Host the end frame at an "
+                    "http(s) URL, or pass just image_url for a plain image-to-video job.",
+                    "not_implemented")
+            extra_body["task_type"] = "fl2va"
+            extra_body["last_frame_url"] = end_image_url
         if extra_body:
             call_kwargs["extra_body"] = extra_body
 
