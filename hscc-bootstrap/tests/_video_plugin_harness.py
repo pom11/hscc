@@ -347,10 +347,17 @@ def plugin(tmp_path):
     }
     saved = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)
+    # 3.14 @dataclass resolves the class's string annotations through
+    # sys.modules[cls.__module__] — an importlib-loaded module that was never
+    # registered there reads as None and the decorator dies. Register it (and
+    # the stubs stay restorable because the plugin name was never in
+    # sys.modules before).
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
         yield module
     finally:
+        sys.modules.pop(spec.name, None)
         for name, obj in saved.items():
             if obj is None:
                 sys.modules.pop(name, None)

@@ -32,6 +32,7 @@ import binascii
 import logging
 import os
 import time
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
 
@@ -70,6 +71,79 @@ _AR = {
     "16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:3": (4, 3), "3:4": (3, 4),
     "3:2": (3, 2), "2:3": (2, 3), "21:9": (21, 9),
 }
+
+
+# ── per-model reference capabilities (t_192df7a6) ────────────────────────────
+# One declaration per served model replaces the old single global
+# ``max_reference_images: 0``. The field names ARE wire keys: the
+# ``video_generate`` tool gates the ``reference_*_urls`` lists on exactly these
+# ``capabilities()`` keys (its ``_REFERENCE_ARGS`` table — note ``..._audios``
+# is PLURAL there; a singular key would be read as "not advertised").
+# ``supports_keyframes`` is plugin-declared for the follow-up FLF2V work
+# (MEDIA-09a) and is simply passed through to the tool, which ignores it.
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Reference-input envelope of ONE served model. 0 = that input is not taken."""
+
+    max_reference_images: int = 0
+    max_reference_videos: int = 0
+    max_reference_audios: int = 0
+    supports_keyframes: bool = False
+
+
+# Shipped presets, keyed by the model id as configured under ``video_gen``.
+# Operators refine per served deployment via
+# ``video_gen.openai_compat.models.<id>.capabilities`` (config wins over these).
+# Counts beyond a preset are NOT invented: every figure here traces to
+# docs/design/media-serving-support-matrix.md (MEDIA 09 addendum) and stays
+# under its §5 UNVERIFIED flags until a GB10 smoke lifts them.
+_MODEL_CAPS: Dict[str, ModelCapabilities] = {
+    # First-tier default: text-to-video only, no reference inputs.
+    "Wan2.2-T2V-A14B": ModelCapabilities(),
+    # MiniMax-H3 ref2va/fl2va family (addendum §2 row + §4 card c): ref2va
+    # takes image/video/audio references (V2V is a documented ref2va use
+    # case); fl2va accepts first, last or BOTH keyframes -> 2 image slots.
+    # 1 video / 1 audio: larger envelopes are undocumented upstream.
+    "MiniMax-H3": ModelCapabilities(
+        max_reference_images=2, max_reference_videos=1,
+        max_reference_audios=1, supports_keyframes=True),
+}
+
+
+def _coerce_field(name: str, raw: Any, *, boolean: bool) -> Optional[Any]:
+    """One config override value, coerced; None = not a usable value (ignored).
+    Negative counts clamp to 0 — a negative ceiling would invert the gate."""
+    if boolean:
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.strip().lower() in ("true", "false", "1", "0"):
+            return raw.strip().lower() in ("true", "1")
+        return None
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _merge_caps_overrides(caps: ModelCapabilities, overrides: Any) -> ModelCapabilities:
+    """Apply a ``models.<id>.capabilities`` mapping over a preset (config wins).
+    Unknown keys and unusable values are ignored — never a config crash."""
+    if not isinstance(overrides, dict) or not overrides:
+        return caps
+    by_name = {f.name: f for f in fields(caps)}
+    updates: Dict[str, Any] = {}
+    for key, value in overrides.items():
+        field = by_name.get(str(key))
+        if field is None:
+            logger.debug("video_gen.openai_compat: ignoring unknown capability key %r", key)
+            continue
+        # With `from __future__ import annotations` field.type is the STRING
+        # form ("bool"), not the type object — accept both spellings.
+        coerced = _coerce_field(field.name, value, boolean=field.type in ("bool", bool))
+        if coerced is not None:
+            updates[field.name] = coerced
+    return replace(caps, **updates)
 
 
 def _size_for(resolution: Optional[str], aspect_ratio: Optional[str]) -> Optional[str]:
@@ -150,6 +224,12 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         media-filterable until the ``model_info.mode`` tag lands (M0 §3), so
         live discovery would list chat models here. The picker must stay
         offline anyway: a single configured entry, sent verbatim."""
+        return [{"id": self._resolved_model(), "display": self._resolved_model()}]
+
+    def _resolved_model(self) -> str:
+        """The model this provider is configured to serve:
+        ``video_gen.model`` -> ``video_gen.openai_compat.model`` -> the ruled
+        first-tier default."""
         try:
             from hermes_cli.config import load_config_readonly
 
@@ -158,15 +238,43 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             top = section.get("model") if isinstance(section, dict) else None
         except Exception:  # noqa: BLE001
             top = None
-        model = (str(top).strip() if isinstance(top, str) else "") \
+        return (str(top).strip() if isinstance(top, str) else "") \
             or str(_config_block().get("model") or "").strip() or DEFAULT_MODEL
-        return [{"id": model, "display": model}]
+
+    # ------------------------------------------------- per-model capabilities
+
+    def _resolve_caps(self, model_id: str) -> ModelCapabilities:
+        """Preset + ``models.<id>.capabilities`` config override for one model
+        id. An unregistered id gets the all-zero default (refuse-closed)."""
+        caps = _MODEL_CAPS.get(model_id) or ModelCapabilities()
+        models = _config_block().get("models")
+        if isinstance(models, dict):
+            entry = models.get(model_id)
+            if isinstance(entry, dict):
+                caps = _merge_caps_overrides(caps, entry.get("capabilities"))
+        return caps
+
+    def model_capabilities(self, model: Optional[str] = None) -> Dict[str, Any]:
+        """Queryable view of the per-model reference envelope (defaults to the
+        configured model): the four first-class fields, config overrides
+        merged."""
+        model_id = (model or "").strip() or self._resolved_model()
+        return asdict(self._resolve_caps(model_id))
 
     def capabilities(self) -> Dict[str, Any]:
         """No ``min_duration``/``max_duration`` keys on purpose: the dynamic
         ``video_generate`` schema only clamps duration when BOTH are present,
-        and ruling Q5 forbids client-side length caps."""
-        return {
+        and ruling Q5 forbids client-side length caps.
+
+        The reference envelope is PER MODEL (``_MODEL_CAPS`` +
+        ``video_gen.openai_compat.models.<id>.capabilities``), never a single
+        global constant: one provider fronts models with different doors
+        (Wan2.2 T2V takes no references, MiniMax-H3 ref2va takes all three
+        kinds). The keys below are exactly what the tool's ``_REFERENCE_ARGS``
+        gate reads to decide whether to forward each ``reference_*_urls`` list.
+        ``supports_audio``/``supports_upscale`` stay global until MEDIA-09d
+        takes them per model."""
+        caps: Dict[str, Any] = {
             "modalities": ["text", "image"],
             "aspect_ratios": list(COMMON_ASPECT_RATIOS),
             "resolutions": ["480p", "540p", "720p", "768p", "1080p"],
@@ -174,8 +282,9 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             "supports_negative_prompt": True,
             "supports_seed": True,
             "supports_upscale": False,
-            "max_reference_images": 0,
         }
+        caps.update(asdict(self._resolve_caps(self._resolved_model())))
+        return caps
 
     def get_setup_schema(self) -> Dict[str, Any]:
         return {"name": self.display_name, "badge": "self-hosted",
@@ -203,6 +312,56 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         with open(image_url, "rb") as fh:
             return {"input_reference": fh.read()}
 
+    def _check_references(
+        self,
+        image_url: Optional[str],
+        image_refs: Any,
+        video_refs: Any,
+        audio_refs: Any,
+        caps: ModelCapabilities,
+    ) -> Optional[tuple]:
+        """Provider-side re-check of the tool's gate for the reference lists —
+        the tool refuses on the SAME per-model fields (its ``_REFERENCE_ARGS``
+        table reads what our ``capabilities()`` declares), but config can move
+        between schema build and call, and this provider must never silently
+        drop a reference it was handed (ABC contract). Returns
+        ``(message, error_type)`` or None when everything can be honoured.
+
+        ``mapped`` below is what this release can actually put on the wire:
+        ONE image (first-frame slot via ``reference_url``/``input_reference``).
+        A reference the model advertises but the client cannot yet express is
+        refused with ``not_implemented`` naming the follow-up card — an
+        explicit refusal beats a job that quietly ignores the caller's input."""
+        checks = (
+            ("reference_image_urls", image_refs, caps.max_reference_images, 1, "MEDIA-09c"),
+            ("reference_video_urls", video_refs, caps.max_reference_videos, 0, "MEDIA-09b"),
+            ("reference_audio_urls", audio_refs, caps.max_reference_audios, 0, "MEDIA-09c"),
+        )
+        for arg, items, _cap, _mapped, _fu in checks:
+            if items is None or (isinstance(items, (list, tuple)) and not items):
+                continue
+            if not (isinstance(items, (list, tuple)) and all(isinstance(s, str) for s in items)):
+                return (f"{arg} must be a list of URL / path strings", "invalid_request")
+        if image_url and image_refs:
+            return ("image_url and reference_image_urls cannot be combined: this release maps a single "
+                    "image to the wire — send the first frame as image_url, or one reference via "
+                    "reference_image_urls", "invalid_request")
+        for arg, items, cap, mapped, follow_up in checks:
+            n = len(items or ())
+            if not n:
+                continue
+            if n > cap:
+                if cap:
+                    return (f"{arg}: at most {cap} with this model, got {n}. Pass fewer.",
+                            "invalid_request")
+                return (f"{arg}: the configured video model takes none. Leave it out, or pick a model "
+                        "that does in `hermes tools` → Video Generation.", "invalid_request")
+            if n > mapped:
+                return (f"{arg}: advertised for this model but not yet expressible on the wire by this "
+                        f"client release — ships with follow-up {follow_up} "
+                        "(docs/design/media-serving-support-matrix.md §4).", "not_implemented")
+        return None
+
     def generate(
         self, prompt: str, *, model: Optional[str] = None, image_url: Optional[str] = None,
         reference_image_urls: Optional[List[str]] = None, duration: Optional[int] = None,
@@ -224,12 +383,20 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             return error_response(error="openai Python package not installed (pip install openai)",
                                   error_type="missing_dependency", provider=self.name)
 
-        model_id = (model or "").strip() or (self.list_models()[0]["id"])
+        model_id = (model or "").strip() or self._resolved_model()
         base_url = self._base_url()
 
         def fail(error: str, error_type: str) -> Dict[str, Any]:
             return error_response(error=error, error_type=error_type, provider=self.name,
                                   model=model_id, prompt=prompt, aspect_ratio=aspect_ratio)
+
+        # Reference gate FIRST — every input judged before any file is read.
+        ref_error = self._check_references(
+            image_url, reference_image_urls,
+            kwargs.get("reference_video_urls"), kwargs.get("reference_audio_urls"),
+            self._resolve_caps(model_id))
+        if ref_error is not None:
+            return fail(ref_error[0], ref_error[1])
 
         call_kwargs: Dict[str, Any] = {"model": model_id, "prompt": prompt}
         if duration:
