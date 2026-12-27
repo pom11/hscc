@@ -339,16 +339,38 @@ def test_command_for_round_trips_the_script():
 pytestmark_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 
 
+# The ONLY system tools the node script (and its shims) resolve outside bin/ —
+# symlinked into a fixture-owned sysbin so the script's PATH never contains a
+# host directory. Deliberately EXCLUDED: a host ``chronyd`` — its presence is
+# simulated only by planting bin/chronyd (or apt-get's drop), never by the
+# runner's PATH. ``bash`` is here because the shim shebangs resolve it against
+# the child's (controlled) PATH.
+_SYS_TOOLS = ("bash", "base64", "cat", "chmod", "cp", "env", "grep",
+              "mkdir", "mktemp", "mv", "rm")
+
+
 class FakeNode:
     """Sandbox with shims: sudo (runs the command; ``install`` → cp),
     systemctl (enabled/active/mask in per-unit files), apt-get (drops a fake
     chronyd on PATH), sed (``-i`` comments active rtcsync lines — the one
-    rewrite we shim, macOS sed's -i semantics differ from GNU's)."""
+    rewrite we shim, macOS sed's -i semantics differ from GNU's).
+
+    Hermeticity: the node script runs with PATH = bin:sysbin only, both fully
+    fixture-owned. A chrony installed on the CI host can therefore never
+    satisfy the script's ``command -v chronyd`` — ``command -v`` is pure
+    resolution (a shim exiting 1 would still be FOUND), so resolvability
+    itself must be fixture-owned."""
 
     def __init__(self, root):
         self.root = root
         self.bin = root / "bin"
         self.bin.mkdir()
+        self.sysbin = root / "sysbin"
+        self.sysbin.mkdir()
+        for tool in _SYS_TOOLS:
+            src = shutil.which(tool)
+            assert src, f"host lacks {tool!r} — FakeNode sysbin cannot be built"
+            os.symlink(src, self.sysbin / tool)
         self.state = root / "units"
         self.state.mkdir()
         self.etc = root / "etc" / "chrony"
@@ -413,7 +435,9 @@ mv "$out" "$file"''')
         script = cg.install_script(mode, main_conf=str(self.main_conf),
                                    conf_d=str(self.conf_d),
                                    dropin_path=str(self.dropin))
-        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
+        # PATH fully REPLACED (never appended): no host directory — and so no
+        # host chrony — is resolvable by the node script.
+        env = dict(os.environ, PATH=f"{self.bin}:{self.sysbin}")
         p = subprocess.run(["bash", "-s"], input=script, capture_output=True, text=True,
                            env=env, timeout=60)
         return {"ok": p.returncode == 0, "stdout": p.stdout, "stderr": p.stderr,
@@ -450,6 +474,24 @@ def test_real_script_stock_node_becomes_guarded_then_idempotent(tmp_path):
     # a second run finds nothing to do — zero actions, drop-in untouched
     again = cg._hscc_lines(node.run("install")["stdout"])
     assert again["HSCC_ACTION"] == "unchanged" and "HSCC_ACTIONS" not in again
+
+
+@pytestmark_bash
+def test_host_chrony_on_the_runner_path_cannot_reach_the_script(tmp_path, monkeypatch):
+    """CI regression (PR #1123, run 52027782560): a host with chrony installed
+    made the stock-node arm skip install-chrony and the sudo-refusal arm read
+    rc 0 — the script resolved ``command -v chronyd`` into the runner's PATH.
+    A stock FakeNode stays 'no chronyd' even with a decoy chronyd FIRST on the
+    runner PATH: the node script's PATH is fixture-owned, never inherited."""
+    decoy = tmp_path / "runner-path-with-chrony"
+    decoy.mkdir()
+    (decoy / "chronyd").write_text("#!/bin/sh\nexit 0\n")
+    (decoy / "chronyd").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{decoy}:{os.environ['PATH']}")
+    node = _stock_node(tmp_path)
+    lines = cg._hscc_lines(node.run("install")["stdout"])
+    assert lines["HSCC_RC"] == "0", (lines,)
+    assert lines["HSCC_ACTIONS"].split()[0] == "install-chrony", lines["HSCC_ACTIONS"]
 
 
 @pytestmark_bash
