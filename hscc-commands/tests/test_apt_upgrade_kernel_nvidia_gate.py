@@ -169,3 +169,191 @@ def test_partial_nvidia_still_refuses_naming_only_the_gap(monkeypatch):
     assert other in out
     assert KERNEL not in out
     assert _real_apt_nodes(calls) == []
+
+
+# ── reviewer CHANGES (t_cdeee1af): DGX shapes + 'kept back' + installed-not-booted ──
+#
+# The parsers above scanned EVERY word of the simulation output and accepted
+# any name containing 'nvidia' that ended with the kernel version. On the DGX
+# nodes that is a false pass twice over:
+#   (a) the kernel image itself is `linux-image-7.0.0-1028-nvidia` — it both
+#       contains 'nvidia' and ends with the kernel version 7.0.0-1028-nvidia,
+#       so a transaction with NO nvidia module at all passed the gate;
+#   (b) a module listed only under 'kept back' was scanned like an install.
+# The fix parses ONLY 'Inst ' lines (apt's per-package install/removal plan;
+# 'The following packages have been kept back:' is never one) and accepts
+# only real module families carrying the EXACT version:
+#   linux-modules-nvidia-<driver>-<kver>, nvidia-dkms-<driver>-<kver>,
+#   linux-objects-nvidia-<driver>-<kver>.
+# NEVER: linux-image-*, linux-headers-*, linux-modules-<ver>, linux-tools-*.
+
+# DGX-shaped kernel: the version string itself ends in '-nvidia'.
+DGX_KVER = "7.0.0-1028-nvidia"
+DGX_REVISION = "7.0.0-1028.30"
+
+#: The reviewer's false pass (a): the DGX transaction installs the kernel
+#: image + generic kernel packages, and NO nvidia module. Pre-fix,
+#: linux-image[-unsigned]-7.0.0-1028-nvidia satisfied the nvidia check.
+SIM_DGX_NO_MODULE = f"""Reading package lists...
+Building dependency tree...
+Calculating upgrade...
+The following NEW packages will be installed:
+  linux-headers-{DGX_KVER} linux-image-{DGX_KVER}
+  linux-image-unsigned-{DGX_KVER} linux-modules-{DGX_KVER}
+  linux-modules-extra-{DGX_KVER} linux-tools-{DGX_KVER}
+The following packages will be upgraded:
+  linux-tools-common
+6 upgraded, 6 newly installed, 0 to remove and 0 not upgraded.
+Inst linux-tools-common [6.8.0-85.85] ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+Inst linux-headers-{DGX_KVER} (6.8.0-87.88 Ubuntu:24.04/noble [arm64])
+Inst linux-image-{DGX_KVER} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+Inst linux-image-unsigned-{DGX_KVER} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+Inst linux-modules-{DGX_KVER} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+Inst linux-modules-extra-{DGX_KVER} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+Inst linux-tools-{DGX_KVER} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+Conf linux-image-unsigned-{DGX_KVER} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])
+"""
+
+#: The reviewer's false pass (b): the nvidia module EXISTS in the transaction
+#: summary but only as 'kept back' — apt will not install it, yet its name is
+#: printed. 'Inst ' lines are the only install truth.
+SIM_KEPT_BACK = f"""Reading package lists...
+Building dependency tree...
+Calculating upgrade...
+The following packages have been kept back:
+  linux-modules-nvidia-535-{KERNEL} nvidia-dkms-535
+The following packages will be upgraded:
+  linux-image-{KERNEL}
+1 upgraded, 0 newly installed, 0 to remove and 2 not upgraded.
+Inst linux-image-{KERNEL} [6.8.0-85.85] (6.8.0-85.86 Ubuntu:24.04/noble [arm64])
+Conf linux-image-{KERNEL} (6.8.0-85.86 Ubuntu:24.04/noble [arm64])
+"""
+
+
+def test_dgx_kernel_image_is_never_the_nvidia_match():
+    """False pass (a): linux-image-7.0.0-1028-nvidia must not satisfy the gate."""
+    assert plugin._upgrade_target_kernels(SIM_DGX_NO_MODULE) == [DGX_KVER]
+    assert plugin._transaction_has_nvidia(SIM_DGX_NO_MODULE, DGX_KVER) is False
+
+
+def test_kept_back_nvidia_module_is_not_installed():
+    """False pass (b): a module listed only under 'kept back' is NOT installed."""
+    assert plugin._upgrade_target_kernels(SIM_KEPT_BACK) == [KERNEL]
+    assert plugin._transaction_has_nvidia(SIM_KEPT_BACK, KERNEL) is False
+
+
+def test_nvidia_match_accepts_all_real_families_via_inst_lines():
+    """The three real module families, each carrying the EXACT kernel version,
+    in 'Inst ' form, are matches."""
+    for name in (f"linux-modules-nvidia-535-{KERNEL}",
+                 f"nvidia-dkms-535-{KERNEL}",
+                 f"linux-objects-nvidia-535-{KERNEL}"):
+        sim = SIM_MISSING + f"Inst {name} (535.216.03-1ubuntu1 Ubuntu:24.04/noble [arm64])\n"
+        assert plugin._transaction_has_nvidia(sim, KERNEL) is True
+
+
+def test_dgx_named_modules_are_never_the_image_match():
+    """linux-headers/modules/tools carrying the exact DGX version — the
+    families the fix must NEVER count — stay non-matches."""
+    for name in (f"linux-headers-{DGX_KVER}",
+                 f"linux-modules-{DGX_KVER}",
+                 f"linux-modules-extra-{DGX_KVER}",
+                 f"linux-tools-{DGX_KVER}"):
+        sim = SIM_MISSING + f"Inst {name} ({DGX_REVISION} Ubuntu:24.04/noble [arm64])\n"
+        assert plugin._transaction_has_nvidia(sim, DGX_KVER) is False
+
+
+# ── installed-not-booted: the SAME check must pass before ANY reboot ────────
+#
+# A kernel installed by an earlier run (or manually) that has not been booted
+# yet is exactly as dangerous as one a new transaction would pull: the next
+# reboot boots it. The gate therefore also reads dpkg's INSTALLED package set
+# and compares it against `uname -r` (the booted kernel).
+
+#: dpkg-query -f '${Package}\\n' -W 'linux-image-*' — the DGX pair is normal.
+INSTALLED_DGX = f"linux-image-{DGX_KVER}\nlinux-image-unsigned-{DGX_KVER}\n"
+BOOTED_OLD = "6.8.0-85-generic"
+
+
+def test_installed_kernel_without_module_is_detected():
+    """An installed kernel the node has not booted yet, with no nvidia module
+    installed for it, is detected as an unsafe reboot target."""
+    assert plugin._installed_unbooted_kernels(INSTALLED_DGX, DGX_KVER) == []
+    assert (plugin._installed_unbooted_kernels(
+        INSTALLED_DGX, BOOTED_OLD) == [DGX_KVER])
+
+
+def test_installed_kernel_with_installed_module_passes_same_check():
+    modules = (f"linux-modules-nvidia-535-{DGX_KVER}\n"
+               f"linux-modules-{DGX_KVER}\n")
+    assert plugin._installed_unbooted_kernels(INSTALLED_DGX, BOOTED_OLD,
+                                              modules) == []
+    # the image names alone are still not a match
+    assert plugin._installed_unbooted_kernels(INSTALLED_DGX, BOOTED_OLD,
+                                              INSTALLED_DGX) == [DGX_KVER]
+
+
+def _install_upgrade_ssh(monkeypatch, sim_by_node, installed_kernels="",
+                         modules="", booted=BOOTED_OLD, apt_output=""):
+    """Fake ssh_exec for the full cmd_cluster_apt_upgrade flow: simulation,
+    the installed-not-booted reads, the real apt leg, and the reboot chain's
+    own surface (ssh_exec_parallel / gateway placement are stubbed out)."""
+    calls = []
+
+    def fake_ssh(node, remote_cmd, timeout=120):
+        calls.append((node, remote_cmd))
+        if "-s upgrade" in remote_cmd:
+            return sim_by_node.get(node, (True, SIM_NO_KERNEL, ""))
+        if "dpkg-query" in remote_cmd and "linux-image" in remote_cmd:
+            return (True, installed_kernels, "")
+        if "dpkg-query" in remote_cmd:
+            return (True, modules, "")
+        if "uname -r" in remote_cmd:
+            return (True, booted + "\n", "")
+        return (True, apt_output, "")
+
+    monkeypatch.setattr(cmdlib, "ssh_exec", fake_ssh)
+    monkeypatch.setattr(cmdlib, "read_units", lambda: SERVING["units"])
+    monkeypatch.setattr(cmdlib, "gateway_on_cluster", lambda: False)
+    monkeypatch.setattr(cmdlib, "ssh_exec_parallel",
+                        lambda nodes, remote_cmd, timeout=120: calls.append(
+                            ("parallel", remote_cmd)) or {})
+    return calls
+
+
+def test_installed_unbooted_kernel_refuses_before_any_apt(monkeypatch):
+    """A DGX kernel already installed but not booted, with no nvidia module
+    installed, refuses the run before apt touches anything."""
+    calls = _install_upgrade_ssh(monkeypatch, {}, installed_kernels=INSTALLED_DGX,
+                                 modules=f"linux-modules-{DGX_KVER}\n",
+                                 booted=BOOTED_OLD)
+    out = plugin.cmd_cluster_apt_upgrade("confirm")
+    assert "REFUSED" in out
+    assert DGX_KVER in out
+    assert _real_apt_nodes(calls) == []
+
+
+def test_pre_reboot_gate_refuses_chain_naming_the_kernel(monkeypatch):
+    """apt installed a new kernel and the node now demands a reboot — the
+    chain runs the SAME check against the installed set and refuses before
+    /cluster-reboot fires. Nothing reboots into a GPU-less kernel."""
+    calls = _install_upgrade_ssh(
+        monkeypatch, {},
+        installed_kernels=INSTALLED_DGX, modules=f"linux-modules-{DGX_KVER}\n",
+        booted=BOOTED_OLD, apt_output="REBOOT_NEEDED\n")
+    out = plugin.cmd_cluster_apt_upgrade("confirm")
+    assert "REFUSED" in out
+    assert DGX_KVER in out
+    assert not any("shutdown -r" in c for _n, c in calls)
+
+
+def test_pre_reboot_gate_fires_chain_when_module_installed(monkeypatch):
+    """Same flow with the matching module installed — the reboot chain runs."""
+    calls = _install_upgrade_ssh(
+        monkeypatch, {},
+        installed_kernels=INSTALLED_DGX,
+        modules=f"linux-modules-nvidia-535-{DGX_KVER}\n",
+        booted=BOOTED_OLD, apt_output="REBOOT_NEEDED\n")
+    out = plugin.cmd_cluster_apt_upgrade("confirm")
+    assert "REFUSED" not in out
+    assert any("shutdown -r" in c for _n, c in calls)
