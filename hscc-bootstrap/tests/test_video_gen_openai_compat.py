@@ -715,6 +715,101 @@ def test_clip_task_type_guards_are_closed(plugin):
         plugin._clip_task_type({})
 
 
+# ── v2v route: the t_aaa13098 arms (card MEDIA-09b test scope) ──────────────
+# The route's trigger is the CLIP value itself, not source_request_id (spec
+# §3 supersession, parent t_53172652) — so the card's "no source_request_id =>
+# no v2v" arm reads as "no clip => normal generate", and provenance must be
+# client-side on EVERY row, clip or not.
+
+def test_no_clip_generates_normally_task_type_never_appears(plugin, fake_server):
+    """Missing source_request_id (and no clip): NORMAL generate — no
+    task_type on the wire, both transports. The card's 'falls through to
+    normal generate' arm; the clip-row inverse (task_type V2V WITHOUT any
+    source_request_id) is already pinned by the parent block."""
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("a cat", duration=4, resolution="768p")
+    assert res["success"] is True, res
+    assert res["modality"] == "text"
+    body = fake_server.create_calls[-1]
+    assert "task_type" not in body
+    assert "video_url" not in body and "video_reference" not in body
+    assert not fake_server.create_multipart
+    # Provenance stays client-side on the NON-clip row too (spec §3: no
+    # server field exists — the only difference from the clip row is the
+    # route, never the leak).
+    res = p.generate("a cat", source_request_id="req-1")
+    assert res["success"] is True, res
+    assert "source_request_id" not in fake_server.create_calls[-1]
+    assert "task_type" not in fake_server.create_calls[-1]
+
+
+def test_absent_or_null_clip_does_not_route(plugin, fake_server):
+    """'Both video_url and video_reference absent' is the non-route shape:
+    absent, explicit None or an omitted clip kwarg never opens the clip door
+    (a null clip is an ordinary generate, NOT a clip-validation error). The
+    provider-side empty-string refusal is pinned next door by
+    test_empty_clip_string_is_invalid_request; the server-side clip-less +
+    task_type-less request is simply an ordinary T2V/I2V job."""
+    p = _v2v_provider(plugin, fake_server)
+    for kwargs in ({}, {"video_url": None}):
+        res = p.generate("a cat", **kwargs)
+        assert res["success"] is True, (kwargs, res)
+    for body in fake_server.create_calls:
+        assert "task_type" not in body
+        assert "video_url" not in body
+
+
+def test_server_side_task_type_rejection_is_the_servers_word(plugin, fake_server):
+    """Unsupported task_type, server-lens arm: a value that clears the client
+    enum guard can still be unsupported by the served variant/model — the
+    400 belongs to the SERVER and the provider forwards it verbatim
+    (api_error), never rewrites task_type, retries a corrected guess, or
+    silently downgrades the job to a task_type-less create (ruling Q5
+    posture: the server is the model-support authority). Client-lens
+    rejection (lowercase 'v2v' never shipped) is
+    test_config_injected_task_type_outside_enum_refused."""
+    p = _v2v_provider(plugin, fake_server)
+    fake_server.mode = "create400"
+    fake_server.create400_message = "task_type V2V is not supported by this model variant"
+    res = p.generate("restyle", video_url="https://example.org/clip.mp4")
+    assert res["success"] is False and res["error_type"] == "api_error"
+    assert "task_type V2V is not supported" in res["error"]
+    # the 400 was refused before recording, so no create was ever accepted —
+    # no task_type-less fallback job quietly completed
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_f2v_ships_unrouted_config_is_the_only_door(plugin, fake_server):
+    """f2v path: NOT implemented by any shipped code path. F2V is a declared
+    server enum VALUE (docs/design/video-input-capability-spec.md §2;
+    tracking doc for the 09-series cards:
+    docs/design/media-serving-support-matrix.md), and per §4 the only
+    unblocking path is an operator config entry: the route forwards whatever
+    a SINGLE-valued entry declares, so the shipped MiniMax-H3 preset
+    (task_types ["V2V"]) can only ever emit V2V — no branch, constant or
+    default in the provider ever spells F2V onto the wire. An explicit
+    F2V-only entry flips it: config, verified on the wire."""
+    assert "F2V" in plugin._VIDEO_TASK_TYPES
+    for spec in plugin._VIDEO_INPUT_SPECS.values():
+        assert "F2V" not in spec.get("task_types", [])
+    # Shipped preset: a clip request emits V2V regardless of caller intent.
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("extend", video_url="https://example.org/clip.mp4")
+    assert res["success"] is True, res
+    assert fake_server.create_calls[-1]["task_type"] == "V2V"
+    # An operator who DOCUMENTS an f2v variant declares it; the route then
+    # forwards exactly that (§4) — still never a client-side guess.
+    set_cfg(model="MiniMax-H3", openai_compat={"models": {"MiniMax-H3": {
+        "video_input": {"task_types": ["F2V"]}}}})
+    p2 = plugin.OpenAICompatVideoGenProvider()
+    p2._base_url = lambda: fake_server.base_url
+    p2._poll_interval = lambda: 0.05
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    res = p2.generate("extend", video_url="https://example.org/clip.mp4")
+    assert res["success"] is True, res
+    assert fake_server.create_calls[-1]["task_type"] == "F2V"
+
+
 # ── plugin registration contract ─────────────────────────────────────────────
 
 class _Ctx:

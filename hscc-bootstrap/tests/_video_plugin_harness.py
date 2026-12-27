@@ -120,6 +120,7 @@ def _to_obj(d):
 class FakeSGLang:
     def __init__(self):
         self.mode = "happy"          # happy | url | fail | poll404 | create400
+        self.create400_message = "Invalid size: 1024x1024 is not supported"
         self.base_url = ""
         self.create_calls = []       # parsed JSON bodies of POST /v1/videos
         self.create_multipart = []   # (content_type, raw_body) when multipart
@@ -168,7 +169,7 @@ def make_handler(fake: FakeSGLang):
                 raw = self.rfile.read(int(self.headers.get("content-length", 0)))
                 if fake.mode == "create400":
                     return self._json(400, {"error": {
-                        "message": "Invalid size: 1024x1024 is not supported",
+                        "message": fake.create400_message,
                         "type": "invalid_request_error"}})
                 model = None
                 if "multipart/form-data" in ctype:
