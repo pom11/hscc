@@ -785,6 +785,12 @@ def cmd_cluster_reboot(raw_args):
 # NVIDIA_MODULE_PREFIXES families count as modules: the DGX kernel image
 # linux-image-7.0.0-1028-nvidia contains 'nvidia' AND ends with the kernel
 # version, so a substring scan passes a transaction with no module at all.
+# STATUS LAW (t_7d9e2885, reviewer round 2 on four real nodes): a dpkg-query
+# read counts a package only when its ${db:Status-Status} is 'installed',
+# only a kernel NEWER than the booted one (dpkg version order, not strings)
+# may block, and a dpkg-query exit 1 whose every stderr line is
+# 'no packages found matching <pattern>' is a NORMAL answer — that pattern
+# family is simply absent — not a refusal cause.
 # Any refusal means apt never runs on any node, no package state changes
 # anywhere. The simulate/read steps themselves only touch apt lists (read-only).
 
@@ -794,11 +800,15 @@ APT_SIMULATE_CMD = ("sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
 SIM_TIMEOUT = 180
 
 #: Installed-kernel reads for the installed-not-booted arm of the gate
-#: (t_cdeee1af). dpkg-query is read-only — no dpkg mutation, no apt state.
+#: (t_cdeee1af; two-column shape since t_7d9e2885). dpkg-query is read-only
+#: — no dpkg mutation, no apt state. `-W` without a status filter also
+#: lists packages dpkg only KNOWS about (un/hn never-installed, rc/hc
+#: removed with config files kept), so the status travels with the name
+#: and only 'installed' rows are read as present.
 BOOTED_KERNEL_CMD = "uname -r"
-INSTALLED_IMAGE_CMD = "dpkg-query -f '${Package}\\n' -W 'linux-image-*'"
-NVIDIA_MODULE_CMD = ("dpkg-query -f '${Package}\\n' -W "
-                     "'linux-modules-nvidia-*' 'nvidia-dkms-*' "
+DPKG_ROW_CMD = "dpkg-query -f '${db:Status-Status} ${Package}\\n' -W"
+INSTALLED_IMAGE_CMD = DPKG_ROW_CMD + " 'linux-image-*'"
+NVIDIA_MODULE_CMD = (DPKG_ROW_CMD + " 'linux-modules-nvidia-*' 'nvidia-dkms-*' "
                      "'linux-objects-nvidia-*'")
 
 #: The ONLY package families that put an nvidia module on a kernel. Each
@@ -808,6 +818,60 @@ NVIDIA_MODULE_CMD = ("dpkg-query -f '${Package}\\n' -W "
 #: unversioned nvidia-dkms metapackage, which pins nothing.
 NVIDIA_MODULE_PREFIXES = ("linux-modules-nvidia-", "nvidia-dkms-",
                           "linux-objects-nvidia-")
+
+#: linux-modules-nvidia-fs-<driver>-<kver> is the GPUDirect STORAGE module.
+#: It shares the linux-modules-nvidia- prefix and ends with the kernel
+#: version, so the prefix law alone admits it — it is NOT the GPU driver
+#: and never satisfies the check (t_7d9e2885).
+NVIDIA_FS_PREFIX = "linux-modules-nvidia-fs-"
+
+#: What dpkg-query prints to stderr, once per pattern, when that pattern
+#: matches nothing. With several -W patterns this makes the WHOLE query
+#: exit 1 while the other patterns' rows still print on stdout — the
+#: normal answer for a family absent from the node (t_7d9e2885:
+#: 'linux-objects-nvidia-*' matched nothing on all four fleet nodes and
+#: round 1 refused every one of them).
+DPKG_NO_MATCH_PREFIX = "dpkg-query: no packages found matching"
+
+
+def _dpkg_query_no_match_only(err):
+    """True when every non-blank stderr line is dpkg-query's per-pattern
+    'no packages found matching' notice. Anything else — an ssh/transport
+    failure, a dpkg error, a mix — is NOT a normal answer and stays a
+    failure (fail-closed law kept)."""
+    lines = [ln.strip() for ln in (err or "").splitlines() if ln.strip()]
+    return bool(lines) and all(
+        ln.startswith(DPKG_NO_MATCH_PREFIX) for ln in lines)
+
+
+def _dpkg_query(node, cmd):
+    """One read-only dpkg-query. Returns (True, rows) on exit 0 AND on a
+    pure no-match exit 1 (rows = whatever stdout carries, possibly ''),
+    or (False, reason) for a genuine failure."""
+    ok, out, err = cmdlib.ssh_exec(node, cmd, timeout=30)
+    if ok:
+        return True, out or ""
+    if _dpkg_query_no_match_only(err):
+        return True, out or ""
+    return False, (err or out or "ssh failed")
+
+
+def _installed_names(dpkg_out):
+    """Package names from two-column dpkg-query rows, keeping only status
+    `installed`.
+
+    not-installed (un/hn), config-files (rc/hc — removed with config files
+    left), unpacked and the half-* states are names dpkg knows, not
+    packages present on the node: a removed 'hc'
+    linux-modules-nvidia-580-open-* once satisfied the gate (t_7d9e2885).
+    A row without the status column cannot be certified installed and is
+    dropped."""
+    names = []
+    for line in (dpkg_out or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "installed":
+            names.append(parts[1])
+    return names
 
 
 def _is_kernel_version(v):
@@ -857,7 +921,9 @@ def _upgrade_target_kernels(sim_output):
 def _is_nvidia_module_for(name, kernel_version):
     """True when package NAME is a nvidia module/dkms/objects package pinned
     to exactly this kernel version — one of the three real families
-    (NVIDIA_MODULE_PREFIXES) whose name ENDS with '-<kernel_version>'.
+    (NVIDIA_MODULE_PREFIXES) whose name ENDS with '-<kernel_version>',
+    and not the linux-modules-nvidia-fs-* GPUDirect storage family
+    (NVIDIA_FS_PREFIX, t_7d9e2885) that masquerades under the prefix.
 
     The DGX trap this law exists for (t_cdeee1af): the DGX kernel image is
     linux-image-7.0.0-1028-nvidia — the kernel VERSION itself ends in
@@ -865,7 +931,8 @@ def _is_nvidia_module_for(name, kernel_version):
     version. Only the family prefix, never a substring scan, admits a name."""
     suffix = "-" + kernel_version
     return (name.endswith(suffix)
-            and name.startswith(NVIDIA_MODULE_PREFIXES))
+            and name.startswith(NVIDIA_MODULE_PREFIXES)
+            and not name.startswith(NVIDIA_FS_PREFIX))
 
 
 def _transaction_has_nvidia(sim_output, kernel_version):
@@ -877,26 +944,126 @@ def _transaction_has_nvidia(sim_output, kernel_version):
                for name in _install_plan_names(sim_output))
 
 
+#: ── dpkg version order, the reviewer's 'compare versions properly' ─────────
+#: A faithful port of libdpkg's version.c (ordervalue/verrevcmp/
+#: dpkg_version_compare) — the exact semantics of
+#: `dpkg --compare-versions a lt|eq|gt b`, which the nodes have but a string
+#: compare does not: '6.17.0-1014-nvidia' is NEWER than '6.8.0-85-generic'
+#: (digit runs compare as numbers), '~' sorts before everything, digits
+#: before letters, other punctuation after.
+
+_DPKG_DIGITS = "0123456789"
+
+
+def _dpkg_order(ch):
+    """Character weight in dpkg's non-digit runs: '~' before everything
+    (incl. end-of-string), letters by code point, other characters after
+    all letters, digits and end-of-string tie at 0 — the digit pass then
+    decides."""
+    if ch in _DPKG_DIGITS:
+        return 0
+    if ("a" <= ch <= "z") or ("A" <= ch <= "Z"):
+        return ord(ch)
+    if ch == "~":
+        return -1
+    if ch:
+        return ord(ch) + 256
+    return 0
+
+
+def _verrevcmp(a, b):
+    """Compare one version component (upstream or revision) the way
+    libdpkg's verrevcmp() does: run-wise — non-digit runs character by
+    character, digit runs numerically. Returns <0, 0 or >0."""
+    ia = ib = 0
+    la, lb = len(a), len(b)
+    while ia < la or ib < lb:
+        first_diff = 0
+        # Non-digit run: advance in lockstep while EITHER side sits on a
+        # non-digit (the exhausted side feeds order('\0') = 0).
+        while ((ia < la and a[ia] not in _DPKG_DIGITS)
+               or (ib < lb and b[ib] not in _DPKG_DIGITS)):
+            oa = _dpkg_order(a[ia] if ia < la else "")
+            ob = _dpkg_order(b[ib] if ib < lb else "")
+            if oa != ob:
+                return oa - ob
+            ia += 1
+            ib += 1
+        # Digit run: leading zeros carry no weight; compare digit by
+        # digit, remembering the first difference...
+        while ia < la and a[ia] == "0":
+            ia += 1
+        while ib < lb and b[ib] == "0":
+            ib += 1
+        while (ia < la and ib < lb and a[ia] in _DPKG_DIGITS
+               and b[ib] in _DPKG_DIGITS):
+            if first_diff == 0:
+                first_diff = ord(a[ia]) - ord(b[ib])
+            ia += 1
+            ib += 1
+        # ...the LONGER digit run wins outright (1.10 > 1.9), else the
+        # remembered digit difference decides.
+        if ia < la and a[ia] in _DPKG_DIGITS:
+            return 1
+        if ib < lb and b[ib] in _DPKG_DIGITS:
+            return -1
+        if first_diff:
+            return first_diff
+    return 0
+
+
+def _compare_dpkg_versions(a, b):
+    """`dpkg --compare-versions` in the string form
+    [epoch:]upstream[-revision]: epoch first, then upstream, then revision
+    (the part after the LAST '-'). Returns <0, 0 or >0."""
+    def split_epoch(v):
+        head, colon, tail = v.partition(":")
+        return (int(head), tail) if colon and head.isdigit() else (0, v)
+
+    ea, body_a = split_epoch(a)
+    eb, body_b = split_epoch(b)
+    if ea != eb:
+        return ea - eb
+    up_a, dash_a, rev_a = body_a.rpartition("-")
+    up_b, dash_b, rev_b = body_b.rpartition("-")
+    if not dash_a:
+        up_a, rev_a = body_a, ""
+    if not dash_b:
+        up_b, rev_b = body_b, ""
+    rc = _verrevcmp(up_a, up_b)
+    if rc:
+        return rc
+    return _verrevcmp(rev_a, rev_b)
+
+
 def _installed_unbooted_kernels(installed_images, booted_kernel,
                                 installed_nvidia=""):
-    """Concrete kernel versions INSTALLED on the node but NOT yet booted for
-    which no nvidia module package is installed either.
+    """Concrete kernel versions INSTALLED on the node, NEWER than the
+    booted one, for which no nvidia module package is installed either.
 
     An installed-but-unbooted kernel is exactly as dangerous as one a new
-    transaction would pull: the next reboot boots into it. Same naming law
-    as the transaction arm (_is_nvidia_module_for) — dpkg lists the kernel
-    image as both linux-image-<ver> and linux-image-unsigned-<ver>; the
-    image names themselves NEVER count as the nvidia match. dpkg-query
-    answers of '' (no newer kernel installed, or nothing found) mean []."""
+    transaction would pull: the next reboot boots into it. An OLDER
+    installed kernel is not (t_7d9e2885: the four real nodes all lingered
+    old kernels and round 1 refused every one) — the next reboot never
+    starts it. Newer/older is dpkg version order, never string order:
+    '6.17.0' < '6.8.0' as strings is the wrong answer the reviewer's
+    nodes proved.
+
+    Same naming law as the transaction arm (_is_nvidia_module_for) and
+    installed-only rows (_installed_names): dpkg lists each kernel as
+    linux-image-<ver> AND linux-image-unsigned-<ver>, and the image names
+    themselves NEVER count as the nvidia match."""
+    booted = (booted_kernel or "").strip()
     targets = set()
-    for name in (installed_images or "").split():
+    for name in _installed_names(installed_images):
         for prefix in ("linux-image-unsigned-", "linux-image-"):
             if name.startswith(prefix):
                 ver = name[len(prefix):]
-                if _is_kernel_version(ver) and ver != booted_kernel.strip():
+                if (_is_kernel_version(ver)
+                        and _compare_dpkg_versions(ver, booted) > 0):
                     targets.add(ver)
                 break
-    modules = (installed_nvidia or "").split()
+    modules = _installed_names(installed_nvidia)
     return sorted(v for v in targets
                   if not any(_is_nvidia_module_for(m, v) for m in modules))
 
@@ -904,21 +1071,25 @@ def _installed_unbooted_kernels(installed_images, booted_kernel,
 def _node_unbooted_kernel_refusals(node):
     """Installed-not-booted arm of the gate for one node (t_cdeee1af).
     Read-only (uname + dpkg-query). Fail-closed: a node whose state cannot be
-    read cannot be certified safe to reboot or to keep."""
+    read cannot be certified safe to reboot or to keep. A dpkg-query exit 1
+    that is only 'no packages found matching' lines is a NORMAL answer —
+    that pattern family is absent — and does NOT fail the read
+    (t_7d9e2885; the round-1 every-node refusal this law removes)."""
     ok_k, booted, err = cmdlib.ssh_exec(node, BOOTED_KERNEL_CMD, timeout=30)
     if not ok_k or not booted.strip():
         return [f"cannot read the booted kernel: "
                 f"{(err or booted or 'ssh failed')[:140]}"]
-    ok_i, images, err = cmdlib.ssh_exec(node, INSTALLED_IMAGE_CMD, timeout=30)
+    ok_i, images = _dpkg_query(node, INSTALLED_IMAGE_CMD)
     if not ok_i:
         return [f"cannot list installed kernels: "
-                f"{(err or images or 'ssh failed')[:140]}"]
-    ok_m, modules, err = cmdlib.ssh_exec(node, NVIDIA_MODULE_CMD, timeout=30)
+                f"{(images or 'ssh failed')[:140]}"]
+    ok_m, modules = _dpkg_query(node, NVIDIA_MODULE_CMD)
     if not ok_m:
         return [f"cannot list installed nvidia module packages: "
-                f"{(err or modules or 'ssh failed')[:140]}"]
-    return [f"installed kernel {v} is not booted yet and has no matching "
-            "nvidia module/dkms package installed — the next reboot boots it"
+                f"{(modules or 'ssh failed')[:140]}"]
+    return [f"installed kernel {v} is newer than the booted {booted.strip()} "
+            "and has no matching nvidia module/dkms package installed — the "
+            "next reboot boots it"
             for v in _installed_unbooted_kernels(images, booted, modules)]
 
 

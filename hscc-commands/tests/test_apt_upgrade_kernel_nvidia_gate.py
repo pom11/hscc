@@ -93,7 +93,7 @@ def _install_fake_ssh(monkeypatch, sim_by_node, sim_default=(True, SIM_NO_KERNEL
         if "-s upgrade" in remote_cmd:
             return sim_by_node.get(node, sim_default)
         if "dpkg-query" in remote_cmd and "linux-image" in remote_cmd:
-            return (True, f"linux-image-{BOOTED}\n", "")
+            return (True, f"installed linux-image-{BOOTED}\n", "")
         if "dpkg-query" in remote_cmd:
             return (True, "", "")
         if "uname -r" in remote_cmd:
@@ -292,8 +292,11 @@ def test_dgx_named_modules_are_never_the_image_match():
 # reboot boots it. The gate therefore also reads dpkg's INSTALLED package set
 # and compares it against `uname -r` (the booted kernel).
 
-#: dpkg-query -f '${Package}\\n' -W 'linux-image-*' — the DGX pair is normal.
-INSTALLED_DGX = f"linux-image-{DGX_KVER}\nlinux-image-unsigned-{DGX_KVER}\n"
+#: dpkg-query -f '${db:Status-Status} ${Package}\n' -W 'linux-image-*' —
+#: the DGX pair is normal, and since t_7d9e2885 every row carries its
+#: dpkg status (only `installed` rows are read as present).
+INSTALLED_DGX = (f"installed linux-image-{DGX_KVER}\n"
+                 f"installed linux-image-unsigned-{DGX_KVER}\n")
 BOOTED_OLD = "6.8.0-85-generic"
 
 
@@ -306,8 +309,8 @@ def test_installed_kernel_without_module_is_detected():
 
 
 def test_installed_kernel_with_installed_module_passes_same_check():
-    modules = (f"linux-modules-nvidia-535-{DGX_KVER}\n"
-               f"linux-modules-{DGX_KVER}\n")
+    modules = (f"installed linux-modules-nvidia-535-{DGX_KVER}\n"
+               f"installed linux-modules-{DGX_KVER}\n")
     assert plugin._installed_unbooted_kernels(INSTALLED_DGX, BOOTED_OLD,
                                               modules) == []
     # the image names alone are still not a match
@@ -347,7 +350,7 @@ def test_installed_unbooted_kernel_refuses_before_any_apt(monkeypatch):
     """A DGX kernel already installed but not booted, with no nvidia module
     installed, refuses the run before apt touches anything."""
     calls = _install_upgrade_ssh(monkeypatch, {}, installed_kernels=INSTALLED_DGX,
-                                 modules=f"linux-modules-{DGX_KVER}\n",
+                                 modules=f"installed linux-modules-{DGX_KVER}\n",
                                  booted=BOOTED_OLD)
     out = plugin.cmd_cluster_apt_upgrade("confirm")
     assert "REFUSED" in out
@@ -361,7 +364,8 @@ def test_pre_reboot_gate_refuses_chain_naming_the_kernel(monkeypatch):
     /cluster-reboot fires. Nothing reboots into a GPU-less kernel."""
     calls = _install_upgrade_ssh(
         monkeypatch, {},
-        installed_kernels=INSTALLED_DGX, modules=f"linux-modules-{DGX_KVER}\n",
+        installed_kernels=INSTALLED_DGX,
+        modules=f"installed linux-modules-{DGX_KVER}\n",
         booted=BOOTED_OLD, apt_output="REBOOT_NEEDED\n")
     out = plugin.cmd_cluster_apt_upgrade("confirm")
     assert "REFUSED" in out
@@ -374,7 +378,7 @@ def test_pre_reboot_gate_fires_chain_when_module_installed(monkeypatch):
     calls = _install_upgrade_ssh(
         monkeypatch, {},
         installed_kernels=INSTALLED_DGX,
-        modules=f"linux-modules-nvidia-535-{DGX_KVER}\n",
+        modules=f"installed linux-modules-nvidia-535-{DGX_KVER}\n",
         booted=BOOTED_OLD, apt_output="REBOOT_NEEDED\n")
     out = plugin.cmd_cluster_apt_upgrade("confirm")
     assert "REFUSED" not in out
