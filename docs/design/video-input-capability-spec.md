@@ -11,9 +11,13 @@ capabilities registry of PR #1127 / PR #1128 (same registry pattern, MEDIA-09a).
 Server-side truth is read first-hand from `sgl-project/sglang` @ main (2026-12-27):
 `python/sglang/multimodal_gen/configs/task_type.py` (the task enum) and
 `python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py` (the
-`POST /v1/videos` request surface). Hermes-side truth from a 1.0.7+170-canary
-lineage checkout of hermes-agent (`agent/video_gen_provider.py`,
-`tools/video_generation_tool.py`); the v1.1.1 delta stays an UNVERIFIED surface
+`POST /v1/videos` request surface). Hermes-side truth from two first-hand hermes-agent lineage checkouts of
+`agent/video_gen_provider.py` + `tools/video_generation_tool.py`: 1.0.7+170-
+canary (the `MEDIA_INPUTS`/`MEDIA_TUNABLES`/`MEDIA_EXCLUSIVE` constants) and
+v1.1.1+canary (`check_media_request` + `_media_parameters` — the media-spec
+validator of §1.1 does **not** exist in 1.0.7 or 1.0.8; it first appears with
+1.1.0). This contract pins the **1.1.x line**, which is what the 2.24.0 plugin
+ships against; the remaining post-1.1.1 delta stays an UNVERIFIED surface
 drift, same flag as addendum §5.2.
 
 ## 1. The `video_input` capability entry
@@ -28,18 +32,28 @@ asked to edit a clip.
 
 ### 1.1 Spec dict — keys and meaning
 
-Core **reads** these keys from the spec dict (all others are ignored by core and
-reserved for the plugin):
+Two core consumers read the spec dict, and the table below is **complete** for
+both: the validator (`check_media_request` + `_media_parameters`, v1.1.x line)
+and the tool schema builder (`_media_input_schema` +
+`_widen_resolution_for_media`). A key outside this table changes nothing in
+core and is reserved for the plugin.
 
-| key | type | semantics |
+| key | read by | semantics |
 |---|---|---|
-| `params` | iterable of str | the only `MEDIA_TUNABLES` names that may ride with a clip edit: `duration`, `aspect_ratio`, `resolution`, `negative_prompt`, `audio`, `seed`, `upscale`. Anything else passed with `video_url` is refused by core. |
-| `resolutions` | list of str | resolutions allowed with the media input (widens the tool enum; media tiers may differ from the text path). |
-| `note` | str | the description line shown to the model for this operation. |
-| `requires_image` | bool | used by `audio_input` only (avatar: `image_url` mandatory). **Not set for `video_input`** — core rejects `image_url` combined with `video_url` anyway (`MEDIA_EXCLUSIVE`). |
+| `params` | validator + schema | the only `MEDIA_TUNABLES` names that may ride with a clip edit: `duration`, `aspect_ratio`, `resolution`, `negative_prompt`, `audio`, `seed`, `upscale`. Anything else passed with `video_url` is refused by core. The op's description line advertises exactly this list ("other params with it: …"). |
+| `resolutions` | validator + schema | resolutions allowed with the media input (widens the tool enum; media tiers may differ from the text path). Missing/empty refuses **every** resolution the moment one is passed. |
+| `aspect_ratios` | validator | allowed `aspect_ratio` values with the media input. The tool's top-level `aspect_ratio` enum comes from the capabilities' own `aspect_ratios` (the text path); a media call is judged against **this** spec-level list instead — see the companion rule under §1.3. |
+| `min_duration` / `max_duration` | validator | bound `duration` **when present**; absent = unbounded client-side (the fleet stance — see the Q5 note below). |
+| `requires_image` | validator | used by `audio_input` only (avatar: `image_url` mandatory). **Not set for `video_input`** — core rejects `image_url` combined with `video_url` anyway (`MEDIA_EXCLUSIVE`). |
+| `accepts_model_options` | validator | truthy lets `model_options` ride alongside the media input; false/absent refuses it (`model_options cannot be combined with …`). **Not set for `video_input` today.** |
+| `reference_keys` | validator | names from `MEDIA_EXCLUSIVE` this media op may take beside the clip — the exception grant to the mutual-exclusion check. **Not set for `video_input` today**; a ref2va-style reference list is MEDIA-09c territory, not this spec. |
+| `note` | schema | the description line shown to the model for this operation. |
+| `operations` | schema | per-operation map; an entry may carry `default_resolution`, which replaces the tool's advertised default resolution on the media path. **Unused by this fleet** — listed only so the table stays complete. |
 
-`min_duration` / `max_duration` are **not written** on any spec: ruling Q5
-(`docs/design/media-serving.md` §8) forbids client-side length caps — same rule
+`min_duration` / `max_duration` are never **written** on a fleet spec: ruling
+Q5 (`docs/design/media-serving.md` §8) forbids client-side length caps — the
+server clamps (MiniMax-H3: 4–15 s). That is fleet **policy**, not a core
+limitation: core honours both keys whenever a spec declares them. Same stance
 as the plugin's `capabilities()`, which carries neither key on purpose.
 
 The plugin adds one key of its own:
@@ -77,9 +91,19 @@ the registry, never on the wire or in `capabilities()` output.
 
 | model family | `video_input` entry | basis |
 |---|---|---|
-| `MiniMax-H3` | `{"params": ["duration", "aspect_ratio", "resolution", "negative_prompt", "seed"], "resolutions": [...], "note": "edit/restyle a source clip", "task_types": ["V2V"]}` | ref2va is the one **documented** V2V use case (addendum §2); `resolutions` pinned by the implementation PR against the 768p-short-edge row, under the addendum §5 UNVERIFIED flags until a GB10 smoke lifts them. `audio`/`upscale` stay out of `params` until MEDIA-09d wires them. |
+| `MiniMax-H3` | `{"params": ["duration", "resolution", "negative_prompt", "seed"], "resolutions": [...], "note": "edit/restyle a source clip", "task_types": ["V2V"]}` | ref2va is the one **documented** V2V use case (addendum §2); `resolutions` pinned by the implementation PR against the 768p-short-edge row, under the addendum §5 UNVERIFIED flags until a GB10 smoke lifts them. `aspect_ratio` is **out of `params`** per the companion rule below — the server's tier×AR table has no documented row yet, so no `aspect_ratios` list is backable. `audio`/`upscale` stay out of `params` until MEDIA-09d wires them. |
 | `Wan2.2-*` | none | no V2V task/checkpoint (addendum §2). |
 | `LTX-2.5` | none | V2V is ✗ on both servers (addendum §2). |
+
+**Companion rule (binding):** a spec whose `params` contains `aspect_ratio`
+MUST carry a non-empty `aspect_ratios` list. `_media_parameters` gates the
+value as `choices = list(spec.get("aspect_ratios") or ())` — with the list
+missing or empty it refuses **every** aspect_ratio (`aspect_ratio must be one
+of ⟨empty⟩ …`), while the `params` list has already advertised the param on
+the op description line. Declaring the param without the list therefore ships
+an advertised-and-refused control. Restoring `aspect_ratio` to MiniMax-H3
+means landing a documented tier×AR row and enumerating it as `aspect_ratios`
+in the same entry (config-override expressible, same unblocking path as §4).
 
 A fleet with zero declared `video_input` entries is a legal steady state: the
 tool refuses clip edits with the core message pointing at `hermes tools` →
@@ -166,12 +190,26 @@ section**: resolve/verify at the tool + route boundary, then send only the
 resolved clip via the table above. If a future server build adds a first-class
 provenance field, that is a new contract change, not a re-reading of this one.
 
-Server-side precedence, for context (the implementation must not depend on it —
-always name the explicit field): the server resolves a clip as
-`video_path` > `video_url` > `video_reference` upload > a *video-looking*
-`input_reference`/`reference_url` (extension/data-URI sniffing over
-`.avi .gif .m4v .mkv .mov .mp4 .mpeg .mpg .webm`). Sniffing is why a
-mis-specified request can half-work — a contract violation we refuse to lean on.
+Server-side precedence, for context only — the implementation must not depend
+on it and always names exactly one explicit field. Re-read of `create_video`
+(main, 2026-12-27) shows the clip is resolved **per transport**, not as one
+chain:
+
+- **multipart** — `video_reference` (uploaded file, saved to disk) is checked
+  **first**; otherwise `video_path`, otherwise `video_url` (`elif video_path
+  or video_url`); then a *video-looking* `input_reference` (uploaded); then a
+  *video-looking* `reference_url`. Whatever wins is set as the request's
+  `video_path`.
+- **JSON** — there is **no `video_reference` term at all** (it is an upload
+  part): an explicit `video_path` wins; a set `video_url` is copied into
+  `video_path` only when that is still unset; a *video-looking*
+  `reference_url` or `input_reference` fills `video_path` only when still
+  unset. `_resolve_video_path` then reads `video_path` first, with a
+  `video_url` fallback.
+
+*Video-looking* means extension/data-URI sniffing over `.avi .gif .m4v .mkv
+.mov .mp4 .mpeg .mpg .webm`. Sniffing is why a mis-specified request can
+half-work — a contract violation we refuse to lean on.
 
 Failure contract (mirrors the implementation card's guard): if a clip was
 requested but neither branch above yields a usable `video_url` string or
@@ -218,8 +256,8 @@ not pre-empt it.
 | claim | evidence |
 |---|---|
 | enum names/semantics/case rule/400 text | sgl-project/sglang main `python/sglang/multimodal_gen/configs/task_type.py` (`ModelTaskType`, `parse`, `requires_video_input`) |
-| wire field names `video_reference`/`video_url`/`video_path`/`task_type`; no `source_request_id`; clip precedence; extension sniff list | sgl-project/sglang main `python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py` (`create_video` signature, `_is_probably_video_source`, `_resolve_video_path`, JSON-branch `video_url`→`video_path` copy) |
-| `video_input` gating key + spec-dict keys (`params`/`resolutions`/`note`/`requires_image`), validation rules, exclusives | hermes-agent 1.0.7+170-canary lineage: `agent/video_gen_provider.py` (`MEDIA_INPUTS`/`MEDIA_TUNABLES`/`MEDIA_EXCLUSIVE`/`check_media_request`), `tools/video_generation_tool.py` (`_MEDIA_PARAMS`, `_media_input_schema`) |
+| wire field names `video_reference`/`video_url`/`video_path`/`task_type`; no `source_request_id`; per-transport clip precedence (multipart `video_reference` first, else `video_path`/`video_url`; JSON `video_path` → `video_url` fallback, no `video_reference` term); extension sniff list | sgl-project/sglang main `python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py` (`create_video` signature + multipart branch, `_is_probably_video_source`, `_resolve_video_path`, JSON-branch `video_url`→`video_path` copy) |
+| `video_input` gating key + the **complete** spec-dict key set of the §1.1 table, validation rules, exclusives + the `reference_keys` exception grant | constants `MEDIA_INPUTS`/`MEDIA_TUNABLES`/`MEDIA_EXCLUSIVE`: hermes-agent 1.0.7+170-canary `agent/video_gen_provider.py`; spec-key consumption (`aspect_ratios`, duration bounds, `accepts_model_options`, `reference_keys`, `operations.default_resolution`): v1.1.1+canary same file (`check_media_request`, `_media_parameters`) + `tools/video_generation_tool.py` (`_MEDIA_PARAMS`, `_media_input_schema`, `_widen_resolution_for_media`) |
 | no min/max duration (ruling Q5), job-store/poll facts | `docs/design/media-serving.md` §2/§8; plugin `capabilities()`/`generate()` docstrings on `origin/main` |
 | registry shapes (family-dict vs `ModelCapabilities` dataclass), config override path | PR #1127 (`feat/t_cad5684e-per-model-caps`), PR #1128 (`wt/t_192df7a6`) of this repo |
 | MiniMax-H3 V2V/`ref2va` row, territory block, LongCat/Helios notes, F2V absence | `docs/design/media-serving-support-matrix.md`, MEDIA 09 addendum §1/§2/§4/§5 |
