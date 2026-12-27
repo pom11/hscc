@@ -1,4 +1,4 @@
-"""2.23.0 — stuck-GPU-clock WARN: READ-ONLY detection in the dgx stream.
+"""2.23.0 — stuck-GPU-clock WARN: READ-ONLY, per-NODE, off the ONE collector.
 
 Reviewer law, verbatim:
   trigger: MEDIAN GPU clock < 1000 MHz while utilisation >= 80 percent,
@@ -6,27 +6,36 @@ Reviewer law, verbatim:
   'full power drain needed, a reboot does not help'.
   NEVER auto-reboot, never auto-action anything — detection only.
 
-The rule therefore has exactly three gates, all checked on the LAST three
-samples a GPU produced:
+Reviewer follow-up (01:0x, on the first shape of this PR): the node stuck in
+the incident was a WORKER, so the check samples EVERY node of the cluster —
+and it reuses the existing throughput collector (metrics_history's ONE
+``sparkrun cluster monitor`` child: per-node clock + utilisation, zero new
+ssh per tick) instead of a second ssh loop. The WARN names the node. A
+stuck GPU draws about 10 W, not full power.
+
+The rule therefore has exactly three gates, checked per node over the
+node's LAST three samples:
   1. three consecutive samples exist (a 2-of-3 streak never fires);
   2. every sample in the window carries utilisation >= 80 %;
   3. the MEDIAN clock of the window is strictly < 1000 MHz (one high
-     outlier cannot rescue a stuck GPU; two clocks at/above the floor
+     outlier cannot rescue a stuck node; two clocks at/above the floor
      mean the GPU is not stuck).
 
-Any missing/unparseable value inside the window means "no evidence" —
+Any missing/unparseable value inside the window — including a node that
+dropped out of the collector's newest record — means "no evidence":
 fail-closed to silence, never to a WARN.
 
 Everything here is detection. These tests additionally pin the negative:
-a firing tick writes one WARN log line and one state key, and touches
-nothing else — no subprocess, no restart, no change to the stream's ok.
+a firing tick writes one WARN log line per stuck node and one state key,
+and touches nothing else — no subprocess, no restart, no change to the
+stream's ok.
 """
 
 import json
 
 import pytest
 
-from hscc_daemon import health, state as state_mod
+from hscc_daemon import health, metrics_history, state as state_mod
 
 
 # ── synthetic sample helpers ─────────────────────────────────────────────────
@@ -100,24 +109,83 @@ class TestRule:
         ) is False
 
 
-# ── wiring into check_dgx ────────────────────────────────────────────────────
+# ── the collector read (tier-0 ring -> per-node samples) ─────────────────────
 
-GPU_CSV_8COL = "0, GB10, 122880 MiB, 60000 MiB, 55 C, 120 W, 95 %, {clock} MHz"
-GPU_CSV_6COL = "0, GB10, 122880 MiB, 60000 MiB, 55 C, 120 W"
+class _FakeRecorder:
+    """The tier-0 surface the read uses: tier0_points() -> ring, oldest first."""
+
+    def __init__(self, points=None):
+        self.points = points or []
+
+    def tier0_points(self, host=None):
+        return list(self.points)
+
+
+def _point(hosts):
+    """hosts: {node: (clock_mhz, util_pct)} / None (no reading) -> one
+    tier-0 record in the collector's own shape."""
+    entry = {}
+    for node, val in hosts.items():
+        clock, util = val if val is not None else (None, None)
+        entry[node] = {"gpu_clock_mhz": clock, "gpu_util_pct": util,
+                       "error": None}
+    return {"hosts": entry}
+
+
+class TestCollectorRead:
+    def test_no_recorder_is_no_evidence(self, monkeypatch):
+        # A process that hosts no sampler answers {}, and NEVER constructs
+        # one (resident_recorder is the sanctioned seam; get_sampler would
+        # spawn the sparkrun child).
+        monkeypatch.setattr(metrics_history, "resident_recorder",
+                            lambda: None)
+        assert health._collector_node_samples() == {}
+
+    def test_empty_ring_is_no_evidence(self, monkeypatch):
+        monkeypatch.setattr(metrics_history, "resident_recorder",
+                            lambda: _FakeRecorder([]))
+        assert health._collector_node_samples() == {}
+
+    def test_newest_record_decides(self, monkeypatch):
+        monkeypatch.setattr(
+            metrics_history, "resident_recorder",
+            lambda: _FakeRecorder([
+                _point({"dgx": (500, 50)}),
+                _point({"dgx": (900, 95), "node-b": (2100, 90)}),
+            ]))
+        assert health._collector_node_samples() == {
+            "dgx": {"clock_mhz": 900, "util_pct": 95},
+            "node-b": {"clock_mhz": 2100, "util_pct": 90},
+        }
+
+    def test_field_never_reported_reads_as_none(self, monkeypatch):
+        monkeypatch.setattr(
+            metrics_history, "resident_recorder",
+            lambda: _FakeRecorder([_point({"dgx": None})]))
+        assert health._collector_node_samples() == {
+            "dgx": {"clock_mhz": None, "util_pct": None},
+        }
+
+
+# ── wiring into check_dgx (per-node, collector-fed) ─────────────────────────
+
+GPU_CSV_6COL = "0, GB10, 122880 MiB, 60000 MiB, 55 C, 10 W"
+# The pre-2.23.0 8-column shape a stale probe might still answer; columns
+# 7-8 are inventory output only now — detection never reads them.
+GPU_CSV_8COL = "0, GB10, 122880 MiB, 60000 MiB, 55 C, 10 W, 95 %, 900 MHz"
 
 
 @pytest.fixture
 def dgx(tmp_hfcc_dir, monkeypatch):
-    """Hermetic check_dgx sandbox: canned nvidia-smi answers, recorded logs,
-    zero subprocesses. `set_gpu` picks the clock the fake reports per tick."""
+    """Hermetic check_dgx sandbox: a fake collector + canned ssh answers,
+    recorded logs, zero subprocesses. `stuck(nodes)` / `clear(nodes)` append
+    one collector record per call, mirroring one tick arriving."""
     state_dir = tmp_hfcc_dir / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(state_mod, "STATE_DIR", str(state_dir))
 
     logs = []
     monkeypatch.setattr(health, "log", lambda msg, level="INFO": logs.append((level, str(msg))))
-
-    holder = {"csv": GPU_CSV_8COL.format(clock=900)}
 
     def fake_ssh_cmd(host, cmd, timeout=None):
         if "nvidia-smi" in cmd:
@@ -134,8 +202,17 @@ def dgx(tmp_hfcc_dir, monkeypatch):
     # fork spy; `runs` additionally pins the module's own run_cmd seam to zero
     # calls on a firing tick (detection-only law: never auto-action).
 
+    holder = {"csv": GPU_CSV_6COL, "recorder": _FakeRecorder([])}
+    monkeypatch.setattr(metrics_history, "resident_recorder",
+                        lambda: holder["recorder"])
+
+    def tick(hosts):
+        """hosts: {node: (clock, util) | None} — one collector record."""
+        holder["recorder"].points.append(_point(hosts))
+
     health.reset_gpu_clock_state()
-    return {"logs": logs, "runs": runs, "state_dir": state_dir, "holder": holder}
+    return {"logs": logs, "runs": runs, "state_dir": state_dir,
+            "holder": holder, "tick": tick}
 
 
 def dgx_state(dgx_fixture):
@@ -143,81 +220,128 @@ def dgx_state(dgx_fixture):
         return json.load(f)
 
 
+def warns(dgx_fixture):
+    return [m for lvl, m in dgx_fixture["logs"] if lvl == "WARN"]
+
+
 class TestWiring:
-    def test_three_stuck_ticks_warn_exactly_once(self, dgx):
-        # 2.23.0: the stream WARNs on the 3rd consecutive stuck sample, once,
-        # and stays quiet while the condition persists (lit edge only).
+    def test_stuck_worker_warns_naming_the_node(self, dgx):
+        # THE regression the incident proved: the WORKER is stuck, the
+        # primary is healthy, and the WARN must name the worker.
         for _ in range(4):
+            dgx["tick"]({"dgx": (2100, 95), "node-b": (900, 92)})
             assert health.check_dgx() is True
-        warns = [m for lvl, m in dgx["logs"] if lvl == "WARN"]
-        assert len(warns) == 1
-        assert "full power drain needed, a reboot does not help" in warns[0]
+        w = warns(dgx)
+        assert len(w) == 1
+        assert "node-b" in w[0]
+        assert "full power drain needed, a reboot does not help" in w[0]
+        st = dgx_state(dgx)["details"]["stuck_gpu_clock"]
+        assert st["nodes"] == ["node-b"]
 
-    def test_state_details_carry_the_warning(self, dgx):
+    def test_every_stuck_node_warns_once_each(self, dgx):
+        # Per-node latches: two stuck WORKERS are two lines, each naming
+        # one; the healthy primary must stay out of both.
         for _ in range(3):
+            dgx["tick"]({"dgx": (2100, 95), "node-b": (850, 92),
+                         "node-c": (880, 90)})
             health.check_dgx()
-        st = dgx_state(dgx)
-        # WARN is a WARN: the stream stays ok — detection never flips a
-        # healthy-read verdict, and nothing downstream can "act" on it.
-        assert st["ok"] is True
-        stuck = st["details"]["stuck_gpu_clock"]
-        assert stuck["warn"] == "full power drain needed, a reboot does not help"
-        assert stuck["gpus"] == ["0"]
+        w = warns(dgx)
+        assert len(w) == 2
+        assert all("dgx" not in m.replace("node-b", "").replace("node-c", "")
+                   for m in w)
+        assert dgx_state(dgx)["details"]["stuck_gpu_clock"]["nodes"] == \
+            ["node-b", "node-c"]
 
-    def test_normal_ticks_never_warn(self, dgx):
-        dgx["holder"]["csv"] = GPU_CSV_8COL.format(clock=2100)
+    def test_normal_cluster_never_warns(self, dgx):
         for _ in range(5):
+            dgx["tick"]({"dgx": (2100, 95), "node-b": (2050, 92)})
             assert health.check_dgx() is True
-        assert [m for lvl, m in dgx["logs"] if lvl == "WARN"] == []
+        assert warns(dgx) == []
         assert "stuck_gpu_clock" not in dgx_state(dgx)["details"]
 
-    def test_two_stuck_ticks_do_not_warn(self, dgx):
-        health.check_dgx()
-        health.check_dgx()
-        assert [m for lvl, m in dgx["logs"] if lvl == "WARN"] == []
+    def test_two_of_three_ticks_do_not_warn(self, dgx):
+        for _ in range(2):
+            dgx["tick"]({"dgx": (2100, 95), "node-b": (900, 92)})
+            health.check_dgx()
+        assert warns(dgx) == []
         assert "stuck_gpu_clock" not in dgx_state(dgx)["details"]
 
-    def test_legacy_six_column_shape_produces_no_samples(self, dgx):
-        # Old stubs / old nvidia-smi without the new columns: no util or
-        # clock means no evidence, which means no WARN, ever.
-        dgx["holder"]["csv"] = GPU_CSV_6COL
+    def test_no_collector_means_silence_and_zero_action(self, dgx):
+        # No sampler in this process (or an empty ring) is NO EVIDENCE: the
+        # detection says nothing and acts nothing — never a guess.
+        dgx["holder"]["recorder"] = None
         for _ in range(5):
             assert health.check_dgx() is True
-        assert [m for lvl, m in dgx["logs"] if lvl == "WARN"] == []
+        assert warns(dgx) == []
+        assert dgx["runs"] == []
+
+    def test_dropped_node_breaks_the_streak(self, dgx):
+        # A node missing from the newest record records None: the window
+        # [stuck, stuck, None] cannot fire, and the streak restarts.
+        for _ in range(2):
+            dgx["tick"]({"node-b": (900, 92)})
+            health.check_dgx()
+        dgx["tick"]({})
+        health.check_dgx()
+        for _ in range(2):
+            dgx["tick"]({"node-b": (880, 90)})
+            health.check_dgx()
+        assert warns(dgx) == []
+
+    def test_primary_gpu_columns_are_not_a_source(self, dgx):
+        # The retired primary-only path, pinned shut: an 8-column
+        # nvidia-smi answer with a stuck-looking clock while the collector
+        # says healthy must NOT fire — the csv is inventory, nothing else.
+        dgx["holder"]["csv"] = GPU_CSV_8COL
+        for _ in range(3):
+            dgx["tick"]({"dgx": (2100, 95), "node-b": (2050, 92)})
+            health.check_dgx()
+        assert warns(dgx) == []
         assert "stuck_gpu_clock" not in dgx_state(dgx)["details"]
 
     def test_firing_tick_launches_nothing(self, dgx):
         # NEVER auto-reboot, never auto-action: a firing tick's only side
-        # effects are one WARN log line and the state file.
+        # effects are WARN log lines and the state file.
         for _ in range(3):
+            dgx["tick"]({"dgx": (2100, 95), "node-b": (900, 92)})
             health.check_dgx()
         assert dgx["runs"] == []
-        assert sum(1 for lvl, _ in dgx["logs"] if lvl == "WARN") == 1
+        assert len(warns(dgx)) == 1
 
-    def test_recovery_clears_state_and_rearms(self, dgx):
-        # Stuck window → WARN; then the GPU recovers → the state key goes
+    def test_state_ok_untouched_by_a_lit_node(self, dgx):
+        for _ in range(3):
+            dgx["tick"]({"node-b": (900, 92)})
+            assert health.check_dgx() is True
+        # WARN is a WARN: the stream stays ok — detection never flips a
+        # healthy-read verdict, and nothing downstream can "act" on it.
+        assert dgx_state(dgx)["ok"] is True
+
+    def test_recovery_clears_and_rearms(self, dgx):
+        # Stuck window → WARN; the node recovers → the state key goes
         # away, and a NEW stuck streak is allowed to WARN again.
         for _ in range(3):
+            dgx["tick"]({"node-b": (900, 92)})
             health.check_dgx()
         assert "stuck_gpu_clock" in dgx_state(dgx)["details"]
-        dgx["holder"]["csv"] = GPU_CSV_8COL.format(clock=2100)
         for _ in range(3):
+            dgx["tick"]({"node-b": (2150, 92)})
             health.check_dgx()
         assert "stuck_gpu_clock" not in dgx_state(dgx)["details"]
-        dgx["holder"]["csv"] = GPU_CSV_8COL.format(clock=880)
         for _ in range(3):
+            dgx["tick"]({"node-b": (880, 90)})
             health.check_dgx()
-        warns = [m for lvl, m in dgx["logs"] if lvl == "WARN"]
-        assert len(warns) == 2
+        assert len(warns(dgx)) == 2
 
     def test_reset_forgets_history(self, dgx):
-        health.check_dgx()
-        health.check_dgx()
+        for _ in range(2):
+            dgx["tick"]({"node-b": (900, 92)})
+            health.check_dgx()
         health.reset_gpu_clock_state()
-        health.check_dgx()
+        for _ in range(2):
+            dgx["tick"]({"node-b": (880, 90)})
+            health.check_dgx()
         # After the reset the window restarts: three fresh ticks are needed.
-        assert [m for lvl, m in dgx["logs"] if lvl == "WARN"] == []
+        assert warns(dgx) == []
+        dgx["tick"]({"node-b": (870, 91)})
         health.check_dgx()
-        assert [m for lvl, m in dgx["logs"] if lvl == "WARN"] == []
-        health.check_dgx()
-        assert len([m for lvl, m in dgx["logs"] if lvl == "WARN"]) == 1
+        assert len(warns(dgx)) == 1
