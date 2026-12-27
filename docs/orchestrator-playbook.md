@@ -13,6 +13,15 @@ Hermes features, and a changelog of its own edits.
   [`hscc-roles/playbook-template.md`](../hscc-roles/playbook-template.md),
   on both the create and exists paths. The profile-step detail reports one
   token per run: `created`, `kept`, or `failed:<why>`.
+- **Upgrade path: `hscc-roles orch-sync`.** Homes provisioned before the
+  playbook existed get their missing `PLAYBOOK.md` on the next
+  `orch-sync` — through the same create-once writer, never a second one.
+  An existing playbook (however edited) is answered `kept` byte-for-byte,
+  and `--dry-run` only reports (`missing` / `kept`). The sync table and
+  `--json` carry a `playbook` column/token. A sync whose target dir does
+  not resolve to the home hermes would write is refused
+  (`failed:home-mismatch`) — a stray caller can never seed a stranger's
+  home.
 - **Never rewritten.** The writer only creates — an existing playbook is
   `kept` byte-for-byte, whatever it contains. There is no refresh or merge
   mode, by design: the file belongs to the orchestrator, and a
