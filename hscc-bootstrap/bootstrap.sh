@@ -749,6 +749,43 @@ else
   [ "$GC_RC" -ne 0 ] && warn "GPU clock cap NOT verified on every node (rc=$GC_RC); see the doctor check 'GPU clock cap (node-recovery)'"
 fi
 
+hdr "Install: node clock guard (rtcsync off on GB10 — RTC writes may hang the power controller)"
+# Applies ONLY on GB10: the node script checks its GPU name (nvidia-smi) and
+# reports not-needed on any other name — hscc is public and other machines are
+# not this defect class; nothing is touched on them. On a GB10 node the stage
+# keeps the node clock source deterministic: chrony owns system time
+# (installed/enabled/active), systemd-timesyncd is disabled AND masked (a
+# merely-disabled timesyncd is D-Bus-activatable), and no ACTIVE rtcsync
+# directive survives in the chrony conf — a kernel write to the hardware
+# clock may hang the GB10 power controller and leave the GPU stuck at
+# 500-850 MHz (NVIDIA has not published the cause). Detection is a scan, not
+# a byte-compare: a node guarded by hand scans clean and is a zero-write
+# no-op. sudo -n on the node;
+# transport = the sparkrun bridge. Non-fatal, never silently green: the
+# doctor check 'node clock guard (node-recovery)' stays red until every
+# node reads back guarded (or honestly not-needed on a non-GB10 GPU name).
+# Opt-out: node_recovery.clock_guard=false in ~/.hscc/cluster.json (does NOT
+# undo an applied guard). Rollback: install_node_clock_guard.py --uninstall
+# --apply --hosts ... (drop-in removed, timesyncd restored, chrony disabled;
+# rtcsync comment lines stay commented by design).
+if $SKIP_NODE_RECOVERY || [ -n "${HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY:-}" ]; then
+  warn "skipped (--skip-node-recovery${HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY:+ / HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY})"
+elif $DRY_RUN; then
+  plan "node clock guard: install_node_clock_guard.py --apply --hosts $HOSTS_CSV (chrony enable+start, timesyncd disable+mask, active rtcsync directives commented, managed conf.d drop-in; the live run needs --apply, without it the module only plans)"
+elif [ ! -f "$BOOT_DIR/install_node_clock_guard.py" ]; then
+  warn "install_node_clock_guard.py missing from $BOOT_DIR — rtcsync stays wherever it is"
+else
+  CG_RC=0; CG_OUT=$("$PYBIN" "$BOOT_DIR/install_node_clock_guard.py" --apply --hosts "$HOSTS_CSV" --bootstrap-lines 2>&1) || CG_RC=$?
+  while IFS= read -r CG_LINE; do
+    case "$CG_LINE" in
+      OK\|*)   ok "${CG_LINE#OK|}" ;;
+      WARN\|*) warn "${CG_LINE#WARN|}" ;;
+      *)       warn "$CG_LINE" ;;
+    esac
+  done <<< "$CG_OUT"
+  [ "$CG_RC" -ne 0 ] && warn "node clock guard NOT verified on every node (rc=$CG_RC); see the doctor check 'node clock guard (node-recovery)'"
+fi
+
 # ── the hermes-agent CHECKOUT (t_8579fba4) ──────────────────────────────────
 # The same trap as $PYBIN above, one level up. This stage used to open with
 # `HERMES_DIR="$HERMES_HOME/hermes-agent"`, and Hermes exports HERMES_HOME as
