@@ -226,6 +226,16 @@ class Sandbox:
         return self.home.joinpath(*parts)
 
 
+#: The kernel's shebang limit. A venv whose bin/python path exceeds it CANNOT
+#: get a direct `#!<venv>/bin/python` console script — uv/pip emit a POSIX-sh
+#: trampoline instead (measured: 134-char path, macOS 27.2/arm64) — and the
+#: RELEASED install_cli.py of every tag before this fix refuses that shape, so
+#: a deep sandbox is an unsatisfiable install, not a real regression. Rows
+#: therefore get a named stop here instead of a mystery CLI-shim failure 21K
+#: characters later.
+SHEBANG_LIMIT = 127
+
+
 def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
                  with_gh: bool = True) -> Sandbox:
     """A throwaway home: HOME moved, every home-ish env var inside it, PATH
@@ -259,6 +269,17 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
     venv_link = hermes / "hermes-agent" / "venv"
     if not venv_link.exists():
         venv_link.symlink_to(Path(venv_src).resolve())
+    # Named stop, not a downstream mystery (see SHEBANG_LIMIT): the console
+    # script this sandbox's bootstrap installs can only carry a DIRECT shebang
+    # while the venv python path fits the kernel's limit.
+    py = venv_link / "bin" / "python"
+    if len(str(py)) > SHEBANG_LIMIT:
+        raise RuntimeError(
+            f"sandbox venv python path is {len(str(py))} chars, over the "
+            f"{SHEBANG_LIMIT}-byte shebang limit — uv/pip cannot write a "
+            f"direct shebang for it and the RELEASED install_cli.py refuses "
+            f"the trampoline it writes instead. Re-run with a shorter "
+            f"--workdir (default /tmp). Path: {py}")
 
     binp.mkdir(parents=True, exist_ok=True)
     # Sealed stubs shadow anything a live machine would expose.
@@ -999,7 +1020,13 @@ ROWS = {fn.row: fn for fn in (row_1, row_2, row_3, row_4, row_5, row_6,
 class Ctx:
     def __init__(self, args):
         self.args = args
-        self.tmp = Path(tempfile.mkdtemp(prefix="hscc-release-check-"))
+        # Short base, deliberately NOT tempfile's default: on macOS
+        # gettempdir() is /var/folders/<hash>/<hash>T/, which lands the sandbox
+        # venv python at 134 chars — over the shebang limit, so the console
+        # script can only come out as a trampoline (see SHEBANG_LIMIT).
+        base = Path(args.workdir or "/tmp")
+        self.tmp = Path(tempfile.mkdtemp(prefix="hscc-release-check-",
+                                         dir=str(base)))
         self.workdir = self.tmp / "work"
         self.workdir.mkdir(parents=True)
         self.cache = Path(args.cache or
@@ -1062,6 +1089,13 @@ def main(argv=None):
                     help=f"row 5 kill offsets, comma s (default {KILL_ARMS_DEFAULT})")
     ap.add_argument("--cache", default=os.environ.get("HSCC_RELEASE_CHECK_CACHE"),
                     help="artifact cache dir (default: a tmp dir)")
+    ap.add_argument("--workdir", default=None,
+                    help="base dir for the sandboxes + fabricated venv "
+                         "(default: /tmp). NOT tempfile's default: macOS's "
+                         "TMPDIR lands the sandbox venv python at 134 chars, "
+                         "past the 127-byte shebang limit, where uv writes a "
+                         "trampoline the released installer refuses — see "
+                         "SHEBANG_LIMIT.")
     args = ap.parse_args(argv)
 
     rows = sorted(ROWS) if args.all else sorted(
@@ -1071,6 +1105,12 @@ def main(argv=None):
     print(f"hscc release check — gate {args.gate} — {platform.system()} "
           f"{platform.machine()} — python {platform.python_version()}")
     ctx = Ctx(args)
+    # Print the path shape the run will install into — the one property that
+    # decides whether a console script can be direct at all (SHEBANG_LIMIT).
+    probe = (ctx.workdir / "sandbox-x" / "home" / ".hermes" / "hermes-agent"
+             / "venv" / "bin" / "python")
+    print(f"sandbox base: {ctx.workdir}\n  venv python path: {len(str(probe))} "
+          f"chars (shebang limit {SHEBANG_LIMIT})")
     results = []
     try:
         ctx.venv = build_fabricated_venv(ctx.workdir)
