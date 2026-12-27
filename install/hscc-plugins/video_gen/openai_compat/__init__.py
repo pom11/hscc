@@ -31,6 +31,7 @@ import base64
 import binascii
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
@@ -70,6 +71,85 @@ _AR = {
     "16:9": (16, 9), "9:16": (9, 16), "1:1": (1, 1), "4:3": (4, 3), "3:4": (3, 4),
     "3:2": (3, 2), "2:3": (2, 3), "21:9": (21, 9),
 }
+
+# ── Per-model capabilities (t_cad5684e; MEDIA-09a–c extend _MODEL_CAPS, same shape) ──
+#
+# One global capabilities() cannot describe a fleet where Wan2.2 (silent) and
+# MiniMax-H3 (muxes native audio into the MP4 by default) share this provider
+# (media-serving-support-matrix.md addendum §4). Shared structure:
+#   _base_capabilities()  — what every model of this server family shares,
+#   _MODEL_CAPS           — per-model-family overrides, keyed by normalized id prefix,
+#   config override       — video_gen.openai_compat.models.<id>.capabilities, the
+#                           operator escape hatch for served alias names.
+# An unknown family gets the base only: we advertise nothing we cannot point at a
+# server-doc row for (addendum §2). NO min_duration/max_duration and no
+# size/seconds/deadline caps anywhere in this table — ruling Q5 (media-serving.md §8).
+#
+# supports_upscale evidence: the addendum §1 lists `enable_upscaling(_model_path/
+# _scale)` among the GENERAL ``POST /v1/videos`` input fields (the model-specific
+# set forwarded only-when-declared is spelled out separately there), so the
+# endpoint exposes it for every video model we serve — all three §2 shortlist
+# families advertise True.
+_RESOLUTIONS = ["480p", "540p", "720p", "768p", "1080p"]
+
+_MODEL_CAPS: Dict[str, Dict[str, Any]] = {
+    "wan2.2": {"supports_upscale": True},
+    "ltx2.5": {"supports_audio": True, "supports_upscale": True},
+    "minimaxh3": {"supports_audio": True, "supports_upscale": True},
+}
+
+
+def _base_capabilities() -> Dict[str, Any]:
+    """Fresh dict every call — callers may mutate what they get (core and the
+    09a–c overlays do), so nothing here may be a shared mutable."""
+    return {
+        "modalities": ["text", "image"],
+        "aspect_ratios": list(COMMON_ASPECT_RATIOS),
+        "resolutions": list(_RESOLUTIONS),
+        "supports_audio": False,
+        "supports_negative_prompt": True,
+        "supports_seed": True,
+        "supports_upscale": False,
+        "max_reference_images": 0,
+    }
+
+
+def _normalize_model(model_id: Any) -> str:
+    """``MiniMax-H3`` / ``minimax_h3`` -> ``minimakh3`` (keep dots for versions)."""
+    return re.sub(r"[^a-z0-9.]+", "", str(model_id or "").lower())
+
+
+def _family_overlay(model_id: Any) -> Dict[str, Any]:
+    """_MODEL_CAPS entry whose normalized key prefixes the normalized id, else ``{}``."""
+    s = _normalize_model(model_id)
+    for family, overlay in _MODEL_CAPS.items():
+        if s.startswith(family):
+            return dict(overlay)
+    return {}
+
+
+def _config_model_overlay(model_id: str) -> Dict[str, Any]:
+    """Operator per-model override, ``video_gen.openai_compat.models.<id>.capabilities``.
+
+    Exact served-id match first; then a config key that matches the id's family
+    (so ``ltx2.5:`` in config covers ``ltx2.5-prod`` served aliases).
+    """
+    models = _config_block().get("models")
+    if not isinstance(models, dict):
+        return {}
+    entry = models.get(model_id)
+    if not isinstance(entry, dict):
+        s = _normalize_model(model_id)
+        for key, val in models.items():
+            norm = _normalize_model(key)
+            if isinstance(val, dict) and norm and s.startswith(norm):
+                entry = val
+                break
+    if isinstance(entry, dict):
+        caps = entry.get("capabilities")
+        if isinstance(caps, dict):
+            return dict(caps)
+    return {}
 
 
 def _size_for(resolution: Optional[str], aspect_ratio: Optional[str]) -> Optional[str]:
@@ -162,20 +242,36 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             or str(_config_block().get("model") or "").strip() or DEFAULT_MODEL
         return [{"id": model, "display": model}]
 
+    def _active_model_id(self) -> str:
+        """The model a call without an explicit ``model:`` targets — the same
+        resolution ``generate()`` uses (``video_gen.model`` ->
+        ``video_gen.openai_compat.model`` -> DEFAULT_MODEL)."""
+        models = self.list_models()
+        return models[0]["id"] if models else DEFAULT_MODEL
+
+    def model_capabilities(self, model_id: str) -> Dict[str, Any]:
+        """Capabilities of ONE model: base -> ``_MODEL_CAPS`` family overlay ->
+        operator config override (later wins). Pure per model_id — the entry
+        point for 09a–c callers that hold an explicit model."""
+        caps = _base_capabilities()
+        caps.update(_family_overlay(model_id))
+        caps.update(_config_model_overlay(model_id))
+        return caps
+
     def capabilities(self) -> Dict[str, Any]:
-        """No ``min_duration``/``max_duration`` keys on purpose: the dynamic
+        """Capabilities of the CONFIGURED model — the surface the dynamic
+        ``video_generate`` schema is built from (core reads no model argument,
+        tools/video_generation_tool.py ``_build_dynamic_video_schema``), so the
+        configured model is the only honest answer.
+        No ``min_duration``/``max_duration`` keys on purpose: the dynamic
         ``video_generate`` schema only clamps duration when BOTH are present,
         and ruling Q5 forbids client-side length caps."""
-        return {
-            "modalities": ["text", "image"],
-            "aspect_ratios": list(COMMON_ASPECT_RATIOS),
-            "resolutions": ["480p", "540p", "720p", "768p", "1080p"],
-            "supports_audio": False,
-            "supports_negative_prompt": True,
-            "supports_seed": True,
-            "supports_upscale": False,
-            "max_reference_images": 0,
-        }
+        try:
+            return self.model_capabilities(self._active_model_id())
+        except Exception:  # noqa: BLE001 — schema build must not die on config noise
+            logger.debug("openai_compat: per-model capability resolution failed; "
+                         "serving the base surface", exc_info=True)
+            return _base_capabilities()
 
     def get_setup_schema(self) -> Dict[str, Any]:
         return {"name": self.display_name, "badge": "self-hosted",

@@ -356,3 +356,83 @@ def test_register_wires_instance_into_registry(plugin):
     plugin.register(ctx)
     assert len(ctx.registered) == 1
     assert ctx.registered[0].name == "openai_compat"
+
+
+# ── per-model capabilities (t_cad5684e, MEDIA-09d surface) ───────────────────
+#
+# Core gate being pinned here: tools/video_generation_tool.py _CAPABILITY_PARAMS
+# advertises the `audio` / `upscale` tool args ONLY when capabilities() carries
+# supports_audio / supports_upscale True — so asserting those keys per model IS
+# asserting the tool schema routes the arg for that model.
+
+def test_audio_capable_models_advertise_audio(plugin):
+    """LTX-2.5 and MiniMax-H3 mux native audio into the MP4 by default
+    (media-serving-support-matrix.md addendum §2) — the `audio` tool arg must
+    be routable for every id spelling of them."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("LTX-2.5", "LTX-2.5-Diffusers", "ltx2.5-prod",
+                  "MiniMax-H3", "minimax-h3-ref2va", "minimax_h3_t2va"):
+        caps = p.model_capabilities(model)
+        assert caps["supports_audio"] is True, model
+        assert caps["supports_upscale"] is True, model
+
+
+def test_wan22_stays_silent_but_upscalable(plugin):
+    """Wan2.2 has no audio row (addendum §2): supports_audio stays False.
+    supports_upscale is True because enable_upscaling is a GENERAL /v1/videos
+    input field (addendum §1), not a model-specific declared extension."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    caps = p.model_capabilities("Wan2.2-T2V-A14B")
+    assert caps["supports_audio"] is False
+    assert caps["supports_upscale"] is True
+
+
+def test_unknown_model_gets_base_surface(plugin):
+    """Nothing we cannot point a server-doc row at is advertised — an unknown
+    model (and Wan-Animate-2, a DIFFERENT §2 family row) gets base caps."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("Mystery-Model-9", "Wan-Animate-2"):
+        caps = p.model_capabilities(model)
+        assert caps["supports_audio"] is False, model
+        assert caps["supports_upscale"] is False, model
+        assert caps["supports_seed"] is True, model          # base still applies
+
+
+def test_capabilities_follow_configured_model(plugin):
+    """capabilities() takes no model argument (core's dynamic schema calls it
+    bare) — it resolves the configured model, same precedence generate() uses."""
+    set_cfg(model="LTX-2.5")
+    caps = plugin.OpenAICompatVideoGenProvider().capabilities()
+    assert caps["supports_audio"] is True
+
+
+def test_capabilities_default_to_first_tier_model(plugin):
+    """No config at all => DEFAULT_MODEL (Wan2.2) row: silent."""
+    caps = plugin.OpenAICompatVideoGenProvider().capabilities()
+    assert caps["supports_audio"] is False
+    assert caps["supports_upscale"] is True
+
+
+def test_config_per_model_capabilities_override(plugin):
+    """Operator escape hatch: video_gen.openai_compat.models.<id>.capabilities
+    wins over the shipped family table — and a config key may be a family
+    prefix covering a served alias."""
+    set_cfg(openai_compat={
+        "model": "ltx2.5-prod",
+        "models": {"ltx2.5": {"capabilities": {"supports_audio": False}}},
+    })
+    p = plugin.OpenAICompatVideoGenProvider()
+    caps = p.capabilities()
+    assert caps["supports_audio"] is False       # override flipped the family default
+    assert caps["supports_upscale"] is True      # untouched keys keep family value
+
+
+def test_capabilities_dicts_are_independent(plugin):
+    """Core mutates the caps dict it gets; a second call must not inherit it."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    c1 = p.capabilities()
+    c1["aspect_ratios"].append("99:99")
+    c1["supports_audio"] = True
+    c2 = p.capabilities()
+    assert "99:99" not in c2["aspect_ratios"]
+    assert c2["supports_audio"] is False
