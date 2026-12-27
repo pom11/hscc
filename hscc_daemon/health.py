@@ -917,14 +917,26 @@ def reset_dgx_verdict():
 
 
 # ── stuck-GPU-clock detection (2.23.0, READ-ONLY) ────────────────────────────
-# Reviewer law: a stuck GPU draws full power while its clock never climbs.
-# The one honest signal is a window of consecutive samples that are ALL busy
+# Reviewer law: a stuck GPU draws about 10 W — NOT full power — while its
+# clock never climbs (the 2026-12-24 incident measured 12 W at 513 MHz and
+# 14 W at 800 MHz, where a healthy part runs ~2180 MHz at 28-45 W under
+# load). The LOW draw beside a busy utilisation is the wedge signature; the
+# honest trigger is a window of consecutive samples that are ALL busy
 # (utilisation >= 80 %) yet whose MEDIAN clock sits under 1000 MHz — a busy
 # GPU idling its clock low is not idle behaviour, it is a stuck clock.
-# This block is detection and nothing else: its entire side-effect surface is
-# ONE WARN log line (once per lit edge) and ONE additive details key on the
-# dgx stream. It never reboots, never restarts, never auto-actions — a
-# reboot does not fix this, which is exactly what the WARN tells the operator.
+# SAMPLES COME FROM THE COLLECTOR, never a second ssh loop: the
+# metrics_history sampler (ONE long-running `sparkrun cluster monitor
+# --json` child, per-node gpu_util_pct + gpu_clock_mhz, zero new ssh per
+# tick) is the fleet's only sanctioned per-node reading — a second poller
+# would give the fleet two disagreeing views of one sample (that module's
+# own header law). EVERY node of the cluster is sampled this way: the node
+# stuck in the incident was a WORKER, and a primary-only read sat silent
+# through it.
+# This block is detection and nothing else: its entire side-effect surface
+# is ONE WARN log line per stuck node (once per lit edge, node NAMED) and
+# ONE additive details key on the dgx stream. It never reboots, never
+# restarts, never auto-actions — a reboot does not fix this, which is
+# exactly what the WARN tells the operator.
 
 #: Median-clock floor (MHz). Strict `<`: a median of exactly 1000 is healthy.
 STUCK_GPU_CLOCK_MEDIAN_MHZ = 1000
@@ -936,12 +948,13 @@ STUCK_GPU_CLOCK_WINDOW = 3
 #: "improve" the grammar — it is a fingerprint an operator greps for.
 STUCK_GPU_CLOCK_WARN = "full power drain needed, a reboot does not help"
 
-#: Per-GPU ring of recent samples {gpu_index: [{"clock_mhz", "util_pct"}]},
-#: each trimmed to STUCK_GPU_CLOCK_WINDOW. A missed read is kept as a
-#: None-valued sample: no evidence breaks a streak, fail-closed to silence.
+#: Per-NODE ring of recent samples {node: [{"clock_mhz", "util_pct"}]},
+#: each trimmed to STUCK_GPU_CLOCK_WINDOW. A node that did not report is
+#: kept as a None-valued sample: no evidence breaks a streak, fail-closed
+#: to silence.
 _GPU_CLOCK_SAMPLES: dict = {}
-#: GPU indices currently in the WARNed state; a WARN prints only on the
-#: rising edge, so a persistently stuck GPU does not reprint every 60 s tick.
+#: Nodes currently in the WARNed state; a WARN prints only on the rising
+#: edge, so a persistently stuck node does not reprint every 60 s tick.
 _STUCK_CLOCK_LIT: set = set()
 _GPU_CLOCK_LOCK = threading.Lock()
 
@@ -973,47 +986,66 @@ def detect_stuck_gpu_clock(samples, median_floor_mhz=STUCK_GPU_CLOCK_MEDIAN_MHZ,
     return statistics.median(clocks) < median_floor_mhz
 
 
-def _gpu_csv_num(text):
-    """Parse a nvidia-smi CSV value: '95 %' -> 95.0, '1200 MHz' -> 1200.0,
-    '[N/A]' / '' / garbage -> None (no evidence, never a guess)."""
-    if not text:
-        return None
-    m = re.search(r"-?\d+(?:\.\d+)?", str(text))
-    return float(m.group(0)) if m else None
+def _collector_node_samples():
+    """The newest per-node (clock, utilisation) reading of the ONE
+    throughput collector, as ``{node: {"clock_mhz", "util_pct"}}``.
+
+    The collector is the metrics_history sampler — ONE ``sparkrun cluster
+    monitor --json`` child whose open ssh channels already carry every
+    node's CSV row, so reading its tier-0 ring costs zero new ssh. Read it
+    through ``resident_recorder()``, the sanctioned "is this process
+    sampling?" seam: ``get_sampler()`` CONSTRUCTS on first use and would
+    spawn the child from a health tick (that function's own docstring
+    law). No recorder and an empty ring both mean "no evidence" here and
+    fail closed to silence."""
+    from . import metrics_history
+    recorder = metrics_history.resident_recorder()
+    if recorder is None:
+        return {}
+    points = recorder.tier0_points()
+    if not points:
+        return {}
+    out = {}
+    for node, m in (points[-1].get("hosts") or {}).items():
+        out[str(node)] = {"clock_mhz": m.get("gpu_clock_mhz"),
+                          "util_pct": m.get("gpu_util_pct")}
+    return out
 
 
-def _note_gpu_clock_samples(gpus):
-    """Append this tick's per-GPU samples and return the indices whose last
-    window is stuck. Keeps only the last WINDOW samples per GPU; a GPU
-    without the util/clock columns still records a None sample, so a
-    nvidia-smi that stops answering those columns BREAKS the streak rather
-    than silently repeating the last good read."""
+def _note_gpu_clock_samples(samples):
+    """Append this tick's per-node samples and return the (sorted) nodes
+    whose last window is stuck. Keeps only the last WINDOW samples per
+    node. A node that carried no reading, or dropped out of the
+    collector's newest record entirely, still records a None sample — a
+    lost reading BREAKS the streak rather than silently repeating the
+    last good read."""
     stuck = []
     with _GPU_CLOCK_LOCK:
-        for gpu in gpus:
-            idx = gpu.get("index", "?")
-            hist = _GPU_CLOCK_SAMPLES.setdefault(idx, [])
-            hist.append({
-                "clock_mhz": _gpu_csv_num(gpu.get("clock_sm_mhz")),
-                "util_pct": _gpu_csv_num(gpu.get("utilization_gpu")),
-            })
+        for node in sorted(set(samples) | set(_GPU_CLOCK_SAMPLES)):
+            smp = samples.get(node) or {}
+            hist = _GPU_CLOCK_SAMPLES.setdefault(node, [])
+            hist.append({"clock_mhz": smp.get("clock_mhz"),
+                         "util_pct": smp.get("util_pct")})
             del hist[:-STUCK_GPU_CLOCK_WINDOW]
             if detect_stuck_gpu_clock(hist):
-                stuck.append(idx)
+                stuck.append(node)
     return stuck
 
 
 def _report_stuck_gpu_clock(stuck):
-    """WARN on the rising edge, re-arm on recovery. Logging is the ONLY
-    action — the caller decides what (nothing else) to do with the verdict."""
+    """WARN on the rising edge, re-arm on recovery — ONE line per node,
+    NAMING the node. The name is the payload: the node stuck in the
+    incident was a worker, and an unnamed line tells the operator nothing
+    they can act on. Logging is the ONLY action — the caller decides what
+    (nothing else) to do with the verdict."""
     with _GPU_CLOCK_LOCK:
         if not stuck:
             _STUCK_CLOCK_LIT.clear()
             return []
-        fresh = [idx for idx in stuck if idx not in _STUCK_CLOCK_LIT]
+        fresh = [node for node in stuck if node not in _STUCK_CLOCK_LIT]
         _STUCK_CLOCK_LIT.update(stuck)
-    for idx in fresh:
-        log(f"STUCK GPU CLOCK gpu {idx} — {STUCK_GPU_CLOCK_WARN}", "WARN")
+    for node in fresh:
+        log(f"STUCK GPU CLOCK {node} — {STUCK_GPU_CLOCK_WARN}", "WARN")
     return fresh
 
 
@@ -1035,13 +1067,14 @@ def check_dgx():
     results["ssh_reachable"] = ssh_result.get("ok", False)
     results["ssh_error"] = ssh_result.get("output", "")
     
-    # 2. GPU status — the 2.23.0 stuck-clock rule needs utilisation and the
-    # SM clock, so the query gained `utilization.gpu,clocks.sm` (columns 7-8).
-    # Older/other nvidia-smi builds that answer fewer columns simply produce
-    # no samples: the detection reads them as "no evidence" and stays silent.
+    # 2. GPU status — the gpu inventory only. Utilisation and the SM clock
+    # are deliberately NOT read here: the 2.23.0 stuck-clock rule samples
+    # EVERY node through the ONE collector (2b below), and a second read
+    # of the same physical quantity — even on this one already-paid-for
+    # ssh — is a second view that can disagree with the first.
     gpu_result = ssh_cmd(
         serving.PRIMARY_NODE,
-        "nvidia-smi --query-gpu=index,name,memory.total,memory.used,temperature.gpu,power.draw,utilization.gpu,clocks.sm --format=csv,noheader 2>/dev/null",
+        "nvidia-smi --query-gpu=index,name,memory.total,memory.used,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null",
         timeout=10
     )
     if gpu_result.get("ok") and gpu_result.get("output"):
@@ -1050,18 +1083,14 @@ def check_dgx():
         for line in gpu_lines:
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 6:
-                gpu = {
+                gpus.append({
                     "index": parts[0],
                     "name": parts[1],
                     "memory_total_mb": parts[2],
                     "memory_used_mb": parts[3],
                     "temperature": parts[4],
                     "power_watts": parts[5],
-                }
-                if len(parts) >= 8:
-                    gpu["utilization_gpu"] = parts[6]
-                    gpu["clock_sm_mhz"] = parts[7]
-                gpus.append(gpu)
+                })
         results["gpu_count"] = len(gpus)
         results["gpus"] = gpus
     else:
@@ -1069,19 +1098,21 @@ def check_dgx():
         results["gpus"] = []
 
     # 2b. Stuck-GPU-clock WARN (READ-ONLY, 2.23.0): records this tick's
-    # samples, and on a stuck window adds one additive details key + the
-    # once-per-lit-edge WARN line. Deliberately placed BEFORE write_state so
-    # the stream file and the log describe the same tick, and deliberately
-    # NOT part of `ok`/`publish_ok` below: a stuck clock is a WARN about a
-    # degrading GPU, not a failed read — it must not flip the stream RED or
-    # feed the watchdog's restart/breaker semantics. Nothing here acts.
-    _stuck_clock = _note_gpu_clock_samples(results["gpus"])
-    if _stuck_clock:
+    # per-NODE samples — read from the ONE throughput collector, never a
+    # second ssh loop — and on a stuck window adds one additive details
+    # key + one WARN per stuck node, naming the node. Deliberately placed
+    # BEFORE write_state so the stream file and the log describe the same
+    # tick, and deliberately NOT part of `ok`/`publish_ok` below: a stuck
+    # clock is a WARN about a degrading GPU, not a failed read — it must
+    # not flip the stream RED or feed the watchdog's restart/breaker
+    # semantics. Nothing here acts.
+    _stuck_nodes = _note_gpu_clock_samples(_collector_node_samples())
+    if _stuck_nodes:
         results["stuck_gpu_clock"] = {
-            "gpus": _stuck_clock,
+            "nodes": _stuck_nodes,
             "warn": STUCK_GPU_CLOCK_WARN,
         }
-    _report_stuck_gpu_clock(_stuck_clock)
+    _report_stuck_gpu_clock(_stuck_nodes)
     
     # 3. Sparkrun workloads — with the fail-open CLOSED (t_b543e530). When
     # BOTH status paths are dead (venv python unresolvable AND the legacy
