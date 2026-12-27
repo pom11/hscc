@@ -648,9 +648,23 @@ def resolve(tpl: ClusterTemplate, topology: Any, *, _coster=None,
                              and reserved[ip].get("family") == fam.name))]
         avail = _select_workers(fam.workers, fam_pool)
         if not avail:
+            # MEDIA 08 (t_22fbdbd5): name the blockers. The live 3node-
+            # flux2-media check raised "(pool=[], claimed=[])" while both
+            # workers sat in serving.json under other families — an empty
+            # pool that explains itself only as "the resolver is broken".
+            # An OCCUPIED fleet is a different diagnosis than a broken one:
+            # every node was there, the double-provision guard dropped it.
+            # Workers absent from the cluster entirely keep the exact old
+            # message (no blocked= tail) so the two states stay told apart.
+            blockers = [f"{ip}->{reserved[ip].get('family') or _kind(ip)}"
+                        for ip in pool_ips
+                        if _kind(ip) is not None
+                        and not (_kind(ip) == "worker"
+                                 and reserved[ip].get("family") == fam.name)]
+            detail = "".join(f", blocked={b}" for b in blockers)
             raise TemplateIntentError(
                 f"family '{fam.name}': no available worker nodes "
-                f"(pool={fam_pool}, claimed={sorted(claimed)})")
+                f"(pool={fam_pool}, claimed={sorted(claimed)}{detail})")
         nodes_for_fam = {w["ip"]: w for w in worker_nodes if w["ip"] in avail}
 
         # Find the max tp in this family
