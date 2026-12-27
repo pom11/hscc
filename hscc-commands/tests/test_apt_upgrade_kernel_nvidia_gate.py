@@ -379,3 +379,220 @@ def test_pre_reboot_gate_fires_chain_when_module_installed(monkeypatch):
     out = plugin.cmd_cluster_apt_upgrade("confirm")
     assert "REFUSED" not in out
     assert any("shutdown -r" in c for _n, c in calls)
+
+
+# ── reviewer CHANGES round 2 (t_7d9e2885): the four-node reality ────────────
+#
+# Round 2 ran the gate's three commands read-only on FOUR real DGX OS 7.6
+# nodes and every node was refused. Each refusal had a normal dpkg answer:
+#   (1) `dpkg-query -W pat1 pat2 pat3` EXITS 1 as soon as ANY one pattern
+#       matches nothing — 'linux-objects-nvidia-*' matches nothing on all
+#       four — while the other families' rows still print on stdout.
+#       Round 1 read rc!=0 as 'cannot list' and refused every node.
+#   (2) `-W` without a status filter also lists packages dpkg only knows
+#       about: state un/hn (not-installed) or rc/hc (removed, config
+#       files kept). `linux-modules-nvidia-580-open-6.17.0-1014-nvidia`
+#       is hc and counted as a module. Read '${db:Status-Status}
+#       ${Package}' and keep only `installed`.
+#   (3) An OLDER installed kernel without a module refused the run. Only
+#       a kernel NEWER than the booted one is what the next reboot
+#       starts; compare versions the way dpkg does, not as strings
+#       ('6.17.0' < '6.8.0' is the string answer, and it is wrong).
+#   (4) linux-modules-nvidia-fs-* is the GPUDirect STORAGE module, not
+#       the GPU driver. It shares the prefix and ends with the kernel
+#       version, so it satisfied the check on its own. Exclude it in
+#       both arms.
+#
+# The dpkg-query fixtures below are the two-column command's VERBATIM
+# output shapes (status then package, one row per line).
+
+R2_BOOTED = "6.17.0-1014-nvidia"   # the kernel the node booted
+R2_NEW = "6.17.0-1018-nvidia"      # installed, newer, next reboot boots it
+
+#: `dpkg-query -f '${db:Status-Status} ${Package}\n' -W 'linux-image-*'`
+#: — a real node's kernel set: the booted DGX pair, a newer kernel, a
+#: never-installed metapackage, and an old kernel whose files are gone.
+DPKG_IMAGES_R2 = (
+    f"installed linux-image-{R2_BOOTED}\n"
+    f"installed linux-image-unsigned-{R2_BOOTED}\n"
+    f"installed linux-image-{R2_NEW}\n"
+    f"installed linux-image-unsigned-{R2_NEW}\n"
+    "not-installed linux-image-generic\n"
+    "config-files linux-image-6.8.0-85-generic\n"
+)
+
+#: The module query on one of the four nodes: two families answer,
+#: 'linux-objects-nvidia-*' matches nothing, so rc is 1 and the reason is
+#: on stderr — but the newer kernel's module row IS on stdout.
+DPKG_MODULES_R2_PARTIAL = f"installed linux-modules-nvidia-580-{R2_NEW}\n"
+DPKG_QUERY_NOMATCH_ERR = ("dpkg-query: no packages found matching "
+                          "'linux-objects-nvidia-*'")
+
+
+def _install_query_ssh(monkeypatch, images=(True, "", ""), modules=(True, "", ""),
+                       booted=BOOTED_OLD, sim_by_node=None, apt_output=""):
+    """Fake ssh_exec handing the two dpkg-query reads VERBATIM (ok, out,
+    err) triples, so the four-node shapes — exit 1 with partial matches,
+    status-column rows — replay exactly as the reviewer saw them."""
+    calls = []
+
+    def fake_ssh(node, remote_cmd, timeout=120):
+        calls.append((node, remote_cmd))
+        if "-s upgrade" in remote_cmd:
+            return (sim_by_node or {}).get(node, (True, SIM_NO_KERNEL, ""))
+        if "dpkg-query" in remote_cmd and "linux-image" in remote_cmd:
+            return images
+        if "dpkg-query" in remote_cmd:
+            return modules
+        if "uname -r" in remote_cmd:
+            return (True, booted + "\n", "")
+        return (True, apt_output, "")
+
+    monkeypatch.setattr(cmdlib, "ssh_exec", fake_ssh)
+    monkeypatch.setattr(cmdlib, "read_units", lambda: SERVING["units"])
+    monkeypatch.setattr(cmdlib, "gateway_on_cluster", lambda: False)
+    monkeypatch.setattr(cmdlib, "ssh_exec_parallel",
+                        lambda nodes, remote_cmd, timeout=120: calls.append(
+                            ("parallel", remote_cmd)) or {})
+    return calls
+
+
+# (1) dpkg-query exit 1 with partial matches is a NORMAL answer ─────────────
+
+def test_dpkg_query_no_match_only_classifies_stderr():
+    """Only stderr consisting ENTIRELY of 'no packages found matching'
+    lines is the normal absent-family answer; anything else stays a
+    failure (fail-closed law kept)."""
+    assert plugin._dpkg_query_no_match_only(DPKG_QUERY_NOMATCH_ERR) is True
+    assert plugin._dpkg_query_no_match_only(
+        "dpkg-query: no packages found matching 'nvidia-dkms-*'\n"
+        + DPKG_QUERY_NOMATCH_ERR + "\n") is True
+    assert plugin._dpkg_query_no_match_only("") is False
+    assert plugin._dpkg_query_no_match_only(
+        "ssh: connect to host 192.0.2.2 port 22: Operation timed out") is False
+    assert plugin._dpkg_query_no_match_only(
+        DPKG_QUERY_NOMATCH_ERR
+        + "\ndpkg-query: error: parsing file '/var/lib/dpkg/status' near line 5") is False
+
+
+def test_dpkg_exit1_with_partial_matches_passes_gate(monkeypatch):
+    """The reviewer's every-node refusal: the module query exits 1 because
+    'linux-objects-nvidia-*' matches nothing, yet the target kernel's
+    module row is among the matches. The gate must PASS and apt must run."""
+    calls = _install_query_ssh(
+        monkeypatch,
+        images=(True, DPKG_IMAGES_R2, ""),
+        modules=(False, DPKG_MODULES_R2_PARTIAL, DPKG_QUERY_NOMATCH_ERR),
+        booted=R2_BOOTED)
+    out = plugin.cmd_cluster_apt_upgrade("confirm")
+    assert "REFUSED" not in out
+    assert _real_apt_nodes(calls) == ["192.0.2.1", "192.0.2.2"]
+
+
+def test_dpkg_query_transport_failure_still_refuses(monkeypatch):
+    """Exit 1 is forgiven ONLY for the no-match answer — a transport
+    failure stays fail-closed and no apt runs."""
+    calls = _install_query_ssh(
+        monkeypatch,
+        images=(True, DPKG_IMAGES_R2, ""),
+        modules=(False, "",
+                 "ssh: connect to host 192.0.2.2 port 22: Operation timed out"),
+        booted=R2_BOOTED)
+    out = plugin.cmd_cluster_apt_upgrade("confirm")
+    assert "REFUSED" in out
+    assert "cannot list installed nvidia module packages" in out
+    assert _real_apt_nodes(calls) == []
+
+
+# (2) only status `installed` counts as present ──────────────────────────────
+
+def test_installed_names_keeps_only_installed_status():
+    """not-installed (un/hn), config-files (rc/hc, removed with files left)
+    and the half-* states are NOT installed; a row without the status
+    column is not certifiable and is dropped."""
+    assert plugin._installed_names(
+        "installed linux-image-6.17.0-1014-nvidia\n"
+        "not-installed linux-image-generic\n"
+        "config-files linux-image-6.8.0-85-generic\n"
+        "half-installed linux-image-6.5.0-9-generic\n"
+        "unpacked linux-image-6.5.0-10-generic\n"
+        "half-configured linux-image-6.5.0-11-generic\n"
+        "linux-image-no-status-column\n") == ["linux-image-6.17.0-1014-nvidia"]
+
+
+def test_removed_config_files_module_row_is_not_installed():
+    """Reviewer's verbatim case: the removed ('hc' → config-files)
+    linux-modules-nvidia-580-open-<kver> is a name dpkg knows, not a
+    module installed for the newer kernel — the kernel stays refused."""
+    assert plugin._installed_unbooted_kernels(
+        f"installed linux-image-{R2_NEW}\n", R2_BOOTED,
+        f"config-files linux-modules-nvidia-580-open-{R2_NEW}\n") == [R2_NEW]
+    # same for a never-installed (un/hn) row
+    assert plugin._installed_unbooted_kernels(
+        f"installed linux-image-{R2_NEW}\n", R2_BOOTED,
+        f"not-installed linux-modules-nvidia-580-{R2_NEW}\n") == [R2_NEW]
+
+
+# (3) only a kernel NEWER than the booted one may block ──────────────────────
+
+def test_dpkg_version_compare_orders_numerically():
+    """dpkg --compare-versions semantics, NOT string order: 6.17.0 beats
+    6.8.0, -9 is below -10, '~' sorts before everything, an empty revision
+    is below a real one."""
+    cmp_ = plugin._compare_dpkg_versions
+    assert cmp_("6.17.0-1014-nvidia", "6.8.0-85-generic") > 0
+    assert cmp_("6.8.0-9-generic", "6.8.0-10-generic") < 0
+    assert cmp_("6.8.0-85-generic", "6.8.0-85-generic") == 0
+    assert cmp_("7.0.0-1028-nvidia", "6.17.0-1014-nvidia") > 0
+    assert cmp_("1.0~rc1-1", "1.0-1") < 0
+    assert cmp_("1.0-1", "1.0") > 0
+    assert cmp_("1:6.8.0-1", "6.8.0-2") > 0
+
+
+def test_older_installed_kernel_without_module_does_not_block():
+    """Reviewer: an older installed kernel with no module must NOT refuse —
+    the next reboot never starts it. A newer one without a module still
+    does. (String compare would call 6.8.0-85 'greater' than the booted
+    6.17.0-1014 and refuse anyway.)"""
+    images = (f"installed linux-image-{R2_BOOTED}\n"
+              f"installed linux-image-unsigned-{R2_BOOTED}\n"
+              "installed linux-image-6.8.0-85-generic\n")
+    assert plugin._installed_unbooted_kernels(images, R2_BOOTED, "") == []
+    assert plugin._installed_unbooted_kernels(
+        images + f"installed linux-image-{R2_NEW}\n", R2_BOOTED,
+        "") == [R2_NEW]
+
+
+def test_older_kernel_only_node_passes_gate_end_to_end(monkeypatch):
+    """Same reality at flow level: node booted 6.17.x, an old 6.8.x kernel
+    lingers with no module — gate passes, apt runs."""
+    calls = _install_query_ssh(
+        monkeypatch,
+        images=(True, f"installed linux-image-{R2_BOOTED}\n"
+                      "installed linux-image-6.8.0-85-generic\n", ""),
+        modules=(False, "", DPKG_QUERY_NOMATCH_ERR),
+        booted=R2_BOOTED)
+    out = plugin.cmd_cluster_apt_upgrade("confirm")
+    assert "REFUSED" not in out
+    assert _real_apt_nodes(calls) == ["192.0.2.1", "192.0.2.2"]
+
+
+# (4) linux-modules-nvidia-fs-* is GPUDirect storage, never the driver ───────
+
+def test_nvidia_fs_module_is_never_a_match_transaction_arm():
+    """The fs family carries the exact kernel version and shares the
+    prefix — it must not satisfy the transaction check."""
+    assert plugin._is_nvidia_module_for(
+        f"linux-modules-nvidia-fs-580-{KERNEL}", KERNEL) is False
+    sim = SIM_MISSING + (
+        f"Inst linux-modules-nvidia-fs-580-{KERNEL} "
+        "(580.95.05-0ubuntu1 Ubuntu:24.04/noble [arm64])\n")
+    assert plugin._transaction_has_nvidia(sim, KERNEL) is False
+
+
+def test_nvidia_fs_module_is_never_a_match_installed_arm():
+    """Same exclusion on the installed set: an installed -fs row alone
+    leaves the newer kernel refused."""
+    assert plugin._installed_unbooted_kernels(
+        f"installed linux-image-{R2_NEW}\n", R2_BOOTED,
+        f"installed linux-modules-nvidia-fs-580-{R2_NEW}\n") == [R2_NEW]
