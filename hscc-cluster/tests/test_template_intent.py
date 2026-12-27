@@ -517,6 +517,80 @@ V3_FULL = {
 }
 
 
+class TestOccupiedFleetPlacementError:
+    """MEDIA 08 (t_22fbdbd5): the 3node-flux2-media draft's placement check
+    failed on the live fleet with 'no available worker nodes (pool=[],
+    claimed=[])' while BOTH workers sat occupied in serving.json — the
+    message named nothing that explained itself, and read as a broken
+    resolver. When a family's pool is empty because every worker is
+    RESERVED by other families, the error must name the blockers."""
+
+    def test_error_names_blocking_families_when_all_workers_reserved(self):
+        t = ti.ClusterTemplate.from_dict({
+            "name": "med", "orchestrator": "o.yaml",
+            "families": [
+                {"name": "image", "models": ["img.yaml"], "workers": 1},
+                {"name": "video", "models": ["vid.yaml"], "workers": "remaining"}]})
+        # Live fleet mirror: .2 serves 'coding', .3 serves 'fast'.
+        reserved = {
+            "192.0.2.2": {"kind": "worker", "family": "coding", "model": "c"},
+            "192.0.2.3": {"kind": "worker", "family": "fast", "model": "f"},
+        }
+        with pytest.raises(ti.TemplateIntentError) as ei:
+            ti.resolve(t, _topo(2), _coster=_coster(), reserved=reserved)
+        msg = str(ei.value)
+        assert "no available worker nodes" in msg
+        # The whole point: the blocking lineage is NAMED, not left implicit
+        # behind pool=[].
+        assert "blocked=192.0.2.2->coding" in msg
+        assert "blocked=192.0.2.3->fast" in msg
+
+    def test_unoccupied_empty_pool_message_unchanged(self):
+        """A cluster with NO workers at all keeps the old (pool=[], claimed=[])
+        message with no blocked= tail — 'cluster has no workers' must stay
+        distinguishable from 'workers exist but are occupied'
+        (test_validate.py: validate must not lose the
+        malformed-template vs broken-resolver vs occupied-fleet distinction)."""
+        t = ti.ClusterTemplate.from_dict({
+            "name": "x", "orchestrator": "o.yaml",
+            "families": [{"name": "coding", "models": ["m.yaml"],
+                          "workers": "remaining"}]})
+        with pytest.raises(ti.TemplateIntentError) as ei:
+            ti.resolve(t, _topo(0), _coster=_coster())
+        assert str(ei.value) == ("family 'coding': no available worker nodes "
+                                 "(pool=[], claimed=[])")
+
+    def test_shipped_flux2_media_resolves_idle_and_fails_named_on_occupied(self):
+        """MEDIA 08 verdict pinned on the SHIPPED draft
+        (templates/3node/flux2-media.yaml): the declaration is placeable —
+        on 2 free workers image+video land one per node — and against a
+        mirrored live 3node-balanced fleet it fails ONLY with the
+        blocker-named error. The 0.25+0.70 fractions are NOT involved:
+        resolve never forms a per-node fraction sum across families."""
+        import yaml
+        path = os.path.join(os.path.dirname(__file__), os.pardir,
+                            "templates", "3node", "flux2-media.yaml")
+        with open(path) as f:
+            t = ti.ClusterTemplate.from_dict(yaml.safe_load(f))
+        # Idle: 2 free workers resolve BOTH media families.
+        plan = ti.resolve(t, _topo(2), _coster=_coster(per_gpu=40.0))
+        nodes = {u.family: u.nodes[0] for fam in plan.families
+                 for u in fam.units}
+        assert nodes == {"image": "192.0.2.2", "video": "192.0.2.3"}
+        # Occupied (3node-balanced mirror): first media family names blockers.
+        reserved = {
+            "192.0.2.2": {"kind": "worker", "family": "coding", "model": "c"},
+            "192.0.2.3": {"kind": "worker", "family": "fast", "model": "f"},
+        }
+        with pytest.raises(ti.TemplateIntentError) as ei:
+            ti.resolve(t, _topo(2), _coster=_coster(per_gpu=40.0),
+                       reserved=reserved)
+        msg = str(ei.value)
+        assert msg.startswith("family 'image': no available worker nodes")
+        assert "blocked=192.0.2.2->coding" in msg
+        assert "blocked=192.0.2.3->fast" in msg
+
+
 class TestSchemaV3:
     """v3 parsing — carries the keys through the model, does not act on them."""
 
