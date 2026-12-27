@@ -10,15 +10,18 @@ no profile had memory.
 
 The SDK cannot be declared in the plugin manifest: memori 3.3.6 (the latest)
 pins ``protobuf<6`` while Hermes's Google libraries need ``protobuf>=6.33.5``,
-so a resolver build would refuse the whole environment. The local BYODB path
-(SQLite + fastembed + the local augmentation LLM) never imports protobuf, so the
-SDK goes in with ``--no-deps`` next to its other runtime dependencies, pinned.
+so a resolver build would refuse the whole environment. The SDK goes in with
+``--no-deps`` next to its other runtime dependencies, pinned — protobuf
+included and at an exact tag, so no resolver can ever move it: the memori
+chain imports ``google.protobuf`` even on the local BYODB path
+(measured 2026-12-24, t_36a13d5f).
 
   ensure_memori_sdk.py            report what is missing (JSON)
   ensure_memori_sdk.py --apply    install where missing
 
-The ensure set is five NAMED packages: memori, faiss-cpu, grpcio, pyfiglet and
-orchpad (t_28e86fe7). orchpad is otherwise only ever installed at bootstrap
+The ensure set is six NAMED packages: memori, faiss-cpu, grpcio, pyfiglet,
+protobuf and orchpad (t_28e86fe7). orchpad is otherwise only ever installed
+at bootstrap
 (``install_orchpad.py``), so an env rebuilt by a Hermes update lost it with
 nothing to repair it — an env missing it reads healthy while every
 orchestrator surface is gone. Its pip-install obeys
@@ -47,9 +50,19 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-#: memori's runtime dependencies other than protobuf; every other requirement it
-#: declares (aiohttp, botocore, numpy, requests) is already in a Hermes env.
-MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet==1.0.4")
+#: memori's runtime dependencies a Hermes env may or may not carry. Every
+#: OTHER requirement it declares (aiohttp, botocore, numpy, requests) ships
+#: with the runtime sync itself — PM builds every payload venv with the full
+#: extras closure (``--all-packages --all-extras``, t_36a13d5f), which pulls
+#: botocore via bedrock and protobuf via the google families; measured on
+#: every live memori-carrying environment and a fresh v1.1.0 runtime-posture
+#: sync alike. protobuf still rides pinned at 6.33.6 — the exact version
+#: every live runtime venv ships — because memori's package-init chain
+#: imports google.protobuf and memori's own metadata pins ``protobuf<6``.
+#: Never a range here: a resolver free to move protobuf is a resolver free
+#: to downgrade it past that ``<6`` and break Hermes' google-api-core.
+MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3",
+               "pyfiglet==1.0.4", "protobuf==6.33.6")
 
 #: The orchestrator's pad (t_28e86fe7). Bootstrap installs it via
 #: ``install_orchpad.py``, but ONLY at bootstrap: an env rebuilt by a Hermes
@@ -58,7 +71,7 @@ MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3", "pyfiglet
 #: install_orchpad.PIN (a test pins the parity); a tag, never a branch.
 ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.0"
 
-#: The named five-package ensure set.
+#: The named six-package ensure set.
 PINS = MEMORI_PINS + (ORCHPAD_PIN,)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
