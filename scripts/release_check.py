@@ -117,6 +117,29 @@ def _short(s, n=400):
     return s if len(s) <= n else s[:n] + f" …(+{len(s) - n} more)"
 
 
+#: Stage headers a released bootstrap prints (`━━━ <name> ━━━`). On a failing
+#: run the last one is the stage that died — the head of the log is never it.
+_STAGE_RE = re.compile(r"{s}+ (.+?) {s}*$".format(s="━"))
+
+
+def _fail_tail(sb, tag, out, err, ev, n=25):
+    """A bootstrap FAIL writes its FULL log under the sandbox and prints the
+    stage that died + the last lines, so a FAIL is as diagnosable as a PASS is
+    re-checkable. Measured: row 9 failed twice printing only `_short(log, 400)`
+    — the head (the doctor banner) — while the stage that actually returned
+    non-zero was ~21K characters further down and invisible in the evidence."""
+    log = (out + err)
+    path = sb.root / f"bootstrap-fail-{tag}.log"
+    path.write_text(log, encoding="utf-8", errors="replace")
+    stages = [m.group(1) for m in _STAGE_RE.finditer(log)]
+    ev.append(f"failing bootstrap log: {path} ({len(log)} chars)")
+    ev.append(f"last stage reached: {stages[-1] if stages else '<none printed>'}"
+              f" (of {len(stages)} stage headers)")
+    tail = [ln for ln in log.splitlines() if ln.strip()][-n:]
+    for line in tail:
+        ev.append(f"    {line[:200]}")
+
+
 def hash_tree(root: Path) -> dict:
     """{relpath: (size, sha256, mode)} for every file under root. Symlinks are
     recorded by target string, never followed — a fabricated tree symlinks its
@@ -544,13 +567,15 @@ def _upgrade_invariance(ctx, tag, label):
     rc1, out1, err1, dt1 = bootstrap(sb, art)
     ev.append(f"base install ({tag}) rc={rc1} {dt1:.0f}s")
     if rc1 != 0:
-        ev.append("base install tail: " + _short(out1 + err1, 600))
+        _fail_tail(sb, tag, out1, err1, ev)
         return "FAIL", ev
     planted = seed_projects_and_cards(sb)
     ev += [f"seeded: {p}" for p in planted]
     before = hash_tree(sb.home)
     rc2, out2, err2, dt2 = bootstrap(sb, art)
     ev.append(f"upgrade run rc={rc2} {dt2:.0f}s")
+    if rc2 != 0:
+        _fail_tail(sb, f"{tag}-upgrade", out2, err2, ev)
     after = hash_tree(sb.home)
     lines = diff_trees(before, after)
     immutable_changed = [ln for ln in lines
@@ -590,13 +615,16 @@ def row_4(ctx):
     rc1, out1, err1, dt1 = bootstrap(sb, art)
     ev.append(f"run 1 rc={rc1} {dt1:.0f}s")
     if rc1 != 0:
-        return "FAIL", ev + ["tail: " + _short(out1 + err1, 600)]
+        _fail_tail(sb, "r4", out1, err1, ev)
+        return "FAIL", ev
     before = hash_tree(sb.home)
     rc2, out2, err2, dt2 = bootstrap(sb, art)
     after = hash_tree(sb.home)
     lines = diff_trees(before, after)
     ev.append(f"run 2 rc={rc2} {dt2:.0f}s; files {len(before)}->{len(after)}; "
               f"changed: {len(lines)}")
+    if rc2 != 0:
+        _fail_tail(sb, "r4-run2", out2, err2, ev)
     for line in lines[:40]:
         ev.append(f"  {line}")
     return ("PASS" if rc2 == 0 and not lines else "FAIL"), ev
@@ -843,7 +871,7 @@ def row_9(ctx):
     seed_projects_and_cards(sb)
     rc1, out1, err1, _ = bootstrap(sb, art)
     if rc1 != 0:
-        ev.append("bootstrap tail: " + _short(out1 + err1, 400))
+        _fail_tail(sb, "r9", out1, err1, ev)
         return "FAIL", ev + [f"bootstrap rc={rc1} (needs its offline stages "
                              f"to survive the stripped PATH)"]
     hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
