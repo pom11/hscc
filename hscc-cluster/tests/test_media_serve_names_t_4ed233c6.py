@@ -54,7 +54,7 @@ class TestServeNames:
         assert cmd[i + 1] == "r worker-model orchestrator-model"
 
     def test_media_family_provider_uses_concrete_name(self):
-        plan = type("P", (), {"uniform_pool": True})()
+        plan = type("P", (), {"uniform_pool": True, "orchestrator": None})()
         fam = type("F", (), {"units": [_media_unit()]})()
         assert ct._family_provider_alias(fam, plan) == "ltx-video-sgld"
         fam_chat = type("F", (), {"units": [_chat_unit()]})()
