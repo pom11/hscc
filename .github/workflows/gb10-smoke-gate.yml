@@ -1,0 +1,51 @@
+name: gb10-smoke-gate
+
+# t_b7e5630b — the GB10 fl2va rollout gate, surfaced as a CI row on every PR
+# and every push to main. It asks the ONE question the deployment gate asks
+# (hscc-bootstrap/gb10_smoke_gate.py is the single decision table — this file
+# adds no second policy): would a fleet rollout of the video_gen/openai_compat
+# payload ship an fl2va code path with no passing GB10 smoke recorded for a
+# model it declares fl2va-capable? rc 1 = blocked, and the printed reasons
+# say exactly why and what to run.
+#
+# POSTURE, stated plainly: this job is ADVISORY by default — the branch
+# protection required checks stay the ones they were. Making it required is a
+# repo-settings change, deliberately not encoded here.
+#
+# INERT TODAY, ARMED AFTER THE FL2VA CHAIN: while the payload on main declares
+# no supports_fl2va=True model (the state until the human-owned
+# #1127 -> #1129 -> #1135 chain merges), the decision prints
+# {"required": [], "ok": true} and the row is green. The moment an fl2va row
+# ships to main WITHOUT a pass record in configs/video_gen_gb10_smoke.json,
+# every PR on main carries a red gb10-smoke-gate row — that is the fail-closed
+# design, visible: the unlock is running scripts/gb10_fl2va_smoke.py against
+# the live GB10-served model and committing the record, not re-running CI.
+#
+# Triggers: the two facts carried over from address-guard.yml — a check is
+# only selectable once it has run successfully within 7 days, and a workflow
+# triggering on push but NOT pull_request never runs on the PR head. Keep BOTH.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: gb10-smoke-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Evaluate the gate against this checkout
+        # Prints the full decision JSON — the required models, the verdict,
+        # every blocking reason — so the log line itself tells an operator
+        # what to run next.
+        run: python hscc-bootstrap/gb10_smoke_gate.py --repo-root .

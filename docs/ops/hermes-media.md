@@ -112,6 +112,17 @@ Behaviour worth knowing:
 - **The server owns validation.** A size/length the model can't do comes back
   as the server's own 400 (`api_error`), unclamped — that's the Q5 ruling:
   client defaults are defaults, not ceilings.
+- **fl2va (first+last keyframe) ships behind the GB10 smoke gate**
+  (t_b7e5630b): a model is fl2va-capable only with
+  `supports_fl2va=True` in the plugin's `_MODEL_CAPS` (MiniMax-H3 today),
+  and a fleet rollout that carries such a row is REFUSED at
+  `install_payload.py` (copy rc 4, bootstrap hard-stop) until
+  `scripts/gb10_fl2va_smoke.py` has recorded a passing real fl2va job
+  against that model served on a GB10 node, pinned to the payload
+  sha256, in `configs/video_gen_gb10_smoke.json`. Rollout checklist:
+  `hscc-bootstrap/README.md` § GB10 smoke gate; read-only ask:
+  `python3 hscc-bootstrap/gb10_smoke_gate.py --repo-root .` (exit 1 =
+  blocked). A payload without an fl2va row is untouched by the gate.
 - Finished MP4s land in `$HERMES_HOME/cache/videos/` (core `provider_media`).
 
 ## 3. Revert

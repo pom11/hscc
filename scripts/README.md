@@ -12,6 +12,7 @@ Pure shell scripts (no LLM) that monitor the HSCC cluster + Mac dispatcher host.
 | `hscc_nas_watchdog.sh` | NAS health: ping the QNAP NAS (`100.64.0.x`), check Mac `/Volumes/NAS` mount listability. Falls back to project docs for remediation. |
 | `probe_test_residue.py` | Read-only test-residue census (exit 1 = findings): board dirs under the live kanban root that no hscc registry entry binds, + aged dead/stale `hscc-test-*` tmux sockets. Deliberately not a verify check/CI leg — run by hand or cron. t_2dd37b18 (`myproj` class). |
 | `release_check.py` | The 12-row release check (design 2026-12-24) as ONE runnable script: throwaway homes from fixtures, RELEASED artifacts, per-row printed evidence. Rows 2,3,4,5,6,9,11 gate 2.23.0 — a gate row that cannot run exits non-zero, never retires silently. See *Release check* below. |
+| `gb10_fl2va_smoke.py` | Run the real fl2va request (start frame + `end_image_url` as `task_type=fl2va` + `last_frame_url`) against a live GB10-served model and record a pass in `configs/video_gen_gb10_smoke.json`, pinned to the payload sha256. This record is the ONLY unlock for the `install_payload.py` GB10 smoke gate that keeps the `video_gen/openai_compat` fl2va line off the fleet until proven (t_b7e5630b). Run under an interpreter with the `openai` package; never writes the endpoint into the record. Ask the gate read-only via `hscc-bootstrap/gb10_smoke_gate.py --repo-root .` (exit 1 = rollout would block). |
 
 ## Release check (`release_check.py`) — the release-window runbook
 
@@ -37,6 +38,18 @@ python3 scripts/release_check.py --all                     # full 12-row table
    itself — so a PASS in the summary is re-checkable by hand, not a claim.
 4. Rows 1,7,8,10,12 run too (`--all`) and report, but only gate from
    2.24.0 — the nested-projects surface they cover ships then.
+
+**fl2va prerequisite (t_b7e5630b, checked before the rows):** if the payload
+ships an fl2va-capable model (`supports_fl2va=True` in
+`install/hscc-plugins/video_gen/openai_compat`), a passing GB10 smoke must be
+committed in `configs/video_gen_gb10_smoke.json` for every such model, pinned
+to the payload's current sha256. Ask read-only:
+`python3 hscc-bootstrap/gb10_smoke_gate.py --repo-root .` (exit 1 = blocked).
+The unlock is `scripts/gb10_fl2va_smoke.py` run against the live GB10-served
+model, then committing the record — see the *gb10_fl2va_smoke.py* row above.
+The release-check workflow runs this as a step before the rows, and a
+per-PR `gb10-smoke-gate` CI row (`.github/workflows/gb10-smoke-gate.yml`,
+advisory) shows the same verdict on every PR.
 
 The CI wiring (`.github/workflows/release-check-12row.yml`) is the
 dispatchable/scheduled form of the same command on macOS AND ubuntu; a

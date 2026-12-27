@@ -59,6 +59,12 @@ jobs:
         run: |
           python -m pip install --quiet uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: GB10 fl2va rollout gate (release prerequisite, fail closed)
+        # t_b7e5630b: no release window proceeds while the payload's fl2va
+        # models lack pinned passing smoke records. One decision table —
+        # hscc-bootstrap/gb10_smoke_gate.py — rc 1 = blocked here too; inert
+        # while the shipped payload carries no supports_fl2va row.
+        run: python hscc-bootstrap/gb10_smoke_gate.py --repo-root .
       - name: run rows (evidence printed, nothing trimmed)
         env:
           ROWS: ${{ github.event.inputs.rows }}
