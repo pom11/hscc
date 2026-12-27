@@ -1246,6 +1246,55 @@ def _fmt_time(ts) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# playbook — the orchestrator's PLAYBOOK.md, printed and checked (read-only)
+# --------------------------------------------------------------------------- #
+
+def cmd_playbook(args: argparse.Namespace) -> int:
+    """`hscc project playbook <name>` — print the path + text of the PLAYBOOK.md.
+
+    t_c9c9addf (PLAYBOOK 03): visibility, strictly read-only — this command
+    never seeds, fills or touches mtime; ``project new`` / ``orch-sync`` are
+    the only writers. The resolver is the shared ``resolve_orchestrator``
+    (so ``general`` works and CLI/REST/WS never disagree on the profile).
+    ``--check`` prints the path and the four facts instead of the text:
+    missing, over 8 KB, ``fill in`` left, days since last change. Exit code
+    is 0 for every readable outcome — a stale playbook is a report, and the
+    doctor row is the alerting surface.
+    """
+    import playbook_status
+    try:
+        ident = resolve_orchestrator(args.name, path=args.registry)
+    except OrchestratorError as exc:
+        print(f"playbook: {esc(str(exc))}", file=sys.stderr)
+        return 2
+    path = playbook_status.playbook_path(ident["profile"])
+    if args.check:
+        facts = playbook_status.check_playbook(path)
+        lines = [f"path: {path}"]
+        if facts["missing"]:
+            lines.append("file:   MISSING " + ", ".join(facts["findings"]))
+        else:
+            lines.append(
+                f"file:   present, {facts['size_bytes']} B "
+                f"({'OVER 8 KB' if facts['oversize'] else 'within 8 KB'})")
+            lines.append(f"fill:   {facts['fill_in']} 'fill in' left")
+            lines.append(
+                f"last change: {facts['days']} d ago"
+                + (" (STALE)" if facts["stale"] else ""))
+        make_console().print(panel(f"playbook check — {esc(ident['profile'])}",
+                                   "\n".join(lines)))
+        return 0
+    print(path)
+    if not os.path.isfile(path):
+        print(f"(missing — `hscc project repair {esc(args.name)}` or "
+              "`hscc-roles orch-sync` seeds it)")
+        return 0
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        sys.stdout.write(fh.read())
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # argparse
 # --------------------------------------------------------------------------- #
 
@@ -1273,6 +1322,16 @@ def build_subparser(sub: argparse._SubParsersAction) -> None:
     sp = subsub.add_parser("list", help="name, repo, board, topic, health (read-only)",
                            epilog="example: hscc project list")
     sp.set_defaults(func=cmd_list)
+
+    sp = subsub.add_parser(
+        "playbook",
+        help="print a project orchestrator's PLAYBOOK.md path + text (read-only)",
+        epilog="example: hscc project playbook hscc --check   (reports missing / over 8 KB / 'fill in' left / days since last change)")
+    sp.add_argument("name", nargs="?", default=None,
+                    help="project name ('general' or omitted = main orchestrator)")
+    sp.add_argument("--check", action="store_true",
+                    help="report the four playbook facts instead of the text")
+    sp.set_defaults(func=cmd_playbook)
 
     sp = subsub.add_parser("remove",
                            help="remove a REGISTRY entry; --purge also retires "
