@@ -421,7 +421,8 @@ def test_config_models_block_overrides_the_preset(plugin):
             "max_reference_images": 4, "max_reference_audios": -2,
             "supports_keyframes": "false", "bogus_key": 7, "not_a_number": "x"}}}})
     p = plugin.OpenAICompatVideoGenProvider()
-    assert p.model_capabilities("MiniMax-H3") == {
+    view = p.model_capabilities("MiniMax-H3")
+    assert {k: v for k, v in view.items() if k != "video_input"} == {
         "max_reference_images": 4, "max_reference_videos": 1,   # preset kept
         "max_reference_audios": 0, "supports_keyframes": False}  # clamp + coerce
 
@@ -576,6 +577,7 @@ def test_config_video_input_adds_or_replaces_whole_spec(plugin):
 def test_http_clip_routes_json_video_url_with_explicit_v2v(plugin, fake_server):
     p = _v2v_provider(plugin, fake_server)
     res = p.generate("restyle neon", model="MiniMax-H3", duration=6,
+                     resolution="768p",  # the only tier the spec entry allows
                      video_url="https://example.org/clip.mp4",
                      source_request_id="req-77")
     assert res["success"] is True, res
