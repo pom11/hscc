@@ -867,6 +867,30 @@ else
   warn "plugin/toolset enable reported issues"
 fi
 
+hdr "Install: pin Hermes settings (v1.1.0 changed defaults)"
+# v1.1.0 flipped four default behaviors that are wrong for an unattended
+# fleet; an ABSENT key now silently means the new default. pin_settings.py
+# writes each value EXPLICITLY where the key is missing — an operator-set
+# value is never rewritten — into the ROOT config.yaml and every profile
+# config.yaml under it. The four pins (also the dry-run line below):
+# display.prompt_suggestions=false (a model call per reply),
+# plugins.auto_apply=false (our plugins are pinned by hscc),
+# cron.proactive=false (cron runs only what we ask),
+# goals.max_turns=250 (named value; matches the v1.1.0 default, pinned so an
+# upstream default change can never move it silently).
+# Same deferral posture as config wiring: a home without config.yaml is
+# Hermes' to create — the stage prints NOT WIRED, not a false ok.
+if $DRY_RUN; then
+  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=250 where absent ($HERMES_HOME resolved up; --home for one profile)"
+elif PIN_OUT=$("$PYBIN" "$BOOT_DIR/pin_settings.py" 2>&1); then
+  case "$PIN_OUT" in
+    *"NOT WIRED"*) warn "$PIN_OUT" ;;
+    *)             ok "$PIN_OUT" ;;
+  esac
+else
+  warn "settings pin reported issues — v1.1.0 defaults NOT pinned; check: $PYBIN $BOOT_DIR/pin_settings.py"
+fi
+
 hdr "Assert: memori fleet posture per orch profile (MEMORI-TRUTH 4/6)"
 # WIRING (#935, above) makes memori true; ASSERTING it is what notices when a
 # link broke anyway. assert_memori_fleet.py checks, per <project>-orch

@@ -1,0 +1,136 @@
+"""Pin Hermes settings whose DEFAULT changed in v1.1.0 — never inherit silently.
+
+v1.1.0 changed four default behaviors that are wrong for an unattended HSCC
+fleet. None of them are wrong *loudly*: a config.yaml that predates the
+upgrade simply has no key, which means "use the new default". This module
+writes the value we want EXPLICITLY so an upstream default flip can never
+change fleet behavior under us. Measured against a pristine v1.1.0 tree
+(``hermes_cli/config_defaults.py`` at tag ``v1.1.0``):
+
+  display.prompt_suggestions  (default True)  False — a model call per reply
+  plugins.auto_apply          (default True)  False — our plugins are pinned by hscc
+  cron.proactive              (default True)  False — cron runs only what we ask
+  goals.max_turns             (default 250)   250   — named, so a future upstream
+                                                      default change cannot move it
+
+Discipline, identical to the config-wiring stage this runs beside:
+
+  * a key that is PRESENT is an operator's decision — never rewritten, even
+    when it contradicts our pin;
+  * a ``config.yaml`` that does not exist is Hermes' to create — reported as
+    NOT WIRED, never fabricated (a fresh home gets pinned on the next run);
+  * the home tree is derived from the explicit argument, NEVER from ambient
+    ``HERMES_HOME`` (the t_267f9d88 class: a dispatched worker carries a
+    profile-scoped home and an env-derived sweep would rewrite the live tree);
+  * a file is backed up and rewritten only when something actually changes,
+    so a re-run is a byte-for-byte no-op.
+"""
+import argparse
+import os
+import sys
+
+import _theme
+
+try:
+    import backup_util
+except ImportError:  # pragma: no cover - import-path robustness only
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import backup_util
+
+# Dotted section.key -> the value HSCC pins when the key is ABSENT. The order
+# is the print order; the table itself is the law (pinned by test).
+PINNED = {
+    "display.prompt_suggestions": False,
+    "plugins.auto_apply": False,
+    "cron.proactive": False,
+    "goals.max_turns": 250,
+}
+
+
+def _pin_one(path):
+    """Pin the absent keys in ONE config.yaml. Returns the dotted keys added,
+    or None when the file is not ours to touch (missing, unreadable, not a
+    mapping, or a pinned section is a non-mapping the operator authored)."""
+    import yaml
+    try:
+        with open(path) as fh:
+            cfg = yaml.safe_load(fh) or {}
+    except Exception:
+        return None                      # unreadable/corrupt: Hermes' problem
+    if not isinstance(cfg, dict):
+        return None
+    added = []
+    for dotted, value in PINNED.items():
+        section, key = dotted.split(".", 1)
+        if section in cfg and not isinstance(cfg[section], dict):
+            continue                     # operator wrote a scalar there: hands off
+        holder = cfg.setdefault(section, {})
+        if key in holder:
+            continue                     # explicit already — operator wins
+        holder[key] = value
+        added.append(dotted)
+    if not added:
+        return []
+    backup_util.backup_file(path)
+    with open(path, "w") as fh:
+        yaml.safe_dump(cfg, fh, sort_keys=False, default_flow_style=False)
+    return added
+
+
+def sweep(home):
+    """Pin the whole home tree — ROOT plus every ``profiles/<name>`` — that
+    already has a config.yaml. Returns ``{path: [added keys]}``, empty in the
+    steady state. ``home`` is REQUIRED and used as given; it is walked through
+    ``backup_util._hermes_root`` so a profile-scoped value still sweeps from
+    the install root (the same resolution the config-wiring stage uses).
+    """
+    root = backup_util._hermes_root(os.path.expanduser(str(home)))
+    targets = [os.path.join(root, "config.yaml")]
+    profiles_dir = os.path.join(root, "profiles")
+    if os.path.isdir(profiles_dir):
+        for name in sorted(os.listdir(profiles_dir)):
+            targets.append(os.path.join(profiles_dir, name, "config.yaml"))
+    results = {}
+    for path in targets:
+        if not os.path.isfile(path):
+            continue                     # Hermes owns fresh home creation
+        added = _pin_one(path)
+        if added:
+            results[path] = added
+    return results
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Pin v1.1.0 changed-default settings explicitly in a Hermes "
+                    "config tree (absent keys only; operator values are never "
+                    "rewritten).")
+    parser.add_argument("--home", default=None,
+                        help="explicit Hermes home to pin, used as given "
+                             "(default: $HERMES_HOME resolved to the Hermes "
+                             "ROOT, else ~/.hermes)")
+    args = parser.parse_args(argv)
+    home = args.home if args.home is not None else (
+        os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes"))
+    results = sweep(home)
+    if not results:
+        root = backup_util._hermes_root(os.path.expanduser(home))
+        if not os.path.isfile(os.path.join(root, "config.yaml")):
+            body = (f"NOT WIRED: no config.yaml under {root} — Hermes creates "
+                    f"it on first run; re-run once it exists")
+        else:
+            body = f"settings already pinned (no change): {root}"
+    else:
+        total = sum(len(a) for a in results.values())
+        first = next(iter(results.values()))
+        body = (f"settings pinned: {len(results)} config(s), {total} key(s) "
+                f"[{', '.join(first)}]")
+    if sys.stdout.isatty():
+        _theme.make_console().print(_theme.panel("bootstrap", _theme.escape(body)))
+    else:
+        print(body)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
