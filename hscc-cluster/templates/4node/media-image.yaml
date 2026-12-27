@@ -1,0 +1,65 @@
+# 4-node text+IMAGE layout (media M8) — PREPARED ONLY, never applied.
+#
+# Text on 3 nodes, ONE image unit on the 4th: the SAME chat model as
+# 4node-flash-next-hibrid48 (myllmbox vLLM hibrid48 v5.2 recipe,
+# max_num_seqs 5) across orchestrator + 2 coding workers, and the
+# FLUX.2-klein-9b NVFP4 image unit (kind: image, 0.25 = the recipe's
+# declared image tier, docs/design/media-serving.md §5 rule 2 floor) alone on
+# the 4th worker. The video variant is 4node-media-video; one media unit per
+# template because 0.25 + 0.70 = 0.95 > 0.8 (§5's per-node fraction-sum
+# limit).
+#
+# Validation semantics (free 4th node vs occupied 4th node) and the
+# 3node-flux2-media cause note are identical to 4node-media-video's header —
+# the same guard, pinned in the same test file
+# (hscc-cluster/tests/test_media_4node_layouts.py).
+#
+# Kanban caps 4/2 are the deliberate lowering while one node is out of the
+# text pool; restoring 6/2 is a re-apply of 4node-flash-next-hibrid48.
+name: 4node-media-image
+version: 4
+
+# Role-agnostic text pool (see 4node-media-video / 4node-flash-next-hibrid48).
+uniform_pool: true
+description: "3 nodes: Qwen3.8-Flash-Next hibrid48 (myllmbox vLLM) text fleet; 4th node: FLUX.2-klein-9b NVFP4 image unit (kind image, 0.25). PREPARED ONLY — never applied, no live media tests. caps lowered to 4/2 while a media node is out of the text pool. cluster_size=4."
+
+orchestrator:
+  recipe: "~/.sparkrun-local/recipes/local-fixed/hibrid48-v52-fleet-vllm.yaml"
+  max_num_seqs: 5
+
+families:
+  - name: coding
+    models:
+      - recipe: "~/.sparkrun-local/recipes/local-fixed/hibrid48-v52-fleet-vllm.yaml"
+        max_num_seqs: 5
+    workers: 2
+    proxy: true
+
+  # Image unit, alone on the 4th worker. 0.25 = ~6 GB NVFP4 DiT tier.
+  - name: image
+    models:
+      - recipe: "~/.sparkrun-local/recipes/media/flux-klein-gen-sgld.yaml"
+        kind: image
+        gpu_memory_utilization: 0.25
+    workers: 1
+    proxy: true
+
+routing:
+  delegation: family-coding
+  compaction: family-coding
+  auxiliaries: family-coding
+
+caps:
+  max_in_progress: 4
+  max_in_progress_per_profile: 2
+
+proxy:
+  families:
+    coding:
+      routing: least-in-flight
+  # image: NO routing block (§3 one-backend-per-media-alias rule).
+
+reasoning:
+  max: xhigh
+  standard: medium
+  light: low
