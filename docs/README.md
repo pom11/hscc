@@ -130,6 +130,12 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   with the post-boot, recovery and API paths that call it), why there is no
   `--include-paused`, the span rules, the orchestrator-model refusal, and how the
   daemon keeps a past `--until` as a timer. **live**
+- `docs/orchestrator-playbook.md` — the per-orchestrator `PLAYBOOK.md`: where it
+  lives (the profile home, never the repo), the create-once law (a later run
+  answers `kept` and leaves an edited file byte-identical), the
+  `created`/`kept`/`failed:<why>` report token on the profile step, the
+  `hscc-roles/playbook-template.md` seed with its 11 headings, and why the
+  Branch line ships as `fill in`. **live** (t_35bb94b4)
 - `docs/ops/orch-waker.md` — the built-in orchestrator waker: the eight wake-worthy
   events, batch/debounce/rate rules, skip rules, `~/.hscc/orch_waker.json` config,
   `hscc orch waker status|enable|disable` verbs, state + audit schemas, the doctor
