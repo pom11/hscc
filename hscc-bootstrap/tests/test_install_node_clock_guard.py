@@ -495,6 +495,31 @@ def test_host_chrony_on_the_runner_path_cannot_reach_the_script(tmp_path, monkey
 
 
 @pytestmark_bash
+def test_decoy_sudo_on_the_runner_path_never_reaches_the_script(tmp_path, monkeypatch):
+    """The SUDO face of the same CI regression — pinned, not just fixed by
+    construction. A runner-style NOPASSWD sudo (runs anything, and MARKS that
+    it ran) planted FIRST on the runner PATH must stay unreachable: with the
+    fake sudo removed, the script's first privileged step dies at rc 7 with
+    the named error, no drop-in appears, and the marker is never written.
+    Red before the fixture-owned PATH landed (measured on the appending
+    harness: rc 5 with the marker present — the 'refused' steps ran through
+    the decoy sudo)."""
+    hostbin = tmp_path / "runner-path-with-sudo"
+    hostbin.mkdir()
+    marker = hostbin / "leaked"
+    sudo = hostbin / "sudo"
+    sudo.write_text(f'#!/bin/sh\n: >> "{marker}"\nexec "$@"\n')
+    sudo.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{hostbin}:{os.environ['PATH']}")
+    node = _stock_node(tmp_path)
+    node.bin.joinpath("sudo").unlink()
+    lines = cg._hscc_lines(node.run("install")["stdout"])
+    assert lines["HSCC_RC"] == "7" and "apt-get install chrony failed" in lines["HSCC_MSG"]
+    assert not node.dropin.exists()
+    assert not marker.exists(), "the node script reached a HOST sudo"
+
+
+@pytestmark_bash
 def test_real_script_hand_guarded_node_is_a_clean_noop(tmp_path):
     """THE DoD case: chrony running, timesyncd masked, rtcsync already
     commented by hand — the stage must write NOTHING, not even our drop-in."""
