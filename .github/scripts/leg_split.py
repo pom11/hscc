@@ -142,6 +142,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_status_proxy_row_t_9c8528df.py",
                 "hscc_daemon/tests/test_stay_down_health.py",
                 "hscc_daemon/tests/test_stream_silence.py",
+                "hscc_daemon/tests/test_stuck_gpu_clock.py",
                 "hscc_daemon/tests/test_surface_coverage_gates_t_c13de3cc.py",
                 "hscc_daemon/tests/test_sweep_roundtrip_no_ansi.py",
                 "hscc_daemon/tests/test_throughput.py",
