@@ -3,17 +3,23 @@
 Two layers, exactly as the GPU-clock sibling:
 
   * fabricated-transport tests — a scripted ``ssh_cmd`` responder, asserting
-    the decisions (guarded / not guarded / unreachable / opt-out / bad config
-    / dry-run) and that "3 of 4 guarded" is not ok;
+    the decisions (applies on GB10 / not-needed on other GPUs / not guarded /
+    unreachable / opt-out / bad config / dry-run) and that "3 of 4 guarded"
+    is not ok;
   * a bash-backed fake node — runs the REAL generated node-side script with
-    ``sudo`` / ``systemctl`` / ``apt-get`` / ``sed`` / ``chronyd`` shimmed
-    into a sandbox, so a script that claims "applied" while leaving timesyncd
-    unmasked or rtcsync active fails here.
+    ``sudo`` / ``systemctl`` / ``apt-get`` / ``sed`` / ``chronyd`` /
+    ``nvidia-smi`` shimmed into a sandbox, so a script that claims "applied"
+    while leaving timesyncd unmasked or rtcsync active fails here, and the
+    GB10 gate is proven to block EVERY mutating step on a non-GB10 name.
 
-The DoD case is the hand-guarded node: a node where chrony runs, timesyncd is
-masked and rtcsync is already commented must end with ``unchanged`` and ZERO
-new files — the fleet's four nodes were fixed by hand, the stage is a no-op
-on them.
+The DoD case is the hand-guarded GB10 node: a node where chrony runs,
+timesyncd is masked and rtcsync is already commented must end with
+``unchanged`` and ZERO new files — the fleet's four nodes were fixed by hand,
+the stage is a no-op on them.
+
+The applies-only-on-GB10 law: the guard mutates ONLY where the GPU name
+contains GB10. A non-GB10 name (or no nvidia-smi at all) is a ``not_needed``
+no-op with nothing touched — pinned per-mutating-mode on the real script.
 
 No test opens a socket or contacts a node; addresses are TEST-NET placeholders.
 """
@@ -33,11 +39,18 @@ OTHER = "192.0.2.2"
 
 def _state_out(chronyd="/usr/sbin/chronyd", chrony_enabled="enabled",
                chrony_active="active", ts_enabled="masked", ts_active="inactive",
-               dropin=False, rtcsync=0, action=None, rc=0):
+               dropin=False, rtcsync=0, action=None, rc=0,
+               gpu="NVIDIA GB10", gb10=None):
+    # the gate answer is DERIVED from the name, exactly as the node script's
+    # case-match does — a fake that decoupled them could hide a gate bug.
+    if gb10 is None:
+        gb10 = "GB10" in gpu
     lines = []
     if action:
         lines.append(f"HSCC_ACTION: {action}")
-    lines += [f"HSCC_CHRONYD: {chronyd}",
+    lines += [f"HSCC_GPU_NAME: {gpu}",
+              f"HSCC_GB10: {1 if gb10 else 0}",
+              f"HSCC_CHRONYD: {chronyd}",
               f"HSCC_CHRONY_ENABLED: {chrony_enabled}",
               f"HSCC_CHRONY_ACTIVE: {chrony_active}",
               f"HSCC_TIMESYNCD_ENABLED: {ts_enabled}",
@@ -98,6 +111,93 @@ def test_sibling_subkeys_do_not_flip_this_layer(tmp_path):
 def test_guarded_node_is_ok():
     r = cg.probe_node(NODE, ssh_cmd=_responder({"state": _state_out()}))
     assert r["guarded"] and r["outcome"] == cg.OK_UNCHANGED
+
+
+def test_gb10_name_is_where_the_guard_applies():
+    """The apply face of the gate: a GB10 GPU name is business as usual."""
+    ssh = _responder({"install": _state_out(action="applied", gpu="NVIDIA GB10")})
+    r = cg.guard_node(NODE, ssh_cmd=ssh)
+    assert r["outcome"] == cg.OK_APPLIED and r["guarded"]
+
+
+# ── the GB10 gate (public-hardware law: applies ONLY on GB10) ───────────────
+
+def test_non_gb10_probe_reports_not_needed_not_guarded():
+    """A non-GB10 GPU name is an ANSWER, never a failure: not_needed, and the
+    stock chrony state of a non-GB10 node is NOT reported as a problem."""
+    r = cg.probe_node(NODE, ssh_cmd=_responder({
+        "state": _state_out(gpu="NVIDIA H200", ts_enabled="enabled", ts_active="active")}))
+    assert r["outcome"] == cg.OK_NOT_NEEDED and not r["guarded"]
+    assert "not needed" in r["message"] and "NVIDIA H200" in r["message"]
+
+
+def test_no_gpu_name_reports_not_needed():
+    """An absent nvidia-smi simply is not a GB10 — not_needed, not UNVERIFIABLE."""
+    r = cg.probe_node(NODE, ssh_cmd=_responder({"state": _state_out(gpu="")}))
+    assert r["outcome"] == cg.OK_NOT_NEEDED and "not needed" in r["message"]
+
+
+def test_unanswered_gate_is_unverifiable_not_not_needed():
+    """A response with NO HSCC_GB10 answer is a broken probe — never a silent
+    'not needed' (fail-closed on unreadable, fail-open only on a real name)."""
+    out = _state_out()
+    out["stdout"] = "\n".join(ln for ln in out["stdout"].splitlines()
+                              if not ln.startswith("HSCC_GB10"))
+    r = cg.probe_node(NODE, ssh_cmd=_responder({"state": out}))
+    assert r["outcome"] == cg.ERROR and "UNVERIFIABLE" in r["message"]
+
+
+def test_guard_node_non_gb10_never_plans_or_touches():
+    ssh = _responder({"install": _state_out(action="not-needed", gpu="NVIDIA H200")})
+    r = cg.guard_node(NODE, ssh_cmd=ssh)
+    assert r["outcome"] == cg.OK_NOT_NEEDED and "nothing touched" in r["message"]
+
+
+def test_dry_run_non_gb10_says_not_needed_instead_of_a_plan():
+    """Dry-run must not even PLAN apt-get on a machine without the defect class."""
+    ssh = _responder({"state": _state_out(gpu="AMD Instinct MI300X", ts_enabled="enabled",
+                                          chronyd="", rtcsync=1)})
+    r = cg.guard_node(NODE, ssh_cmd=ssh, dry_run=True)
+    assert r["outcome"] == cg.OK_NOT_NEEDED
+    assert r["message"].startswith("not needed") and "would be touched" in r["message"]
+
+
+def test_install_claiming_steps_without_gb10_is_refused():
+    """A script that says 'applied' on a response whose GPU name is NOT GB10 is
+    a contradiction — it must never read as a taken guard."""
+    ssh = _responder({"install": _state_out(action="applied", gpu="NVIDIA H200")})
+    r = cg.guard_node(NODE, ssh_cmd=ssh)
+    assert r["outcome"] == cg.ERROR and "GB10" in r["message"]
+
+
+def test_rollback_on_non_gb10_is_a_not_needed_noop():
+    """Unguarding a machine we never guarded must not unmask its timesyncd."""
+    ssh = _responder({"uninstall": _state_out(action="not-needed", gpu="NVIDIA H200",
+                                             ts_enabled="enabled", ts_active="active")})
+    r = cg.unguard_node(NODE, ssh_cmd=ssh)
+    assert r["outcome"] == cg.OK_NOT_NEEDED and ssh.calls == ["uninstall"]
+
+
+def test_fleet_mixed_gb10_and_non_gb10_is_ok(tmp_path):
+    """One GB10 + one H200: a green pass of 1 guarded, 1 not needed."""
+    replies = {NODE: _responder({"install": _state_out(action="applied")}),
+               OTHER: _responder({"install": _state_out(action="not-needed",
+                                                        gpu="NVIDIA H200")})}
+    s = cg.guard_fleet([NODE, OTHER], ssh_factory=replies.__getitem__,
+                       config_path=str(tmp_path / "none.json"))
+    assert s["ok"] and s["guarded"] == [NODE] and s["not_needed"] == [OTHER]
+    assert not s["needing_attention"]
+    lines = cg.bootstrap_lines(s)
+    assert lines[0].startswith("OK|") and "2/2 node(s)" in lines[0]
+    assert any("not needed" in ln for ln in lines[1:])
+
+
+def test_doctor_non_gb10_node_is_satisfied(tmp_path):
+    res = cg.doctor_check([NODE], ssh_factory=lambda _h: _responder({
+        "state": _state_out(gpu="NVIDIA H200", ts_enabled="enabled", ts_active="active")}),
+        config_path=str(tmp_path / "none.json"))
+    assert res["ok"] and res["fatal"] is False
+    assert "1/1" in res["detail"] and "not needed" in res["detail"]
 
 
 def test_hand_guarded_without_our_dropin_is_still_guarded():
@@ -343,8 +443,10 @@ pytestmark_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="needs
 # symlinked into a fixture-owned sysbin so the script's PATH never contains a
 # host directory. Deliberately EXCLUDED: a host ``chronyd`` — its presence is
 # simulated only by planting bin/chronyd (or apt-get's drop), never by the
-# runner's PATH. ``bash`` is here because the shim shebangs resolve it against
-# the child's (controlled) PATH.
+# runner's PATH — and a host ``nvidia-smi``: the GB10 gate must be satisfied
+# only by a fixture-planted bin/nvidia-smi, never by the runner's own GPU
+# tooling. ``bash`` is here because the shim shebangs resolve it against the
+# child's (controlled) PATH.
 _SYS_TOOLS = ("bash", "base64", "cat", "chmod", "cp", "env", "grep",
               "mkdir", "mktemp", "mv", "rm")
 
@@ -357,9 +459,10 @@ class FakeNode:
 
     Hermeticity: the node script runs with PATH = bin:sysbin only, both fully
     fixture-owned. A chrony installed on the CI host can therefore never
-    satisfy the script's ``command -v chronyd`` — ``command -v`` is pure
-    resolution (a shim exiting 1 would still be FOUND), so resolvability
-    itself must be fixture-owned."""
+    satisfy the script's ``command -v chronyd`` — and a host nvidia-smi can
+    never satisfy the GB10 gate — ``command -v`` is pure resolution (a shim
+    exiting 1 would still be FOUND), so resolvability itself must be
+    fixture-owned."""
 
     def __init__(self, root):
         self.root = root
@@ -418,6 +521,18 @@ while IFS= read -r ln || [ -n "$ln" ]; do
   esac
 done < "$file"
 mv "$out" "$file"''')
+        # Default GPU: a GB10 Spark — the fleet's own hardware. The gate tests
+        # re-plant it (set_gpu) or remove it; the gate never reads the host.
+        self.set_gpu("NVIDIA GB10")
+
+    def set_gpu(self, name):
+        """Plant a fixture nvidia-smi answering with GPU *name* ("" = remove)."""
+        p = self.bin / "nvidia-smi"
+        if not name:
+            p.unlink(missing_ok=True)
+            return
+        p.write_text(f'#!/usr/bin/env bash\necho "{name}"\n')
+        p.chmod(0o755)
 
     def _shim(self, name, body):
         p = self.bin / name
@@ -583,3 +698,78 @@ def test_real_script_comment_pass_covers_conf_d_files_too(tmp_path):
     assert "comment-rtcsync(2)" in lines["HSCC_ACTIONS"]
     assert cg._state_from(lines)["rtcsync_active"] == 0
     assert "# rtcsync" in (node.conf_d / "10-site.conf").read_text()
+
+
+# ── the GB10 gate on the REAL script: a non-GB10 name is a zero-touch no-op ──
+
+@pytestmark_bash
+def test_real_script_non_gb10_install_touches_nothing(tmp_path):
+    """The reviewer's public-hardware law: a non-GB10 GPU name reports
+    not-needed and NOTHING is mutated. Pinned hard: sudo is removed from the
+    sandbox entirely, so even one attempted privileged step would fail the
+    run — rc 0 with 'not-needed' proves the gate exited before any of it."""
+    node = _stock_node(tmp_path)
+    node.set_gpu("NVIDIA H200")
+    node.bin.joinpath("sudo").unlink()
+    lines = cg._hscc_lines(node.run("install")["stdout"])
+    assert lines["HSCC_RC"] == "0" and lines["HSCC_ACTION"] == "not-needed", lines
+    assert lines["HSCC_GB10"] == "0" and lines["HSCC_GPU_NAME"] == "NVIDIA H200"
+    assert not node.dropin.exists()
+    assert not (node.bin / "chronyd").exists(), "apt-get ran on a non-GB10 node"
+    # timesyncd files untouched — the shim never got a mask/disable call
+    assert (node.state / "systemd-timesyncd.enabled").read_text() == "enabled"
+    assert (node.state / "systemd-timesyncd.active").read_text() == "active"
+    # the stock rtcsync line stays exactly where it is: we do not own this node
+    assert node.main_conf.read_text() == "# distro default\nrtcsync\n"
+
+
+@pytestmark_bash
+def test_real_script_no_nvidia_smi_is_not_needed(tmp_path):
+    """An absent nvidia-smi is simply 'no GB10 name' — not-needed, not an error."""
+    node = _stock_node(tmp_path)
+    node.set_gpu("")
+    node.bin.joinpath("sudo").unlink()
+    lines = cg._hscc_lines(node.run("install")["stdout"])
+    assert lines["HSCC_RC"] == "0" and lines["HSCC_ACTION"] == "not-needed"
+    assert lines["HSCC_GB10"] == "0"
+
+
+@pytestmark_bash
+def test_real_script_uninstall_on_non_gb10_touches_nothing(tmp_path):
+    """Rollback is gated too: a machine we never guarded keeps its timesyncd.
+    (Gate leak + no sudo binary would surface as rc 5 'unmask refused'.)"""
+    node = _stock_node(tmp_path)
+    node.set_gpu("NVIDIA H200")
+    node.bin.joinpath("sudo").unlink()
+    lines = cg._hscc_lines(node.run("uninstall")["stdout"])
+    assert lines["HSCC_RC"] == "0" and lines["HSCC_ACTION"] == "not-needed", lines
+    assert (node.state / "systemd-timesyncd.enabled").read_text() == "enabled"
+
+
+@pytestmark_bash
+def test_host_nvidia_smi_cannot_satisfy_the_gate(tmp_path, monkeypatch):
+    """The gate face of the PATH-seal law (fcb81ce658/299d7a42a8): a GB10-answering
+    nvidia-smi planted FIRST on the RUNNER PATH must stay invisible to the node
+    script — a fixture without bin/nvidia-smi stays 'no GB10'."""
+    decoy = tmp_path / "runner-path-with-nvidia"
+    decoy.mkdir()
+    (decoy / "nvidia-smi").write_text('#!/bin/sh\necho "NVIDIA GB10"\n')
+    (decoy / "nvidia-smi").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{decoy}:{os.environ['PATH']}")
+    node = _stock_node(tmp_path)
+    node.set_gpu("")
+    node.bin.joinpath("sudo").unlink()
+    lines = cg._hscc_lines(node.run("install")["stdout"])
+    assert lines["HSCC_RC"] == "0" and lines["HSCC_ACTION"] == "not-needed", lines
+    assert not node.dropin.exists()
+
+
+@pytestmark_bash
+def test_real_script_state_mode_reports_the_gpu_answer(tmp_path):
+    """state mode is where the doctor learns the gate answer — it must carry
+    GPU_NAME/GB10 next to the chrony fields, still with zero sudo."""
+    node = _stock_node(tmp_path)
+    node.bin.joinpath("sudo").unlink()
+    lines = cg._hscc_lines(node.run("state")["stdout"])
+    assert lines["HSCC_RC"] == "0"
+    assert lines["HSCC_GPU_NAME"] == "NVIDIA GB10" and lines["HSCC_GB10"] == "1"
