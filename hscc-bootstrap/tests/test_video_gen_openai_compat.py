@@ -384,11 +384,18 @@ def test_tool_gate_triple_pinned(plugin):
 
 def test_minimax_preset_is_queryable_per_model(plugin):
     """Card c values ship for MiniMax-H3 ref2va without any config: 2
-    keyframe images, 1 reference video, 1 reference audio, keyframes yes."""
+    keyframe images, 1 reference video, 1 reference audio, keyframes yes —
+    plus the shipped flat ``video_input`` spec (t_53172652)."""
     p = plugin.OpenAICompatVideoGenProvider()
-    assert p.model_capabilities("MiniMax-H3") == {
+    view = p.model_capabilities("MiniMax-H3")
+    assert {k: v for k, v in view.items() if k != "video_input"} == {
         "max_reference_images": 2, "max_reference_videos": 1,
         "max_reference_audios": 1, "supports_keyframes": True}
+    assert view["video_input"] == {
+        "params": ["duration", "resolution", "negative_prompt", "seed"],
+        "resolutions": ["768p"],
+        "note": "edit/restyle a source clip",
+        "task_types": ["V2V"]}
     # An unregistered model id stays refuse-closed at the all-zero default.
     assert p.model_capabilities("SomeOtherModel") == {
         "max_reference_images": 0, "max_reference_videos": 0,
@@ -502,6 +509,208 @@ def test_malformed_data_url_is_invalid_request(plugin):
     res = p.generate("animate", model="m", image_url="data:image/png;base64,!!!notbase64!!!")
     assert res["success"] is False
     assert res["error_type"] == "invalid_request"
+
+
+# ── video_input / v2v route (t_53172652) ─────────────────────────────────────
+# Contract: docs/design/video-input-capability-spec.md. Fake-server leg
+# (operator ruling: no live media units). Wire rows pinned per §3:
+# http(s) -> JSON video_url; data:/path -> multipart video_reference;
+# task_type V2V EXPLICIT on every clip request; source_request_id NEVER sent.
+
+def _v2v_provider(plugin, fake_server, model="MiniMax-H3"):
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(model=model)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    return p
+
+
+def test_video_input_table_pinned_to_contract(plugin):
+    """§1.3's declared entry + §2's video task enum, verbatim. aspect_ratio's
+    ABSENCE from params is the §1.3 companion rule (a params entry without an
+    aspect_ratios list ships an advertised-and-refused control; no
+    tier x ratio row is documented). No duration caps: ruling Q5."""
+    assert plugin._VIDEO_INPUT_SPECS == {
+        "MiniMax-H3": {
+            "params": ["duration", "resolution", "negative_prompt", "seed"],
+            "resolutions": ["768p"],
+            "note": "edit/restyle a source clip",
+            "task_types": ["V2V"],
+        },
+    }
+    assert plugin._VIDEO_TASK_TYPES == {"T2V", "I2V", "TI2V", "S2V", "V2V", "F2V"}
+
+
+def test_capabilities_advertise_video_input_as_flat_dict(plugin):
+    """Core gates the video_url/source_request_id params on
+    isinstance(caps.get("video_input"), dict) — flat, never nested."""
+    caps = _v2v_provider(plugin, None).capabilities()
+    spec = caps["video_input"]
+    assert isinstance(spec, dict)
+    assert spec["task_types"] == ["V2V"]
+    assert "min_duration" not in spec and "max_duration" not in spec
+
+
+def test_capabilities_no_video_input_without_entry(plugin):
+    p = plugin.OpenAICompatVideoGenProvider()  # configured default: Wan2.2
+    assert "video_input" not in p.capabilities()
+    assert "video_input" not in p.model_capabilities("Wan2.2-T2V-A14B")
+
+
+def test_config_video_input_adds_or_replaces_whole_spec(plugin):
+    """`models.<id>.video_input` may ADD a door to a presetless model or
+    REPLACE the shipped entry — dict-valued entries are never field-merged
+    (§1.2), and §4's unblocking path (a served model starts listing F2V via
+    task_types) is pure config."""
+    spec = {"params": ["duration"], "resolutions": ["720p"], "task_types": ["V2V"]}
+    set_cfg(model="Wan2.2-T2V-A14B", openai_compat={"models": {
+        "Wan2.2-T2V-A14B": {"video_input": spec},
+        "MiniMax-H3": {"video_input": {"task_types": ["V2V"]}}}})
+    p = plugin.OpenAICompatVideoGenProvider()
+    assert p._resolve_video_input("Wan2.2-T2V-A14B") == spec
+    assert p._resolve_video_input("MiniMax-H3") == {"task_types": ["V2V"]}  # replaces, not unions
+    assert p._resolve_video_input("NopeModel") is None
+
+
+def test_http_clip_routes_json_video_url_with_explicit_v2v(plugin, fake_server):
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle neon", model="MiniMax-H3", duration=6,
+                     video_url="https://example.org/clip.mp4",
+                     source_request_id="req-77")
+    assert res["success"] is True, res
+    assert res["modality"] == "video"
+    body = fake_server.create_calls[-1]
+    assert body["task_type"] == "V2V"   # explicit — never let the server pick (§2)
+    assert body["video_url"] == "https://example.org/clip.mp4"
+    assert body["seconds"] == "6"
+    assert body["size"] == "1366x768"   # 768p x 16:9 — the pinned tier works
+    # Provenance is consumed client-side: NO server field exists for it
+    # (§3), so the create body carries neither it nor a node-side video_path.
+    assert "source_request_id" not in body
+    assert "video_reference" not in body and "video_path" not in body
+
+
+def test_data_url_clip_uploads_video_reference_part(plugin, fake_server):
+    p = _v2v_provider(plugin, fake_server)
+    b64 = base64.b64encode(FAKE_MP4).decode()
+    res = p.generate("restyle", model="MiniMax-H3",
+                     video_url=f"data:video/mp4;base64,{b64}")
+    assert res["success"] is True, res
+    assert not fake_server.create_calls, "an upload is never the JSON row"
+    ctype, raw = fake_server.create_multipart[-1]
+    assert "multipart/form-data" in ctype
+    assert b'name="video_reference"' in raw and FAKE_MP4 in raw
+    # the multipart transport carries task_type as a FORM FIELD (§2)
+    assert b'name="task_type"' in raw and b"V2V" in raw
+    assert b'name="prompt"' in raw
+
+
+def test_local_path_clip_uploads_bytes_never_the_path(plugin, fake_server, tmp_path):
+    """A Hermes-side path is only meaningful as an upload — video_path would
+    mean a path ON the serving node (§3, reserved, never sent)."""
+    clip = tmp_path / "in.mp4"
+    clip.write_bytes(FAKE_MP4)
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3", video_url=str(clip))
+    assert res["success"] is True, res
+    ctype, raw = fake_server.create_multipart[-1]
+    assert b'name="video_reference"' in raw and FAKE_MP4 in raw
+    assert str(clip).encode() not in raw
+
+
+def test_unreadable_clip_refused_never_degrades_to_t2v(plugin, fake_server, tmp_path):
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3",
+                     video_url=str(tmp_path / "missing.mp4"))
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "video input" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_zero_byte_clip_is_invalid_request(plugin, fake_server, tmp_path):
+    empty = tmp_path / "empty.mp4"
+    empty.write_bytes(b"")
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3", video_url=str(empty))
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_empty_clip_string_is_invalid_request(plugin, fake_server):
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3", video_url="   ")
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_clip_on_model_without_video_input_is_refused(plugin, fake_server):
+    """Config can move between schema build and call; the route still refuses
+    — there is no declared task_type to take, and inventing one is §3's
+    forbidden default."""
+    p = _v2v_provider(plugin, fake_server, model="Wan2.2-T2V-A14B")
+    res = p.generate("restyle", video_url="https://example.org/clip.mp4")
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "video_input" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_config_injected_task_type_outside_enum_refused(plugin, fake_server):
+    """§2: canonical enum spellings only. A config-injected lowercase 'v2v'
+    (or any unknown) is refused client-side — never guessed, never shipped
+    to earn a server 400."""
+    set_cfg(model="MiniMax-H3", openai_compat={"models": {"MiniMax-H3": {
+        "video_input": {"task_types": ["v2v"]}}}})
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    res = p.generate("restyle", video_url="https://example.org/clip.mp4")
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "task_type" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_two_declared_task_types_are_refused_not_routed(plugin, fake_server):
+    """F2V is declared-but-UNROUTED: an entry naming two tasks cannot be
+    disambiguated from a video_generate call and is refused — this data
+    guard, not an if-branch, is what keeps extend unreachable (§2)."""
+    set_cfg(model="MiniMax-H3", openai_compat={"models": {"MiniMax-H3": {
+        "video_input": {"task_types": ["V2V", "F2V"]}}}})
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    res = p.generate("extend", video_url="https://example.org/clip.mp4")
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_clip_wire_fields_pure_mapping(plugin, tmp_path):
+    """The §3 table as a pure function: url row, data row, path row;
+    ValueError/OSError for everything unusable."""
+    assert plugin._clip_wire_fields("https://a/b.mp4") == {"video_url": "https://a/b.mp4"}
+    assert plugin._clip_wire_fields("http://a/b.mp4") == {"video_url": "http://a/b.mp4"}
+    ok = "data:video/mp4;base64," + base64.b64encode(b"xy").decode()
+    assert plugin._clip_wire_fields(ok) == {"video_reference": b"xy"}
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"zz")
+    assert plugin._clip_wire_fields(str(clip)) == {"video_reference": b"zz"}
+    with pytest.raises(ValueError):
+        plugin._clip_wire_fields("data:video/mp4;base64,!!!")
+    with pytest.raises(ValueError):
+        plugin._clip_wire_fields("data:video/mp4;base64," + base64.b64encode(b"").decode())
+    with pytest.raises(OSError):
+        plugin._clip_wire_fields("/no-such-dir-xyz/clip.mp4")
+
+
+def test_clip_task_type_guards_are_closed(plugin):
+    assert plugin._clip_task_type({"task_types": ["V2V"]}) == "V2V"
+    for bad in ([], "V2V", ["V2V", "F2V"], ["v2v"], ["V2X"], ["F2V", "T2V"], [7]):
+        with pytest.raises(ValueError):
+            plugin._clip_task_type({"task_types": bad})
+    with pytest.raises(ValueError):  # absent key
+        plugin._clip_task_type({})
 
 
 # ── plugin registration contract ─────────────────────────────────────────────

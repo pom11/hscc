@@ -253,7 +253,7 @@ def _make_openai_stub():
             return {"Authorization": f"Bearer {self.owner.api_key}"}
 
         def create(self, *, prompt, model=None, seconds=None, size=None, extra_body=None,
-                   input_reference=None, reference_url=None, **kw):
+                   input_reference=None, reference_url=None, video_reference=None, **kw):
             data = {"prompt": prompt, "model": model}
             if seconds:
                 data["seconds"] = seconds
@@ -263,10 +263,18 @@ def _make_openai_stub():
                 data.update(extra_body)
             if reference_url:
                 data["reference_url"] = reference_url
-            if input_reference is not None:
+            if video_reference is not None and input_reference is not None:
+                raise AssertionError("one create call carries at most one upload part")
+            if input_reference is not None or video_reference is not None:
                 # multipart: prompt etc. as fields, the bytes as a file part —
-                # the wire shape POST /v1/videos multipart expects.
-                files = {"input_reference": ("reference.png", bytes(input_reference))}
+                # the wire shape POST /v1/videos multipart expects. The part
+                # NAME is wire contract: input_reference (image row) vs
+                # video_reference (v2v upload row, video-input-capability
+                # spec §3) — task_type rides as a form field via `data`.
+                part = ("input_reference", "reference.png", input_reference) \
+                    if input_reference is not None else \
+                    ("video_reference", "clip.mp4", video_reference)
+                files = {part[0]: (part[1], bytes(part[2]))}
                 r = self.owner._client.post(self.owner.base_url + "/videos",
                                             headers=self._headers(), data=data, files=files)
             else:

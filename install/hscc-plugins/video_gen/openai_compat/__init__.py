@@ -111,6 +111,100 @@ _MODEL_CAPS: Dict[str, ModelCapabilities] = {
 }
 
 
+# ── video_input specs + task_type wire enum (t_53172652) ─────────────────────
+# Contract: docs/design/video-input-capability-spec.md. A flat ``video_input``
+# dict in the capabilities surface is what the ``video_generate`` tool gates
+# the ``video_url`` / ``source_request_id`` parameters on; ``task_type`` is a
+# top-level ``POST /v1/videos`` field the server parses via ModelTaskType.
+# parse (``strip().upper()``, looked up by ENUM NAME), so the canonical
+# spellings below are the only ones this provider may EVER emit — an unknown
+# value surfaces as HTTP 400, a lowercase guess is never sent.
+_VIDEO_TASK_TYPES = frozenset({"T2V", "I2V", "TI2V", "S2V", "V2V", "F2V"})
+
+# Keyed exactly like ``_MODEL_CAPS``. Dict-valued entries are NOT
+# ``ModelCapabilities`` fields (spec §1.2: the merge machinery coerces int/bool
+# only); the flat key is merged into the capabilities surface by
+# ``model_capabilities()``. Absent = that model offers no clip-edit door
+# (refuse-closed). Operators add or replace a WHOLE spec dict via
+# ``video_gen.openai_compat.models.<id>.video_input`` (spec §1.2/§4).
+_VIDEO_INPUT_SPECS: Dict[str, Dict[str, Any]] = {
+    # MiniMax-H3 ref2va: the fleet's only DOCUMENTED V2V use case (support
+    # matrix, MEDIA 09 addendum §2). resolutions pins the addendum's only
+    # row (768p short edge); no min/max_duration per ruling Q5 (the server
+    # clamps 4-15 s); ``aspect_ratio`` stays out of ``params`` because no
+    # tier x ratio row is documented — declaring it without an
+    # ``aspect_ratios`` list ships an advertised-and-refused control
+    # (spec §1.3 companion rule). Licence note: the MiniMax H3 Community
+    # License is territory-gated (spec §5) — declaring a door is a registry
+    # fact, never a deployment decision.
+    "MiniMax-H3": {
+        "params": ["duration", "resolution", "negative_prompt", "seed"],
+        "resolutions": ["768p"],
+        "note": "edit/restyle a source clip",
+        "task_types": ["V2V"],
+    },
+}
+
+
+def _clip_task_type(spec: Dict[str, Any]) -> str:
+    """The ``task_type`` a clip edit sends, from ONE resolved ``video_input``
+    spec. Raises ValueError (caller: ``invalid_request``) when the entry is
+    missing, names more than one task (a tool call cannot disambiguate —
+    and this data check, not an if-branch, is what keeps the declared-but
+    unrouted ``F2V`` unreachable), or names a value outside the server enum:
+    a config-injected spelling is refused, never lowercased or guessed
+    (spec §2).
+    """
+    task_types = spec.get("task_types")
+    if not isinstance(task_types, (list, tuple)) or not task_types:
+        raise ValueError("video_input declares no task_types")
+    if len(task_types) != 1:
+        raise ValueError(
+            f"video_input task_types {list(task_types)!r}: a clip edit cannot "
+            "pick between them")
+    task_type = task_types[0]
+    if task_type not in _VIDEO_TASK_TYPES:
+        raise ValueError(
+            f"task_type {task_type!r} is not a declared server video task "
+            f"(choose from {sorted(_VIDEO_TASK_TYPES)})")
+    return task_type
+
+
+def _clip_wire_fields(video_url: str) -> Dict[str, Any]:
+    """Map the tool's ``video_url`` value onto EXACTLY ONE clip field
+    (spec §3 — the server's per-transport sniffing precedence is never leaned
+    on, so exactly one explicit field is always named):
+
+    - ``http(s)://`` URL  -> ``{"video_url": url}``   (JSON body key; the
+      server copies ``video_url`` into its ``video_path`` itself — this
+      provider never sends ``video_path``, which means a path ON the
+      serving node and a Hermes-side path never is one)
+    - ``data:`` URL / local path -> ``{"video_reference": bytes}`` (a
+      multipart file part named ``video_reference``; a local path is only
+      meaningful as an upload)
+
+    Raises ``ValueError`` (bad data URL, zero-byte clip) or ``OSError``
+    (unreadable path) — the caller maps both to ``invalid_request``: a
+    requested clip that resolves to nothing must never degrade into a
+    silent T2V job.
+    """
+    if video_url.startswith(("http://", "https://")):
+        return {"video_url": video_url}
+    if video_url.startswith("data:"):
+        _, _, b64 = video_url.partition(",")
+        try:
+            raw = base64.b64decode(b64)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"video_url data URL is not valid base64: {exc}") from exc
+    else:
+        # local path (tool confinement can hand one over) — read, never send
+        with open(video_url, "rb") as fh:
+            raw = fh.read()
+    if not raw:
+        raise ValueError("video input resolved to zero bytes")
+    return {"video_reference": raw}
+
+
 def _coerce_field(name: str, raw: Any, *, boolean: bool) -> Optional[Any]:
     """One config override value, coerced; None = not a usable value (ignored).
     Negative counts clamp to 0 — a negative ceiling would invert the gate."""
@@ -254,12 +348,32 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                 caps = _merge_caps_overrides(caps, entry.get("capabilities"))
         return caps
 
+    def _resolve_video_input(self, model_id: str) -> Optional[Dict[str, Any]]:
+        """Preset + ``models.<id>.video_input`` config override for one model
+        id. The override ADDS or REPLACES the whole spec dict — a dict-valued
+        entry is never field-merged (spec §1.2). ``None`` = no clip door.
+        """
+        spec = _VIDEO_INPUT_SPECS.get(model_id)
+        models = _config_block().get("models")
+        if isinstance(models, dict):
+            entry = models.get(model_id)
+            if isinstance(entry, dict) and isinstance(entry.get("video_input"), dict) \
+                    and entry["video_input"]:
+                spec = entry["video_input"]
+        return dict(spec) if isinstance(spec, dict) and spec else None
+
     def model_capabilities(self, model: Optional[str] = None) -> Dict[str, Any]:
         """Queryable view of the per-model reference envelope (defaults to the
         configured model): the four first-class fields, config overrides
-        merged."""
+        merged, plus the flat ``video_input`` spec dict when that model has a
+        clip door (spec §1.2 — flat in the returned surface, nested only in
+        the registry)."""
         model_id = (model or "").strip() or self._resolved_model()
-        return asdict(self._resolve_caps(model_id))
+        view = asdict(self._resolve_caps(model_id))
+        spec = self._resolve_video_input(model_id)
+        if spec:
+            view["video_input"] = spec
+        return view
 
     def capabilities(self) -> Dict[str, Any]:
         """No ``min_duration``/``max_duration`` keys on purpose: the dynamic
@@ -273,7 +387,9 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         kinds). The keys below are exactly what the tool's ``_REFERENCE_ARGS``
         gate reads to decide whether to forward each ``reference_*_urls`` list.
         ``supports_audio``/``supports_upscale`` stay global until MEDIA-09d
-        takes them per model."""
+        takes them per model. A declared ``video_input`` spec rides as the
+        flat key (t_53172652) — it is what the tool gates the
+        ``video_url``/``source_request_id`` params on."""
         caps: Dict[str, Any] = {
             "modalities": ["text", "image"],
             "aspect_ratios": list(COMMON_ASPECT_RATIOS),
@@ -283,7 +399,7 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             "supports_seed": True,
             "supports_upscale": False,
         }
-        caps.update(asdict(self._resolve_caps(self._resolved_model())))
+        caps.update(self.model_capabilities())
         return caps
 
     def get_setup_schema(self) -> Dict[str, Any]:
@@ -398,6 +514,40 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         if ref_error is not None:
             return fail(ref_error[0], ref_error[1])
 
+        # ── clip edit (v2v) route — docs/design/video-input-capability-spec.md §3 ──
+        # Core (check_media_request) has already judged video_url/
+        # source_request_id against the declared video_input surface; the
+        # provider re-validates none of those rules, it ROUTES. Read-shape
+        # checks here only cover what routing itself needs: a usable string,
+        # a declared spec to take task_type from, and bytes/URL that actually
+        # resolve. `source_request_id` (provenance of a prior
+        # video_generate result) is consumed at the tool/route boundary and
+        # deliberately NEVER sent — the server surface has no such field and
+        # an unknown JSON key risks a 400 for nothing (spec §3, superseding
+        # the card's "pass through").
+        video_clip = kwargs.get("video_url")
+        clip: Optional[Dict[str, Any]] = None
+        clip_task_type = ""
+        if video_clip is not None:
+            if not isinstance(video_clip, str) or not video_clip.strip():
+                return fail(
+                    "video_url must be a non-empty string: an http(s) URL, a data: URL, "
+                    "or a local file path", "invalid_request")
+            clip_spec = self._resolve_video_input(model_id)
+            if clip_spec is None:
+                return fail(
+                    f"video_url: the configured video model {model_id} declares no "
+                    "video_input. Leave it out, or pick a model that edits clips in "
+                    "`hermes tools` → Video Generation.", "invalid_request")
+            try:
+                # task_type from the declared entry ONLY; an entry outside
+                # the enum or naming two tasks is refused before any read
+                # (a bad config fails closed, never as a server-side 400).
+                clip_task_type = _clip_task_type(clip_spec)
+                clip = _clip_wire_fields(video_clip.strip())
+            except (ValueError, OSError) as exc:
+                return fail(f"video input could not be routed: {exc}", "invalid_request")
+
         call_kwargs: Dict[str, Any] = {"model": model_id, "prompt": prompt}
         if duration:
             call_kwargs["seconds"] = str(duration)
@@ -415,6 +565,18 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             call_kwargs.update(self._reference_kwargs(image_url))
         except (ValueError, OSError) as exc:
             return fail(f"image reference could not be read: {exc}", "invalid_request")
+        if clip is not None:
+            # task_type is EXPLICIT with every clip on the wire: "omitting
+            # lets the server pick when unambiguous", and clip + prompt is
+            # exactly the ambiguous shape (spec §2). Extension JSON fields
+            # ride extra_body (flattened top-level, the seed/negative_prompt
+            # precedent); a multipart FILE part cannot — the upload row
+            # passes it as the direct ``video_reference`` kwarg instead.
+            extra_body["task_type"] = clip_task_type
+            if "video_url" in clip:
+                extra_body["video_url"] = clip["video_url"]
+            else:
+                call_kwargs["video_reference"] = clip["video_reference"]
         if extra_body:
             call_kwargs["extra_body"] = extra_body
 
@@ -486,7 +648,8 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
 
             return success_response(
                 video=video_ref, model=model_id, prompt=prompt,
-                modality="image" if image_url else "text", aspect_ratio=aspect_ratio,
+                modality="video" if clip else ("image" if image_url else "text"),
+                aspect_ratio=aspect_ratio,
                 duration=duration or 0, provider=self.name,
                 extra={"job_id": getattr(job, "id", "")})
         finally:
