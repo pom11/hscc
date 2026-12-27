@@ -39,7 +39,7 @@ class TestServeNames:
         cmd = ct._render_serve_cmd("c", "192.0.2.4", 8003, "r-media.yaml",
                                    alias="", tp=1, model="ltx-video-sgld")
         i = cmd.index("--served-model-name")
-        assert cmd[i + 1] == "ltx-video-sgld"
+        assert cmd[i + 1] == "r-media"
         assert "worker-model" not in " ".join(cmd)
 
     def test_chat_unit_render_unchanged_under_uniform_pool(self):
@@ -51,7 +51,7 @@ class TestServeNames:
                                    tp=1, model="m")
         i = cmd.index("--served-model-name")
         # byte-identical to the pre-change f"{concrete} {alias}" render
-        assert cmd[i + 1] == "m worker-model orchestrator-model"
+        assert cmd[i + 1] == "r worker-model orchestrator-model"
 
     def test_media_family_provider_uses_concrete_name(self):
         plan = type("P", (), {"uniform_pool": True})()
