@@ -42,3 +42,17 @@ The template fills `Repo` and `Board` from the project's registry row
 Everything else starts as `fill in`; it is the orchestrator's job to fill
 its own playbook, and the `## Changes to this file` section records every
 edit so the next orchestrator learns why a rule exists.
+
+## Visibility
+
+- **`hscc project playbook <name>`** prints the path and the text.
+  `--check` prints the four facts — missing, over 8 KB, `fill in` left,
+  days since last change — read-only, exit 0 for every readable outcome.
+- **The `project playbooks` doctor row** sweeps the main orchestrator and
+  every registry project with the same facts, from the ONE reader
+  `hscc-roles/playbook_status.py`. WARN only, never FAIL.
+- A card comment on a project card names that project's playbook path
+  (`NESTED 10` wording: `Playbook: <path>` — the brief-comment builder must
+  print the path `playbook_status.playbook_path(profile)` resolves, never a
+  second derivation).
+
