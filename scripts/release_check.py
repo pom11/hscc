@@ -566,15 +566,32 @@ def row_1(ctx):
 
 
 #: Surfaces a release MUST leave byte-identical through upgrade (design rows
-#: 2/3 name them explicitly): the registry, boards/cards, sessions, config.
+#: 2/3 name them explicitly): the registry, boards/cards, SESSIONS, worktrees.
 #: Everything else under the sandbox home is bootstrap's own write surface and
 #: only has to be LISTED, not identical.
+#:
+#: Sessions are deliberately NOT spelled as the bare prefix `.hermes/profiles`:
+#: MEASURED (row 2 against v2.22.1 on macOS, probe over a real install/rerun) —
+#: a rerun moves 2159 home files, 1524 of them under `<profile>/plugins/`
+#: (bootstrap's OWN payload fan-out) and 635 under `.cache/uv/`, and ZERO under
+#: `/sessions/`. The design protects the operator's session stores, not the
+#: tree bootstrap installs into them; asserting the parent prefix asserted
+#: bootstrap's write surface as if it were user state, so the row could only
+#: ever fail — and would have hidden a real session regression in 1524
+#: expected files.
 IMMUTABLE_SURFACES = (
     "flightdeck/registry.yaml",   # registry
     ".hermes/kanban",             # boards + cards
-    ".hermes/profiles",           # per-profile session stores
     "worktrees",                  # in-flight card work
 )
+
+#: The per-profile session store, one level under a profile home.
+_SESSIONS_RE = re.compile(r"^\.hermes/profiles/[^/]+/sessions/")
+
+
+def _is_immutable(path: str) -> bool:
+    """The design's four protected surfaces, as a predicate (see above)."""
+    return path.startswith(IMMUTABLE_SURFACES) or bool(_SESSIONS_RE.match(path))
 
 
 def _upgrade_invariance(ctx, tag, label):
@@ -599,15 +616,18 @@ def _upgrade_invariance(ctx, tag, label):
         _fail_tail(sb, f"{tag}-upgrade", out2, err2, ev)
     after = hash_tree(sb.home)
     lines = diff_trees(before, after)
-    immutable_changed = [ln for ln in lines
-                         if ln[2:].startswith(IMMUTABLE_SURFACES)]
+    immutable_changed = [ln for ln in lines if _is_immutable(ln[2:])]
     other = [ln for ln in lines if ln not in immutable_changed]
     ev.append(f"home files hashed before/after: {len(before)}/{len(after)}")
+    sessions_b = {k: v for k, v in before.items() if _SESSIONS_RE.match(k)}
+    sessions_a = {k: v for k, v in after.items() if _SESSIONS_RE.match(k)}
     for surface in IMMUTABLE_SURFACES + (".hermes/config.yaml", ".hscc"):
         b = {k: v for k, v in before.items() if k.startswith(surface)}
         a = {k: v for k, v in after.items() if k.startswith(surface)}
         d = diff_trees(b, a)
         ev.append(f"  surface {surface}: {len(b)} files, {len(d)} changed")
+    ev.append(f"  surface <profile>/sessions: {len(sessions_b)} files, "
+              f"{len(diff_trees(sessions_b, sessions_a))} changed")
     ev.append(f"IMMUTABLE-surface changes: {len(immutable_changed)} "
               f"(must be 0); other files touched: {len(other)}")
     for line in other[:30]:
