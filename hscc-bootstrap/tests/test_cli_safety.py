@@ -22,6 +22,7 @@ PARSED_ONLY = [
     "migrate_systemd_unit_name.py",
     "install_autoreboot.py",
     "install_gpu_clock_cap.py",
+    "install_node_clock_guard.py",
     "install_notifier_mask.py",
     "install_payload.py",
     "install_scripts.py",
@@ -36,6 +37,7 @@ NO_ARGS_USAGE = [
     "migrate_systemd_unit_name.py",
     "install_autoreboot.py",
     "install_gpu_clock_cap.py",
+    "install_node_clock_guard.py",
     "install_notifier_mask.py",
 ]
 

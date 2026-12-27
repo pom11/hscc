@@ -355,3 +355,99 @@ esac''')
     lines = gc._hscc_lines(node.run("install")["stdout"])
     assert lines["HSCC_ACTION"] == "applied"
     assert gc.cap_problems(gc._state_from(lines), 2200) == [], lines
+
+
+# ── the wedge dimension (t_b3264d8c) ───────────────────────────────────────
+#
+# THE POINT: a node wedged at 513 MHz PASSES every cap condition (its SM
+# clock is far UNDER the 2200 cap), so the row that reads
+# ``capped at 2200 MHz (SM now 513 MHz...)`` is how a week-long incident
+# class walked out of doctor green. These pins hold the wedge dimension
+# shut: a DECLARED episode (the detector's stamp, handed in through
+# wedge_fn) must name the real clock observed UNDER LOAD, carry the fix,
+# and take the row non-ok. Fixture hosts stay 192.0.2.x placeholders.
+
+_WEDGE_LINE = ("gpu-low-power-wedge: 192.0.2.1 — clock 513 MHz @ 12 W under "
+               "load, gpu_util 95% held 10080 min. Fix is to shut down, pull "
+               "the power for a minute — a reboot is NOT enough, per "
+               "community reports. Read-only detection — no automatic "
+               "action was taken.")
+
+
+def _doctor(tmp_path, wedge_fn=None, clk=513):
+    good = _responder({"state": _state_out(clk=clk)})
+    kw = {"ssh_factory": lambda _h: good,
+          "config_path": str(tmp_path / "none.json")}
+    if wedge_fn is not None:
+        kw["wedge_fn"] = wedge_fn
+    return gc.doctor_check([NODE], **kw)
+
+
+def test_wedge_unwired_renders_the_pre_wedge_row(tmp_path):
+    # The old caller shape (no wedge_fn) is byte-identical to today's row:
+    # no wedge claim in EITHER direction — this is the compat pin.
+    # (The visible row text is the AGGREGATE — "N/N node(s) capped at
+    # 2200 MHz"; per-node OK messages never reach detail, so a clean
+    # "capped" row is exactly what a wedge used to hide behind.)
+    res = _doctor(tmp_path)
+    assert res["ok"] and res["detail"] == "1/1 node(s) capped at 2200 MHz"
+    assert "gpu-low-power-wedge" not in res["detail"]
+
+
+def test_wedge_checked_clear_is_the_same_row(tmp_path):
+    res = _doctor(tmp_path, wedge_fn=lambda: {"status": "ok", "wedges": []})
+    assert res["ok"] and "gpu-low-power-wedge" not in res["detail"]
+
+
+def test_declared_wedge_shows_the_real_clock_under_load(tmp_path):
+    res = _doctor(tmp_path, wedge_fn=lambda: {"status": "ok",
+                                              "wedges": [(NODE, _WEDGE_LINE)]})
+    assert not res["ok"] and res["fatal"] is False
+    # The row that read "1/1 node(s) capped at 2200 MHz" (green) now FORCES
+    # the non-ok path, and the detail carries the REAL clock observed
+    # UNDER LOAD — the 513 MHz wedge can no longer read as a benign cap.
+    assert res["detail"].startswith("1/1 node(s) capped at 2200 MHz")
+    assert "clock 513 MHz @ 12 W under load" in res["detail"]
+    assert "a reboot is NOT enough, per community reports" in res["detail"]
+    assert "Follow each gpu-low-power-wedge line" in res["fix"]
+
+
+def test_wedge_unchecked_is_named_never_an_all_clear(tmp_path):
+    res = _doctor(tmp_path, wedge_fn=lambda: {"status": "unchecked",
+                                              "detail": "refused inside a pytest process"})
+    assert res["ok"] and "gpu-low-power-wedge: refused inside a pytest process" in res["detail"]
+
+
+def test_wedge_reader_that_raises_is_named_not_swallowed(tmp_path):
+    def boom():
+        raise RuntimeError("state dir unreadable")
+    res = _doctor(tmp_path, wedge_fn=boom)
+    assert res["ok"] and "gpu-low-power-wedge: gpu-wedge read failed (RuntimeError)" in res["detail"]
+
+
+def test_wedge_on_a_node_that_is_ALSO_not_capped_names_both(tmp_path):
+    bad = _responder({"state": _state_out(active="inactive", clk=2400)})
+    res = gc.doctor_check([NODE], ssh_factory=lambda _h: bad,
+                          config_path=str(tmp_path / "none.json"),
+                          wedge_fn=lambda: {"status": "ok",
+                                            "wedges": [(NODE, _WEDGE_LINE)]})
+    assert not res["ok"]
+    assert "NOT CAPPED" in res["detail"]                      # the cap fault
+    assert "clock 513 MHz @ 12 W under load" in res["detail"]  # and the wedge
+
+
+# ── doctor.py's wiring of the seam (t_b3264d8c) ────────────────────────────
+
+def test_wedge_report_refused_under_pytest_never_reads_live_state():
+    import doctor
+    r = doctor._gpu_wedge_report()
+    assert r["status"] == "unchecked"
+    assert "pytest" in r["detail"]      # names the fence, never a silent {}
+
+
+def test_wedge_report_unimportable_detector_is_named(monkeypatch):
+    import doctor
+    monkeypatch.setattr(doctor, "_load_gpu_low_power_wedge", lambda: None)
+    r = doctor._gpu_wedge_report()
+    assert r["status"] == "unchecked"
+    assert "not importable" in r["detail"]

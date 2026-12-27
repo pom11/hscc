@@ -32,7 +32,22 @@ STATE_DIR = os.path.expanduser("~/.hscc/state")
 PERIODIC_INTERVALS = {
     "dgx": 60, "gateway": 60, "local": 60, "heartbeat": 300,
     "nas": 900, "idle": 300, "workers": 60, "proxy": 60, "engine_wedge": 60,
+    # t_5c2b05c9: memory repair-on-check. Two `python -I -c import` probes
+    # of the launcher-resolved env per tick (the 1076 launcher-truth path);
+    # 900 s matches the nas class — the breakage it catches (a silent
+    # Venv.apply re-sync dropping the hand-installed memori/orchpad
+    # packages) already lasted HOURS undetected, so 15 min is three orders
+    # of magnitude better, at two subprocesses' cost. Repair, when needed,
+    # is the bootstrap installer itself (expensive but rare, and only ever
+    # on the broken path).
+    "memori_env": 900,
     "dispatcher": 60,
+    # t_a51cbbed (incident 2026-12-25): the disk-watermark tick (disk_pressure.
+    # check_disk_pressure). One statvfs per tick, so the cadence costs nothing;
+    # 60 s keeps the surface honest against the REFUSE watermark the
+    # dispatcher enforces carrier-side. Stamps on every path (unknown is a
+    # stamped verdict), so verify's per-stream rule ages it like any stream.
+    "disk": 60,
     # t_576964d5: post-boot relaunch adjudication. Coarse on purpose — its
     # only real work is one sparkrun boot sweep + health probes per tick, and
     # post-crash recovery tolerates minutes, not seconds (fast per-repair
@@ -67,6 +82,12 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle-but-
     # healthy enforcer.
     "kanban_enforce": 60,
+    # t_2ce24614 (C3): managed-env republish watchdog. 60 s is plenty — the event it
+    # names (facts.json selection change) stands until healed, and the alert is latched
+    # per transition, so a faster cadence buys nothing but earlier first-alert latency.
+    # The tick is pure reads (one small JSON + two probe subprocesses ONLY on a
+    # transition) and stamps on every path.
+    "env_republish": 60,
     # GAP-B-6 (t_2039a319): the two loops the daemon runs OUTSIDE the CHECKS
     # table — pipeline_watchdog (lifecycle.py) and trigger_engine (trigger.py),
     # each with its own dedicated thread in run_daemon_loop. Their cadences used
@@ -148,6 +169,16 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
     # guard, and a red row means "still leaking" — never "guard unwell".
     "gateway_leak": 60,
+    # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
+    # detector tick (gpu_low_power_wedge.check_gpu_low_power_wedge). 60 s is
+    # the watchdog class: the detector's own rule needs a contiguous 10-min
+    # window of stored minutes, so a faster tick only adds reads — the
+    # detection latency is the window, not the cadence. The tick stamps
+    # gpu_low_power_wedge.json with ok + last_check on EVERY path (healthy,
+    # wedged, cleared, detector-error — the fail-open wrapper), so a quiet
+    # stream is a live stream and verify's per-stream rule
+    # (max(600, 2*60+90) = the 600 s floor) never cries wolf on it.
+    "gpu_low_power_wedge": 60,
 }
 
 
@@ -605,6 +636,87 @@ def append_rotating(log_file, line):
         pass
 
 
+# logging.getLogger() reads dotted names as hierarchies, so the
+# "hscc_daemon.rotating.<absolute path>" names above also plant
+# path-derived PlaceHolder entries (e.g. ".../daemon" for ".../daemon.log")
+# in logging's own manager dict. release_rotating sweeps those too; the
+# "hscc_daemon" / "hscc_daemon.rotating" ancestors are shared tree roots and
+# stay (they are constant, per-path growth is the leak).
+_ROT_PREFIX = "hscc_daemon.rotating."
+
+
+def _rotating_name_ancestors(name):
+    """Dotted-name ancestors of *name* under ``_ROT_PREFIX``, shallow -> deep.
+
+    These are exactly the PlaceHolder names ``logging`` materialises when a
+    log path contains dots — one per dot position, derived from the name
+    alone (no manager scan needed).
+    """
+    parts = name.split(".")
+    out, cur = [], parts[0]
+    for part in parts[1:]:
+        cur = cur + "." + part
+        if cur.startswith(_ROT_PREFIX):
+            out.append(cur)
+    return out  # last entry is name itself
+
+
+def release_rotating(log_file):
+    """Release the Logger + handler bound to *log_file* — the entry's lifecycle end.
+
+    ``_get_logger`` caches per resolved path, and each entry is pinned THREE
+    ways: the ``_handlers`` dict, the Logger's handler list, and logging's
+    own manager (name -> Logger). Clearing any one of them leaks: the fd
+    stays open as long as any reference chain is reachable. That accumulation
+    is the hscc_daemon test leg's fd growth — 234 of 243 open fds at
+    t_f6db88e9 were ``daemon.log`` / ``api.log`` handlers of long-dead
+    tmp_path directories, invisible to a bare ``_handlers.clear()`` because
+    the manager still held the Logger.
+
+    This is the one release point: pop the registry entry (under
+    ``_handlers_lock``), detach + close the handler, then forget the Logger
+    and its path-derived placeholders from the manager. The shared tree
+    roots (``hscc_daemon``, ``hscc_daemon.rotating``) and any node with
+    still-live children are left alone. Returns True when an entry was
+    released, False when the path had none (idempotent, never raises on a
+    missing entry). A later ``append_rotating`` for the same path simply
+    re-registers — append mode, no truncate.
+    """
+    path = os.path.abspath(log_file)
+    with _handlers_lock:
+        entry = _handlers.pop(path, None)
+    if entry is None:
+        return False
+    logger, handler = entry
+    logger.removeHandler(handler)
+    handler.close()
+    name = _ROT_PREFIX + path
+    mgr = logging.Logger.manager.loggerDict
+    # ids() identify what this release owns; `keep` pins them so no live
+    # child can alias a recycled id mid-sweep.
+    keep = [logger]
+    owned = {id(logger)}
+    if mgr.get(name) is logger:
+        del mgr[name]
+    for anc in reversed(_rotating_name_ancestors(name)[:-1]):   # deep -> shallow
+        val = mgr.get(anc)
+        if type(val).__name__ != "PlaceHolder":
+            continue                       # a real Logger of a different path
+        pmap = getattr(val, "loggerMap", None)
+        children = list(pmap) if pmap is not None \
+            else list(getattr(val, "children", ()))
+        if [c for c in children if id(c) not in owned]:
+            continue                       # other registrations hang below
+        parent = mgr.get(anc.rsplit(".", 1)[0])
+        parent_map = getattr(parent, "loggerMap", None) if parent is not None else None
+        if parent_map is not None:
+            parent_map.pop(val, None)      # keep the shared parent's child set clean
+        del mgr[anc]
+        keep.append(val)
+        owned.add(id(val))
+    return True
+
+
 def log(msg, level="INFO", log_file=None, pid_file=None):
     """Write a timestamped log line to the daemon log file.
 
@@ -752,12 +864,16 @@ def run_daemon_loop():
     from . import orch_waker
     from . import main_wakeups
     from . import kanban_pause
+    from . import env_republish
     from . import node_pause_exec
     from . import gateway_leak
     from .proxy_stall import check_proxy_stall
+    from .gpu_low_power_wedge import check_gpu_low_power_wedge
+    from .disk_pressure import check_disk_pressure
     from .stream_silence import check_stream_silence
     from .metrics_history import check_metrics_history
     from .merge_queue import check_merge_queue
+    from . import memori_env as _memori_env_stream
     from .state import now_iso, write_state
     from . import sparkrun_bin
 
@@ -860,6 +976,10 @@ def run_daemon_loop():
         # _run_supervised_periodic thread (error isolation + respawn), and its
         # stamp file feeds the same per-stream staleness math in verify.
         "kanban_enforce": kanban_pause.check_kanban_enforce,
+        # t_2ce24614 (C3): the managed-env republish watchdog. Same machinery: its own
+        # supervised thread, stamps state/env_republish.json on every path, never raises.
+        # One named alert per selection transition (see env_republish docstring).
+        "env_republish": env_republish.check_env_republish,
         # t_fc6926fe (incident 2026-11-02): the held-stream proxy STALL
         # watchdog. Same supervised machinery as every stream above — its own
         # _run_supervised_periodic thread and the same per-stream staleness
@@ -869,6 +989,13 @@ def run_daemon_loop():
         # proxy_stall.json. The tick never raises (fail-open wrapper), so the
         # respawn path is a belt-and-braces guarantee, not the design.
         "proxy_stall": check_proxy_stall,
+        # t_a51cbbed (incident 2026-12-25): the disk-watermark stream. A full
+        # data volume silently crashed ~7 workers before anything named it —
+        # this tick measures free space (statvfs, read-only) and names the
+        # warn/refuse episode ONCE per edge. 60 s is the dispatch-critical
+        # class (dgx/gateway/proxy): the REFUSE watermark gates dispatcher
+        # starts, so the surface must not lag the volume by minutes.
+        "disk": check_disk_pressure,
         # t_291ced43 (incident 2026-11-05): alive-but-starved model streams.
         # Same supervised thread machinery as every stream above; the tick
         # stamps stream_silence.json on every path and never raises.
@@ -885,6 +1012,12 @@ def run_daemon_loop():
         # other stream; the tick never raises and stamps merge_queue.json on
         # every path, so a disabled queue is visibly alive, not dark.
         "merge_queue": check_merge_queue,
+        # t_5c2b05c9: the memory repair-on-check (see memori_env module
+        # docstring). Same supervised-thread machinery as every stream
+        # above; the tick stamps memori_env.json on every path and never
+        # raises, so a host with no launcher env is a visibly-unresolved
+        # stream, not a dark one.
+        "memori_env": _memori_env_stream.check_memori_env,
         # t_110adc1a: the node-pause expiry tick — the seam that makes
         # `hscc node pause --until 2h` a SCHEDULE instead of a note. Same
         # supervised-thread machinery as every stream above; the tick body is in
@@ -900,6 +1033,13 @@ def run_daemon_loop():
         # (gateway_leak.run_restart) and fenced against the suite via
         # suite_fence — a test can never bounce the live gateway.
         "gateway_leak": gateway_leak.check_gateway_leak,
+        # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
+        # detector. Same supervised-thread machinery as every stream above;
+        # the tick takes no required args and never raises (fail-open
+        # wrapper), and it stamps gpu_low_power_wedge.json on every path, so
+        # an idle detector is a visibly-healthy stream and a red row is a
+        # DECLARED wedge episode — never a guard that fell over.
+        "gpu_low_power_wedge": check_gpu_low_power_wedge,
     }
 
     # GAP-B-6 (t_2039a319): both cadences come from PERIODIC_INTERVALS — the

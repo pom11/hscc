@@ -1014,14 +1014,17 @@ def scan_message_text(text, names_file=None, scope="message"):
 def scan_blob_names(rel, data, patterns):
     """PRIVATE-NAME offenders for one file's bytes — value-free.
 
-    The SAME skip policy as ``scan_blob``'s decode section: a declared asset
-    and a NUL-bearing blob stay unread here too, so the name class can never
-    render a verdict on bytes the public classes never read (the hook and
-    the CI job disagreeing about one file is this repo's recurring lesson).
+    The SAME skip policy as ``scan_blob``'s decode section, hatch included
+    (t_ccb2b95c F-6): a declared asset and a NUL-bearing blob stay unread
+    here too, EXCEPT a path on ``ALLOWED_BINARY_PATHS`` — the hatch may say
+    "this path may be tracked", never "this path may be unread", so a blob
+    the public class decodes, the name class decodes too (the hook and the
+    CI job disagreeing about one file is this repo's recurring lesson).
     A build ARTEFACT is not this function's business — it is refused by NAME
     by the public scan, and the callers exclude it here for the same reason.
     """
-    if is_skipped_asset(rel) or (not isinstance(data, str) and b"\0" in data):
+    if is_skipped_asset(rel) or (rel not in ALLOWED_BINARY_PATHS
+                                 and not isinstance(data, str) and b"\0" in data):
         return []
     if not isinstance(data, str):
         data = data.decode("utf-8", errors="ignore")
@@ -1030,6 +1033,31 @@ def scan_blob_names(rel, data, patterns):
         for pat in patterns:
             if pat.search(line):
                 offenders.append(f"{rel}:{i}: {MSG_CLASS_PRIVATE_NAME}")
+    return offenders
+
+
+def path_name_offenders(rels, patterns):
+    """PRIVATE-NAME offenders for the PATHS themselves — value-free.
+
+    (t_ccb2b95c F-2) A tracked path is as public as its content: git
+    ls-files, GitHub's tree UI, and every clone's directory listing all
+    expose it, and the AI-name class already flags ``path: (file name)``.
+    The names class must honour the same population with the same
+    ``private_name_patterns`` detector — no second matcher.
+
+    The offender line masks the matched span: unlike an AI name (a public
+    word), a banned private name IS the leak, so no report may echo it
+    (the pin: the names report never carries the value).
+    """
+    offenders = []
+    for rel in rels:
+        masked, hit = rel, False
+        for pat in patterns:
+            if pat.search(masked):
+                masked = pat.sub(lambda m: "*" * len(m.group(0)), masked)
+                hit = True
+        if hit:
+            offenders.append(f"{masked}: {MSG_CLASS_PRIVATE_NAME} (in file name)")
     return offenders
 
 
@@ -1060,8 +1088,14 @@ def scan_paths_names(root, rels, patterns, read=None):
 
 
 def scan_tracked_names(repo, patterns):
-    """Name offenders over the tracked tree (mirrors ``scan_tracked``)."""
-    return scan_paths_names(repo, tracked_paths(repo), patterns)
+    """Name offenders over the tracked tree (mirrors ``scan_tracked``).
+
+    Population = the tracked PATHS (F-2) plus the content of exactly the
+    files the public scan reads — never one more file read.
+    """
+    rels = tracked_paths(repo)
+    return (path_name_offenders(rels, patterns)
+            + scan_paths_names(repo, rels, patterns))
 
 
 def scan_staged_names(repo, patterns):
@@ -1072,10 +1106,11 @@ def scan_staged_names(repo, patterns):
     scrubbed worktree over a dirty committed blob.
     """
     rels = staged_paths(repo)
-    return [o
-            for rel, blob in staged_blobs(repo, rels).items()
-            if not is_build_artefact(rel)   # refused by name by the public gate
-            for o in scan_blob_names(rel, blob, patterns)]
+    return path_name_offenders(rels, patterns) + [
+        o
+        for rel, blob in staged_blobs(repo, rels).items()
+        if not is_build_artefact(rel)   # refused by name by the public gate
+        for o in scan_blob_names(rel, blob, patterns)]
 
 
 def main(argv=None):

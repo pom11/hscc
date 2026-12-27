@@ -437,11 +437,24 @@ def _resolve_node_hosts() -> List[str]:
 
 
 def doctor_check(hosts: List[str], *, ssh_factory: Optional[Callable[[str], Runners]] = None,
-                 config_path: Optional[str] = None, timeout: int = 30) -> Dict[str, Any]:
+                 config_path: Optional[str] = None, timeout: int = 30,
+                 wedge_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None) -> Dict[str, Any]:
     """Check-shaped dict (name/ok/detail/fix/fatal). Non-fatal; read-only.
 
     ``hosts`` empty is not an answer — resolve via ``_resolve_node_hosts()``
     first; only a genuinely unresolvable cluster reports the named error.
+
+    ``wedge_fn`` (t_b3264d8c) is the seam to the ``gpu-low-power-wedge``
+    stamp, shaped ``{"status": "ok", "wedges": [(host, line), ...]}`` or
+    ``{"status": "unchecked", "detail": "why"}`` (or ``None`` = unwired,
+    which renders EXACTLY the pre-wedge row). WHY a seam at all: a node
+    wedged at 513 MHz passes every cap condition — its SM clock is far
+    BELOW the 2200 cap — so without the wedge dimension this row reads
+    ``capped at 2200 MHz (SM now 513 MHz...)`` and an entire incident
+    class walked out of doctor looking green. A declared wedge makes the
+    row NOT ok and quotes the real clock observed UNDER LOAD, fix
+    included. The verdict itself lives with the detector (hscc_daemon
+    owns the stamp); this row only quotes the lines it is handed.
     """
     cfg = clock_cap_config(config_path)
     if not cfg["enabled"]:
@@ -460,10 +473,31 @@ def doctor_check(hosts: List[str], *, ssh_factory: Optional[Callable[[str], Runn
               + ("; " + "; ".join(r["message"] for r in bad) if bad else ""))
     if cfg["config_error"]:
         detail += f"; config: {cfg['config_error']}"
-    return {"name": CHECK_NAME, "ok": not bad, "fatal": False, "detail": detail,
-            "fix": ("" if not bad else
-                    "Re-run bootstrap, or: python3 hscc-bootstrap/install_gpu_clock_cap.py "
-                    "--hosts <node,...> (needs NOPASSWD sudo on the node)")}
+    fix = ("" if not bad else
+           "Re-run bootstrap, or: python3 hscc-bootstrap/install_gpu_clock_cap.py "
+           "--hosts <node,...> (needs NOPASSWD sudo on the node)")
+
+    # The wedge dimension (never a raise, never silently absent when wired).
+    wedged_ok = True
+    if wedge_fn is not None:
+        try:
+            w = wedge_fn()
+        except Exception as e:
+            w = {"status": "unchecked",
+                 "detail": f"gpu-wedge read failed ({type(e).__name__})"}
+        if w is None:
+            pass                                   # unwired: the old row
+        elif w.get("status") == "unchecked":
+            detail += f"; gpu-low-power-wedge: {w.get('detail') or 'unchecked'}"
+        else:
+            wedges = w.get("wedges") or []
+            if wedges:
+                wedged_ok = False
+                detail += "; " + "; ".join(line for _host, line in wedges)
+                fix = "Follow each gpu-low-power-wedge line — it names the fix. " \
+                      "Read-only detection: no automatic recovery exists."
+    return {"name": CHECK_NAME, "ok": (not bad) and wedged_ok, "fatal": False,
+            "detail": detail, "fix": fix}
 
 
 # ── production transport + CLI ──────────────────────────────────────────────

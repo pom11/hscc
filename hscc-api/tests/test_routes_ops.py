@@ -89,8 +89,8 @@ def fakes(monkeypatch):
             "total_running": 3,
             "profiles": ["architect", "researcher-a"],
         },
-        "cluster_up": lambda: (
-            state["up_calls"].append(True)
+        "cluster_up": lambda dry_run=False: (
+            state["up_calls"].append(dry_run)
             or {"success": True, "dry_run": False, "units": 4, "plan": [],
                 "issued": []}
         ),
@@ -317,11 +317,14 @@ def test_cluster_up_confirm_true_backs(running, token, fakes):
     assert status == 200
     assert payload["units"] == 4
     assert payload["message"]
-    assert fakes["up_calls"] == [True]
+    # AUDIT t_f19ac9c9 A: a confirm WITHOUT dry_run means a real issue —
+    # the backing must be reached with dry_run=False (up_calls used to pin
+    # 'called' as [True]; it now records the forwarded flag).
+    assert fakes["up_calls"] == [False]
 
 
 def test_cluster_up_failure_non2xx(running, token, fakes, monkeypatch):
-    _install(monkeypatch, {"cluster_up": lambda: {"error": "no serving units"}})
+    _install(monkeypatch, {"cluster_up": lambda dry_run=False: {"error": "no serving units"}})
     status, payload = _req(running, token, "/v1/cluster/up",
                            body={"confirm": True}, method="POST")
     assert status == 502

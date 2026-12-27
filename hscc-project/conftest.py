@@ -2,6 +2,7 @@
 # works without installing the package.
 
 import os
+import sys
 
 import pytest
 
@@ -61,6 +62,51 @@ def _spawn_guard_live():
     finally:
         _unguard()
 # --- end RT-10 spawn guard --------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# RT-10's kanban twin: hermetic-seal re-install for THIS leg — same
+# shadowing hazard, same symmetric idempotence as the spawn guard above.
+# This conftest sits at <root>/hscc-project/conftest.py — TWO dirnames to
+# the root, matching _SPAWN_GUARD_PATH's own note.
+# ---------------------------------------------------------------------------
+
+_KANBAN_SEAL_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+    "kanban_seal.py")
+
+
+def _load_kanban_seal():
+    """Repo-root ``kanban_seal.py`` under the SHARED sys.modules key — the
+    root conftest's recipe; two loads = two refusal classes = missed pins.
+
+    NOTE (F1, r2 review): this twin once referenced a ``sys`` the module had
+    not imported yet — a NameError in EVERY test's fixture setup (the
+    hscc-project leg went 100% red, 1608 errors; collect-smoke never
+    EXECUTES fixture bodies, so only a real leg run catches it). The module
+    now imports sys at top (577b477bff); the twin body stays on this file's
+    own ``_spawn_guard_sys`` alias convention.
+    """
+    if "hscc_kanban_seal" not in _spawn_guard_sys.modules:
+        _spec = _spawn_guard_ilu.spec_from_file_location(
+            "hscc_kanban_seal", _KANBAN_SEAL_PATH)
+        if _spec is None or _spec.loader is None:
+            raise ImportError(
+                f"kanban_seal.py not loadable at {_KANBAN_SEAL_PATH}")
+        _mod = _spawn_guard_ilu.module_from_spec(_spec)
+        _spawn_guard_sys.modules["hscc_kanban_seal"] = _mod  # first, for self-imports
+        _spec.loader.exec_module(_mod)
+    return _spawn_guard_sys.modules["hscc_kanban_seal"]
+
+
+@pytest.fixture(autouse=True)
+def _kanban_seal_live():
+    """Seal the two real kanban create doors for every test on THIS leg."""
+    _unguard = _load_kanban_seal().install()
+    try:
+        yield
+    finally:
+        _unguard()
+# --- end kanban seal --------------------------------------------------------
 
 
 @pytest.fixture(scope="session", autouse=True)

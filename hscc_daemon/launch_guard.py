@@ -156,8 +156,12 @@ def live_vllm_on_host(status, host):
         port = meta.get("port")
         if port is None:
             continue
+        # 0.4.2 renamed the solo id to workload_id (fork bba61557); accept
+        # both spellings like node_pause_exec.py:184 so the refusal detail
+        # never names nobody for a solo foreign workload.
+        cid = entry.get("workload_id") or entry.get("cluster_id")
         found.append({"port": int(port), "recipe": str(meta.get("recipe") or ""),
-                      "cluster_id": entry.get("cluster_id"), "host": host})
+                      "cluster_id": cid, "host": host})
     return found
 
 

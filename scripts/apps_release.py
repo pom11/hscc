@@ -75,12 +75,15 @@ def version_key(raw: str) -> tuple[int, int, int]:
     return tuple(int(p) for p in normalize_version(raw).split("."))  # type: ignore[return-value]
 
 
-def last_released_version(tags: Iterable[str]) -> str | None:
-    """Highest version among ``apps-v*`` (and the pre-migration tags).
+def previous_release_tag(tags: Iterable[str]) -> str | None:
+    """The FULL tag of the previous app release — highest version across
+    ``apps-v*`` and the two legacy prefixes.
 
-    The two legacy prefixes are read only so the FIRST ``apps-v`` release is
-    still compared against the 1.0.0 that shipped under ``ios-v`` /
-    ``macos-widgets-v``. New releases are always ``apps-v<version>``.
+    release_apps.sh used to pick PREV_TAG with
+    ``git tag -l --sort=-v:refname 'apps-v*' 'ios-v*' 'macos-widgets-v*' |
+    head -1``: that sort compares WHOLE refnames, so ``macos-* > ios-* >
+    apps-*`` lexicographically and a legacy pre-migration tag outranks every
+    ``apps-v*`` tag (AUDIT t_59350eb0 F1). Parse each tag's version instead.
     """
     best = None
     for tag in tags:
@@ -93,9 +96,25 @@ def last_released_version(tags: Iterable[str]) -> str | None:
                 except ValueError:
                     continue
                 if best is None or key > best[0]:
-                    best = (key, normalize_version(raw))
+                    best = (key, tag)
                 break
     return best[1] if best else None
+
+
+def last_released_version(tags: Iterable[str]) -> str | None:
+    """Highest version among ``apps-v*`` (and the pre-migration tags).
+
+    The two legacy prefixes are read only so the FIRST ``apps-v`` release is
+    still compared against the 1.0.0 that shipped under ``ios-v`` /
+    ``macos-widgets-v``. New releases are always ``apps-v<version>``.
+    """
+    tag = previous_release_tag(tags)
+    if tag is None:
+        return None
+    for prefix in (RELEASE_TAG_PREFIX, *LEGACY_TAG_PREFIXES):
+        if tag.startswith(prefix):
+            return normalize_version(tag[len(prefix):])
+    return None
 
 
 def read_build_number(path: Path) -> int:
@@ -570,6 +589,9 @@ def _parser() -> argparse.ArgumentParser:
 
     sub.add_parser("last-released",
                    help="print the highest release version among local tags")
+    sub.add_parser("prev-tag",
+                   help="print the FULL previous release tag (highest version, "
+                        "across the apps-v and legacy prefixes)")
     return ap
 
 
@@ -613,6 +635,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(proc.stderr.strip(), file=sys.stderr)
                 return 2
             print(last_released_version(proc.stdout.splitlines()) or "0.0.0")
+            return 0
+        if args.command == "prev-tag":
+            proc = subprocess.run(["git", "-C", str(REPO_ROOT), "tag", "-l"],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                print(proc.stderr.strip(), file=sys.stderr)
+                return 2
+            prev = previous_release_tag(proc.stdout.splitlines())
+            if prev:
+                print(prev)  # no tag yet -> empty stdout, rc 0 (caller tests -n)
             return 0
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"apps_release: {exc}", file=sys.stderr)

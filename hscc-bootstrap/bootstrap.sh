@@ -326,7 +326,7 @@ hdr "Install: memori SDK in Hermes environments (memory provider)"
 # repaired by the next bootstrap. A failure only warns: memory is degraded, the
 # rest of the install is not.
 if $DRY_RUN; then
-  plan "memori SDK: $PYBIN $BOOT_DIR/ensure_memori_sdk.py --apply (uv pip install --no-deps into each $HERMES_HOME/installs/*/environments/*/venv missing it)"
+  plan "memori SDK + orchpad: $PYBIN $BOOT_DIR/ensure_memori_sdk.py --apply (uv pip install --no-deps of the named five-package set into each $HERMES_HOME/installs/*/environments/*/venv missing any of it)"
 elif MEM_JSON=$(HERMES_HOME="$HERMES_HOME" "$PYBIN" "$BOOT_DIR/ensure_memori_sdk.py" --apply 2>&1); then
   ok "memori SDK present in every Hermes environment"
 else
@@ -749,6 +749,43 @@ else
   [ "$GC_RC" -ne 0 ] && warn "GPU clock cap NOT verified on every node (rc=$GC_RC); see the doctor check 'GPU clock cap (node-recovery)'"
 fi
 
+hdr "Install: node clock guard (rtcsync off on GB10 — RTC writes may hang the power controller)"
+# Applies ONLY on GB10: the node script checks its GPU name (nvidia-smi) and
+# reports not-needed on any other name — hscc is public and other machines are
+# not this defect class; nothing is touched on them. On a GB10 node the stage
+# keeps the node clock source deterministic: chrony owns system time
+# (installed/enabled/active), systemd-timesyncd is disabled AND masked (a
+# merely-disabled timesyncd is D-Bus-activatable), and no ACTIVE rtcsync
+# directive survives in the chrony conf — a kernel write to the hardware
+# clock may hang the GB10 power controller and leave the GPU stuck at
+# 500-850 MHz (NVIDIA has not published the cause). Detection is a scan, not
+# a byte-compare: a node guarded by hand scans clean and is a zero-write
+# no-op. sudo -n on the node;
+# transport = the sparkrun bridge. Non-fatal, never silently green: the
+# doctor check 'node clock guard (node-recovery)' stays red until every
+# node reads back guarded (or honestly not-needed on a non-GB10 GPU name).
+# Opt-out: node_recovery.clock_guard=false in ~/.hscc/cluster.json (does NOT
+# undo an applied guard). Rollback: install_node_clock_guard.py --uninstall
+# --apply --hosts ... (drop-in removed, timesyncd restored, chrony disabled;
+# rtcsync comment lines stay commented by design).
+if $SKIP_NODE_RECOVERY || [ -n "${HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY:-}" ]; then
+  warn "skipped (--skip-node-recovery${HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY:+ / HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY})"
+elif $DRY_RUN; then
+  plan "node clock guard: install_node_clock_guard.py --apply --hosts $HOSTS_CSV (chrony enable+start, timesyncd disable+mask, active rtcsync directives commented, managed conf.d drop-in; the live run needs --apply, without it the module only plans)"
+elif [ ! -f "$BOOT_DIR/install_node_clock_guard.py" ]; then
+  warn "install_node_clock_guard.py missing from $BOOT_DIR — rtcsync stays wherever it is"
+else
+  CG_RC=0; CG_OUT=$("$PYBIN" "$BOOT_DIR/install_node_clock_guard.py" --apply --hosts "$HOSTS_CSV" --bootstrap-lines 2>&1) || CG_RC=$?
+  while IFS= read -r CG_LINE; do
+    case "$CG_LINE" in
+      OK\|*)   ok "${CG_LINE#OK|}" ;;
+      WARN\|*) warn "${CG_LINE#WARN|}" ;;
+      *)       warn "$CG_LINE" ;;
+    esac
+  done <<< "$CG_OUT"
+  [ "$CG_RC" -ne 0 ] && warn "node clock guard NOT verified on every node (rc=$CG_RC); see the doctor check 'node clock guard (node-recovery)'"
+fi
+
 # ── the hermes-agent CHECKOUT (t_8579fba4) ──────────────────────────────────
 # The same trap as $PYBIN above, one level up. This stage used to open with
 # `HERMES_DIR="$HERMES_HOME/hermes-agent"`, and Hermes exports HERMES_HOME as
@@ -865,6 +902,30 @@ elif WIRED=$("$PYBIN" "$BOOT_DIR/enable_plugins.py" 2>/dev/null); then
   esac
 else
   warn "plugin/toolset enable reported issues"
+fi
+
+hdr "Install: pin Hermes settings (v1.1.0 changed defaults)"
+# v1.1.0 flipped four default behaviors that are wrong for an unattended
+# fleet; an ABSENT key now silently means the new default. pin_settings.py
+# writes each value EXPLICITLY where the key is missing — an operator-set
+# value is never rewritten — into the ROOT config.yaml and every profile
+# config.yaml under it. The four pins (also the dry-run line below):
+# display.prompt_suggestions=false (a model call per reply),
+# plugins.auto_apply=false (our plugins are pinned by hscc),
+# cron.proactive=false (cron runs only what we ask),
+# goals.max_turns=250 (named value; matches the v1.1.0 default, pinned so an
+# upstream default change can never move it silently).
+# Same deferral posture as config wiring: a home without config.yaml is
+# Hermes' to create — the stage prints NOT WIRED, not a false ok.
+if $DRY_RUN; then
+  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=250 where absent ($HERMES_HOME resolved up; --home for one profile)"
+elif PIN_OUT=$("$PYBIN" "$BOOT_DIR/pin_settings.py" 2>&1); then
+  case "$PIN_OUT" in
+    *"NOT WIRED"*) warn "$PIN_OUT" ;;
+    *)             ok "$PIN_OUT" ;;
+  esac
+else
+  warn "settings pin reported issues — v1.1.0 defaults NOT pinned; check: $PYBIN $BOOT_DIR/pin_settings.py"
 fi
 
 hdr "Assert: memori fleet posture per orch profile (MEMORI-TRUTH 4/6)"

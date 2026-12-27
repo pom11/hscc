@@ -236,6 +236,22 @@ def test_tick_breach_unconfirmed_is_red(tmp_path):
     assert ok is False and st["unconfirmed"] is True
 
 
+def test_tick_refused_kickstart_stamps_named_and_red(tmp_path):
+    # A refusal leaves the leak UNADDRESSED (stream RED) but NAMES
+    # itself — status is no longer the catch-all "restart-failed",
+    # which would misreport an attempted-and-failed kick.
+    ok, st = _tick(
+        tmp_path, threads=4489,
+        executor_fn=lambda cfg, rec, reason, now, ceiling:
+        {"action": "kickstart-refused", "drain": "timeout",
+         "refused": "workers-still-running"})
+    assert ok is False
+    assert st["status"] == "kickstart-refused"
+    assert st["action"] == "kickstart-refused"
+    assert st["refused"] == "workers-still-running"
+    assert st["drain"] == "timeout"
+
+
 def test_tick_breach_reports_event_once_per_episode(tmp_path):
     events = []
 
@@ -401,13 +417,59 @@ def test_restart_rate_limit_is_per_record_value():
     assert out["action"] == "confirmed-restart"
 
 
-def test_drain_timeout_is_bounded_and_restarts_anyway():
-    # 3 running FOREVER, drain_timeout 30 / poll 10 -> 3 polls, then restart
-    out, r, _ = _restart(None, {}, running_seq=[3], cfg=_cfg(
+def test_drain_timeout_refuses_the_kickstart():
+    # LAW (t_c5a05226, 2026-12-24 11:43 fleet-kill): the 600 s grace bounds
+    # the WAIT, never the workers' right to finish. 3 running FOREVER,
+    # drain_timeout 30 / poll 10 -> 3 polls, then REFUSE the kickstart.
+    # The pre-law code restarted anyway and that is what killed the
+    # workers (five named past-grace cards plus two fresh spawns, the
+    # 11:43 drain having run fully blind).
+    out, r, saved = _restart(None, {}, running_seq=[3], cfg=_cfg(
         drain_timeout_s=30.0, drain_poll_s=10.0))
     sleeps = [c for c in r.calls if c.startswith("sleep")]
     assert len(sleeps) == 3 and out["drain"] == "timeout"
+    assert "kickstart" not in r.calls
+    assert out["action"] == "kickstart-refused"
+    assert out["refused"] == "workers-still-running"
+    # the dispatch gate is still released (no forever-hold behind a refusal)
+    assert "hold" in r.calls and "release" in r.calls
+    # the rate window STAYS claimed (promise-before-action unchanged):
+    # a refusal retries next window, not every tick
+    assert saved and saved[0]["last_restart_at"] == 1000.0
+
+
+def test_drain_unknown_never_kickstarts():
+    # UNKNOWN is not "drained". The 11:43 kick had drain=unknown from
+    # poll #0 (poisoned board enumeration) and restarted BLIND; the
+    # module's own doctrine — a failed scan may never read as drained,
+    # UNKNOWN acts on nothing — now gates the kickstart itself.
+    out, r, _ = _restart(None, {}, running_seq=[None], cfg=_cfg(
+        drain_timeout_s=30.0, drain_poll_s=10.0))
+    assert out["action"] == "kickstart-refused"
+    assert out["refused"] == "workers-unknown"
+    assert out["drain"] == "unknown"
+    assert "kickstart" not in r.calls
+
+
+def test_unknown_then_confirmed_drain_does_restart():
+    # A transient None indicts nothing: what matters is the FINAL reading.
+    # [None, 0] ends on a confirmed 0 -> restart proceeds (drain keeps the
+    # honest "unknown" episode label).
+    out, r, _ = _restart(None, {}, running_seq=[None, 0], cfg=_cfg(
+        drain_timeout_s=30.0, drain_poll_s=10.0))
     assert "kickstart" in r.calls
+    assert out["action"] == "confirmed-restart"
+    assert out["drain"] == "unknown"
+
+
+def test_emergency_ceiling_proceeds_over_running_workers():
+    # Existing limit semantics PRESERVED: the hard ceiling stays the one
+    # path that kickstarts without a confirmed drain — a host about to
+    # lose swap cannot wait for workers.
+    out, r, _ = _restart(None, {}, running_seq=[5], ceiling=True)
+    assert "running" not in r.calls          # drain skipped entirely
+    assert "kickstart" in r.calls
+    assert out["drain"] == "skipped-ceiling"
     assert out["action"] == "confirmed-restart"
 
 
@@ -593,6 +655,148 @@ def test_drain_counts_running_across_answered_boards(monkeypatch):
                                         {"id": "b", "status": "ready"}]),
                  "bravo-board": (True, [{"id": "c", "status": "running"}])})
     assert gl._default_running_workers() == 2
+
+
+# ------------------------------------------------- the enumeration source
+#
+# t_0eed59af (from t_c5a05226 forensics): the 09:43:31Z drain answered
+# UNKNOWN from POLL #0 — never once looked at a real board. Root cause:
+# ``autodown._enum_board_names`` answers the 2-tuple ``(boards, multi)``
+# and EVERY kanban-surface consumer unpacks it — except
+# ``_enum_boards_ok``, which wrapped the call in ``list()``, yielding the
+# two-item poison list ``[<all slugs>, True]``. Both "boards" fail every
+# per-board read, so the running-count poisoned to UNKNOWN on every poll
+# and the hold dispatch inventoried nothing (the WARN pair naming a
+# stringified board list and a bare ``True``). Every drain test above
+# patches ``_enum_boards_ok`` WHOLESALE, which is exactly why the seam
+# was never exercised from this module. These tests wire the REAL
+# enumeration through a fake hermes lib and pin the unpacking at source.
+
+class _MultiBoardLib:
+    """The real hermes lib shape: exposes ``list_boards()``."""
+
+    def __init__(self, slugs):
+        self._slugs = slugs
+
+    def list_boards(self):
+        return [{"slug": s} for s in self._slugs]
+
+
+class _LegacyLib:
+    """A lib that predates ``list_boards`` — the single-board shape."""
+
+
+def _wire_real_enum(monkeypatch, lib, reads):
+    """Patch ONLY the lib seam — the real ``_enum_boards_ok`` and the real
+    ``_enum_board_names`` unpacking run. Every non-string board, or a
+    string with no scripted answer, is a READ ERROR, mirroring what the
+    hermes CLI does with a garbage board name. Returns the board names
+    the drain actually asked for."""
+    from hscc_daemon import autodown, kanban_pause as kp
+    asked = []
+
+    def _read(board, run=None):
+        asked.append(board)
+        if isinstance(board, str) and board in reads:
+            return reads[board]
+        return False, []
+
+    monkeypatch.setattr(autodown, "_load_kanban_db_or_default",
+                        lambda quiet=False: lib)
+    monkeypatch.setattr(kp, "list_cards_ok", _read)
+    return asked
+
+
+def test_enum_boards_ok_unpairs_the_enumeration_tuple(monkeypatch):
+    # The law: _enum_boards_ok answers board NAMES, never a (boards,
+    # multi) tuple flattened by list().
+    from hscc_daemon import autodown
+    monkeypatch.setattr(autodown, "_load_kanban_db_or_default",
+                        lambda quiet=False: _MultiBoardLib(
+                            ["alpha-board", "bravo-board"]))
+    assert gl._enum_boards_ok() == (True, ["alpha-board", "bravo-board"])
+
+
+def test_drain_poll_0_answers_over_a_real_enumeration(monkeypatch):
+    # The 09:43 incident shape: a healthy board store must reach a real
+    # count at poll #0 — not UNKNOWN off the poisoned first entry.
+    asked = _wire_real_enum(
+        monkeypatch,
+        _MultiBoardLib(["alpha-board", "bravo-board"]),
+        {"alpha-board": (True, [{"id": "t_9", "status": "running"}]),
+         "bravo-board": (True, [{"id": "t_8", "status": "ready"}])})
+    assert gl._default_running_workers() == 1
+    assert asked == ["alpha-board", "bravo-board"]
+
+
+def test_legacy_single_board_lib_resolves_default_name(monkeypatch):
+    # [None] is the legacy single-board ANSWER, not a board — it must
+    # resolve to the name the CLI can actually query (hermes' own
+    # DEFAULT_BOARD_NAME), not be passed to argv as None.
+    asked = _wire_real_enum(monkeypatch, _LegacyLib(),
+                            {"default": (True, [])})
+    assert gl._default_running_workers() == 0
+    assert asked == ["default"]
+
+
+def test_multi_board_lib_with_no_boards_resolves_default_name(monkeypatch):
+    # list_boards() == [] hits autodown's `or [None]` — same [None]
+    # shape, same resolution.
+    asked = _wire_real_enum(monkeypatch, _MultiBoardLib([]),
+                            {"default": (True, [{"id": "t_1",
+                                                 "status": "running"}])})
+    assert gl._default_running_workers() == 1
+    assert asked == ["default"]
+
+
+def test_per_board_read_error_still_poisons_over_a_real_enumeration(
+        monkeypatch):
+    # The fix must not weaken the fail-closed leg: with the REAL
+    # enumeration wired, one board that cannot answer is still UNKNOWN
+    # for the whole count — the kickstart gate (PR 1098) depends on it.
+    _wire_real_enum(
+        monkeypatch,
+        _MultiBoardLib(["alpha-board", "bravo-board", "charlie-board"]),
+        {"alpha-board": (True, []),
+         "bravo-board": (False, []),
+         "charlie-board": (True, [{"id": "t_1", "status": "running"}])})
+    assert gl._default_running_workers() is None
+
+
+def test_hold_dispatch_blocks_ready_cards_over_a_real_enumeration(
+        monkeypatch):
+    # The OTHER consumer of the enumeration, and the 09:43 damage: the
+    # poisoned set inventoried NOTHING (WARN pair), so zero cards were
+    # held for the whole drain. Through the real enum, ready cards on
+    # real boards must be planned, persisted and blocked.
+    import types
+
+    from hscc_daemon import autodown, kanban_pause as kp
+    monkeypatch.setattr(autodown, "_load_kanban_db_or_default",
+                        lambda quiet=False: _MultiBoardLib(["alpha-board"]))
+
+    def _read(board, run=None):
+        if board == "alpha-board":
+            return True, [{"id": "t_1", "status": "ready"},
+                          {"id": "t_2", "status": "running"}]
+        return False, []
+
+    monkeypatch.setattr(kp, "list_cards_ok", _read)
+    monkeypatch.setattr(kp, "write_refusal", lambda board: "")
+    runs = []
+
+    def _run(argv, env=None):
+        runs.append(argv)
+        return types.SimpleNamespace(returncode=0)
+
+    saved = {}
+    held = gl._default_hold_dispatch(
+        "drain-reason", run_hermes=_run,
+        load_fn=lambda p: {}, save_fn=lambda r, p: saved.update(r))
+    assert held == {"alpha-board": ["t_1"]}
+    assert runs == [["--board", "alpha-board", "block", "--kind",
+                     "dependency", "t_1", "drain-reason"]]
+    assert saved[gl.HOLDS_KEY]["boards"] == {"alpha-board": ["t_1"]}
 
 
 def test_conftest_seal_makes_defaults_harmless():

@@ -66,10 +66,12 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/bootstrap-audit-3-preserve-serve-template.md` — bootstrap audit 3/3: preserve_autodown / serving_gen / suggest_template / install_triggers. **record**
 - `docs/dispatch-assignee-validation.md` — t_d3c929aa: validation guard for dispatch `--assignee`. **record**
 - `docs/hermeticity-audit-t_2985e00b.md` — hermeticity audit of the test suite. **record**
+- `docs/load-smoke-reds-t_17c46ab9.md` — from-red ledger for the 2.23.0 plugin load smoke (PR #1118): the three run-red faces, one line each (symptom / root cause / fix location) — all three rig-side, none caused by v1.1.0 — plus the tag-identity and memori-protobuf-PINS faces. **record**
 - `docs/qrscanner-audit.md` — QRScannerView screen audit (t_8320013b). **record**
 - `docs/review_part2_5_READMEs.md` — README review part 2/5 (hscc_daemon, scripts, ios-app, templates, install), 2026-09-25. **superseded** by `docs/audits/README_REVIEW_2026-10-15.md`. **record**
 - `docs/review_t_8ac9e87c.md` — README review (bootstrap, cluster, roles, api, commands), 2026-09-25. **superseded** by `docs/audits/README_REVIEW_2026-10-15.md`. **record**
 - `docs/review_t_d20fb383.md` — README review (memori, memori_byodb, sparkrun-hermes), 2026-09-25. **superseded** by `docs/audits/README_REVIEW_2026-10-15.md`. **record**
+- `docs/audit/2026-12/AUDIT-release-tap.md` — read-only audit of the release cut/fold/tag/tap tooling (fragment consumption truth, version-pin coverage, tap bump correctness); card t_59350eb0, 2026-12. **record**
 - `docs/t_f109e7ea-findings.md` — app→CLI two-way findings: working/reasoning indicator + 1:1 session surfacing. **record**
 - `docs/t_18318fd9-findings.md` — findings for the `hscc autodown status --json` flake: a foreground-mode WARN line from `daemon_ops.log` was prefixed to stdout's JSON; the fix is both sides (stderr for diagnostics, machine channel kept clean). **record**
 - `docs/t_16eb73ab-profile-target-measurement.md` — t_16eb73ab STEP-1 measurement (measure-first, no code): the three profile-home sets (profile list / board-assignee census / homes already carrying payload), why the assignees census cannot isolate a board, and the dry-run baseline that framed the operator's target-profiles decision. **record** — the decision it gated shipped on t_32f97d20.
@@ -97,6 +99,8 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/design/telegram-optional.md` — design + implementation log for making Telegram fully optional; the removal then shipped (`docs/audits/telegram-removal-report.md`). **record**
 - `docs/design/cluster-up-launch-hardening-t_be4b94ca.md` — design record for the `hscc cluster up` launch hardening (per-unit launch phase timeout via `HSCC_CLUSTER_UP_LAUNCH_TIMEOUT`, 180s default; already-serving-unit hang fix) + per-unit alias detection; shipped in v2.12.0, written before the code. **record**
 - `docs/design/doctor-row-registry-t_32a06db9.md` — design record for the doctor feature-row registry: why `run_doctor()` was a merge hotspot (three hunks every feature row edited), why a registry beat `doctor_<feature>.py` splits (the row suites patch the hooks on the doctor module), and the semantics that must not move. **live**
+- `docs/design/2026-12-24-resync-carry-verdict-t_2ce24614.md` — design record (C1): no upstream carrier seam can carry `memori / faiss-cpu / grpcio / pyfiglet / orchpad` across a managed-env generation — the three existing persistence mechanisms, why each fails, and the smallest hermes-side proposal. **record**
+- `docs/design/disk-watermarks-t_a51cbbed.md` — design record for the disk-watermark pair (one measurement, two enforcement points): the daemon's `disk` stream names a WARN once per episode under 15 GB free (the stamp carries the measured bytes), and carrier 0019 makes the dispatcher REFUSE to start new cards under 5 GB free — a doomed spawn costs an attempt, a refused start costs nothing. **live**
 - `docs/design/screens/` (3 PNGs below) — earlier root-tree reviewer proof shots cited by `ios-app/README.md` and the redesign spec; the current full 12-screens × light/dark capture set lives under `ios-app/docs/design/screens/`.
 - `docs/design/screens/appicon-springboard.png` — springboard proof the AppIcon replaced the `H` placeholder. **live** evidence.
 - `docs/design/screens/phase2-home.png` — Phase-2 home reviewer screenshot. **live** evidence.
@@ -166,6 +170,19 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   plugin-copy assert's blind spot, curation `.bak-*` accumulation, the
   compact-over-cap dead path at 47k facts, the dead cloud-fallback branch,
   unbounded sync-capture threads. Read-only; live DB via mode=ro only. **record**
+- `docs/audit/2026-12/AUDIT-hscc-api.md` — 2026-12 read-only audit of the
+  hscc-api surface + `repl_inject` (auth boundaries re-verified green,
+  injection paths, error propagation): 5 findings, none critical, each with
+  a reproduced xfail(strict) repro in
+  `hscc-api/tests/test_audit_ws_cluster_repro_t_f19ac9c9.py`. **record** (t_f19ac9c9)
+
+### 2026-12/
+
+- `docs/audit/2026-12/AUDIT-guards.md` — read-only audit of the public-repo guard family (`address_guard` / `ai_name_guard` / `commit_identity_guard`, the #1032 names-file work, the advisory-wall design question, `.githooks` path integrity): class×gate coverage matrix, live ENFORCE posture, 7 reproduced misses (commit-msg fail-open, names-scan blind to file paths, ACMR-vs-ACMRT staged asymmetry, cwd-scoped `--tracked`, `#`-line strip premise, hatch-tier skip divergence, one-hook posture check) + 2 informational; repros in `scripts/tests/test_audit_guards_repros_t_ccb2b95c.py`. **record** (t_ccb2b95c)
+- `docs/audit/2026-12/AUDIT-cli.md` — CLI + argparse audit (t_95a306d6):
+  command truth (dispatch tables vs `COMMAND_HELP` vs reality), hand-rolled
+  arg handling + the `flightdeck.cli` argparse lane, exit codes vs reality.
+  Read-only; repros live under `tests/` with subprocess stubs. **record**
 
 ## template-examples/
 
@@ -430,3 +447,7 @@ Audit notes (`*_audit.md`) ship with their e2e verify scripts (`*_verify_e2e.py`
 - `docs/audits/latent-read-warns_t_4dcb34e6.md` — the four latent read-path WARNs left over from the read-surface audit: a per-leaf verdict table (`board_pin._emit`, `node_pauses._warn`, `kanban_live._note_caps_unreadable` → **FIX**; `kanban_pause._warn_pin_once` read-refused → **ACCEPT**, with the call-graph proof), and the shape the fixes must keep — a nameable WARN route per module borrowed by a `silent_read()` context manager that echoes to stderr instead of appending to `$HSCC_HOME/daemon.log`, and restores the budget in `finally` because a silent mute would be a fail-open dressed as a fix. Explains why the doctor door guard is structurally blind to latent leaves (no sandbox arms a pin or plants a corrupt overlay), why the mute lives at the borrower and never inside `collect`, and which `kanban_cli.py` / `kanban_live.py` / `cards_live.py` seams must nest rather than widen. **live** (t_4dcb34e6)
 - `docs/audits/leg-tmp-leak_t_b94a2b39.md` — why a leg pack leaked its `/tmp/hscc-legs-*` dir, measured signal by signal against the shipped runner (`QUIT` 3/3 leaked dirs and orphaned both legs; `KILL` 3/3; `TERM`/`INT` clean, which is why the trap-only candidate is a no-op for this bug and why `SIGKILL` — no handler at all — is the case only a sweep can reclaim), the ruling (a bounded **age**-floor sweep at 3× the queue's own cap on one invocation, so a sibling worker's live pack is never deletable without any liveness probe, plus `HUP`/`QUIT` handlers that reap the legs and re-raise to keep `$?` at `128+N`), the two premises it corrected (the card's pre-existing dirs were *test-stub* residue, provable from the `7 passed in 0.2s` line and a missing `legs.tsv`; and `find /tmp` sweeps nothing on macOS because `/tmp` is itself a symlink), and the three scope lines it refuses to cross (untrapped `SIGPIPE`, the window after the pack where `SIGINT` is restored to its default disposition, and sweeping on the serial path). **live** (t_b94a2b39)
 - `docs/audits/memori-recall-identity-t_7f3acbcb.md` — the two orch turns whose byte-identical recall blocks the reviewer measured: replaying the two full persisted queries through the plugin path **refutes** the suspected query-path collapse (distinct inputs → distinct blocks), and the three laws that instead hold — engine truncation past ~2000 query chars (identical heads + distinct tails → byte-identical top-5 incl. scores), template dominance (shared card-prefix → shared top-3), and cluster collision (the rendered block carries no date and no score, so two turns landing on one near-duplicate fact cluster render the same block text) — with the shipped fixes: date on every entry, mild recency re-rank, a query-excerpt INFO log, and the distinct-queries-get-distinct-blocks pin. **live** (t_7f3acbcb)
+
+### HSCC-AUDIT-2026-12 — sparkrun contract (draft)
+
+- `docs/audit/2026-12/AUDIT-sparkrun-contract.md` — static diff of every hscc consumption of sparkrun against the **0.4.2 runtime** (editable install resolved exactly as `sparkrun_bin` resolves it): the `_SPARKRUN_STATUS_SCRIPT` symbol chain, job-meta keys and every CLI verb/flag verified **intact** (negative result stated), and the drift found — the fork's `bba61557` solo-entry rename (`cluster_id`→`workload_id`) half-ported: `node_pause_exec` reads both spellings but `health.py:629` (`?`-ids in the fleet view) and `launch_guard.py:160` (unnamed refusals) don't, masked by a green guard-suite whose fixtures still encode the pre-rename key; plus `sparkrun_bridge` still carrying the pre-t_b543e530 PATH-dependent venv resolution. Three strict-xfail repros pin the drift. **draft** (t_4ceebcce)

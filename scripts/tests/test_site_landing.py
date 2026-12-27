@@ -783,13 +783,17 @@ def _render_repo_help() -> str:
                          "COLUMNS")}
     env.update({"HOME": str(home), "PYTHONPATH": str(REPO), "COLUMNS": "80",
                 "NO_COLOR": "1", "TERM": "dumb", "HSCC_THEME": "dark"})
-    proc = subprocess.run([sys.executable, "-m", "hscc_daemon.hscc", "--help"],
-                          env=env, cwd=str(home), capture_output=True,
-                          text=True, timeout=120, check=False)
-    assert proc.returncode == 0, (
-        f"rendering the repo's own help failed ({proc.returncode}): "
-        f"{proc.stderr.strip()[:300]}")
-    return g.strip_ansi(proc.stdout)
+    try:
+        proc = subprocess.run([sys.executable, "-m", "hscc_daemon.hscc", "--help"],
+                              env=env, cwd=str(home), capture_output=True,
+                              text=True, timeout=120, check=False)
+        assert proc.returncode == 0, (
+            f"rendering the repo's own help failed ({proc.returncode}): "
+            f"{proc.stderr.strip()[:300]}")
+        return g.strip_ansi(proc.stdout)
+    finally:
+        # t_176572a3: hscc-site-help-* leaked one dir per module fixture build.
+        shutil.rmtree(home, ignore_errors=True)
 
 
 @pytest.fixture(scope="module")

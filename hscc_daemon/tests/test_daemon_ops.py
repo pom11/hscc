@@ -741,21 +741,16 @@ class TestLogRotation:
     append_rotating() routes every line through a stdlib RotatingFileHandler
     so the live file is size-capped and each rolled generation is gzipped.
     These tests exercise that on temp files with a tiny cap.
+
+    NO local cache-reset fixture any more (t_98451317): the old
+    ``_fresh_handlers`` did ``_handlers.clear()`` around each test, which
+    emptied the *dict* while the Logger + logging-manager references kept
+    every handler — and its fd — alive. That was the leak's second face:
+    it made ``_handlers`` look clean while the leg's fd count grew. Each
+    test's paths are fresh tmp_path values, and the conftest's
+    ``_release_rotating_logs`` finalizer now closes them for real, so a
+    clear here would only hide leaks.
     """
-
-    @pytest.fixture(autouse=True)
-    def _fresh_handlers(self):
-        """Reset the module-level handler cache around each test.
-
-        _get_logger() reads LOG_MAX_BYTES / LOG_BACKUP_COUNT ONCE when it
-        first sees a path, caching the handler forever. Clearing the cache lets
-        each test (re)bind the small cap without leaking handlers between
-        tests or paths.
-        """
-        import hscc_daemon.daemon_ops as d
-        d._handlers.clear()
-        yield
-        d._handlers.clear()
 
     def test_caps_file_size(self, tmp_path):
         from hscc_daemon import daemon_ops as d
@@ -812,6 +807,110 @@ class TestLogRotation:
         assert after.startswith(before)             # old contents preserved
         assert b"a new line going forward" in after  # new line appended
         assert not list(tmp_path.glob("daemon.log.*.gz"))  # no premature rollover
+
+
+# t_98451317 baseline shared by the two registry tests on purpose: the leak
+# is a CROSS-test-boundary phenomenon (an entry from one test still pinned
+# during the next), so one test cannot demonstrate it. pytest executes tests
+# inside a module in definition order; test_02 reads test_01's snapshot and
+# fails with a message, not a false pass, if -k selection reorders them.
+_REGISTRY_BASELINE = None
+
+
+def _rotating_registrations():
+    """(registry entries, rotating loggers) — BOTH pins of one log fd.
+
+    One leaked log path holds two registrations: the path-keyed
+    ``daemon_ops._handlers`` dict, and the ``hscc_daemon.rotating.<path>``
+    logger kept alive by logging's own manager. Either survivor keeps the
+    reference chain manager -> Logger -> handler -> open fd reachable, so
+    the descriptor is never returned. The per-test leak of the daemon leg
+    (234 of 243 fds at t_f6db88e9) is exactly this.
+    """
+    import logging
+    from hscc_daemon import daemon_ops as d
+    n_reg = len(d._handlers)
+    n_log = sum(1 for name in logging.Logger.manager.loggerDict
+                if str(name).startswith("hscc_daemon.rotating."))
+    return n_reg, n_log
+
+
+class TestRotatingRegistryPurge:
+    """t_98451317: a test's tmp log path must leave BOTH registries when it ends.
+
+    Two tests, two distinct tmp log paths, count back to baseline between
+    them. RED without the conftest's tmp-path-scoped release finalizer:
+    the first test's entry (and its fd) is still pinned in the second test.
+    """
+
+    def test_01_first_tmp_path_registers(self, tmp_path):
+        global _REGISTRY_BASELINE
+        from hscc_daemon import daemon_ops as d
+        _REGISTRY_BASELINE = _rotating_registrations()
+        log_file = str(tmp_path / "daemon.log")
+        d.append_rotating(log_file, "first test line")
+        assert os.path.abspath(log_file) in d._handlers   # registered while live
+        # +1 registry entry; +2 manager entries — the Logger plus the
+        # path-derived PlaceHolder logging builds for "…/daemon.log"’s dot.
+        assert _rotating_registrations() == (_REGISTRY_BASELINE[0] + 1,
+                                             _REGISTRY_BASELINE[1] + 2)
+
+    def test_02_second_tmp_path_back_to_baseline(self, tmp_path):
+        from hscc_daemon import daemon_ops as d
+        assert _REGISTRY_BASELINE is not None, \
+            "run the leg unfiltered — test_01 must run first"
+        # Nothing accumulated from the first test's tmp path (RED pre-fix:
+        # both counts are baseline+ here, with test_01's fd still open).
+        assert _rotating_registrations() == _REGISTRY_BASELINE
+        log_file = str(tmp_path / "daemon.log")
+        d.append_rotating(log_file, "second test line")
+        assert _rotating_registrations() == (_REGISTRY_BASELINE[0] + 1,
+                                             _REGISTRY_BASELINE[1] + 2)
+
+
+class TestReleaseRotating:
+    """daemon_ops.release_rotating — the single-path release these tests pin."""
+
+    def test_release_closes_fd_and_forgets_every_reference(self, tmp_path):
+        import logging
+        from hscc_daemon import daemon_ops as d
+        log_file = str(tmp_path / "daemon.log")
+        key = os.path.abspath(log_file)
+        logger = d._get_logger(key)
+        handler = d._handlers[key][1]
+        fd = handler.stream.fileno()
+        os.fstat(fd)                                    # fd is live
+        assert d.release_rotating(log_file) is True
+        with pytest.raises(OSError):                    # Bad file descriptor
+            os.fstat(fd)
+        assert key not in d._handlers                   # registry entry gone
+        assert logger.handlers == []                    # logger detached
+        assert ("hscc_daemon.rotating." + key
+                not in logging.Logger.manager.loggerDict)  # manager forgotten
+        # path-derived placeholders gone too — no manager key mentions the path
+        assert not [k for k in logging.Logger.manager.loggerDict
+                    if str(tmp_path) in str(k)]
+
+    def test_release_is_idempotent_and_silent_on_unknown_path(self, tmp_path):
+        from hscc_daemon import daemon_ops as d
+        assert d.release_rotating(str(tmp_path / "never-registered.log")) is False
+        log_file = str(tmp_path / "daemon.log")
+        d.append_rotating(log_file, "x")
+        assert d.release_rotating(log_file) is True
+        assert d.release_rotating(log_file) is False    # second call: no-op
+
+    def test_write_after_release_reopens_without_truncating(self, tmp_path):
+        """The append_rotating never-raise + never-truncate contract holds
+        across a release: a later write re-registers a fresh handler."""
+        from hscc_daemon import daemon_ops as d
+        log_file = str(tmp_path / "daemon.log")
+        d.append_rotating(log_file, "before")
+        d.release_rotating(log_file)
+        d.append_rotating(log_file, "after")
+        with open(log_file) as f:
+            data = f.read()
+        assert "before" in data and "after" in data     # append, not truncate
+        d.release_rotating(log_file)
 
 
 class TestWatchdogTriggerCadenceSot:

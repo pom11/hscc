@@ -783,19 +783,26 @@ def _drain_socket(sock: socket.socket, project: str, decoder) -> bool:
 
     close_payload: list = []
 
-    for opcode, payload in ws_frame.iter_frames(decoder, data):
-        if opcode == ws_frame.OP_PING:
-            try:
-                sock.sendall(
-                    ws_frame.encode_frame(ws_frame.OP_PONG, payload))
-            except OSError:
-                return False
-        elif opcode == ws_frame.OP_CLOSE:
-            close_payload.append(payload)
-        elif opcode == ws_frame.OP_PONG:
-            continue  # unsolicited pong: nothing to do (§5.5.3)
-        else:
-            _process_inbound(sock, project, opcode, payload)
+    try:
+        for opcode, payload in ws_frame.iter_frames(decoder, data):
+            if opcode == ws_frame.OP_PING:
+                try:
+                    sock.sendall(
+                        ws_frame.encode_frame(ws_frame.OP_PONG, payload))
+                except OSError:
+                    return False
+            elif opcode == ws_frame.OP_CLOSE:
+                close_payload.append(payload)
+            elif opcode == ws_frame.OP_PONG:
+                continue  # unsolicited pong: nothing to do (§5.5.3)
+            else:
+                _process_inbound(sock, project, opcode, payload)
+    except ws_frame.WSProtocolError:
+        # AUDIT t_f19ac9c9 C: a malformed inbound frame is a CLIENT error.
+        # Drop the session quietly — never let it reach the dispatcher's
+        # generic 500 path, which writes a JSON body onto the upgraded
+        # socket and logs a traceback per event.
+        return False
 
     if close_payload:
         # Peer asked to close: reply in kind so the close handshake completes
@@ -803,7 +810,10 @@ def _drain_socket(sock: socket.socket, project: str, decoder) -> bool:
         try:
             code = ws_frame.parse_close_frame(close_payload[0])
             sock.sendall(ws_frame.make_close_frame(code))
-        except OSError:
+        except (OSError, ws_frame.WSProtocolError):
+            # AUDIT t_f19ac9c9 C: same law for parse_close_frame — a 1-byte
+            # close payload is the client's violation, not a server fault.
+            # Skip the close echo; the session still ends cleanly.
             pass
         return False
     return True

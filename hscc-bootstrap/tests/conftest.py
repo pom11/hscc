@@ -81,6 +81,14 @@ _redirect_bootstrap_writes()
 
 import pytest  # noqa: E402
 
+
+@pytest.fixture(scope="session", autouse=True)
+def _remove_import_time_sandbox():
+    """t_176572a3: the import-time sandbox used to leak (hscc-bootstrap-tests-*)."""
+    yield
+    import shutil
+    shutil.rmtree(_SANDBOX, ignore_errors=True)
+
 # ---------------------------------------------------------------------------
 # RT-10 spawn guard (t_d3567f87) — the module behind the ROOT conftest's
 # autouse wrapper, exposed to this leg's tests as a fixture. The live

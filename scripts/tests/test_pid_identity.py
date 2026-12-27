@@ -12,6 +12,7 @@ not a queue retry.
 
 import datetime
 import os
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -234,6 +235,8 @@ def test_a_zombie_pid_is_dead_to_the_guard():
         assert calls == []
     finally:
         proc.wait(timeout=5)
+        # t_176572a3: hscc-pidguard-* leaked per zombie-arm case.
+        shutil.rmtree(marker.parent, ignore_errors=True)
 
 
 def _shift_year(lstart):

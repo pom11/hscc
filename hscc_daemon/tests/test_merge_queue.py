@@ -3924,6 +3924,117 @@ def test_ci_red_on_the_pushed_head_hands_the_card_back(tmp_path):
             "resolve"]
 
 
+def _red_drop_one_tick(tmp_path, pr, handback_ok=None):
+    """One tick to a genuine `red-ci` drop of a gate-passing PR.
+
+    The 1076 incident shape: the queue pushed the head, GitHub graded it
+    red, the claim was terminal — the PR is OUT of every list. Returns
+    ``(registry, gh, watched_record)`` with the checks still pinned RED,
+    so the caller flips the green transition deliberately.
+    """
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    green = [{"__typename": "CheckRun", "status": "COMPLETED",
+              "conclusion": "SUCCESS"}]
+    red = [{"__typename": "CheckRun", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    # The drop rides the SAME 2-read path the existing red-ci test proves:
+    # a green intake read, then a red read on the pushed head. `rollup`
+    # holds every LATER read red too (views are consumed); the caller
+    # flips `gh.rollup = None` for the green transition.
+    gh = FakeGh({pr: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={pr: [{"statusCheckRollup": green}]}, rollup=red)
+    mq.add_to_queue("alpha", pr, card="t_red_drop", assignee="worker",
+                    path=_state(tmp_path))
+    result = mq.tick(state_path=_state(tmp_path), root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run,
+                     handback=handback_ok or (lambda c, a, b: True))
+    assert result["processed"][0]["result"] == "red-ci", result
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["in_flight"] is None and ps["queue"] == [] and \
+        ps["waiting"] == [], "the drop is real: the PR is out of every list"
+    watched = ps.get("red_dropped") or []
+    assert [w.get("pr") for w in watched] == [pr], ps
+    return pair, registry, gh, watched[0]
+
+
+def test_ci_red_drop_records_the_head_on_the_self_heal_watch(tmp_path):
+    """A red-ci drop is not just a verdict — it is a WATCHED head."""
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 31)
+    assert record["head_sha"], "identity without a SHA cannot be re-checked"
+    assert record["card"] == "t_red_drop"
+    assert record["branch"] == pair["branch"]
+
+
+def test_red_ci_drop_self_heals_back_to_the_fifo_when_green(tmp_path):
+    """1076: a re-run turned a dropped PR green and nobody re-added it.
+
+    The watch is the somebody: unchanged head + green checks on a later
+    tick re-admits the PR to the FIFO, and the ordinary queue path then
+    gates and lands it.
+    """
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 32)
+
+    gh.rollup = None                       # a human re-ran the killed jobs
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == [32], second       # re-admitted AND landed
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["red_dropped"] == [], "a resolved watch is no longer owed"
+    assert ps["last"]["result"] == "merged"
+
+
+def test_red_dropped_watch_never_re_admits_a_moved_head(tmp_path):
+    """The head-must-equal identity guard: a new head was never gated.
+
+    An author push makes the watched green-when-it-happens-true answer
+    meaningless — the new code has not been gated. Such a PR STAYS OUT
+    (and stops being watched: the identity that justified the watch is
+    gone; re-adding is an explicit act).
+    """
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 33)
+
+    repo, branch = pair["repo"], pair["branch"]
+    _git(repo, "fetch", "origin", branch)
+    _git(repo, "checkout", "-B", branch, f"origin/{branch}")
+    (repo / "author-fix.txt").write_text("new work\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "author fix")
+    _git(repo, "push", "origin", branch)
+
+    gh.rollup = None                       # green, but on a head never gated
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == [], "a moved head must NOT re-admit"
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["queue"] == [] and ps["waiting"] == []
+    assert ps["red_dropped"] == [], "dead identity: the watch is forgotten"
+
+
+def test_red_dropped_watch_holds_a_still_red_pr(tmp_path):
+    """Still red = still watched: no re-admission, no forgetting."""
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 34)
+
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == []
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["queue"] == [] and ps["waiting"] == []
+    assert [w.get("pr") for w in ps["red_dropped"]] == [34]
+    assert ps["red_dropped"][0]["head_sha"] == record["head_sha"]
+
+
 def test_ci_pending_timeout_releases_to_the_rechecked_wait_list(tmp_path):
     """A CI that never answers is not terminal: the wait list is rechecked."""
     pair = _repo_pair(tmp_path)
@@ -5513,6 +5624,201 @@ def test_head_check_run_state_answers_red_waiting_or_nothing():
                                     runner=runner_for(rc=1)) is None
     assert mq._head_check_run_state("o/r", "",
                                     runner=_no_runner) is None
+
+
+# ── The wait-list hand-back consults the capacity probe (t_6c05c81c) ──────
+#
+# PR 1074 / run 51450664237 attempt 3 (measured 2026-12-24 via the API,
+# head e2d6b4899f2be21e7a1ae9337303ffcf24e3b313, branch release/2.22.2):
+# the leg `leg hscc_daemon 2/2` (159031580668) was CANCELLED with ZERO
+# steps carrying both capacity annotations, and the only FAILED row is
+# the `legs` aggregator (159039980176, 3 steps) labelled the derived
+# capacity kill. The shipped 1073 predicate attributes THAT run as a
+# pure capacity kill — but it ran only for heads the QUEUE pushed
+# (`_settle_pushed_head`), so the wait-list drain confirmed the red,
+# called it the author's verdict and handed the card back (23:37Z,
+# "red-after-refresh" + fix card t_a237f208). These fixtures replay the
+# run verbatim: rows, job ids, conclusions, step counts, annotations.
+
+_1074_RUN = "51450664237"
+_1074_VICTIM = "159031580668"
+_1074_AGG = "159039980176"
+
+
+def _1074_url(job_id):
+    return (f"https://github.com/pom11/hscc/actions/runs/{_1074_RUN}"
+            f"/job/{job_id}")
+
+
+def _1074_rows():
+    """The check-run rows of the 1074 head — the two non-green ones."""
+    return [
+        {"name": "leg hscc_daemon 2/2", "status": "COMPLETED",
+         "conclusion": "CANCELLED", "html_url": _1074_url(_1074_VICTIM)},
+        {"name": "legs", "status": "COMPLETED",
+         "conclusion": "FAILURE", "html_url": _1074_url(_1074_AGG)},
+    ]
+
+
+def _1074_jobs():
+    """The run's job rows: one success, the 0-step victim, the derived
+    aggregator (a skipped row completes the real run but changes no
+    verdict, so it stays out of the replay)."""
+    return [
+        {"id": int(_1074_VICTIM), "name": "leg hscc_daemon 2/2",
+         "conclusion": "cancelled", "steps": []},
+        {"id": 159031581032, "name": "leg hscc-bootstrap",
+         "conclusion": "success", "steps": [{"name": "Checkout"}]},
+        {"id": int(_1074_AGG), "name": "legs", "conclusion": "failure",
+         "steps": [{"name": "Verdict", "conclusion": "failure"}]},
+    ]
+
+
+_1074_ANNOTATIONS = {
+    _1074_VICTIM: [
+        {"annotation_level": "failure", "title": "",
+         "message": "The job was not acquired by Runner of type hosted "
+                    "even after multiple attempts"},
+        {"annotation_level": "notice", "title": "",
+         "message": "Due to capacity constraints, jobs targeting macOS "
+                    "arm64 runners may experience longer queue times."},
+    ],
+    _1074_AGG: [
+        {"annotation_level": "failure", "title": "",
+         "message": "Process completed with exit code 1."},
+        {"annotation_level": "failure", "title": "",
+         "message": "a leg job was cancelled/timeout (matrix result "
+                    "abandoned) — no step reported; a capacity kill, not "
+                    "a test failure — re-run the leg"},
+    ],
+}
+
+
+def _drain_fn(cfg, state, gh, handed, logged):
+    def drain():
+        return mq._drain_waiting("alpha", cfg, state_path=state,
+                                 gh_runner=gh, git_runner=subprocess.run,
+                                 handback=_handback_recorder(handed),
+                                 log=lambda msg, *a, **k: logged.append(msg))
+    return drain
+
+
+def test_a_wait_list_capacity_kill_re_runs_instead_of_handing_back(tmp_path):
+    """1074 replay: a drain-confirmed red the probe attributes to runner
+    capacity RE-RUNS the victim job — no comment, no card hand-back."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    cfg = mq.project_config("alpha", registry_path=registry)
+    gh = FakeGh({9: {"headRefName": pair["branch"],
+                     "headRefOid": pair["head"]}},
+                rollup=_named_red("legs"),
+                head_check_runs=_1074_rows(),
+                run_jobs={_1074_RUN: _1074_jobs()},
+                annotations=_1074_ANNOTATIONS)
+    state = _state(tmp_path)
+    _park(state_path=state, project="alpha",
+          entries=[_waiting_entry(9, pair["branch"])])
+    handed, logged = [], []
+    drain = _drain_fn(cfg, state, gh, handed, logged)
+
+    drain()                       # tick 1: refreshed onto the current main
+    assert gh.updates == [9] and handed == []
+
+    drain()                       # tick 2: red again — but it is a kill
+    assert gh.reruns == [["gh", "run", "rerun", _1074_RUN, "--job",
+                          _1074_VICTIM, "--repo", str(pair["repo"])]], \
+        gh.reruns
+    assert handed == [] and gh.comments == []      # NOT the author's fault
+    assert any("capacity kill" in line for line in logged), logged
+    assert not any("handed back" in line for line in logged), logged
+    entry = _waiting(state, "alpha", 9)
+    assert entry["capacity_reruns"] == 1
+    assert entry["capacity_rerun_sha"] == pair["head"]
+    assert not entry.get("handed_back_main_sha")
+
+    drain()                       # try 2 on the SAME head, still bounded
+    assert len(gh.reruns) == 2
+    assert _waiting(state, "alpha", 9)["capacity_reruns"] == 2
+
+
+def test_wait_list_capacity_reruns_are_bounded_then_hand_back(tmp_path):
+    """3 re-runs on one head, then the hand-back proceeds — and says so."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    cfg = mq.project_config("alpha", registry_path=registry)
+    gh = FakeGh({9: {"headRefName": pair["branch"],
+                     "headRefOid": pair["head"]}},
+                rollup=_named_red("legs"),
+                head_check_runs=_1074_rows(),
+                run_jobs={_1074_RUN: _1074_jobs()},
+                annotations=_1074_ANNOTATIONS)
+    state = _state(tmp_path)
+    _park(state_path=state, project="alpha",
+          entries=[_waiting_entry(9, pair["branch"])])
+    handed, logged = [], []
+    drain = _drain_fn(cfg, state, gh, handed, logged)
+
+    drain()                                    # refresh
+    for _ in range(3):
+        drain()                                # three re-runs
+    assert len(gh.reruns) == 3 and handed == []
+    assert _waiting(state, "alpha", 9)["capacity_reruns"] == 3
+
+    drain()                                    # the cap is the cap
+    assert len(gh.reruns) == 3                 # never a 4th
+    assert len(handed) == 1 and len(gh.comments) == 1
+    body = gh.comments[0][-1]
+    assert "already spent 3/3 capacity re-run tries" in body
+    assert "Failing check(s): legs" in body
+    assert _waiting(state, "alpha", 9)["handed_back_main_sha"] == \
+        _origin_sha(pair)
+
+    drain()                                    # once per main sha
+    assert len(handed) == 1 and len(gh.reruns) == 3
+
+
+def test_a_genuine_or_unprovable_wait_red_still_hands_back(tmp_path):
+    """The probe never masks a real verdict: an OWN-answer failure
+    (probe []) and an unreadable run read (probe None) both hand back
+    with zero re-runs."""
+    genuine = _1074_jobs()
+    genuine[0] = {"id": int(_1074_VICTIM), "name": "leg hscc_daemon 2/2",
+                  "conclusion": "failure",
+                  "steps": [{"name": "Run tests", "conclusion": "failure"}]}
+    for pr_setup, jobs, anns in (
+            ("genuine", genuine,
+             {_1074_VICTIM: [{"annotation_level": "failure", "title": "",
+                              "message": "Process completed with exit "
+                                         "code 1."}]}),
+            ("unreadable", {(_1074_RUN): None}, {})):
+        tmp = tmp_path / pr_setup
+        tmp.mkdir()
+        pair = _repo_pair(tmp)
+        registry = _registry(tmp, pair["repo"], gates=["true"],
+                             gate_comments=True)
+        cfg = mq.project_config("alpha", registry_path=registry)
+        run_jobs = (None if pr_setup == "unreadable"
+                    else {_1074_RUN: jobs})
+        gh = FakeGh({9: {"headRefName": pair["branch"],
+                         "headRefOid": pair["head"]}},
+                    rollup=_named_red("legs"),
+                    head_check_runs=_1074_rows(),
+                    run_jobs=run_jobs or {},
+                    annotations=anns or {})
+        state = _state(tmp)
+        _park(state_path=state, project="alpha",
+              entries=[_waiting_entry(9, pair["branch"])])
+        handed, logged = [], []
+        drain = _drain_fn(cfg, state, gh, handed, logged)
+
+        drain()                                # refresh
+        drain()                                # red again, NOT a kill
+        assert gh.reruns == [], pr_setup
+        assert len(handed) == 1 and len(gh.comments) == 1, pr_setup
+        assert any("red-after-refresh" in line for line in logged)
+        assert not _waiting(state, "alpha", 9).get("capacity_reruns")
 
 
 def test_a_green_or_unmovable_waiting_pr_is_never_handed_back(tmp_path):

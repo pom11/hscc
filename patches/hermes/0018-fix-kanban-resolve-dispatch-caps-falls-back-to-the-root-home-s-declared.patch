@@ -1,0 +1,198 @@
+From 38136f2f1c23251a7e56615cc8c9f8c2f6e07f5e Mon Sep 17 00:00:00 2001
+From: pom11 <parsecoriginalmastercraft@gmail.com>
+Date: Fri, 25 Dec 2026 06:33:53 +0200
+Subject: [PATCH] fix(kanban): dispatch caps fall back to the ROOT home's
+ declared values
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Caps bound the HOST, but resolve_dispatch_caps read only the active home's
+config. A manual dispatch from a profile home that declares no caps
+resolved None (uncapped) while the root home declared
+kanban.max_in_progress — the 2026-12-25 host overload entered exactly
+this way: the cap CHECK was never skipped, the CONFIG was absent.
+
+Each cap now resolves home-first; a cap the home leaves undeclared falls
+back to the root home's EFFECTIVE-layer (declared-only, never
+DEFAULT_CONFIG) kanban section via ConfigStore.root(). An explicit home
+value always wins — including max_spawn: 0 (paused). An unreadable or
+guarded root home resolves {} and the call behaves exactly as before
+(fail-safe, 0009's law). default_assignee is routing, not a cap — it
+stays a per-home island.
+
+Tests: tests/hermes_cli/test_kanban_caps_root_fallback.py — red on the
+carrier stack at `assert None == 2`, green with the fix; the four
+must-not-change pins (home wins, zero pause, broken root, assignee)
+pass both before and after.
+---
+ hermes_cli/kanban_db_dispatch.py              | 51 ++++++++++-
+ .../test_kanban_caps_root_fallback.py         | 91 +++++++++++++++++++
+ 2 files changed, 137 insertions(+), 5 deletions(-)
+ create mode 100644 tests/hermes_cli/test_kanban_caps_root_fallback.py
+
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index daa9e4fe16e..2ac45528fcf 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -1928,14 +1928,55 @@ def _kanban_config() -> dict:
+     return section if isinstance(section, dict) else {}
+ 
+ 
++def _root_kanban_config() -> dict:
++    """The ``kanban`` section the ROOT home DECLARED, for cap keys this home leaves undeclared.
++
++    Caps bound the HOST, but every home has always read only its own config: a
++    dispatch from a profile declaring none resolved ``None`` (uncapped) even
++    while the root declared a cap — the 2026-12-25 host overload was exactly
++    that asymmetry. Only the EFFECTIVE layer counts (a root default is not a
++    declaration), and an unreadable or guarded root resolves ``{}`` —
++    fail-safe (0009's law), the call behaves exactly as before.
++    """
++    try:
++        from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
++        root = ConfigStore.root().read(
++            ConfigLayer.EFFECTIVE, on_error=OnReadError.RECOVER, readonly=True) or {}
++    except Exception:  # health: allow BLE001 -- a missing or guarded root home must not stop a dispatch
++        return {}
++    section = root.get("kanban")
++    return section if isinstance(section, dict) else {}
++
++
++def _declared_max_spawn(section: dict) -> Optional[int]:
++    raw = section.get("max_spawn")
++    return raw if type(raw) is int else None  # 0 pauses spawning, as the gateway reads it; a bool is a typo, not a cap
++
++
++def _declared_positive(section: dict, key: str) -> Optional[int]:
++    return _positive_int(section.get(key), 0) or None
++
++
+ def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
+-    """Configured ``dispatch_once`` caps (``None`` = uncapped) for every manual entry point (#143222)."""
++    """Configured ``dispatch_once`` caps (``None`` = uncapped) for every manual entry point (#143222).
++
++    Each cap resolves from this home's config; a cap it leaves undeclared falls
++    back to the root home's declared value (:func:`_root_kanban_config`) —
++    never the other way, an explicit home value always wins.
++    """
+     cfg = _kanban_config()  # explicit max_spawn (--max / ?max=) replaces kanban.max_spawn only
+-    if max_spawn is None and type(raw_spawn := cfg.get("max_spawn")) is int:
+-        max_spawn = raw_spawn  # 0 pauses spawning, as the gateway reads it; a bool is a typo, not a cap
++    root = _root_kanban_config()
++    if max_spawn is None:
++        declared = _declared_max_spawn(cfg)
++        max_spawn = declared if declared is not None else _declared_max_spawn(root)
++    home_global = _declared_positive(cfg, "max_in_progress")
++    home_profile = _declared_positive(cfg, "max_in_progress_per_profile")
+     return {"max_spawn": max_spawn,
+-            "max_in_progress": resolve_max_in_progress(_positive_int(cfg.get("max_in_progress"), 0) or None),
+-            "max_in_progress_per_profile": _positive_int(cfg.get("max_in_progress_per_profile"), 0) or None,
++            "max_in_progress": resolve_max_in_progress(
++                home_global if home_global is not None
++                else _declared_positive(root, "max_in_progress")),
++            "max_in_progress_per_profile": home_profile if home_profile is not None
++            else _declared_positive(root, "max_in_progress_per_profile"),
+             "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None}
+ 
+ 
+diff --git a/tests/hermes_cli/test_kanban_caps_root_fallback.py b/tests/hermes_cli/test_kanban_caps_root_fallback.py
+new file mode 100644
+index 00000000000..b85ffff050f
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_caps_root_fallback.py
+@@ -0,0 +1,91 @@
++"""Dispatch caps fall back to the ROOT home's declared values when the profile home declares none.
++
++Caps bound the HOST, but each home has always read only its own ``config.yaml``.
++The 2026-12-25 host overload was a manual dispatch from a profile home that
++declares no caps: ``resolve_dispatch_caps`` honestly resolved ``None``
++(uncapped) while the root home declared ``kanban.max_in_progress`` — the
++profiles-are-islands rule met host-sized resources and lost. A dispatch from a
++profile path must never resolve uncapped while the ROOT declares a cap.
++
++Fails safe (0009's law): the fallback only fires for keys the home does not
++declare; an explicit home value — including ``max_spawn: 0`` (paused) — always
++wins, and an unreadable root config resolves the call exactly as before
++rather than raising.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db_dispatch as kbd
++
++_ROOT_CAPS = "kanban:\n  max_spawn: 2\n  max_in_progress: 2\n  max_in_progress_per_profile: 2\n"
++
++
++@pytest.fixture
++def homes(tmp_path, monkeypatch):
++    """Root home + one profile home; HERMES_HOME at the profile, as a dispatched session has it."""
++    root = tmp_path / ".hermes"
++    profile = root / "profiles" / "eng"
++    profile.mkdir(parents=True)
++    monkeypatch.setenv("HERMES_HOME", str(profile))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    return root, profile
++
++
++def _write(path: Path, text: str) -> None:
++    path.joinpath("config.yaml").write_text(text)
++
++
++def test_root_declared_caps_apply_when_profile_declares_none(homes):
++    root, profile = homes
++    _write(root, _ROOT_CAPS)
++    _write(profile, "model: some-model\n")  # no kanban section at all
++
++    caps = kbd.resolve_dispatch_caps()
++    assert caps["max_spawn"] == 2
++    assert caps["max_in_progress"] == 2
++    assert caps["max_in_progress_per_profile"] == 2
++
++
++def test_profile_declared_caps_win_over_root(homes):
++    root, profile = homes
++    _write(root, _ROOT_CAPS)
++    _write(profile, "kanban:\n  max_in_progress: 5\n  max_in_progress_per_profile: 1\n")
++
++    caps = kbd.resolve_dispatch_caps()
++    assert caps["max_in_progress"] == 5
++    assert caps["max_in_progress_per_profile"] == 1
++
++
++def test_explicit_zero_pause_in_profile_survives_root_cap(homes):
++    """``max_spawn: 0`` means PAUSED — a declared 0 is never "absent"."""
++    root, profile = homes
++    _write(root, _ROOT_CAPS)
++    _write(profile, "kanban:\n  max_spawn: 0\n")
++
++    caps = kbd.resolve_dispatch_caps()
++    assert caps["max_spawn"] == 0
++
++
++def test_unreadable_root_config_fails_safe(homes):
++    """A broken ROOT config must not raise from a dispatch — it resolves as if absent."""
++    root, profile = homes
++    _write(root, "kanban: [unclosed\n")
++    _write(profile, "model: some-model\n")
++
++    caps = kbd.resolve_dispatch_caps()  # must not raise
++    assert caps["max_spawn"] is None
++    assert caps["max_in_progress_per_profile"] is None
++
++
++def test_default_assignee_is_a_preference_not_a_cap(homes):
++    """Only the caps fall back — assignee routing stays a per-home island."""
++    root, profile = homes
++    _write(root, "kanban:\n  default_assignee: reviewer\n")
++    _write(profile, "model: some-model\n")
++
++    caps = kbd.resolve_dispatch_caps()
++    assert caps["default_assignee"] is None
+-- 
+2.54.0 (Apple Git-157)
+

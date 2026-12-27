@@ -109,6 +109,58 @@ def _spawn_guard():
         unguard()
 
 
+def _load_kanban_seal():
+    """Load the repo-root ``kanban_seal.py`` — one source, one instance.
+
+    Deliberately NOT on any sys.path (a repo root on sys.path would shadow
+    ``scripts``/``tests`` names for every leg), so it is loaded by absolute
+    path under the SHARED ``sys.modules["hscc_kanban_seal"]`` key — the
+    same recipe as ``_load_spawn_guard`` above; two loads would mean two
+    ``KanbanLiveRootRefusal`` classes and a pin's ``pytest.raises`` would
+    miss the raised one.
+    """
+    import sys
+
+    if "hscc_kanban_seal" not in sys.modules:
+        path = Path(__file__).resolve().parent / "kanban_seal.py"
+        spec = importlib.util.spec_from_file_location("hscc_kanban_seal", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"kanban_seal.py not loadable at {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["hscc_kanban_seal"] = mod       # first, for self-imports
+        spec.loader.exec_module(mod)
+    return sys.modules["hscc_kanban_seal"]
+
+
+
+@pytest.fixture(autouse=True)
+def _kanban_seal():
+    """Seal the two REAL kanban create doors for one test (every leg).
+
+    Wraps ``subprocess.Popen`` (the door a ``hermes kanban … create``
+    subprocess goes through, rules read the CHILD env it would inherit) and
+    ``sqlite3.connect`` (the door a direct board write materializes
+    through — ``hermes_cli.kanban_db`` or otherwise), raising
+    ``KanbanLiveRootRefusal`` BEFORE the fork / BEFORE the connect when the
+    attempt resolves under the LIVE Hermes root.
+
+    INCIDENT CLASS (15 ``cap-gate-*`` cards from one unsealed card-rig run):
+    the reactive guards only bite when their patched primitive is the one
+    used; this is the proactive clause, installed over the real paths
+    instead of a test-local stand-in. Definition order matters and is
+    pinned by ``hscc_daemon/tests/test_kanban_seal_refusal_t_07048a53.py``:
+    this fixture sits directly after ``_spawn_guard`` so the two Popen
+    wrappers stack kanban-seal-outer, spawn-guard-inner — the rule sets are
+    disjoint by argv family, so stacking order only decides which guard
+    reads a spawn first, never whether the other one runs.
+    """
+    unguard = _load_kanban_seal().install()
+    try:
+        yield
+    finally:
+        unguard()
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_collect_directory(path, parent):
     """Collect a non-importable-named payload dir as a plain directory.

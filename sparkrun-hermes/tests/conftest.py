@@ -90,6 +90,41 @@ def _spawn_guard_live():
         _unguard()
 # --- end RT-10 spawn guard --------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# RT-10's kanban twin: hermetic-seal re-install for THIS leg — same
+# shadowing hazard, same symmetric idempotence as the spawn guard above.
+# ---------------------------------------------------------------------------
+
+_KANBAN_SEAL_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
+    "kanban_seal.py")
+
+
+def _load_kanban_seal():
+    """Repo-root ``kanban_seal.py`` under the SHARED sys.modules key — the
+    root conftest's recipe; two loads = two refusal classes = missed pins."""
+    if "hscc_kanban_seal" not in sys.modules:
+        _spec = _spawn_guard_ilu.spec_from_file_location(
+            "hscc_kanban_seal", _KANBAN_SEAL_PATH)
+        if _spec is None or _spec.loader is None:
+            raise ImportError(
+                f"kanban_seal.py not loadable at {_KANBAN_SEAL_PATH}")
+        _mod = _spawn_guard_ilu.module_from_spec(_spec)
+        sys.modules["hscc_kanban_seal"] = _mod      # first, for self-imports
+        _spec.loader.exec_module(_mod)
+    return sys.modules["hscc_kanban_seal"]
+
+
+@pytest.fixture(autouse=True)
+def _kanban_seal_live():
+    """Seal the two real kanban create doors for every test on THIS leg."""
+    _unguard = _load_kanban_seal().install()
+    try:
+        yield
+    finally:
+        _unguard()
+# --- end kanban seal --------------------------------------------------------
+
 
 @pytest.fixture(autouse=True)
 def _fence_sparkrun_argv(monkeypatch):

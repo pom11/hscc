@@ -331,14 +331,19 @@ def render_monitor(console: Console, result: dict) -> int:
         # Same view as `--live`, one frame. Token rates need two samples, so
         # the snapshot shows load (running/waiting/KV) and '-' for tok/s.
         from hscc_daemon import cluster_live
+        from hscc_daemon import gpu_low_power_wedge as _gw
         poller = cluster_live.ServingPoller()
         try:
             rows = poller.poll()
         finally:
             poller.close()
+        # One snapshot render = one wedge-stamp read (same rule as the
+        # overlay above): the wedge a `hscc cluster monitor` run is meant
+        # to surface would otherwise be the one thing the pass never reads.
         console.print(cluster_live.render(data, rows, None, poller.proxy_error,
                                           snapshot=True, width=console.width,
-                                          pauses=pause_overlay()))
+                                          pauses=pause_overlay(),
+                                          wedge=_gw.read_wedge_state()))
         return 0
     if isinstance(data, dict):
         table = theme.make_table("cluster monitor")

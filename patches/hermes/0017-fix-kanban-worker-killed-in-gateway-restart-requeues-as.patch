@@ -1,0 +1,447 @@
+From 5911fa7ee79fff8fdb032ac07c20da6704af0d01 Mon Sep 17 00:00:00 2001
+From: pom11 <parsecoriginalmastercraft@gmail.com>
+Date: Thu, 24 Dec 2026 18:56:25 +0200
+Subject: [PATCH] fix(kanban): a worker killed in a gateway restart returns to
+ ready, not gave_up
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A guard- or operator-initiated gateway restart SIGTERMs the workers it
+owns; the next dispatcher tick booked each death as a plain crashed run
+and charged consecutive_failures. A card already at the breaker limit
+flipped to blocked + gave_up for an expected operational event.
+
+- gateway.status: new .gateway-restart.json marker — written beside every
+  planned stop (write_planned_stop_marker), never consumed, reader-side
+  TTL only — so the cause is knowable AFTER the bounce (the planned-stop
+  marker is consumed by the dying gateway and has a 60s TTL). External
+  restart paths that bypass the planned-stop request must call
+  write_gateway_restart_marker directly before the kill.
+- kanban_db_dispatch: the crash sweep reads the marker once per tick; a
+  PLAIN-crash kill under a fresh marker (< 30 min) rebooks as a
+  gateway_restart requeue — source phase restored, named
+  last_failure_error, run outcome + event kind gateway_restart — and
+  never enters crash_details, so consecutive_failures, the breaker, the
+  systemic trip and _record_task_failure cannot see it: gave_up is
+  structurally impossible for this class. Worker-side verdicts
+  (rate_limited, clean-exit protocol violation, terminal_provider)
+  outrank the marker.
+
+GATE (red on base, green here): 7 tests — marker write/read/expiry,
+requeue without counting, no-marker and stale-marker still count,
+at-the-limit never gave_up, quota wall outranks the marker.
+
+Carrier patch 0014 (HSCC). Card t_6078833f.
+---
+ gateway/status.py                             |  52 ++++-
+ hermes_cli/kanban_db_dispatch.py              |  61 ++++-
+ .../test_kanban_gateway_restart_requeue.py    | 210 ++++++++++++++++++
+ 3 files changed, 319 insertions(+), 4 deletions(-)
+ create mode 100644 tests/hermes_cli/test_kanban_gateway_restart_requeue.py
+
+diff --git a/gateway/status.py b/gateway/status.py
+index 1cc8949ecd2..1981429efc5 100644
+--- a/gateway/status.py
++++ b/gateway/status.py
+@@ -1569,6 +1569,54 @@ def _get_planned_stop_marker_path() -> Path:
+     return _get_process_hermes_home() / _PLANNED_STOP_MARKER_FILENAME
+ 
+ 
++# ── gateway restart marker (survives the restart it records) ──────────────────
++# The planned-stop marker above is CONSUMED by the dying gateway and carries a
++# 60 s TTL, so after a stop/restart nothing on disk says why the gateway's
++# children died. The kanban dispatcher reclaims workers killed in a gateway
++# restart; to book them as an expected operational event instead of a worker
++# failure, it needs a record that outlives the restart. This marker is written
++# beside every planned stop, never consumed, and expires reader-side only.
++_GATEWAY_RESTART_MARKER_FILENAME = ".gateway-restart.json"
++
++
++def _get_gateway_restart_marker_path() -> Path:
++    return _get_process_hermes_home() / _GATEWAY_RESTART_MARKER_FILENAME
++
++
++def write_gateway_restart_marker(target_pid: int, reason: str = "planned gateway stop/restart") -> bool:
++    """Record that ``target_pid`` is being intentionally stopped, for readers that start AFTER the
++    restart (unlike the planned-stop marker, this one is never consumed). Writers other than
++    ``write_planned_stop_marker`` — an authorized external supervisor restart that bypasses the
++    planned-stop request — must call this directly, before the kill, so the cause stays knowable."""
++    return _write_marker(_get_gateway_restart_marker_path(), {
++        "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
++        "stopper_pid": os.getpid(), "written_at": _utc_now_iso(), "reason": reason,
++    })
++
++
++def gateway_restart_reason_within(ttl_s: int) -> Optional[str]:
++    """Reason from a gateway restart marker written within ``ttl_s`` seconds, else None.
++    Malformed or expired markers are unlinked here (they describe an event that can no longer
++    explain anything); a fresh marker is left in place — expiry, not consumption, retires it."""
++    path = _get_gateway_restart_marker_path()
++    record = _read_json_file(path)
++    if not record:
++        if path.exists() and path.stat().st_size > 0:
++            _unlink_quietly(path)  # unparseable garbage parses to nothing forever
++        return None
++    written_at = record.get("written_at") or ""
++    try:
++        age = (datetime.now(UTC) - datetime.fromisoformat(written_at)).total_seconds()
++    except (TypeError, ValueError):
++        _unlink_quietly(path)
++        return None
++    if age < 0 or age > ttl_s:
++        _unlink_quietly(path)
++        return None
++    reason = record.get("reason") or "planned gateway stop/restart"
++    return f"{reason} at {written_at}"
++
++
+ def _marker_is_stale(written_at: str, ttl_s: int) -> bool:
+     try:
+         age = datetime.now(UTC) - datetime.fromisoformat(written_at)
+@@ -1858,10 +1906,12 @@ def write_planned_stop_marker(target_pid: int) -> bool:
+     """Record that ``target_pid`` is being stopped intentionally: unexpected SIGTERM exits non-zero
+     so service managers revive the gateway; the CLI writes this first so a deliberate stop exits
+     cleanly."""
+-    return _write_marker(_get_planned_stop_marker_path(), {
++    planned_ok = _write_marker(_get_planned_stop_marker_path(), {
+         "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
+         "stopper_pid": os.getpid(), "written_at": _utc_now_iso(),
+     })
++    write_gateway_restart_marker(target_pid)  # companion only; must never fail the stop request
++    return planned_ok
+ 
+ 
+ _PLANNED_STOP_MUTEX_WAIT_S = 2.0
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index 2ed521f7e77..3c9aa431b6f 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -1028,11 +1028,18 @@ class _DeadWorker:
+     terminal_provider: bool = False
+     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
+     credential/model — trips the breaker on this first occurrence."""
++    restart_requeued: bool = False
++    """Killed while a gateway restart marker was fresh: an expected operational
++    event, not a worker failure — returns to the source phase and NEVER reaches
++    :func:`_record_task_failure`, so it cannot count or trip toward ``gave_up``."""
+ 
+     @property
+     def run_outcome(self) -> str:
+-        # A rate-limited requeue is recorded as ``rate_limited`` so board history
+-        # doesn't show a phantom crash for a quota wall.
++        # A restart requeue books as ``gateway_restart`` and a rate-limited requeue
++        # as ``rate_limited`` so board history doesn't show a phantom crash for an
++        # operational event or a quota wall.
++        if self.restart_requeued:
++            return "gateway_restart"
+         return "rate_limited" if self.rate_limited else "crashed"
+ 
+ 
+@@ -1132,6 +1139,7 @@ class _CrashSweep:
+ 
+     crashed: list[str] = field(default_factory=list)
+     rate_limited: list[str] = field(default_factory=list)
++    restart_requeued: list[str] = field(default_factory=list)
+     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
+     # ``_record_task_failure`` (needs its own write_txn).
+     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
+@@ -1140,9 +1148,43 @@ class _CrashSweep:
+     exited_hook_payloads: list[dict] = field(default_factory=list)
+ 
+ 
++#: How long after a gateway restart a plain crash kill is still attributed to it.
++#: A worker SIGTERM'd by the restart dies within seconds of the marker; this
++#: covers a slow service bounce, while a stale marker can never excuse a genuine
++#: crash from hours later.
++_GATEWAY_RESTART_ATTRIBUTION_WINDOW_S = 1800
++
++
++def _restart_reason_for_sweep() -> Optional[str]:
++    """A fresh gateway restart marker's reason, read ONCE per sweep so every dead
++    worker on a mid-restart tick is judged by the same reading. None = no restart
++    in flight (or the marker cannot be read) and the sweep books plain crashes."""
++    try:
++        from gateway.status import gateway_restart_reason_within
++        return gateway_restart_reason_within(_GATEWAY_RESTART_ATTRIBUTION_WINDOW_S)
++    except Exception:  # health: allow BLE001 -- an unreadable marker must never void the reclaim sweep; workers just book as plain crashes
++        return None
++
++
++def _reattribute_to_gateway_restart(dead: _DeadWorker, restart_reason: str) -> _DeadWorker:
++    """Book a plain-crash kill as a gateway-restart requeue: an expected
++    operational event, not a worker failure. Everything else about the reclaim is
++    unchanged (source phase restored, claim released); only the breaker is kept
++    off this class — the caller excludes it from ``crash_details``."""
++    dead.restart_requeued = True
++    dead.event_kind = "gateway_restart"
++    dead.event_payload["gateway_restart"] = restart_reason
++    dead.error_text = (
++        "gateway restart: worker killed while the gateway was being restarted — "
++        "requeued without counting a failure. " + dead.error_text
++    )
++    return dead
++
++
+ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
+     """Release every host-local ``running`` task whose worker PID is dead."""
+     sweep = _CrashSweep()
++    restart_reason = _restart_reason_for_sweep()
+     with _kb.write_txn(conn):
+         rows = conn.execute(
+             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+@@ -1172,6 +1214,15 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
+             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
+             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+             apply_attempt_note(conn, row["id"], pid, dead)
++            if (
++                restart_reason
++                and not (dead.rate_limited or dead.protocol_violation or dead.terminal_provider)
++            ):
++                # A plain-crash booking while a gateway restart was just requested: the
++                # kill came from the restart, not from the task. Worker-side verdicts
++                # (quota wall, clean-exit protocol violation, terminal provider error)
++                # outrank the marker and keep their own bookings.
++                dead = _reattribute_to_gateway_restart(dead, restart_reason)
+             retry_status = _kb._retry_status_for_run(conn, row["id"])
+             dead.event_payload["retry_status"] = retry_status
+             cur = conn.execute(
+@@ -1200,7 +1251,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
+                 "outcome": dead.run_outcome,
+                 "retry_status": retry_status,
+             })
+-            if dead.rate_limited or dead.protocol_violation:
++            if dead.rate_limited or dead.protocol_violation or dead.restart_requeued:
+                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
+                 # for the board UI and the retry worker (``check_respawn_guard``
+                 # judges a rate-limited run by its outcome, not this text); a
+@@ -1212,6 +1263,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
+                 )
+             if dead.rate_limited:
+                 sweep.rate_limited.append(row["id"])
++            elif dead.restart_requeued:
++                # Never enters ``crash_details``: the breaker and the systemic-error
++                # trip cannot see this class, so a restart can never reach ``gave_up``.
++                sweep.restart_requeued.append(row["id"])
+             else:
+                 sweep.crashed.append(row["id"])
+                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+diff --git a/tests/hermes_cli/test_kanban_gateway_restart_requeue.py b/tests/hermes_cli/test_kanban_gateway_restart_requeue.py
+new file mode 100644
+index 00000000000..6a8ec60de10
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_gateway_restart_requeue.py
+@@ -0,0 +1,210 @@
++"""Tests: a worker killed while a gateway restart marker is fresh returns to its
++source phase as a ``gateway_restart`` requeue — never a counted failure, never
++``gave_up``.
++
++A guard- or operator-initiated gateway restart SIGTERMs the workers it owns.
++Before this, the next dispatcher tick reclaimed each of them as a plain
++``crashed`` run and charged ``consecutive_failures``; a card already at the
++breaker limit flipped to ``blocked`` + ``gave_up`` for an expected operational
++event. The restart now leaves a marker that survives the bounce
++(``gateway.status.write_gateway_restart_marker``, written beside every planned
++stop and consumed by nobody — reader-side TTL only); the crash sweep attributes
++a plain-crash kill to a fresh marker and books it like the rate-limited class:
++back to the source phase, named reason on the card, breaker untouched.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++from datetime import UTC, datetime, timedelta
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli import kanban_db_dispatch as kbd
++
++
++@pytest.fixture
++def kanban_home(tmp_path, monkeypatch):
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
++    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    db_path = kb.kanban_db_path(board="default")
++    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
++    kb.init_db()
++    return home
++
++
++@pytest.fixture
++def conn(kanban_home):
++    with kbc.connect() as c:
++        yield c
++
++
++def _dead_worker(conn, tid):
++    """Claim ``tid`` and attach a PID that is provably dead (reaped child)."""
++    host = kb._claimer_id().split(":", 1)[0]
++    kb.claim_task(conn, tid, claimer=f"{host}:w")
++    dead = subprocess.Popen(["true"])
++    dead.wait()
++    kbd._set_worker_pid(conn, tid, dead.pid)
++    return dead.pid
++
++
++def _write_restart_marker(written_at: str | None = None) -> Path:
++    from gateway.status import _get_gateway_restart_marker_path
++
++    path = _get_gateway_restart_marker_path()
++    payload = {
++        "target_pid": os.getpid(), "target_start_time": None,
++        "stopper_pid": os.getpid(), "reason": "guard-initiated gateway restart",
++    }
++    payload["written_at"] = written_at or datetime.now(UTC).isoformat()
++    path.write_text(json.dumps(payload), encoding="utf-8")
++    return path
++
++
++def _events(conn, tid):
++    return [r["kind"] for r in conn.execute(
++        "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,)
++    ).fetchall()]
++
++
++def _last_run(conn, tid):
++    return conn.execute(
++        "SELECT outcome, error FROM task_runs WHERE task_id = ? "
++        "AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1", (tid,)
++    ).fetchone()
++
++
++# ── marker writer (gateway.status) ───────────────────────────────────────────
++
++def test_planned_stop_also_writes_surviving_restart_marker(kanban_home):
++    from gateway.status import (
++        _get_gateway_restart_marker_path, _get_planned_stop_marker_path,
++        gateway_restart_reason_within, write_planned_stop_marker,
++    )
++
++    assert write_planned_stop_marker(os.getpid()) is True
++    assert _get_planned_stop_marker_path().exists()  # existing behaviour intact
++    marker = _get_gateway_restart_marker_path()
++    assert marker.exists()  # the new survivor, written beside it
++    reason = gateway_restart_reason_within(1800)
++    assert reason and "planned gateway stop/restart" in reason
++
++
++def test_expired_or_malformed_marker_is_none_and_swept(kanban_home):
++    from gateway.status import gateway_restart_reason_within
++
++    stale = _write_restart_marker(
++        written_at=(datetime.now(UTC) - timedelta(hours=2)).isoformat())
++    assert gateway_restart_reason_within(1800) is None
++    assert not stale.exists()  # an expired marker describes nothing any more
++
++    stale.write_text("not json", encoding="utf-8")
++    assert gateway_restart_reason_within(1800) is None
++    assert not stale.exists()
++
++
++# ── consumer (crash sweep) ───────────────────────────────────────────────────
++
++def test_plain_crash_under_fresh_marker_requeues_without_counting(conn):
++    tid = kb.create_task(conn, title="died in restart", assignee="w")
++    _dead_worker(conn, tid)
++    _write_restart_marker()
++
++    kbd.detect_crashed_workers(conn)
++
++    task = conn.execute(
++        "SELECT status, consecutive_failures, last_failure_error FROM tasks WHERE id = ?",
++        (tid,),
++    ).fetchone()
++    assert task["status"] == "ready"
++    assert task["consecutive_failures"] == 0
++    assert "gateway restart" in task["last_failure_error"]
++    run = _last_run(conn, tid)
++    assert run["outcome"] == "gateway_restart"
++    kinds = _events(conn, tid)
++    assert "gateway_restart" in kinds
++    assert "crashed" not in kinds
++    assert tid not in kbd.detect_crashed_workers._last_auto_blocked
++
++
++def test_no_marker_still_books_a_counted_crash(conn):
++    tid = kb.create_task(conn, title="genuine crash", assignee="w")
++    _dead_worker(conn, tid)
++
++    kbd.detect_crashed_workers(conn)
++
++    task = conn.execute(
++        "SELECT consecutive_failures FROM tasks WHERE id = ?", (tid,)
++    ).fetchone()
++    assert task["consecutive_failures"] == 1
++    assert "crashed" in _events(conn, tid)
++    assert _last_run(conn, tid)["outcome"] == "crashed"
++
++
++def test_stale_marker_still_books_a_counted_crash(conn):
++    tid = kb.create_task(conn, title="hours-later crash", assignee="w")
++    _dead_worker(conn, tid)
++    _write_restart_marker(
++        written_at=(datetime.now(UTC) - timedelta(hours=2)).isoformat())
++
++    kbd.detect_crashed_workers(conn)
++
++    task = conn.execute(
++        "SELECT consecutive_failures FROM tasks WHERE id = ?", (tid,)
++    ).fetchone()
++    assert task["consecutive_failures"] == 1
++    assert _last_run(conn, tid)["outcome"] == "crashed"
++
++
++def test_restart_requeue_at_the_breaker_limit_never_reaches_gave_up(conn):
++    """The card's whole point: a card AT the trip threshold does not flip."""
++    tid = kb.create_task(conn, title="at the limit", assignee="w")
++    conn.execute(
++        "UPDATE tasks SET consecutive_failures = ? WHERE id = ?",
++        (kb.DEFAULT_FAILURE_LIMIT, tid),
++    )
++    _dead_worker(conn, tid)
++    _write_restart_marker()
++
++    kbd.detect_crashed_workers(conn)
++    kb.recompute_ready(conn)  # the path that would auto-resume/recheck a tripped card
++
++    task = conn.execute(
++        "SELECT status, consecutive_failures FROM tasks WHERE id = ?", (tid,)
++    ).fetchone()
++    assert task["status"] == "ready"
++    assert task["consecutive_failures"] == kb.DEFAULT_FAILURE_LIMIT  # not incremented
++    kinds = _events(conn, tid)
++    assert "gave_up" not in kinds
++    assert "blocked" not in kinds
++
++
++def test_worker_self_classification_outranks_the_marker(conn, monkeypatch):
++    """A worker that classified its own death (quota wall) keeps its booking even
++    when a restart marker is fresh — the marker only explains PLAIN crashes."""
++    tid = kb.create_task(conn, title="quota wall during restart", assignee="w")
++    _dead_worker(conn, tid)
++    _write_restart_marker()
++
++    def fake(p, claimer, exit_code=None, *, task_id=None, board=None):
++        return kbd._DeadWorker(
++            "rate_limited", 75, "pid p exited rate-limited (quota wall)",
++            "rate_limited", {"pid": p, "claimer": claimer}, rate_limited=True,
++        )
++
++    monkeypatch.setattr(kbd, "_classify_dead_worker", fake)
++    kbd.detect_crashed_workers(conn)
++
++    run = _last_run(conn, tid)
++    assert run["outcome"] == "rate_limited"
++    assert "gateway_restart" not in _events(conn, tid)
+-- 
+2.54.0 (Apple Git-157)
+
