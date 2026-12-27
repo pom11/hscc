@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
-## [2.23.0] - 2026-12-27
+## [2.23.0] - 2026-12-28
 
 ### Added
 - **`doctor` row: kanban dispatch caps synced to every profile.** The
