@@ -66,6 +66,27 @@ def test_per_env_install_failure_still_warns_not_dies():
     assert any("memory provider" in ln for ln in warn_calls)
 
 
+def test_unmanaged_hermes_is_a_named_warn_with_guidance_not_a_die():
+    """t_5618ce8a: an older/hand-made Hermes has no managed launcher at all;
+    that user runs bootstrap to UPDATE hscc. The stage must match the
+    module's second name, warn (memory off + how to get managed), and never
+    die on it — a die here kills every later stage for a user whose install
+    was never pm-managed to begin with."""
+    body = _stage_body()
+    assert ems.NOT_MANAGED_ERROR in body, \
+        "the stage must match the module's named unmanaged-install error"
+    die_calls = [ln for ln in body.splitlines() if re.search(r"\bdie\b", ln)]
+    assert all(ems.NOT_MANAGED_ERROR not in ln for ln in die_calls), \
+        "die may fire ONLY on the managed-but-unresolvable class"
+    warn_calls = [ln for ln in body.splitlines() if re.search(r"\bwarn\b", ln)]
+    named = [ln for ln in warn_calls if ems.NOT_MANAGED_ERROR in ln]
+    assert named, "the unmanaged class must be a WARN naming the token"
+    joined = "\n".join(named).lower()
+    assert "memory" in joined, "the warning must say memory is off"
+    assert "install.sh" in joined, \
+        "the warning must name the move-to-managed command (quick-install)"
+
+
 def test_dry_run_branch_only_plans():
     body = _stage_body()
     dry = re.search(r"if \$DRY_RUN; then\n(.*?)\nelif", body, re.S)
