@@ -90,13 +90,18 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
    `install_gpu_clock_cap.py --uninstall --apply --hosts ...`). The default is
    a read-only plan; only `--apply` writes. Doctor check:
    `GPU clock cap (node-recovery)`.
-4d. **Install: node clock guard** — `install_node_clock_guard.py` keeps the
-   node clock source deterministic: **chrony owns system time** (installed,
+4d. **Install: node clock guard** — `install_node_clock_guard.py` applies
+   ONLY on nodes whose GPU name (`nvidia-smi`) contains **GB10**; any other
+   name, or no GPU name at all, reports `not needed` and is left completely
+   untouched (the gate is the node script's own first step in every mutating
+   mode). On a GB10 node it keeps the node clock source deterministic:
+   **chrony owns system time** (installed,
    enabled, active), `systemd-timesyncd` is **disabled and masked** (a merely
    disabled timesyncd is D-Bus-activatable), and **no active `rtcsync`
    directive survives** in the chrony conf — on GB10 a kernel write to the
-   hardware clock can hang the power controller and leave the GPU stuck at
-   500-850 MHz. Detection is a scan of the effective conf, not a byte-compare
+   hardware clock may hang the power controller and leave the GPU stuck at
+   500-850 MHz (NVIDIA has not published the cause). Detection is a scan of
+   the effective conf, not a byte-compare
    against our files: a node guarded **by hand** scans clean and is a
    zero-write, zero-mutation no-op (that is the fleet's current state). The
    managed drop-in `/etc/chrony/conf.d/99-hscc-clock-guard.conf` (comment-only,

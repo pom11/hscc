@@ -749,17 +749,21 @@ else
   [ "$GC_RC" -ne 0 ] && warn "GPU clock cap NOT verified on every node (rc=$GC_RC); see the doctor check 'GPU clock cap (node-recovery)'"
 fi
 
-hdr "Install: node clock guard (rtcsync off — GB10 RTC writes hang the power controller)"
-# Keeps the node clock source deterministic: chrony owns system time
+hdr "Install: node clock guard (rtcsync off on GB10 — RTC writes may hang the power controller)"
+# Applies ONLY on GB10: the node script checks its GPU name (nvidia-smi) and
+# reports not-needed on any other name — hscc is public and other machines are
+# not this defect class; nothing is touched on them. On a GB10 node the stage
+# keeps the node clock source deterministic: chrony owns system time
 # (installed/enabled/active), systemd-timesyncd is disabled AND masked (a
 # merely-disabled timesyncd is D-Bus-activatable), and no ACTIVE rtcsync
 # directive survives in the chrony conf — a kernel write to the hardware
-# clock can hang the GB10 power controller and leave the GPU stuck at
-# 500-850 MHz. Detection is a scan, not a byte-compare: a node guarded by
-# hand scans clean and is a zero-write no-op. sudo -n on the node;
+# clock may hang the GB10 power controller and leave the GPU stuck at
+# 500-850 MHz (NVIDIA has not published the cause). Detection is a scan, not
+# a byte-compare: a node guarded by hand scans clean and is a zero-write
+# no-op. sudo -n on the node;
 # transport = the sparkrun bridge. Non-fatal, never silently green: the
 # doctor check 'node clock guard (node-recovery)' stays red until every
-# node reads back guarded.
+# node reads back guarded (or honestly not-needed on a non-GB10 GPU name).
 # Opt-out: node_recovery.clock_guard=false in ~/.hscc/cluster.json (does NOT
 # undo an applied guard). Rollback: install_node_clock_guard.py --uninstall
 # --apply --hosts ... (drop-in removed, timesyncd restored, chrony disabled;
