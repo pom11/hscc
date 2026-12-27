@@ -558,6 +558,28 @@ def test_end_image_url_on_unsupported_model_is_descriptive_error(plugin, fake_se
     assert not fake_server.create_calls
 
 
+def test_end_image_url_on_default_model_refuses_without_model_kwarg(plugin, fake_server):
+    """t_b3f330b8 arm (b), the DEFAULT leg: a caller who never passes ``model=``
+    on the shipped default deployment (empty video_gen config => Wan2.2, ruling:
+    default stays first-tier) gets the same descriptive refusal, and it names
+    the model it RESOLVED. The request-time check runs against the resolved id,
+    not against the family table, so the guard holds on the path real traffic
+    takes when an operator leaves the config at its default."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg()  # empty config: the resolution chain ends at DEFAULT_MODEL
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("a cat",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert res["model"] == "Wan2.2-T2V-A14B"
+    assert "fl2va" in res["error"] and "Wan2.2-T2V-A14B" in res["error"]
+    assert not fake_server.create_calls
+
+
 def test_end_image_url_respects_config_deny(plugin, fake_server):
     """A licence denial is effective at request time too: the served id ships
     True via the family row but the operator override says False => refused."""
