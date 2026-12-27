@@ -56,10 +56,27 @@ must keep both branches until the SDK grows a kanban service.
 
 | Site | Import | v1.1.1 | hermes_sdk v1.1.1 replacement | Action |
 |---|---|---|---|---|
-| `__init__.py:38` | `from agent.video_gen_provider import` `VideoGenProvider`, `error_response`, `success_response`, `save_url_video`, `save_bytes_video`, `COMMON_ASPECT_RATIOS` | all six resolve | **partial** — `hermes_sdk.providers` re-exports `VideoGenProvider`, `error_response`, `save_url_video` (probe: importable); `success_response`, `save_bytes_video`, `COMMON_ASPECT_RATIOS` are **not** exported at v1.1.1 (probe: `NOATTR`) | move the three covered symbols to `hermes_sdk.providers`; request the missing three as upstream exports |
+| `__init__.py:38` | `from agent.video_gen_provider import` `VideoGenProvider`, `error_response`, `success_response`, `save_url_video`, `save_bytes_video`, `COMMON_ASPECT_RATIOS` | all six resolve | **partial** — `hermes_sdk.providers` exports `VideoGenProvider`, `save_url_video`, `video_error` (= video `error_response`), `video_result` (= `success_response`) — probe: importable. The bare `error_response` *is* importable but binds a **different function** (`agent.image_gen_provider.error_response`) — do not port video code to it. `save_bytes_video`, `COMMON_ASPECT_RATIOS` are **not** exported at v1.1.1 (probe: `NOATTR`) | port the four covered symbols to their public names (`video_error`/`video_result` carry the video semantics); request only `save_bytes_video` + `COMMON_ASPECT_RATIOS` as upstream exports |
 | `__init__.py:46` | `from agent.secret_scope import get_secret_str` | resolves | `SecretsReader.get` / `SecretsService` — importable — **but semantics differ**: the SDK only exposes secrets *declared* by the plugin (`requires_env`/`optional_env` in `plugin.yaml`) of the active profile | **replacement exists** once the plugin declares its env names |
 | `__init__.py:88,154` | `from hermes_cli.config import load_config_readonly` | resolves | `SettingsService.get` — importable — scoped to the plugin's own settings section instead of the whole config tree | **replacement exists** via a `config_schema`-declared settings block (the plugin reads only its own `video_gen.openai_compat` section anyway) |
 | `__init__.py:256` | `from agent.process_bootstrap import build_keepalive_http_client` | resolves | **partial, different model** — `HttpService.request` (importable) sends requests *for* the plugin under the profile network policy, but there is no public factory that hands back a keep-alive client to give to the OpenAI SDK | either adopt `HttpService` end-to-end (bigger rewrite of the call path) or pin the internal with the existing best-effort try/except — it already degrades to a plain SDK client |
+
+**Probe finding 3 (measured at v1.1.1, review round 1).** The SDK's public
+names are *not* a mirror of the internal ones — `hermes_sdk/providers.py`
+lazy-forwards through a private `_exports()` table, so a symbol can be public
+under a different name and an importable name can forward elsewhere. Rerun
+output at v1.1.1 (alias probes added after the review):
+
+```
+sdk      OK       hermes_sdk.providers.VideoGenProvider
+sdk      OK       hermes_sdk.providers.error_response     # -> agent.image_gen_provider (NOT video semantics)
+sdk      OK       hermes_sdk.providers.save_url_video
+sdk      NOATTR   hermes_sdk.providers.COMMON_ASPECT_RATIOS
+sdk      NOATTR   hermes_sdk.providers.save_bytes_video
+sdk      NOATTR   hermes_sdk.providers.success_response   # public name is video_result
+sdk      OK       hermes_sdk.providers.video_error        # -> agent.video_gen_provider.error_response
+sdk      OK       hermes_sdk.providers.video_result       # -> agent.video_gen_provider.success_response
+```
 
 ### hscc-commands, sparkrun-hermes, memori_byodb, kanban_seal.py, spawn_guard.py
 
@@ -123,12 +140,14 @@ veto hook — the smallest upstream asks that would retire them.
    plugin-facing kanban service (read task, add comment) as the smallest
    addition that retires both rows of Table 1.
 3. **video_gen/openai_compat — move to `hermes_sdk.providers` + declared
-   settings/secrets.** Adopt the three re-exported symbols now; file the
-   upstream export ask for `success_response`, `save_bytes_video`,
-   `COMMON_ASPECT_RATIOS`; declare `requires_env` + a `config_schema` so
-   `SecretsService`/`SettingsService` replace `get_secret_str` and
-   `load_config_readonly`; decide HttpService-vs-pin for the keep-alive
-   client as an explicit follow-up.
+   settings/secrets.** Adopt the four public names now — `VideoGenProvider`,
+   `save_url_video`, `video_error`, `video_result` (the bare SDK
+   `error_response` is the *image*-gen function — never route video code to
+   it); file the upstream export ask for only the two genuinely missing
+   symbols, `save_bytes_video` and `COMMON_ASPECT_RATIOS`; declare
+   `requires_env` + a `config_schema` so `SecretsService`/`SettingsService`
+   replace `get_secret_str` and `load_config_readonly`; decide
+   HttpService-vs-pin for the keep-alive client as an explicit follow-up.
 4. **hscc-commands — confirm the subprocess-only posture, keep it.**
    Zero internal imports today; the CLI seam is the SDK-agnostic path. Card:
    add the import-scan pin (card 7's test) coverage note; change nothing.
