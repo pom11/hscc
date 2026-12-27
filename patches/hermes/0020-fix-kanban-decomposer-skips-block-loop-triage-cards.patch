@@ -1,0 +1,266 @@
+From 99d3727e9b9ae10860c5d7636337cd899c8f6823 Mon Sep 17 00:00:00 2001
+From: pom11 <parsecoriginalmastercraft@gmail.com>
+Date: Fri, 25 Dec 2026 22:18:38 +0200
+Subject: [PATCH] =?UTF-8?q?fix(kanban):=20the=20decomposer=20skips=20block?=
+ =?UTF-8?q?-loop=20triage=20cards=20=E2=80=94=20no=20invented=20children,?=
+ =?UTF-8?q?=20no=20assignee=20change?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A card blocked twice for the same LEGIT gate reason trips the
+unblock-loop breaker (BLOCK_RECURRENCE_LIMIT) and is routed to triage
+with a block_loop_detected event. That landing is a human escalation,
+not the rough-idea intake the decomposer serves: auto-decompose read
+the block text as work, fanned invented children out of a refusal and
+rewrote the assignee away from the owner whose decision was pending
+(incident: a card nearly built from a forbidden commit).
+
+decompose_task now refuses any triage task carrying loop provenance
+(block_recurrences at the breaker limit) BEFORE the auxiliary LLM call
+— the card is left byte-identical on both mutation faces: fan-out
+(no children, no root re-assign) and single-promotion (no title/body
+rewrite, no assignee). A plain triage card (recurrences 0) still
+decomposes — the guard keys on provenance, not the column.
+
+Red-first: the two law tests fail on this base (outcome.ok True, LLM
+called), pass after the guard; 28 green across the decompose/specify/
+block-kind neighbors.
+---
+ hermes_cli/kanban_decompose.py                |  12 ++
+ .../test_kanban_decompose_block_loop_skip.py  | 200 ++++++++++++++++++
+ 2 files changed, 212 insertions(+)
+ create mode 100644 tests/hermes_cli/test_kanban_decompose_block_loop_skip.py
+
+diff --git a/hermes_cli/kanban_decompose.py b/hermes_cli/kanban_decompose.py
+index 3250e1ee160..acbb503087d 100644
+--- a/hermes_cli/kanban_decompose.py
++++ b/hermes_cli/kanban_decompose.py
+@@ -374,6 +374,18 @@ def decompose_task(
+     if task is None:
+         return DecomposeOutcome(task_id, False, reason)
+ 
++    if task.block_recurrences >= kb.BLOCK_RECURRENCE_LIMIT:
++        # A card routed to triage by the unblock-loop breaker is a HUMAN
++        # escalation, not rough-idea intake: its block text reads like work,
++        # and decomposing it invents children from a refusal and rewrites the
++        # assignee away from the owner whose decision is pending. Leave the
++        # card exactly as it is — a human/orchestrator handles it.
++        return DecomposeOutcome(
++            task_id, False,
++            f"block-loop provenance ({task.block_recurrences} same-cause "
++            "blocks) — left in triage for a human/orchestrator",
++        )
++
+     routing = _load_routing(root_assignee=task.assignee)
+     raw, reason = _call_aux(
+         "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
+diff --git a/tests/hermes_cli/test_kanban_decompose_block_loop_skip.py b/tests/hermes_cli/test_kanban_decompose_block_loop_skip.py
+new file mode 100644
+index 00000000000..ada44ffa51e
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_decompose_block_loop_skip.py
+@@ -0,0 +1,200 @@
++"""The decomposer must SKIP cards with block-loop provenance.
++
++A card blocked twice for the same LEGIT gate reason trips the unblock-loop
++breaker (``BLOCK_RECURRENCE_LIMIT``) and is routed to ``triage`` with a
++``block_loop_detected`` event. That triage landing is a HUMAN escalation, not
++the rough-idea intake the decomposer was built for: the auto-decomposer read
++the block text as work, fanned invented children out of it, and rewrote the
++assignee — nearly launching a build from a forbidden commit.
++
++Law pinned here:
++* a triage card carrying loop provenance (``block_recurrences`` at the
++  breaker limit) is left COMPLETELY untouched — no children, no assignee
++  change, no promote, and no auxiliary-LLM call at all;
++* a plain triage card (the intended intake) still decomposes — the guard
++  must not blanket-skip the column.
++"""
++
++from __future__ import annotations
++
++import json as jsonlib
++from pathlib import Path
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli import kanban_decompose as decomp
++
++
++@pytest.fixture
++def kanban_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    return home
++
++
++def _fake_aux_response(content: str):
++    resp = MagicMock()
++    resp.choices = [MagicMock()]
++    resp.choices[0].message.content = content
++    return resp
++
++
++def _patch_aux_call_llm(content: str):
++    return patch("agent.auxiliary_client.call_llm", return_value=_fake_aux_response(content))
++
++
++def _patch_list_profiles(names: list[str]):
++    from types import SimpleNamespace
++    fake = [
++        SimpleNamespace(
++            name=n, is_default=(i == 0), description=f"desc for {n}",
++            description_auto=False, model="m", provider="p", skill_count=1,
++        )
++        for i, n in enumerate(names)
++    ]
++    return [
++        patch("hermes_cli.profiles.list_profiles", return_value=fake),
++        patch("hermes_cli.profiles.profile_exists", side_effect=lambda x: x in names),
++        patch("hermes_cli.profiles.get_active_profile_name", return_value=names[0] if names else "default"),
++    ]
++
++
++def _loop_provenance_task(conn) -> str:
++    """A REAL two-strike needs_input loop: blocked -> unblocked -> re-blocked,
++    breaker routes it to triage exactly as production does."""
++    tid = kb.create_task(
++        conn, title="land gate green", assignee="backend",
++        body="run the gate", created_by="orch",
++    )
++    with kb.write_txn(conn):
++        conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
++    assert kb.claim_task(conn, tid, claimer="backend") is not None
++    kb.block_task(conn, tid, reason="merge queue gate red", kind="needs_input")
++    kb.unblock_task(conn, tid)
++    with kb.write_txn(conn):
++        conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
++    assert kb.claim_task(conn, tid, claimer="backend") is not None
++    kb.block_task(conn, tid, reason="merge queue gate red", kind="needs_input")
++    return tid
++
++
++def _snapshot(conn, tid: str) -> tuple:
++    t = kb.get_task(conn, tid)
++    return (t.status, t.assignee, t.title, t.body, tuple(kb.child_ids(conn, tid)))
++
++
++def test_loop_provenance_fixture_lands_in_triage(kanban_home: Path) -> None:
++    """The fixture produces the REAL provenance the fix keys on."""
++    with kbc.connect_closing() as conn:
++        tid = _loop_provenance_task(conn)
++        t = kb.get_task(conn, tid)
++        assert t.status == "triage"
++        assert t.block_kind == "needs_input"
++        assert t.block_recurrences >= kb.BLOCK_RECURRENCE_LIMIT
++        events = [
++            r["kind"] for r in conn.execute(
++                "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,)
++            ).fetchall()
++        ]
++        assert "block_loop_detected" in events
++
++
++def test_decompose_skips_block_loop_card_no_children_no_assignee_change(kanban_home: Path) -> None:
++    with kbc.connect_closing() as conn:
++        tid = _loop_provenance_task(conn)
++        before = _snapshot(conn, tid)
++
++    fanout = jsonlib.dumps({
++        "fanout": True,
++        "rationale": "invented from the block text",
++        "tasks": [
++            {"title": "INVENTED build", "body": "build from forbidden commit", "assignee": "builder", "parents": []},
++            {"title": "INVENTED ship", "body": "ship it", "assignee": "shipped", "parents": [0]},
++        ],
++    })
++    patches = _patch_list_profiles(["orchestrator", "builder", "shipped"])
++    for p in patches:
++        p.start()
++    try:
++        with patch("agent.auxiliary_client.call_llm", return_value=_fake_aux_response(fanout)) as llm:
++            outcome = decomp.decompose_task(tid, author="auto-decomposer")
++        assert llm.called is False, "block-loop card must not even reach the auxiliary LLM"
++    finally:
++        for p in patches:
++            p.stop()
++
++    assert outcome.ok is False
++    assert "block-loop" in outcome.reason
++    assert outcome.child_ids in (None, [])
++
++    with kbc.connect_closing() as conn:
++        after = _snapshot(conn, tid)
++        assert after == before, "decomposer must leave a block-loop card COMPLETELY untouched"
++        assert after[0] == "triage"
++        assert after[1] == "backend"
++
++
++def test_decompose_skips_block_loop_card_single_promotion_face(kanban_home: Path) -> None:
++    """fanout=false is the OTHER mutation face (tighten + re-assign). Skipped too."""
++    with kbc.connect_closing() as conn:
++        tid = _loop_provenance_task(conn)
++        before = _snapshot(conn, tid)
++
++    single = jsonlib.dumps({
++        "fanout": False,
++        "rationale": "invented from the block text",
++        "title": "REWRITTEN title",
++        "body": "REWRITTEN body",
++        "assignee": "builder",
++    })
++    patches = _patch_list_profiles(["orchestrator", "builder"])
++    for p in patches:
++        p.start()
++    try:
++        with _patch_aux_call_llm(single):
++            outcome = decomp.decompose_task(tid, author="auto-decomposer")
++    finally:
++        for p in patches:
++            p.stop()
++
++    assert outcome.ok is False
++    assert "block-loop" in outcome.reason
++
++    with kbc.connect_closing() as conn:
++        assert _snapshot(conn, tid) == before
++
++
++def test_plain_triage_card_still_decomposes(kanban_home: Path) -> None:
++    """Control: the guard keys on provenance, not on the triage column."""
++    with kbc.connect_closing() as conn:
++        tid = kb.create_task(conn, title="rough idea", triage=True, assignee="orchestrator")
++        t = kb.get_task(conn, tid)
++        assert t.status == "triage"
++        assert t.block_recurrences == 0
++
++    fanout = jsonlib.dumps({
++        "fanout": True,
++        "rationale": "real intake",
++        "tasks": [
++            {"title": "research", "body": "look it up", "assignee": "builder", "parents": []},
++        ],
++    })
++    patches = _patch_list_profiles(["orchestrator", "builder"])
++    for p in patches:
++        p.start()
++    try:
++        with _patch_aux_call_llm(fanout):
++            outcome = decomp.decompose_task(tid, author="auto-decomposer")
++    finally:
++        for p in patches:
++            p.stop()
++
++    assert outcome.ok is True, f"plain triage intake must keep working: {outcome.reason}"
++    assert outcome.fanout is True
++    assert len(outcome.child_ids) == 1
+-- 
+2.54.0 (Apple Git-157)
+
