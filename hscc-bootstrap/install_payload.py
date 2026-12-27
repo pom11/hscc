@@ -33,15 +33,18 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 from datetime import datetime
 from pathlib import Path
 
 try:
     import backup_util
+    import gb10_smoke_gate
 except ImportError:  # pragma: no cover - import-path robustness only
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import backup_util
+    import gb10_smoke_gate
 
 # Never ship these into the runtime dir.
 _EXCLUDE = {"__pycache__", ".pytest_cache", "tests", ".git"}
@@ -304,6 +307,7 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
             "reason": "repo_root == plugins_dir (in-place layout); nothing to copy",
             "installed": [], "backed_up": [], "missing": [], "unchanged": [],
             "drifted": [],
+            "gated": [],
             "retired": [], "drift_detected": False,
         }
 
@@ -314,6 +318,7 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
     _sweep_old_backups(plugins_dir, _backups_dir(plugins_dir))
 
     installed, backed_up, missing, drifted, unchanged = [], [], [], [], []
+    gated = []
 
     def _copy_into(src, dst, label):
         """One backup-then-overwrite copy (dir or file) into ``dst``."""
@@ -379,6 +384,21 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         if not src.exists():
             missing.append(name)
             continue
+        # GB10 smoke gate (t_b7e5630b): the fl2va code path may not ship to
+        # the fleet until a GB10 smoke has been recorded as passing for every
+        # serving model the payload declares fl2va-capable. Fail closed: no
+        # record, no deploy — the summary's "gated" key carries the reasons,
+        # main() turns a non-empty "gated" into exit 4 (bootstrap hard-stops
+        # on any non-zero/non-3 copy rc, stderr shown, per the H3 rule).
+        # Only the requested entry trips the gate; every other plugin and the
+        # pre-fl2va payload (no capable row) install exactly as before.
+        if name == gb10_smoke_gate.FL2VA_PAYLOAD_ENTRY:
+            decision = gb10_smoke_gate.gate_decision(repo_root)
+            if not decision["ok"]:
+                # The summary is the library surface; main() turns it into
+                # the operator-visible stderr + exit 4 (deduped there).
+                gated.append({"entry": name, "reasons": decision["reasons"]})
+                continue
         _copy_into(src, plugins_dir / name, name)
         # Extra destinations for entries whose staging path is not scannable
         # by Hermes' plugin discovery (see PAYLOAD_EXTRA_DESTS).
@@ -422,6 +442,9 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         # therefore preserved (or destroyed) by this install. Empty list =
         # nothing was silently overwritten.
         "drifted": drifted,
+        # t_b7e5630b: payload entries REFUSED by the GB10 smoke gate (entry +
+        # reasons). A non-empty list means the fl2va code path did NOT ship.
+        "gated": gated,
         "retired": retired,
         "drift_detected": bool(drifted),
         "plugins_dir": str(plugins_dir),
@@ -829,6 +852,24 @@ RETIRED_PAYLOAD = {
 }
 
 
+def _gated_exit(result):
+    """t_b7e5630b: a GB10-smoke-gated pass is a BLOCKED rollout — print each
+    unique reason once to stderr and exit 4. bootstrap.sh treats any
+    non-zero/non-3 copy rc as a hard stop with stderr shown (the H3 rule),
+    which is exactly the fail-closed behaviour the gate wants."""
+    seen = set()
+    blocked = False
+    for summary in [result] + list(result.get("profiles") or []):
+        for item in summary.get("gated") or []:
+            for reason in item["reasons"]:
+                if reason not in seen:
+                    seen.add(reason)
+                    print(reason, file=sys.stderr)
+                blocked = True
+    if blocked:
+        sys.exit(4)
+
+
 if __name__ == "__main__":
     import json
     import sys
@@ -891,6 +932,7 @@ if __name__ == "__main__":
                                  backup=not ns.no_backup, force=ns.force)
         result["profile"] = name
         print(json.dumps(result, indent=2))
+        _gated_exit(result)
         if result.get("drift_detected"):
             sys.exit(3)
         sys.exit(0)
@@ -910,6 +952,9 @@ if __name__ == "__main__":
         result = install_payload_profiles(repo_root, plugins_dir, DEFAULT_PAYLOAD,
                                           backup=not ns.no_backup, force=ns.force)
     print(json.dumps(result, indent=2))
+    # GB10 smoke gate first (t_b7e5630b): a blocked fl2va rollout is exit 4,
+    # ahead of the drift warning — the gate is the harder stop.
+    _gated_exit(result)
     # Non-zero exit when drift was flagged and not forced: bootstrap turns this
     # into a loud operator warning without failing the install (the copy and
     # the fresh payload already succeeded).

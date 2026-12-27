@@ -160,7 +160,8 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
 | `doctor_role_soul.py` | the doctor's role-SOUL identity check (each worker SOUL's `## Role:` header vs its profile dir name and its spec, any heading `compose_soul()` cannot emit, and — since t_5b362400 — the CONTENT loss list: live lines a positional compose-vs-live diff shows `generate` would delete, with sandbox identifiers masked). Bridge only — the audit lives in `hscc-roles/role_soul_check.py`, which owns `PROFILES_DIR`/`ROLES_DIR`/`compose_soul`; read-only, WARNING-severity, honest ERROR when the hscc-roles sibling is absent |
 | `doctor_hermes_runtime.py` | the doctor's runtime check group (t_ca46414d, three registry rows): the runtime checkout sits on the `runtime-versions.json` pinned tag with every `patches/hermes/` carrier subject above it; `import memori.embeddings` probed in EVERY managed env **and** the runtime `hermes-agent/venv` (the gap `ensure_memori_sdk`'s glob leaves); the gateway launchd plist still carries the HSCC env block (caps + memori augment pair). Read-only; every default target is operator state, so each check refuses under pytest unless its probes are injected |
 | `detect.py` | parse `sparkrun cluster list` |
-| `install_payload.py` | copy repo → runtime (backup/drift-guard/exclude tests); drifted deployed files are preserved to `plugins-backups/*.drifted.bak-*` + flagged, `--force` overwrites silently |
+| `install_payload.py` | copy repo → runtime (backup/drift-guard/exclude tests); drifted deployed files are preserved to `plugins-backups/*.drifted.bak-*` + flagged, `--force` overwrites silently; a payload entry refused by the GB10 smoke gate is NOT deployed, reported under the summary's `gated` key, and exits 4 |
+| `gb10_smoke_gate.py` | fail-closed rollout gate for the `video_gen/openai_compat` fl2va entry: every model the payload source declares `supports_fl2va=True` needs a passing record in `configs/video_gen_gb10_smoke.json` pinned to the payload sha256, naming a GB10 node. Missing/failed/stale/unparsable all block; run `python3 gb10_smoke_gate.py --repo-root .` to ask read-only (exit 1 = blocked) |
 | `install_cli.py` | durable `hscc` CLI entry-point install (into Hermes venv) — shebang correct by construction, verify/repair on drift |
 | `enable_plugins.py` | idempotent config wiring |
 | `install_soul.py` | SOUL + ops personality (sentinel blocks) |
@@ -201,6 +202,27 @@ checkout / in-tree copy), else under `$HERMES_HOME/plugins`, else by walking
 ancestors for `libexec/hscc/` (the shipped tap) or `libexec/hscc-*/` (a
 versioned tree; the brew venv case). `HSCC_BOOTSTRAP_SH`
 overrides the lookup outright.
+
+## GB10 smoke gate — fl2va rollout checklist (t_b7e5630b)
+
+Releasing a payload whose `install/hscc-plugins/video_gen/openai_compat`
+source declares a model `supports_fl2va=True` requires, BEFORE
+`bootstrap.sh` can complete:
+
+1. the serving model is up on a **GB10 node** (MiniMax-H3 today);
+2. run the smoke from a machine that reaches it — under an interpreter
+   with the `openai` package, e.g.
+   `~/.hermes/hermes-agent/venv/bin/python scripts/gb10_fl2va_smoke.py
+   --base-url <serving-url> --model <served-id> --end-image-url <https-url
+   the SERVER can fetch> --gb10-node-label <node-name>` (never a host —
+   the records file is committed and the repo is public);
+3. commit the appended record in `configs/video_gen_gb10_smoke.json`;
+4. re-run the rollout — the gate re-reads the registry every pass.
+
+A record is honored only while it matches the payload's sha256: touching
+the fl2va code path re-arms the gate. `bootstrap.sh` hard-stops (copy rc 4,
+reasons on stderr) on a blocked gate; `hscc-bootstrap/gb10_smoke_gate.py
+--repo-root .` previews the verdict read-only.
 
 ## Tests
 `tests/` — 467 tests collected (verified 2026-10-23 against this tree; re-count
