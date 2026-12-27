@@ -25,6 +25,8 @@ SERVING = {
 KERNEL = "6.8.0-85-generic"
 
 # Synthetic `apt-get -s upgrade` output shapes (Ubuntu noble, arm64).
+# Parsing law (t_cdeee1af): only the 'Inst ' lines are the install plan, so
+# every package that is really (un)installed by the transaction has one.
 SIM_MATCHING = f"""Reading package lists...
 Building dependency tree...
 The following NEW packages will be installed:
@@ -36,6 +38,9 @@ The following packages will be upgraded:
 2 upgraded, 4 newly installed, 0 to remove and 0 not upgraded.
 Inst curl [7.81.0-1ubuntu1] (7.81.0-1ubuntu1.10 Ubuntu:24.04/noble [arm64])
 Inst linux-image-{KERNEL} (6.8.0-85.85 Ubuntu:24.04/noble [arm64])
+Inst linux-modules-{KERNEL} (6.8.0-85.85 Ubuntu:24.04/noble [arm64])
+Inst linux-modules-extra-{KERNEL} (6.8.0-85.85 Ubuntu:24.04/noble [arm64])
+Inst linux-modules-nvidia-535-{KERNEL} (535.216.03-1ubuntu1 Ubuntu:24.04/noble [arm64])
 Conf curl (7.81.0-1ubuntu1.10 Ubuntu:24.04/noble [arm64])
 Conf linux-image-{KERNEL} (6.8.0-85.85 Ubuntu:24.04/noble [arm64])
 """
@@ -71,15 +76,28 @@ Conf curl (7.81.0-1ubuntu1.10 Ubuntu:24.04/noble [arm64])
 """
 
 
+#: The node's resting state the installed-not-booted arm reads (t_cdeee1af):
+#: the booted kernel IS the installed one, so no unbooted kernel exists and
+#: the arm passes without any nvidia module installed.
+BOOTED = KERNEL
+
+
 def _install_fake_ssh(monkeypatch, sim_by_node, sim_default=(True, SIM_NO_KERNEL, "")):
     """Fake cmdlib.ssh_exec: records every call; '-s upgrade' answers from
-    sim_by_node/sim_default, everything else (the real apt leg) answers ok."""
+    sim_by_node/sim_default, the installed-kernel reads answer 'nothing new'
+    (t_cdeee1af arm), everything else (the real apt leg) answers ok."""
     calls = []
 
     def fake_ssh(node, remote_cmd, timeout=120):
         calls.append((node, remote_cmd))
         if "-s upgrade" in remote_cmd:
             return sim_by_node.get(node, sim_default)
+        if "dpkg-query" in remote_cmd and "linux-image" in remote_cmd:
+            return (True, f"linux-image-{BOOTED}\n", "")
+        if "dpkg-query" in remote_cmd:
+            return (True, "", "")
+        if "uname -r" in remote_cmd:
+            return (True, BOOTED + "\n", "")
         return (True, "", "")
 
     monkeypatch.setattr(cmdlib, "ssh_exec", fake_ssh)
@@ -162,7 +180,11 @@ def test_preview_performs_no_ssh(monkeypatch):
 def test_partial_nvidia_still_refuses_naming_only_the_gap(monkeypatch):
     """One target kernel covered, one not — the refusal names the missing one."""
     other = "6.9.0-10-generic"
-    sim = SIM_MATCHING + f"\nInst linux-image-{other} (6.9.0-10.11 x [arm64])\n"
+    # A minimal 'Inst '-only transaction (t_cdeee1af law): the covered kernel
+    # stays out of the refusal text only because it, too, has its module line.
+    sim = (f"Reading package lists...\n"
+           f"Inst linux-modules-nvidia-535-{KERNEL} (535.216.03-1ubuntu1 Ubuntu:24.04/noble [arm64])\n"
+           f"Inst linux-image-{other} (6.9.0-10.11 Ubuntu:24.04/noble [arm64])\n")
     calls = _install_fake_ssh(monkeypatch, {"192.0.2.1": (True, sim, "")})
     out = plugin.cmd_cluster_apt_upgrade("confirm")
     assert "REFUSED" in out

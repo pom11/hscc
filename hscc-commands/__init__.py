@@ -767,25 +767,53 @@ def cmd_cluster_reboot(raw_args):
     return "\n".join(lines)
 
 
-# ── kernel/nvidia refusal gate (t_6d026956) ─────────────────────────────────
+# ── kernel/nvidia refusal gate (t_6d026956, hardened t_cdeee1af) ────────────
 #
 # A plain `apt-get -y upgrade` happily pulls a NEW kernel while the matching
 # nvidia module/dkms package for that kernel lags in the archive — the node
-# reboots into the new kernel and comes back with no GPU. Gate: simulate the
-# transaction on every node first; if a simulated transaction installs a new
-# linux-image without a nvidia package pinned to that exact kernel version,
-# REFUSE the whole run — apt never executes on any node, no package state
-# changes anywhere. The simulate step itself only refreshes apt lists.
+# reboots into the new kernel and comes back with no GPU. Gate, two arms:
+#   1. SIMULATED kernel: simulate the transaction on every node first; an
+#      'Inst ' line installing a linux-image-<ver> without an 'Inst ' line
+#      installing a nvidia module/dkms/objects package for that EXACT
+#      version refuses the whole run.
+#   2. INSTALLED-NOT-BOOTED kernel (t_cdeee1af): a kernel dpkg already has
+#      but `uname -r` has not — the next reboot boots it — must pass the
+#      same naming check against the INSTALLED nvidia packages, both before
+#      apt and before the reboot chain may fire.
+# PARSING LAW (t_cdeee1af): apt output is read ONLY from 'Inst ' lines —
+# a package listed just under 'kept back' is not installed. And only the
+# NVIDIA_MODULE_PREFIXES families count as modules: the DGX kernel image
+# linux-image-7.0.0-1028-nvidia contains 'nvidia' AND ends with the kernel
+# version, so a substring scan passes a transaction with no module at all.
+# Any refusal means apt never runs on any node, no package state changes
+# anywhere. The simulate/read steps themselves only touch apt lists (read-only).
 
 #: Simulation transaction (no dpkg mutation): update lists, then -s upgrade.
 APT_SIMULATE_CMD = ("sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && "
                     "sudo DEBIAN_FRONTEND=noninteractive apt-get -s upgrade")
 SIM_TIMEOUT = 180
 
+#: Installed-kernel reads for the installed-not-booted arm of the gate
+#: (t_cdeee1af). dpkg-query is read-only — no dpkg mutation, no apt state.
+BOOTED_KERNEL_CMD = "uname -r"
+INSTALLED_IMAGE_CMD = "dpkg-query -f '${Package}\\n' -W 'linux-image-*'"
+NVIDIA_MODULE_CMD = ("dpkg-query -f '${Package}\\n' -W "
+                     "'linux-modules-nvidia-*' 'nvidia-dkms-*' "
+                     "'linux-objects-nvidia-*'")
+
+#: The ONLY package families that put an nvidia module on a kernel. Each
+#: carries the exact kernel version in its name, e.g.
+#: linux-modules-nvidia-535-6.8.0-85-generic. Never linux-image-*,
+#: linux-headers-*, linux-modules-<ver>, linux-tools-* — and never the
+#: unversioned nvidia-dkms metapackage, which pins nothing.
+NVIDIA_MODULE_PREFIXES = ("linux-modules-nvidia-", "nvidia-dkms-",
+                          "linux-objects-nvidia-")
+
 
 def _is_kernel_version(v):
-    """True for a concrete kernel version like 6.8.0-85-generic (not the
-    linux-image-generic metapackage, which never names a version)."""
+    """True for a concrete kernel version like 6.8.0-85-generic or the DGX
+    7.0.0-1028-nvidia (not the linux-image-generic metapackage, which never
+    names a version)."""
     head, dash, tail = v.partition("-")
     if not dash or not tail:
         return False
@@ -793,12 +821,30 @@ def _is_kernel_version(v):
     return len(parts) == 3 and all(p.isdigit() for p in parts)
 
 
+def _install_plan_names(sim_output):
+    """Package names from the 'Inst ' lines of an `apt-get -s` transaction.
+
+    apt prints the per-package install plan one 'Inst <name> ...' line per
+    package — and ONLY for packages it will actually install/upgrade.
+    Everything else in the output (the summary blocks, the 'Conf ' lines, and
+    crucially 'The following packages have been kept back:') is prose about
+    intent, not state change, and is NOT parsed (t_cdeee1af: a module listed
+    only as kept back must never count as installed)."""
+    names = []
+    for line in (sim_output or "").splitlines():
+        if line.startswith("Inst "):
+            head = line[5:].split(" ", 1)[0].strip()
+            if head:
+                names.append(head)
+    return names
+
+
 def _upgrade_target_kernels(sim_output):
     """Sorted, de-duplicated concrete kernel versions of linux-image packages
-    the simulated transaction would newly install. [] = no new kernel."""
+    the simulated transaction would newly install ('Inst ' lines only).
+    [] = no new kernel."""
     targets = set()
-    for tok in (sim_output or "").split():
-        name = tok.rstrip("():,;")
+    for name in _install_plan_names(sim_output):
         for prefix in ("linux-image-unsigned-", "linux-image-"):
             if name.startswith(prefix):
                 ver = name[len(prefix):]
@@ -808,25 +854,83 @@ def _upgrade_target_kernels(sim_output):
     return sorted(targets)
 
 
-def _transaction_has_nvidia(sim_output, kernel_version):
-    """True when the simulated transaction names a nvidia module/dkms package
-    pinned to exactly this kernel version (name ends with '-<kernel_version>',
-    e.g. linux-modules-nvidia-535-6.8.0-85-generic). An unversioned
-    nvidia-dkms metapackage is NOT a match — it pins nothing."""
+def _is_nvidia_module_for(name, kernel_version):
+    """True when package NAME is a nvidia module/dkms/objects package pinned
+    to exactly this kernel version — one of the three real families
+    (NVIDIA_MODULE_PREFIXES) whose name ENDS with '-<kernel_version>'.
+
+    The DGX trap this law exists for (t_cdeee1af): the DGX kernel image is
+    linux-image-7.0.0-1028-nvidia — the kernel VERSION itself ends in
+    '-nvidia', so the image name both contains 'nvidia' and ends with the
+    version. Only the family prefix, never a substring scan, admits a name."""
     suffix = "-" + kernel_version
-    for tok in (sim_output or "").split():
-        name = tok.rstrip("():,;")
-        if "nvidia" in name and name.endswith(suffix):
-            return True
-    return False
+    return (name.endswith(suffix)
+            and name.startswith(NVIDIA_MODULE_PREFIXES))
+
+
+def _transaction_has_nvidia(sim_output, kernel_version):
+    """True when the simulated transaction INSTALLS a nvidia module/dkms
+    package pinned to exactly this kernel version. Only 'Inst ' lines count —
+    a module merely listed as 'kept back' is not being installed and is NOT
+    a match; an unversioned nvidia-dkms metapackage pins nothing."""
+    return any(_is_nvidia_module_for(name, kernel_version)
+               for name in _install_plan_names(sim_output))
+
+
+def _installed_unbooted_kernels(installed_images, booted_kernel,
+                                installed_nvidia=""):
+    """Concrete kernel versions INSTALLED on the node but NOT yet booted for
+    which no nvidia module package is installed either.
+
+    An installed-but-unbooted kernel is exactly as dangerous as one a new
+    transaction would pull: the next reboot boots into it. Same naming law
+    as the transaction arm (_is_nvidia_module_for) — dpkg lists the kernel
+    image as both linux-image-<ver> and linux-image-unsigned-<ver>; the
+    image names themselves NEVER count as the nvidia match. dpkg-query
+    answers of '' (no newer kernel installed, or nothing found) mean []."""
+    targets = set()
+    for name in (installed_images or "").split():
+        for prefix in ("linux-image-unsigned-", "linux-image-"):
+            if name.startswith(prefix):
+                ver = name[len(prefix):]
+                if _is_kernel_version(ver) and ver != booted_kernel.strip():
+                    targets.add(ver)
+                break
+    modules = (installed_nvidia or "").split()
+    return sorted(v for v in targets
+                  if not any(_is_nvidia_module_for(m, v) for m in modules))
+
+
+def _node_unbooted_kernel_refusals(node):
+    """Installed-not-booted arm of the gate for one node (t_cdeee1af).
+    Read-only (uname + dpkg-query). Fail-closed: a node whose state cannot be
+    read cannot be certified safe to reboot or to keep."""
+    ok_k, booted, err = cmdlib.ssh_exec(node, BOOTED_KERNEL_CMD, timeout=30)
+    if not ok_k or not booted.strip():
+        return [f"cannot read the booted kernel: "
+                f"{(err or booted or 'ssh failed')[:140]}"]
+    ok_i, images, err = cmdlib.ssh_exec(node, INSTALLED_IMAGE_CMD, timeout=30)
+    if not ok_i:
+        return [f"cannot list installed kernels: "
+                f"{(err or images or 'ssh failed')[:140]}"]
+    ok_m, modules, err = cmdlib.ssh_exec(node, NVIDIA_MODULE_CMD, timeout=30)
+    if not ok_m:
+        return [f"cannot list installed nvidia module packages: "
+                f"{(err or modules or 'ssh failed')[:140]}"]
+    return [f"installed kernel {v} is not booted yet and has no matching "
+            "nvidia module/dkms package installed — the next reboot boots it"
+            for v in _installed_unbooted_kernels(images, booted, modules)]
 
 
 def _kernel_nvidia_refusals(nodes):
     """Run the gate. Returns [(node, reason), ...]; empty = every node is
-    safe to apt. A node whose simulation cannot run is REFUSED too —
-    fail-closed: no GPU node upgrades on an unverifiable transaction."""
+    safe to apt. Covers BOTH the kernel the transaction would pull AND a
+    kernel already installed but not yet booted (t_cdeee1af). A node whose
+    simulation cannot run is REFUSED too — fail-closed: no GPU node upgrades
+    on an unverifiable transaction."""
     refusals = []
     for _role, n in nodes:
+        refusals.extend((n, r) for r in _node_unbooted_kernel_refusals(n))
         ok, out, err = cmdlib.ssh_exec(n, APT_SIMULATE_CMD, timeout=SIM_TIMEOUT)
         if not ok:
             refusals.append((n, "cannot simulate the transaction: "
@@ -873,9 +977,10 @@ def cmd_cluster_apt_upgrade(raw_args):
                      "node (sequential — apt lock-safe). If `/var/run/reboot-required` "
                      "appears on any node afterwards, will chain into /cluster-reboot "
                      "automatically.")
-        lines.append("Before any apt runs, every node's transaction is simulated: a "
-                     "new kernel without a matching nvidia module/dkms package in the "
-                     "same transaction REFUSES the whole run, changing nothing.")
+        lines.append("Before any apt runs, every node's transaction is simulated AND "
+                     "its installed-but-unbooted kernels are checked: a kernel version "
+                     "without a matching nvidia module/dkms package — coming or already "
+                     "installed — REFUSES the whole run, changing nothing.")
         lines.append("Run `/cluster-apt-upgrade confirm` to execute.")
         return "\n".join(lines)
 
@@ -913,6 +1018,23 @@ def cmd_cluster_apt_upgrade(raw_args):
     if reboot_needed:
         lines.append("")
         lines.append(f"🔁 reboot-required on: {', '.join(reboot_needed)}")
+        # Pre-reboot gate (t_cdeee1af): a kernel installed by this very apt
+        # run is not booted yet — the SAME installed-not-booted check must
+        # pass on every node BEFORE the chain may reboot anything. Refusing
+        # the chain changes nothing: /cluster-reboot never fires.
+        pre = [(n, r) for n in reboot_needed
+               for r in _node_unbooted_kernel_refusals(n)]
+        if pre:
+            lines.append("")
+            lines.append("⛔ reboot chain REFUSED — installed kernel without "
+                         "a matching nvidia module:")
+            for n, reason in pre:
+                lines.append(f"  ❌ {n}: {reason}")
+            lines.append("")
+            lines.append("/cluster-reboot NOT fired — nothing rebooted. "
+                         "Install/pin the nvidia module package for the "
+                         "kernel above, then run `/cluster-reboot confirm`.")
+            return "\n".join(lines)
         lines.append("Chaining → `/cluster-reboot confirm` …")
         chain = cmd_cluster_reboot("confirm")
         lines.append("")
