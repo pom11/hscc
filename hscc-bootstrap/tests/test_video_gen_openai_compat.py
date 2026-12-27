@@ -436,3 +436,57 @@ def test_capabilities_dicts_are_independent(plugin):
     c2 = p.capabilities()
     assert "99:99" not in c2["aspect_ratios"]
     assert c2["supports_audio"] is False
+
+
+# ── supports_fl2va: the per-model data row for MEDIA-09a (t_e1730d06) ────────
+#
+# FLF2V (first+last frame -> video) is a per-server-model fact, not a
+# provider-wide one: media-serving-support-matrix.md §4 — MiniMax-H3 serves it
+# ("fl2va" task, first/last/both keyframes), Wan2.2 has "no FLF2V", LTX-2.5 is
+# ✗ server-side. This card lands ONLY the declaration; the end_image_url ->
+# task_type=fl2va request mapping is the child card (t_048064f7).
+
+def test_minimax_h3_declares_fl2va(plugin):
+    """The one family with a matrix ✅ FLF2V row (server task 'fl2va')."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("MiniMax-H3", "minimax-h3-fl2va", "minimax_h3_prod"):
+        assert p.model_capabilities(model)["supports_fl2va"] is True, model
+
+
+def test_other_families_and_unknown_default_to_no_fl2va(plugin):
+    """The safe default: Wan2.2 / LTX-2.5 / any unknown id report NO fl2va.
+
+    LTX-2.5's FLF2V is upstream-only (✗ server-side, matrix §2 row) — being
+    audio-capable must NOT drag fl2va along with it.
+    """
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("Wan2.2-T2V-A14B", "LTX-2.5", "Mystery-Model-9"):
+        caps = p.model_capabilities(model)
+        assert caps["supports_fl2va"] is False, model
+
+
+def test_fl2va_follows_configured_model(plugin):
+    """capabilities() (bare, schema-build path) answers for the configured model."""
+    set_cfg(model="MiniMax-H3")
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is True
+    set_cfg(model="Wan2.2-T2V-A14B")
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is False
+
+
+def test_fl2va_config_override_both_directions(plugin):
+    """Operator override can deny (licence/rollout) or grant (future served model).
+
+    The licence row matters here: MiniMax H3 grant excludes EU/UK/KR/US — an
+    operator off-limits can flip the shipped True to False via
+    video_gen.openai_compat.models.<id>.capabilities.supports_fl2va.
+    """
+    set_cfg(openai_compat={
+        "model": "minimax-h3-eu-edge",
+        "models": {"minimax-h3-eu-edge": {"capabilities": {"supports_fl2va": False}}},
+    })
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is False
+    set_cfg(openai_compat={
+        "model": "some-new-model",
+        "models": {"some-new-model": {"capabilities": {"supports_fl2va": True}}},
+    })
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is True

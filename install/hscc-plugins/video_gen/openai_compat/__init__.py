@@ -90,12 +90,20 @@ _AR = {
 # set forwarded only-when-declared is spelled out separately there), so the
 # endpoint exposes it for every video model we serve — all three §2 shortlist
 # families advertise True.
+#
+# supports_fl2va evidence (t_e1730d06, matrix §4): FLF2V (first+last frame) is
+# served TODAY by MiniMax-H3 only, as its ``fl2va`` task (first/last/both
+# keyframes, matrix §2 row). Wan2.2 "no FLF2V"; LTX-2.5 upstream-only (✗
+# server-side). Base default is False — nothing is granted without a ✅ row.
+# Licence note (not a code gate, deployment concern): the MiniMax H3 grant is
+# worldwide EXCEPT EU/UK/KR/US + attribution >$20M/yr — an off-limits operator
+# denies it per served id via the config override below.
 _RESOLUTIONS = ["480p", "540p", "720p", "768p", "1080p"]
 
 _MODEL_CAPS: Dict[str, Dict[str, Any]] = {
     "wan2.2": {"supports_upscale": True},
     "ltx2.5": {"supports_audio": True, "supports_upscale": True},
-    "minimaxh3": {"supports_audio": True, "supports_upscale": True},
+    "minimaxh3": {"supports_audio": True, "supports_upscale": True, "supports_fl2va": True},
 }
 
 
@@ -110,6 +118,7 @@ def _base_capabilities() -> Dict[str, Any]:
         "supports_negative_prompt": True,
         "supports_seed": True,
         "supports_upscale": False,
+        "supports_fl2va": False,
         "max_reference_images": 0,
     }
 
