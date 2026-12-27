@@ -170,6 +170,10 @@ def _make_sandbox(tmp_path, *, need_tree: bool) -> dict:
         # Symlink the DIRECTORY, not the python binary: symlinking the binary
         # relocates sys.prefix and the venv's packages (rich, yaml) disappear.
         (hermes / "hermes-agent").symlink_to(hermes_tree.agent_dir_or_skip(CAPABILITY))
+    # A fabricated installer run must carry >=1 managed environment: the memori
+    # SDK stage hard-fails on an empty sweep (t_20a3273d). The sealed stub is
+    # never a working interpreter, so the stage degrades to a visible WARN.
+    hermes_tree.seed_sealed_managed_env(hermes)
     registry = home / "flightdeck" / "registry.yaml"
     registry.parent.mkdir(parents=True, exist_ok=True)
     registry.write_text(FAKE_REGISTRY, encoding="utf-8")
