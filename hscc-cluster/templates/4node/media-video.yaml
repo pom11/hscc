@@ -1,0 +1,94 @@
+# 4-node text+VIDEO layout (media M8) — PREPARED ONLY, never applied.
+#
+# Text on 3 nodes, ONE video unit on the 4th: the SAME chat model as
+# 4node-flash-next-hibrid48 (myllmbox vLLM hibrid48 v5.2 recipe, max_num_seqs 5)
+# across orchestrator + 2 coding workers, and the LTX-2.5 FP8 video unit
+# (kind: video, 0.70 = the recipe's declared video tier, docs/design/
+# media-serving.md §5) alone on the 4th worker. The image variant of this
+# shape is 4node-media-image; they are separate templates because 0.25 + 0.70
+# = 0.95 > 0.8, §5's per-node fraction-sum limit — the two media units may
+# never share one Spark.
+#
+# ── HOW VALIDATION WORKS FOR THIS TEMPLATE (fakes only, tests pinned) ───────
+# hscc-cluster/tests/test_media_4node_layouts.py resolves it against a FAKE
+# 4-node topology: (a) 4th worker free → media unit lands on it, 3 text units
+# keep the other nodes, distinct ports 8000..8003; (b) 4th worker still
+# reserved to family 'coding' (the live 4node-flash-next-hibrid48 shape) →
+# resolve refuses with "family 'video': no available worker nodes". Case (b)
+# is the same guard that fails 3node-flux2-media on the live cluster today:
+# a node currently serving a DIFFERENT unit is never reassigned
+# (template_intent.py resolve()'s unit-aware guard, fam_pool filter + the
+# "no available worker nodes" raise). Reaching this layout from a running
+# flash-next fleet therefore requires freeing the 4th worker FIRST — see
+# docs/design/media-4node-layouts.md §"the way there and back".
+#
+# ── KANBAN CAPS ARE DELIBERATELY LOWER THAN THE OPERATOR SOT (6/2) ─────────
+# 3node text pool = 25% less decode capacity; 6 cards over 3 nodes pushes
+# per-node sequences toward the 128k cliff the hibrid48 header documents
+# (5 x 128k per node is the KV-pool fit). So this template DECLARES 4/2:
+# applying it lowers the live caps, and re-applying
+# 4node-flash-next-hibrid48 restores 6/2 (apply writes kanban.* from the
+# template — 4node-flash-next-hibrid48's header for that mechanism, and
+# hscc-cluster/tests/test_template_declarations.py GAP-E-3 for why caps must
+# be owned by the template rather than hand-edited). Deviating from
+# OPERATOR_CAPS_SOT here is the documented lowering itself, intentional and
+# restored by the way back.
+name: 4node-media-video
+version: 4
+
+# Role-agnostic text pool, same rationale as 4node-flash-next-hibrid48: every
+# text unit advertises both aliases and gets a distinct port (8000..8002),
+# without which the proxy dedupes the tp=1 replicas into one backend. The
+# media unit is NOT pool members' kin: it is a distinct name on its own port
+# (docs/design/media-serving.md §3, one backend per media alias).
+uniform_pool: true
+description: "3 nodes: Qwen3.8-Flash-Next hibrid48 (myllmbox vLLM) text fleet; 4th node: LTX-2.5 FP8 video unit (kind video, 0.70). PREPARED ONLY — never applied, no live media tests. caps lowered to 4/2 while a media node is out of the text pool. cluster_size=4."
+
+orchestrator:
+  recipe: "~/.sparkrun-local/recipes/local-fixed/hibrid48-v52-fleet-vllm.yaml"
+  # Same KV-pool sizing as 4node-flash-next-hibrid48 (5 x 128k fits).
+  max_num_seqs: 5
+
+families:
+  # Text replicas: exactly 2 workers (3rd text node is the orchestrator).
+  # NOT `remaining` — `remaining` would take all 3 free workers and leave the
+  # video family nothing, the same empty-pool failure this card documents.
+  - name: coding
+    models:
+      - recipe: "~/.sparkrun-local/recipes/local-fixed/hibrid48-v52-fleet-vllm.yaml"
+        max_num_seqs: 5
+    workers: 2
+    proxy: true
+
+  # Video unit, alone on the 4th worker. 0.70 is the recipe's declared tier;
+  # never co-locate the image unit here (0.25 + 0.70 = 0.95 > 0.8, §5 rule 1).
+  - name: video
+    models:
+      - recipe: "~/.sparkrun-local/recipes/media/ltx-video-sgld.yaml"
+        kind: video
+        gpu_memory_utilization: 0.70
+    workers: 1
+    proxy: true
+
+routing:
+  delegation: family-coding
+  compaction: family-coding
+  auxiliaries: family-coding
+
+caps:
+  max_in_progress: 4
+  max_in_progress_per_profile: 2
+
+proxy:
+  families:
+    coding:
+      routing: least-in-flight
+  # video: NO routing block on purpose. §3's load-balancing rule: a media
+  # alias must resolve to exactly ONE backend; least-in-flight/simple-shuffle
+  # fan-out would break video poll routing (sticky job store, §2).
+
+# Same chat reasoning tiers as 4node-flash-next-hibrid48.
+reasoning:
+  max: xhigh
+  standard: medium
+  light: low
