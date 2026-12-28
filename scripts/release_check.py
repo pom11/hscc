@@ -935,6 +935,50 @@ def _fake_hermes_checkout(agent: Path, kind: str, artifact_root: Path):
         run(["git", "-C", str(agent), "commit", "-qm", "local"], timeout=60)
 
 
+_VXYZ_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+
+def _version_key(tag: str):
+    """(major, minor, patch) for the EXACT ``vX.Y.Z`` shape, else None.
+
+    The repo carries other tags (``recover/...``, ``apps-v1.4.4``, rc
+    suffixes); none of them is ever a release the gate can compare against,
+    so the filter is exact-shape, not prefix (t_075ed406)."""
+    m = _VXYZ_RE.match(tag or "")
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def repo_version_tags() -> list:
+    """Every tag in this repo (unfiltered); the caller applies the shape rule."""
+    out = _git_out(REPO, "tag", "--list")
+    return [t.strip() for t in out.splitlines() if t.strip()]
+
+
+def pick_prior_tags(tags, current: str):
+    """The two newest exact ``vX.Y.Z`` tags strictly below ``current``.
+
+    Replaces the arithmetic guess (t_075ed406): for v2.23.0 the old
+    ``_bump_tag`` asked GitHub for v2.22.99, the tarball 404'd, and gate
+    rows 2 and 3 FAILed on a tag that never existed. Releases skip numbers
+    freely (v2.22.2 → v2.23.0) — the ladder of published tags is the only
+    honest source of 'the previous two releases'.
+    """
+    cur = _version_key(current)
+    if cur is None:
+        raise RuntimeError(
+            f"current tag {current!r} is not an exact vX.Y.Z tag — pass "
+            "--prior-tag and --prior2-tag explicitly")
+    cands = sorted((t for t in tags
+                    if _version_key(t) is not None and _version_key(t) < cur),
+                   key=_version_key, reverse=True)
+    if len(cands) < 2:
+        raise RuntimeError(
+            f"fewer than two vX.Y.Z tags below {current} (found: "
+            f"{', '.join(cands) or 'none'}) — pass --prior-tag/--prior2-tag "
+            "explicitly")
+    return cands[0], cands[1]
+
+
 def _bump_tag(tag: str, delta: int) -> str:
     m = re.match(r"^v(\d+)\.(\d+)\.(\d+)", tag or "")
     if not m:
@@ -1172,10 +1216,24 @@ class Ctx:
         cur = self.args.current_tag or current_tag()
         if which == "current":
             tag = cur
-        elif which == "prior":
-            tag = self.args.prior_tag or _bump_tag(cur, -1)
         else:
-            tag = self.args.prior2_tag or _bump_tag(cur, -2)
+            flag = "--prior-tag" if which == "prior" else "--prior2-tag"
+            explicit = (self.args.prior_tag if which == "prior"
+                        else self.args.prior2_tag)
+            if explicit:
+                if explicit == cur:
+                    raise RuntimeError(
+                        f"{flag} {explicit} equals the current tag {cur} — "
+                        "a prior release must be a different, earlier tag")
+                tag = explicit
+            else:
+                # The two newest published vX.Y.Z tags below current — an
+                # arithmetic guess 404s on GitHub and reddens the gate rows
+                # that compare against the released artifacts (t_075ed406).
+                if "_priors" not in self._tags:
+                    self._tags["_priors"] = pick_prior_tags(
+                        repo_version_tags(), cur)
+                tag = self._tags["_priors"][0 if which == "prior" else 1]
         self._tags[which] = tag
         return tag
 
