@@ -238,13 +238,15 @@ def _row8(tmp_path, monkeypatch, *, sync_rc="0", second_writes=False,
             doc = json.loads(store.read_text())
             projects = doc["projects"]
             if state["n"] == 1:
-                if not any(p["slug"] == "bettwo" for p in projects):
+                for want in ("bettwo", "gammaon"):
+                    if any(p["slug"] == want for p in projects):
+                        continue
                     created = {
-                        "slug": "bettwo",
-                        "folders": [str(sb.home / "repos" / "bettwo")],
-                        "primary_path": str(sb.home / "repos" / "bettwo"),
-                        "agents": ["bettwo-orch"], "archived": False,
-                        "board_slug": "bettwo" if board_on_created else None}
+                        "slug": want,
+                        "folders": [str(sb.home / "repos" / want)],
+                        "primary_path": str(sb.home / "repos" / want),
+                        "agents": [f"{want}-orch"], "archived": False,
+                        "board_slug": want if board_on_created else None}
                     if out_of_order:
                         projects.insert(0, created)
                     else:
