@@ -472,6 +472,24 @@ def _make_openai_stub():
             return _R()
 
     mod.OpenAI = OpenAI
+    # `openai.types.video` import surface: the plugin's _upload_clip does
+    # `from openai.types.video import Video` (the real client's cast_to).
+    # Register the package chain so the import resolves without the real
+    # package; the fake post() below never instantiates Video.
+    types_mod = type(sys)("openai.types")
+    types_mod.__path__ = []  # package, so openai.types.video resolves
+    video_mod = type(sys)("openai.types.video")
+
+    class Video:  # shape-only cast_to; fake post() returns _Obj dicts
+        pass
+
+    video_mod.Video = Video
+    types_mod.video = video_mod
+    mod.types = types_mod
+    # Extra sys.modules entries the plugin fixture must install/restore
+    # alongside "openai" itself.
+    mod._stub_submodules = {"openai.types": types_mod,
+                            "openai.types.video": video_mod}
     return mod
 
 
@@ -502,6 +520,7 @@ def plugin(tmp_path):
 
     hermes_cli_config = _mod("hermes_cli.config", load_config_readonly=lambda: {"video_gen": _CFG})
 
+    openai_stub = _make_openai_stub()
     stubs = {
         "agent": agent_mod,
         "agent.secret_scope": _mod("agent.secret_scope", get_secret_str=_SecretScope.get_secret_str),
@@ -516,7 +535,9 @@ def plugin(tmp_path):
         ),
         "hermes_cli": _mod("hermes_cli"),
         "hermes_cli.config": hermes_cli_config,
-        "openai": _make_openai_stub(),
+        "openai": openai_stub,
+        # fake openai.types(.video) package chain — see _make_openai_stub.
+        **openai_stub._stub_submodules,
     }
     saved = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)

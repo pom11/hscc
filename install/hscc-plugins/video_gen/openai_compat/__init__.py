@@ -325,6 +325,42 @@ def _size_for(resolution: Optional[str], aspect_ratio: Optional[str]) -> Optiona
     return f"{w}x{h}"
 
 
+def _upload_clip(client: Any, call_kwargs: Dict[str, Any], clip_bytes: bytes) -> Any:
+    """Submit the one request shape ``videos.create`` cannot express: a clip
+    FILE part. Measured on openai 2.54.0, create() takes exactly
+    ``(prompt, input_reference, model, seconds, size, extra_headers,
+    extra_query, extra_body, timeout)`` — a ``video_reference=`` kwarg is a
+    TypeError, and the old code passed exactly that (t_d1e65628).
+
+    The pinned server's multipart ``create_video`` signature DOES declare
+    ``video_reference`` (video-input-capability-spec.md §3 /
+    video_api.py:474-508), so the door is real and this mirrors the SDK's OWN
+    create() POST instead of inventing a transport: same client (base_url,
+    bearer key, keepalive http_client), same ``/videos`` path, the body fields
+    as multipart form fields, the clip as a file part, and the same forced
+    ``Content-Type: multipart/form-data`` that create() sets
+    (openai/resources/videos.py:122) — that header is what switches
+    _base_client's body into form fields. Extension fields (task_type et al.,
+    otherwise an ``extra_body`` dict) merge into body: client.post has no
+    extra_body option, and the flatten-top-level outcome is identical.
+
+    A first-frame image travels as a second file part when the caller passed
+    image bytes — the pinned create_video signature declares
+    ``input_reference`` beside ``video_reference``.
+    """
+    from openai.types.video import Video
+
+    body = {k: v for k, v in call_kwargs.items()
+            if k not in ("extra_body", "input_reference")}
+    body.update(call_kwargs.get("extra_body") or {})
+    files: Dict[str, Any] = {"video_reference": ("clip.mp4", clip_bytes, "video/mp4")}
+    if call_kwargs.get("input_reference") is not None:
+        files["input_reference"] = ("reference.png",
+                                    call_kwargs["input_reference"], "image/png")
+    return client.post("/videos", cast_to=Video, body=body, files=files,
+                       options={"headers": {"Content-Type": "multipart/form-data"}})
+
+
 def _config_block() -> Dict[str, Any]:
     """``video_gen.openai_compat`` from config.yaml; ``{}`` on any failure."""
     try:
@@ -717,15 +753,20 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             # "omitting lets the server pick when unambiguous", and clip +
             # prompt is exactly the ambiguous shape (spec §2). Extension
             # JSON fields ride extra_body (flattened top-level, the
-            # seed/negative_prompt precedent); a multipart FILE part
-            # cannot — the upload row passes it as the direct
-            # ``video_reference`` kwarg instead.
+            # seed/negative_prompt precedent); the clip-upload route has no
+            # create() parameter for the clip and ships the whole create as
+            # _upload_clip's multipart, where extra_body merges into body.
             extra_body["task_type"] = task_type
+        clip_upload: Optional[bytes] = None
         if clip is not None:
             if "video_url" in clip:
                 extra_body["video_url"] = clip["video_url"]
             else:
-                call_kwargs["video_reference"] = clip["video_reference"]
+                # No videos.create parameter exists for a clip FILE on
+                # 2.54.0 (measured signature — the old video_reference kwarg
+                # was a TypeError); _upload_clip sends it the way the
+                # server's create_video form declares it.
+                clip_upload = clip["video_reference"]
         if has_end_frame:
             # t_048064f7: the pinned v0.5.22 server has no last_frame_url
             # FIELD (protocol.py VideoGenerationsRequest) and no FL2VA enum
@@ -748,7 +789,12 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
 
         try:
             try:
-                job = client.videos.create(**call_kwargs)
+                if clip_upload is not None:
+                    # Clip FILE route — the only shape videos.create cannot
+                    # take on 2.54.0 (see _upload_clip).
+                    job = _upload_clip(client, call_kwargs, clip_upload)
+                else:
+                    job = client.videos.create(**call_kwargs)
                 # Poll until terminal — ruling Q5: no client deadline. The ONLY
                 # early exit is a lost job (404): process-local store, gone with
                 # the unit (§2), so re-polling can never succeed.
