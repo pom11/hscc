@@ -3020,7 +3020,8 @@ class TestApplyRecreateFlag:
         from cluster_template_cli import cmd_cluster_template
         import cluster_template as ct
         captured = {}
-        def fake_apply(name, confirm=False, recreate=False, force_caps=False):
+        def fake_apply(name, confirm=False, recreate=False, force_caps=False,
+                       take_node=None):
             captured.update(name=name, confirm=confirm, recreate=recreate,
                             force_caps=force_caps)
             return {"status": "ok"}

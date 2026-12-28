@@ -222,9 +222,12 @@ class TestFlagPlumbing:
         seen = {}
 
         def fake_apply(name, confirm=False, recreate=False,
-                       force_caps=False):
+                       force_caps=False, take_node=None):
             seen.update(name=name, confirm=confirm, recreate=recreate,
                         force_caps=force_caps)
+            # t_eaba8f04: the reclaim flag is a SEPARATE mover — its absence
+            # here is the pin that --force-caps never rides on it.
+            assert seen.get("take_node", None) is None
             return {"status": "ok"}
 
         monkeypatch.setattr(cli, "apply_template", fake_apply)

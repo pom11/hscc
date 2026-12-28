@@ -886,9 +886,14 @@ _TEMPLATE_HELP = {
         "example": "hscc template validate 4node-coding --structural-only",
     },
     "apply": {
-        "usage": "hscc template apply <name> [--confirm] [--force-recreate]",
+        "usage": "hscc template apply <name> [--confirm] [--force-recreate] "
+                 "[--take-node <node>]",
         "desc": ("Apply a template (--confirm executes; --force-recreate "
-                 "stops and reruns units so changed serve flags reach vLLM)."),
+                 "stops and reruns units so changed serve flags reach vLLM; "
+                 "--take-node reclaims ONE named node — stops its current "
+                 "unit and frees its serving.json record — before applying. "
+                 "Neither flag moves a caps pair: --force-caps and the two "
+                 "operator env vars are the only caps movers)."),
         "example": "hscc template apply 4node-coding --confirm",
     },
 }
