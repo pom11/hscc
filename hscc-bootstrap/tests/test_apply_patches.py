@@ -157,6 +157,40 @@ def test_carrier_files_and_manifest_rows_agree():
     assert rows == files
 
 
+# ── From: headers must carry a PUBLIC address (reviewer, 12-28) ──────────────
+# This repo is public and every From: header here becomes the author identity
+# of a commit in every checkout the carrier set is applied to. A personal
+# address in one of these lines is therefore published twice: once in the
+# blob, once in every patched runtime's history. Allowed: a GitHub noreply
+# address, @localhost, or @example.com (the three identities already in use).
+
+
+def _carrier_from_email(patch):
+    """The address inside the format-patch ``From:`` header, lowercased;
+    '' if the header exists without a <...>, None if there is no header."""
+    for line in patch.read_text(errors="replace").splitlines():
+        if line.startswith("From: "):
+            head, sep, rest = line.partition("<")
+            return rest.partition(">")[0].strip().lower() if sep else ""
+    return None
+
+
+def _from_address_is_public(email):
+    domain = email.rsplit("@", 1)[-1]
+    return ("noreply" in email or domain in ("localhost", "example.com")
+            or domain.endswith(".example.com"))
+
+
+def test_carrier_from_headers_carry_public_addresses():
+    offenders = []
+    for p in apply_patches.list_patches("hermes"):
+        email = _carrier_from_email(p)
+        if email is None or not _from_address_is_public(email):
+            offenders.append(p.name)
+    assert not offenders, (
+        "private From: address in the public carrier set: " + ", ".join(offenders))
+
+
 def test_check_green_when_set_already_applied(tmp_path, monkeypatch):
     """Regression (RT-6): a fully-patched checkout must --check ok:true with
     each patch marked already. Pre-fix, git apply --check of the applied 0001
@@ -321,6 +355,61 @@ def test_main_drift_reason_reaches_stderr_beside_json(tmp_path, monkeypatch,
     assert series[1].name in cap.err            # the drifting patch is NAMED
     assert "does not apply against current upstream" in cap.err
     assert series[0].name not in cap.err        # the applied sibling: no blame
+
+
+# ── RFC2047 (t_4868e44a): the subject derivation must decode encoded-words ───
+# 0020's Subject: is UTF-8 encoded (em-dash), so a raw-join patch_subject()
+# derives `=?UTF-8?q?...` text, the _already_applied prefix match never fires,
+# and a SECOND full apply pass re-attempts 0020 and dies (`git am: already
+# exists in index`). Measured on the clean-v1.1.1 proof tree (t_a3a7750f):
+# pass 1 ok:true applied_count 14; pass 2 ok:false failed_on 0020.
+
+
+def test_patch_subject_decodes_mime_encoded_subjects(tmp_path):
+    """A format-patch artifact whose Subject: git MIME-encoded (non-ASCII
+    subject) must yield the DECODED subject — what `git log --format=%s`
+    shows after the am."""
+    subj = "fix(ridge): fold — but never clip"
+    series = _make_series(tmp_path, [subj])
+    raw = series[0].read_text()
+    # Precondition: git really encoded the Subject (else this proves nothing).
+    assert "=?UTF-8?" in raw.split("Subject:")[1][:200]
+    assert apply_patches.patch_subject(series[0]) == subj
+
+
+def test_second_full_apply_skips_mime_subject_patch(tmp_path, monkeypatch):
+    """The 0020 failure in miniature: a MIME-subject patch applied once must
+    be recognized as already-in-history on the second pass, not re-am'd."""
+    series = _make_series(tmp_path, ["carrier — mime one", "carrier two"])
+    monkeypatch.setitem(apply_patches.SETS, "carrier", series[0].parent)
+    target = tmp_path / "target"
+    _init_repo(target)
+    assert apply_patches.apply_set("carrier", target, check=False)["ok"] is True
+
+    res = apply_patches.apply_set("carrier", target, check=False)
+    assert res["ok"] is True, res
+    assert res["applied_count"] == 0, res
+
+
+def test_carrier_0020_subject_matches_git_am_derivation(tmp_path):
+    """Pin 0020 against git's OWN derivation (mailinfo is the header decoder
+    git am runs): a drift between the two re-opens the second-pass bug on the
+    real carrier set — the only place 0020's exact folding shape exists."""
+    p = next((p for p in apply_patches.list_patches("hermes")
+              if p.name.startswith("0020-")), None)
+    assert p is not None, "0020 dropped from the carrier set"
+    # Real file paths, not /dev/null, so nothing is swallowed by the OS.
+    r = subprocess.run(["git", "mailinfo",
+                        str(tmp_path / "msg.txt"), str(tmp_path / "patch.diff")],
+                       stdin=open(p, "rb"), capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # mailinfo prints its Author:/Subject: derivation on STDOUT (measured);
+    # the msg/patch content itself goes to the two file args.
+    git_subject = next(
+        line[len("Subject:"):].strip()
+        for line in r.stdout.splitlines() if line.startswith("Subject:"))
+    derived = apply_patches.patch_subject(p)
+    assert derived == git_subject, f"derived {derived!r} != git {git_subject!r}"
 
 
 def test_main_fault_reason_reaches_stderr(tmp_path, monkeypatch, capsys):

@@ -1,5 +1,5 @@
 From 6ec235f07046bebdfb2e0148ddb0d0fad21cca56 Mon Sep 17 00:00:00 2001
-From: pom11 <parsecoriginalmastercraft@gmail.com>
+From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 17:24:00 +0200
 Subject: [PATCH] fix(kanban): reset started_at on reclaim and set fresh on
  each claim

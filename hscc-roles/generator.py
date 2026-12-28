@@ -830,6 +830,12 @@ _PROJECT_ORCH_OPS = (
     "continuously, and the worker burns its whole run rediscovering that. "
     "State verdicts and the check that proves them, never a SHA of `main`: "
     "SHAs go stale, a method does not.\n"
+    "13. **Your playbook is law.** ``PLAYBOOK.md`` in your own profile home "
+    "is the project's working contract: read it at session start, and put "
+    "its rules into every card you create. Keep it true and small — replace "
+    "stale facts where you find them (a wrong line steers the next session "
+    "toward the wrong work), keep the whole file under 8 KB, and its "
+    "**Never** and **Operator rules** sections may only grow.\n"
     "\n"
 ) + _PAD_SECTION + _ANTI_CHURN_RULES
 
