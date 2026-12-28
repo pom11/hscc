@@ -1,4 +1,5 @@
-"""The `Upgrading (report only)` bootstrap stage — wiring only (t_cc341c35).
+"""The `Upgrading (report only)` bootstrap stage — wiring only
+(t_cc341c35; t_076869d2 — 13c: the stage can never end the run).
 
 Static-only by necessity, and that posture is the point (same as
 test_bootstrap_notifier_stage.py): a REAL run of bootstrap.sh resolves the
@@ -7,21 +8,22 @@ executing this stage's live path from the suite would read the operator's
 machine. The report logic itself is covered dynamically — with injected
 probes — in test_upgrade_report_t_cc341c35.py.
 
-Pinned here, because each of these is a way the stage could be silently
-wrong:
+13b shipped a STOP branch: rc 2 printed "bootstrap stopped before any
+write" and exited 0. On the reviewer's healthy machine that branch froze
+every install. 13c's law is the opposite, and THESE are the pins that make
+it stick:
 
-  * the stage exists, sits AFTER Stage 3 and BEFORE every Stage-4 write, and
-    is terminated by the next header (a botched insertion could splice it
-    into a neighbouring stage's chain — or after the first write, which
-    inverts its whole contract);
+  * the stage exists, sits AFTER Stage 3 and BEFORE every Stage-4 write,
+    and is terminated by the next header (placement is still its contract);
   * it delegates to the deployed module — bootstrap must not grow a second
-    git implementation ("Rely on..." the same one-derivation law the doctor
-    rows follow);
-  * the STOP path is a stop, not a death: rc 2 exits 0 with the closing
-    line, and the exit-0 is only reachable from the stop branch — a real
-    fault still dies;
-  * the module's EXIT_STOP and the stage's compared literal are the SAME
-    number (a drift means a STOP sails through into the write stages);
+    git implementation (one-derivation law, as the doctor rows follow);
+  * NO exit and NO die anywhere in the stage body: the only way out of the
+    block is falling through into Stage 4. A run that installs nothing must
+    never be green — the module (test_exit_ok_is_zero + the parametrisation
+    in the dynamic file) and this pin together leave no exit-0 path here;
+  * a non-zero rc from the module is a WARN line naming the re-run, and the
+    run continues — a fault inside the report must not kill an install that
+    works today;
   * dry-run PLANS and executes no interpreter at all.
 """
 
@@ -48,8 +50,8 @@ def _stage_body():
 
 
 def test_stage_exists_and_sits_before_every_stage4_write():
-    """Placement is the contract: a REPORT-ONLY stage that runs after the
-    first write reports nothing anyone can act on."""
+    """Placement is still a contract: a REPORT-ONLY stage that runs after
+    the first write reports nothing anyone can act on."""
     _stage_body()
     i_config = SRC.index('hdr "Configuration"')
     i_upgrading = SRC.index(f'hdr "{STAGE}')
@@ -69,35 +71,41 @@ def test_stage_delegates_to_the_deployed_module():
     assert "eval" not in body
 
 
-def test_stop_path_is_exit_zero_and_says_nothing_was_modified():
-    """STOP, not die: the design sentence — "it stops with instructions",
-    and nothing has been written yet, so the run ends clean, not red."""
+def test_the_stage_can_never_end_the_run():
+    """13c's core pin, read off the shipped text: no `exit`, no `die` in
+    the stage — no branch out of here skips Stage 4, so the 13b shape
+    (install nothing, exit 0, look green) has no spelling left."""
     body = _stage_body()
-    assert re.search(
-        r'-eq 2 \]; then\n\s+say "bootstrap stopped before any '
-        r'write — nothing was modified\."\n\s+exit 0',
-        body,
-    ), "the STOP branch must print the nothing-was-modified line and exit 0"
-
-
-def test_stop_literal_and_module_constant_cannot_drift():
-    """The shell compares a literal; the module returns the constant. One
-    number, two files — pinned at `is`-strength by equality."""
-    body = _stage_body()
-    m = re.search(r'\[ "\$UP_RC" -eq (\d+) \]', body)
-    assert m, "the stage must compare the module's exit code against a literal"
-    assert int(m.group(1)) == upgrade_report.EXIT_STOP, (
-        "a drifted STOP code lets a STOP sail through into the write stages"
+    code = "\n".join(
+        ln for ln in body.splitlines() if not ln.strip().startswith("#")
     )
+    assert not re.search(r"\bexit\b", code), "no exit statement may live in the stage"
+    assert not re.search(r"\bdie\b", code), "no die may live in the stage"
+    assert "UP_RC" in code, "the rc is still read — to WARN, the only verdict left"
 
 
-def test_a_real_fault_still_dies():
-    """Only rc 2 stops clean; anything else non-zero is a genuine fault and
-    must never be swallowed into a green run."""
+def test_report_fault_is_a_warn_and_the_run_continues():
+    """The rc guard must WARN-and-continue: name the module's re-run as the
+    fix, and stay on the `say` side of the WARN/die line."""
     body = _stage_body()
-    assert re.search(r'\[ "\$UP_RC" -eq 0 \] \|\| die ', body), (
-        "a non-zero, non-STOP rc must die, not continue"
+    m = re.search(r'\[ "\$UP_RC" -eq 0 \] \|\| (\w+) "WARN — upgrade report failed',
+                  body)
+    assert m, (
+        'the rc guard must be `[ "$UP_RC" -eq 0 ] || say "WARN — '
+        'upgrade report failed'
     )
+    assert m.group(1) == "say", "a report fault is a WARN line, never a death"
+    assert "the run continues" in body
+
+
+def test_module_offers_no_stop_code_to_branch_on():
+    """The shell can only branch on a code the module returns; the module
+    now has exactly one — 0. (The dynamic file pins that every path, and
+    every fault, returns it.)"""
+    assert upgrade_report.EXIT_OK == 0
+    assert not hasattr(upgrade_report, "EXIT_STOP")
+    body = _stage_body()
+    assert "-eq 2" not in body, "no STOP code may be compared anywhere here"
 
 
 def test_dry_run_branch_only_plans():

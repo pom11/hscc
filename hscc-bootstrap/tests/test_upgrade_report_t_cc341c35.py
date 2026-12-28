@@ -1,36 +1,48 @@
-"""NESTED 13b: bootstrap's `Upgrading` stage report (t_cc341c35).
+"""NESTED 13b + 13c: bootstrap's `Upgrading` stage report
+(t_cc341c35; t_076869d2 — it never stops an install).
 
 Design ``docs/design/2026-12-24-nested-projects.md``, Upgrading section: an
 upgrade is ``brew upgrade hscc`` (or ``git pull``) + ``hscc bootstrap --yes``,
 and the run must say the truth BEFORE its first write —
 
 * state is fresh vs upgrade (registry present at ``~/.flightdeck/registry.yaml``);
-* the pinned Hermes version vs ``git describe`` of the runtime checkout —
-  "Bootstrap states the version it needs and the version it found";
-* "It does not move a Hermes checkout that has local commits or edits; it
-  stops with instructions" — the STOP is not a die: nothing has been written;
-* the config keys bootstrap would set (pin_settings.PINNED, derived, never a
-  second vocabulary), set-only-where-absent;
-* the opt-in + rollback lines: no tree.yaml touched, sync only when you run
-  it, the registry stays byte-identical, rollback = install previous version.
+* the pinned Hermes version vs the runtime checkout — "Bootstrap states the
+  version it needs and the version it found";
+* "It does not move a Hermes checkout that has local commits or edits" —
+  and 13c's ruling: bootstrap does not move it AT ALL, so every such
+  finding is a WARN line with its fix and the run continues. The 13b STOP
+  answered on a real healthy machine (canary tag beside the pin + an
+  untracked cache folder), froze the install, and exited 0 — every law
+  here is written so that shape cannot come back.
 
-Fence (same law as every doctor feature module): the default targets are the
-operator's live checkout and ``~/.flightdeck``, so inside a pytest process —
-or a process a pytest process spawned, ``doctor_rows.under_pytest`` — the
-report REFUSES unless ``_runner`` is injected. A refused report exits 0:
-bootstrap harnesses spawn under pytest and must not be STOPped by a fence.
+The version question is the GRAPH — ``git merge-base --is-ancestor <pin>
+HEAD`` — never the TEXT of a describe: upstream puts canary tags on the
+same commits, and "v1.1.1" is the literal prefix of "v1.1.10". Untracked
+files are not edits (``--untracked-files=no``): the program itself writes
+cache folders into the checkout.
 
 Carrier commits are NOT local work: the runtime checkout is legitimately
-tag + carrier-patch commits, so a commit past the pin is "local" only when it
-does not prefix-match a subject derived by ``apply_patches.patch_subjects``
-(the SAME derivation the writer and the pin doctor row use).
+tag + carrier-patch commits, so a commit past the pin is "local" only when
+it does not prefix-match a subject derived by
+``apply_patches.patch_subjects`` (the SAME derivation the writer and the
+pin doctor row use) — and even then it is a WARN, not a gate.
+
+Fence (same law as every doctor feature module): the default targets are
+the operator's live checkout and ``~/.flightdeck``, so inside a pytest
+process — or a process a pytest process spawned, ``doctor_rows.under_pytest``
+— the report REFUSES unless ``_runner`` is injected. A refused report
+exits 0 with the refusal printed: bootstrap harnesses spawn under pytest
+and must never be made to skip Stage 4 by a fence.
 """
 
 import json
 from types import SimpleNamespace
 
 import pin_settings
+import pytest
 import upgrade_report as ur
+
+PIN = "v9.9.9"
 
 
 # ---------------------------------------------------------------------------
@@ -51,28 +63,36 @@ def _fake_runner(responses):
     return run
 
 
-def _clean(pin="v9.9.9"):
-    """A runtime checkout sitting exactly on the pin, clean."""
-    return _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout=pin + "\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-            ("log", f"{pin}..HEAD", "--format=%s"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-        }
-    )
+def _ok(stdout=""):
+    return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+
+def _bad(rc=128, stderr="fatal: something"):
+    return SimpleNamespace(returncode=rc, stdout="", stderr=stderr)
+
+
+def _keys(anc=_ok(), desc=_ok(PIN + "\n"), status=_ok(), log=_ok()):
+    """The FOUR argv keys a well-formed checkout answers, defaults: exactly
+    the pin, clean, nothing past it."""
+    return {
+        ("merge-base", "--is-ancestor", PIN, "HEAD"): anc,
+        ("describe", "--tags", "--match", "v[0-9]*", "HEAD"): desc,
+        ("status", "--porcelain", "--untracked-files=no"): status,
+        ("log", f"{PIN}..HEAD", "--format=%s"): log,
+    }
+
+
+def _clean():
+    return _fake_runner(_keys())
 
 
 def _report(tmp_path, runner, **kw):
     registry = tmp_path / "flightdeck" / "registry.yaml"
     rv = tmp_path / "runtime-versions.json"
     rv.write_text(
-        json.dumps({"dependencies": {"hermes-agent": {"repo": "x", "tag": "v9.9.9"}}})
+        json.dumps(
+            {"dependencies": {"hermes-agent": {"repo": "x", "tag": PIN}}}
+        )
     )
     pdir = tmp_path / "patches"
     pdir.mkdir(exist_ok=True)
@@ -90,6 +110,9 @@ def _report(tmp_path, runner, **kw):
         patches_dir=pdir,
         **kw,
     )
+
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +139,7 @@ def test_upgrade_state_is_named(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Hermes pin vs `git describe`
+# Hermes pin vs the GRAPH (13c: the ancestor check decides, describe words)
 # ---------------------------------------------------------------------------
 
 
@@ -124,132 +147,134 @@ def test_clean_checkout_at_the_pin_continues(tmp_path):
     rep = _report(tmp_path, _clean())
     assert rep["exit"] == ur.EXIT_OK
     joined = "\n".join(rep["lines"])
-    assert "v9.9.9" in joined  # states the version it needs
+    assert PIN in joined  # states the version it needs
     assert "pinned" in joined and "found" in joined
+    assert "ancestor of HEAD" in joined
+    assert rep["warn_reasons"] == []
 
 
-def test_version_drift_stops_with_needs_and_found(tmp_path):
+def test_canary_tag_beside_the_pin_is_not_a_finding(tmp_path):
+    """13c's raw repro: pin v1.1.1, checkout legitimately at it with carrier
+    commits + a canary tag naming it. The graph says ancestor — the describe
+    TEXT must never matter."""
     runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.8.0\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-        }
+        _keys(
+            desc=_ok("canary.20261224T205128Z-v9.9.9-14-gc3135e39054\n"),
+            log=_ok("carrier one\ncarrier two\n"),
+        )
     )
     rep = _report(tmp_path, runner)
-    assert rep["exit"] == ur.EXIT_STOP
+    assert rep["exit"] == ur.EXIT_OK
+    assert rep["warn_reasons"] == []
+
+
+def test_lookalike_pin_prefix_is_decided_by_the_graph(tmp_path):
+    """"v9.9.9" is the literal start of "v9.9.90": a startswith-style
+    compare would wave a WRONG checkout through. merge-base says not-
+    ancestor, and that is the only answer that counts."""
+    runner = _fake_runner(
+        _keys(desc=_ok("v9.9.90\n"), anc=_bad(rc=1, stderr=""))
+    )
+    rep = _report(tmp_path, runner)
+    assert rep["exit"] == ur.EXIT_OK  # a finding is a WARN, not a gate
+    assert len(rep["warn_reasons"]) == 1
     joined = "\n".join(rep["lines"])
-    assert "v9.9.9" in joined  # the version it needs
-    assert "v9.8.0" in joined  # the version it found
-    assert "STOP" in joined
+    assert PIN in joined and "v9.9.90" in joined  # needs AND found, named
+    assert "WARN — " in joined and "fix:" in joined
+
+
+def test_describe_text_never_stops_anything(tmp_path):
+    """describe failing is a DISPLAY gap ("<none>"), never a finding — the
+    ancestor check stands on its own."""
+    runner = _fake_runner(
+        _keys(desc=_bad(128, "fatal: No names found, cannot describe anything."))
+    )
+    rep = _report(tmp_path, runner)
+    assert rep["exit"] == ur.EXIT_OK
+    assert rep["warn_reasons"] == []
+    joined = "\n".join(rep["lines"])
+    assert "<none" in joined  # honest gap, not a fake version
 
 
 def test_carrier_commits_are_not_local_work(tmp_path):
     """tag + carrier commits is the LEGAL runtime state (the pin row's own
-    posture); a STOP here would stop every correctly-cut-over machine."""
+    posture); a WARN here would nag every correctly-cut-over machine."""
+    runner = _fake_runner(_keys(log=_ok("carrier one\ncarrier two\n")))
+    rep = _report(tmp_path, runner)
+    assert rep["exit"] == ur.EXIT_OK
+    assert rep["warn_reasons"] == []
+
+
+def test_local_commits_past_the_pin_warn_and_continue(tmp_path):
     runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.9.9-2-gabc1234\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-            ("log", "v9.9.9..HEAD", "--format=%s"): SimpleNamespace(
-                returncode=0, stdout="carrier one\ncarrier two\n", stderr=""
-            ),
-        }
+        _keys(log=_ok("carrier one\ncarrier two\nmy weekend hack\n"))
     )
     rep = _report(tmp_path, runner)
     assert rep["exit"] == ur.EXIT_OK
-
-
-def test_local_commits_past_the_pin_stop(tmp_path):
-    runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.9.9-3-gabc1234\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-            ("log", "v9.9.9..HEAD", "--format=%s"): SimpleNamespace(
-                returncode=0,
-                stdout="carrier one\ncarrier two\nmy weekend hack\n",
-                stderr="",
-            ),
-        }
-    )
-    rep = _report(tmp_path, runner)
-    assert rep["exit"] == ur.EXIT_STOP
+    assert any("my weekend hack" in w for w in rep["warn_reasons"])
     joined = "\n".join(rep["lines"])
-    assert "my weekend hack" in joined
-    assert "STOP" in joined
+    assert "WARN — " in joined and "fix:" in joined
 
 
-def test_uncommitted_edits_stop_and_name_files(tmp_path):
+def test_uncommitted_edits_warn_and_name_files(tmp_path):
     runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.9.9\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout=" M agent/gateway.py\n?? scratch.py\n", stderr=""
-            ),
-            ("log", "v9.9.9..HEAD", "--format=%s"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-        }
+        _keys(status=_ok(" M agent/gateway.py\n"))
     )
     rep = _report(tmp_path, runner)
-    assert rep["exit"] == ur.EXIT_STOP
+    assert rep["exit"] == ur.EXIT_OK
     joined = "\n".join(rep["lines"])
     assert "agent/gateway.py" in joined
-    assert "scratch.py" in joined
+    assert "WARN — " in joined
 
 
-def test_missing_pinned_tag_stops(tmp_path):
-    """describe sits on the pin but the tag..HEAD walk fails: the tag is not
-    in the checkout — 'cannot read history' is a fault, never an empty list."""
+def test_untracked_files_are_never_asked_about(tmp_path):
+    """13c's second raw repro: the program itself writes cache folders
+    (.fastembed_cache/) into the checkout — the question must be asked
+    with --untracked-files=no, so they are never reported as edits."""
+    runner = _clean()
+    rep = _report(tmp_path, runner)
+    status_calls = [
+        argv for argv in runner.calls if "status" in argv and "--porcelain" in argv
+    ]
+    assert status_calls, "the report must ask `git status --porcelain`"
+    for argv in status_calls:
+        assert "--untracked-files=no" in argv
+
+
+def test_missing_pinned_tag_warns_not_stops(tmp_path):
+    """Shallow or tagless clone: merge-base cannot answer (rc 128). That is
+    one WARN with its fix — the 13b shape (STOP) ended a real install."""
     runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.9.9-2-gabc1234\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-            ("log", "v9.9.9..HEAD", "--format=%s"): SimpleNamespace(
-                returncode=128, stdout="", stderr="unknown revision"
-            ),
-        }
+        _keys(anc=_bad(128, "fatal: Not a valid object name v9.9.9"))
     )
     rep = _report(tmp_path, runner)
-    assert rep["exit"] == ur.EXIT_STOP
+    assert rep["exit"] == ur.EXIT_OK
     joined = "\n".join(rep["lines"])
-    assert "fetch --tags" in joined
+    assert "WARN — " in joined
+    assert "fetch --tags" in joined  # the fix is named with the fault
 
 
-def test_describe_failure_stops(tmp_path):
+def test_unreadable_history_warns_not_stops(tmp_path):
+    runner = _fake_runner(_keys(log=_bad(128, "fatal: unknown revision")))
+    rep = _report(tmp_path, runner)
+    assert rep["exit"] == ur.EXIT_OK
+    assert any("cannot read commits past" in w for w in rep["warn_reasons"])
+
+
+def test_status_failure_warns_not_stops(tmp_path):
+    """A checkout that is not a git repo: every git read fails — still just
+    WARN lines; bootstrap installs as it always did."""
     runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=128, stdout="", stderr="No names found"
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-        }
+        _keys(anc=_bad(128, "fatal: not a git repository"),
+              desc=_bad(128, "fatal: not a git repository"),
+              status=_bad(128, "fatal: not a git repository"))
     )
     rep = _report(tmp_path, runner)
-    assert rep["exit"] == ur.EXIT_STOP
-    assert "STOP" in "\n".join(rep["lines"])
+    assert rep["exit"] == ur.EXIT_OK
+    assert "not a git repository" in "\n".join(rep["lines"])
 
 
-def test_missing_runtime_pin_stops(tmp_path):
+def test_missing_runtime_pin_warns_not_stops(tmp_path):
     reg = tmp_path / "flightdeck" / "registry.yaml"
     rv = tmp_path / "runtime-versions.json"
     rv.write_text(json.dumps({"dependencies": {}}))
@@ -262,8 +287,69 @@ def test_missing_runtime_pin_stops(tmp_path):
         runtime_versions=rv,
         patches_dir=pdir,
     )
-    assert rep["exit"] == ur.EXIT_STOP
-    assert "runtime-versions.json" in "\n".join(rep["lines"])
+    assert rep["exit"] == ur.EXIT_OK
+    joined = "\n".join(rep["lines"])
+    assert "runtime-versions.json" in joined
+    assert "WARN — " in joined
+
+
+# ---------------------------------------------------------------------------
+# 13c's law: NO path ends the run
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        _keys(),
+        _keys(anc=_bad(128, "fatal: Not a valid object name")),
+        _keys(anc=_bad(1, "")),
+        _keys(anc=_bad(128, "fatal: not a git repository")),
+        _keys(desc=_bad()),
+        _keys(status=_ok(" M dirty.py\n")),
+        _keys(status=_bad(128, "fatal: not a git repository")),
+        _keys(log=_bad(128, "fatal: unknown revision")),
+        _keys(log=_ok("carrier one\ncarrier two\nmy weekend hack\n")),
+    ],
+    ids=[
+        "clean", "no-such-tag", "not-ancestor", "not-a-repo", "no-describe",
+        "dirty", "status-fails", "history-unreadable", "local-commits",
+    ],
+)
+def test_no_fakery_of_the_runtime_exits_other_than_ok(tmp_path, keys):
+    """The 13c acceptance, pinned: whatever the checkout answers, the
+    report's answer to bootstrap is EXIT_OK — there is no exit code left
+    that could end a run that installs."""
+    rep = _report(tmp_path, _fake_runner(keys))
+    assert rep["exit"] == ur.EXIT_OK
+
+
+def test_main_turns_a_report_fault_into_a_warn(tmp_path):
+    """13c ruling 5: an exception inside the report — including an import
+    fault — is a WARN line. It must not kill an install that works today."""
+
+    def _faulty():
+        raise RuntimeError("boom inside the report")
+
+    assert ur.main(_build=_faulty) == ur.EXIT_OK
+
+
+def test_main_fault_prints_the_warn_and_the_fix(capsys):
+    def _faulty():
+        raise RuntimeError("boom inside the report")
+
+    ur.main(_build=_faulty)
+    printed = capsys.readouterr().out
+    assert "WARN — upgrade report faulted: RuntimeError: boom inside the report" in printed
+    assert "fix:" in printed
+    assert "the run continues" in printed
+
+
+def test_no_stop_exit_code_survives_in_the_module(tmp_path):
+    """13b shipped EXIT_STOP = 2; the word itself is now a smell — the
+    stage has no stop to encode."""
+    assert not hasattr(ur, "EXIT_STOP")
+    assert "stop_reasons" not in _report(tmp_path, _clean())
 
 
 # ---------------------------------------------------------------------------
@@ -288,43 +374,25 @@ def test_opt_in_and_rollback_lines_are_printed(tmp_path):
     assert "previous version" in joined
 
 
-def test_promise_lines_print_on_a_stop_too(tmp_path):
-    """A STOPped operator still gets the full truth — especially the
-    nothing-is-opted-in reassurance."""
-    runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.8.0\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-        }
-    )
+def test_promise_lines_print_beside_a_warn_too(tmp_path):
+    """The operator with the odd checkout gets the full truth — especially
+    the nothing-is-opted-in reassurance."""
+    runner = _fake_runner(_keys(anc=_bad(1, "")))
     rep = _report(tmp_path, runner)
-    assert rep["exit"] == ur.EXIT_STOP
     joined = "\n".join(rep["lines"])
+    assert "WARN — " in joined  # the finding
     assert "byte-identical" in joined
     assert "rollback" in joined
 
 
-def test_stop_block_follows_the_report(tmp_path):
-    runner = _fake_runner(
-        {
-            ("describe", "--tags", "HEAD"): SimpleNamespace(
-                returncode=0, stdout="v9.8.0\n", stderr=""
-            ),
-            ("status", "--porcelain"): SimpleNamespace(
-                returncode=0, stdout="", stderr=""
-            ),
-        }
-    )
+def test_warn_block_follows_the_report(tmp_path):
+    runner = _fake_runner(_keys(anc=_bad(1, "")))
     lines = _report(tmp_path, runner)["lines"]
     joined = "\n".join(lines)
-    stop_i = next(i for i, ln in enumerate(lines) if "STOP" in ln)
+    warn_i = next(i for i, ln in enumerate(lines) if "WARN — " in ln)
     rollback_i = next(i for i, ln in enumerate(lines) if "rollback" in ln)
-    assert stop_i > rollback_i
-    assert "fix" in joined[joined.index("STOP") :]
+    assert warn_i > rollback_i  # facts first, then the WARN + fix pair
+    assert "fix" in joined[joined.index("WARN — "):]
 
 
 # ---------------------------------------------------------------------------
@@ -365,8 +433,8 @@ def test_refuses_inside_pytest_without_a_runner(tmp_path):
 
 
 def test_a_refused_report_exits_0(tmp_path):
-    """bootstrap harnesses RUN under a pytest-spawned process; a fence is
-    never a STOP — the run continues with the refusal printed, honest."""
+    """bootstrap harnesses RUN under a pytest-spawned process; a fence must
+    never skip Stage 4 — the run continues with the refusal printed."""
     assert _report_refused_exit(tmp_path) == ur.EXIT_OK
 
 
@@ -378,5 +446,5 @@ def _report_refused_exit(tmp_path):
     return rep["exit"]
 
 
-def test_exit_stop_is_two(tmp_path):
-    assert ur.EXIT_STOP == 2
+def test_exit_ok_is_zero(tmp_path):
+    assert ur.EXIT_OK == 0
