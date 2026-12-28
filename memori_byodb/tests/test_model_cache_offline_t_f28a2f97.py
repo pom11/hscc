@@ -244,3 +244,24 @@ def test_status_never_raises_on_weird_cache_dirs(tmp_path, weird):
 
     assert status["ready"] is False
     assert status["reason"]
+
+
+# ── 9. two workers starting together both keep their memory ────────────────
+
+
+def test_losing_the_repair_race_is_still_ready(tmp_path, monkeypatch):
+    snap = _seed(_snapshot(tmp_path), with_sentence=False)
+
+    def other_worker_wins(snapshot):
+        (snapshot / SENTENCE_BERT_FILENAME).write_text(
+            SENTENCE_BERT_CONFIG_TEXT, encoding="utf-8")
+        return False  # what the real function answers for a file it finds
+
+    monkeypatch.setattr(
+        _cache_env, "repair_sentence_bert_config", other_worker_wins)
+
+    status = _cache_env.model_cache_status(tmp_path)
+
+    assert status["ready"] is True, status
+    assert status["repaired"] is False
+    assert status["snapshot"] == str(snap)

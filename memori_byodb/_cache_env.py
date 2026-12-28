@@ -265,7 +265,10 @@ def model_cache_status(cache_dir: Path | str | None = None) -> dict:
             # file the hub can never supply. This is the only state a
             # check may write.
             out["repaired"] = repair_sentence_bert_config(snapshot)
-            if out["repaired"]:
+            # Re-read instead of trusting the return value: two workers that
+            # start together race for this write, and the one that finds the
+            # file already there has a complete cache too.
+            if (snapshot / SENTENCE_BERT_FILENAME).exists():
                 missing = []
         out["missing"] = missing
         out["ready"] = not missing
