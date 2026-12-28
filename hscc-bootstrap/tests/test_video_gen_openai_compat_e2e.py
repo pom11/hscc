@@ -77,6 +77,32 @@ def test_plugin_satisfies_real_abc(real_plugin):
     assert "max_duration" not in caps and "min_duration" not in caps  # ruling Q5
 
 
+def test_fake_harness_matches_real_sdk_signatures():
+    """t_d1e65628: the stubbed suite's fake had ``create(..., reference_url,
+    video_reference, **kw)`` — a surface the REAL 2.54.0 client never had —
+    so the plugin's ``videos.create(video_reference=bytes)`` TypeError hid
+    green through every stub run. Pin the two surfaces where this file's
+    gate can see the real SDK: the fake may ONLY ever have exactly the real
+    parameter names (no **kw — a VAR_KEYWORD on either side fails equality).
+    """
+    import inspect
+
+    import openai
+    from _video_plugin_harness import _make_openai_stub
+    from openai.resources.videos import Videos
+
+    def surface(fn):
+        return {name: param.kind
+                for name, param in inspect.signature(fn).parameters.items()
+                if name != "self"}
+
+    client = _make_openai_stub().OpenAI("sk-fake", "http://127.0.0.1:1/v1")
+    assert surface(client.videos.create) == surface(Videos.create)
+    assert surface(client.videos.retrieve) == surface(Videos.retrieve)
+    assert surface(client.videos.download_content) == surface(Videos.download_content)
+    assert surface(client.post) == surface(openai.OpenAI.post)
+
+
 def test_real_sdk_round_trip_against_fake_server(real_plugin, real_fake_server, tmp_path):
     """openai.OpenAI(videos.create/retrieve/download_content) -> real provider
     -> saved MP4 under $HERMES_HOME/cache/videos/ — the whole client chain."""

@@ -362,6 +362,33 @@ def _make_openai_stub():
         def close(self):
             self._client.close()
 
+        def post(self, path, *, cast_to, body=None, content=None, options=None,
+                 files=None, stream=False, stream_cls=None):
+            # Signature PINNED to openai 2.54.0 OpenAI.post(path, *, cast_to,
+            # body, content, options, files, stream, stream_cls) — no **kw.
+            # Models the one combination the plugin uses (body+files =
+            # multipart) the way _base_client does it: body fields become form
+            # fields, files become file parts, Authorization rides the client.
+            # A manually forced "Content-Type: multipart/form-data" header —
+            # what videos.create sets, and what our clip route mirrors — is
+            # DROPPED here because httpx regenerates it WITH the boundary,
+            # exactly as the real client's request builder does.
+            if content is not None or stream or stream_cls is not None:
+                raise AssertionError("fake OpenAI.post models body+files only")
+            if options not in (None, {}, {"headers": {"Content-Type": "multipart/form-data"}}):
+                raise AssertionError(
+                    f"fake OpenAI.post does not model options={options!r} "
+                    "beyond the multipart Content-Type header")
+            if not isinstance(cast_to, type):
+                raise AssertionError("fake OpenAI.post expects a cast_to type")
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            r = self._client.post(self.base_url + path, headers=headers,
+                                  data=body or {}, files=files)
+            if r.status_code >= 400:
+                raise _HttpError(r.status_code, r.text[:200])
+            r.raise_for_status()
+            return _to_obj(r.json())
+
     class _Videos:
         def __init__(self, owner):
             self.owner = owner
@@ -369,8 +396,20 @@ def _make_openai_stub():
         def _headers(self):
             return {"Authorization": f"Bearer {self.owner.api_key}"}
 
-        def create(self, *, prompt, model=None, seconds=None, size=None, extra_body=None,
-                   input_reference=None, reference_url=None, video_reference=None, **kw):
+        def create(self, *, prompt, input_reference=None, model=None, seconds=None,
+                   size=None, extra_headers=None, extra_query=None,
+                   extra_body=None, timeout=None):
+            # Signature PINNED to openai 2.54.0 Videos.create — exactly these
+            # parameters, NO **kw (t_d1e65628). The old shape accepted
+            # video_reference, reference_url and **kw, so the plugin's
+            # `videos.create(video_reference=bytes)` — a TypeError on the real
+            # library — was green here. test_fake_harness_matches_real_sdk_signatures
+            # (the e2e file, gated on openai being importable) enforces parity.
+            # extra_query/timeout carry no transport here; refusing them non-None
+            # keeps the fake from swallowing a call whose effect it cannot model.
+            if extra_headers is not None or extra_query is not None or timeout is not None:
+                raise AssertionError(
+                    "fake Videos.create does not model extra_headers/extra_query/timeout")
             data = {"prompt": prompt, "model": model}
             if seconds:
                 data["seconds"] = seconds
@@ -378,31 +417,29 @@ def _make_openai_stub():
                 data["size"] = size
             if extra_body:
                 data.update(extra_body)
-            if reference_url:
-                data["reference_url"] = reference_url
-            if video_reference is not None and input_reference is not None:
-                raise AssertionError("one create call carries at most one upload part")
-            if input_reference is not None or video_reference is not None:
+            if input_reference is not None:
                 # multipart: prompt etc. as fields, the bytes as a file part —
-                # the wire shape POST /v1/videos multipart expects. The part
-                # NAME is wire contract: input_reference (image row) vs
-                # video_reference (v2v upload row, video-input-capability
-                # spec §3) — task_type rides as a form field via `data`.
-                part = ("input_reference", "reference.png", input_reference) \
-                    if input_reference is not None else \
-                    ("video_reference", "clip.mp4", video_reference)
-                files = {part[0]: (part[1], bytes(part[2]))}
+                # the wire shape POST /v1/videos multipart expects. This is the
+                # IMAGE row (input_reference); a clip upload has no create
+                # parameter on 2.54.0 and ships through OpenAI.post instead.
+                files = {"input_reference": ("reference.png", bytes(input_reference))}
                 r = self.owner._client.post(self.owner.base_url + "/videos",
                                             headers=self._headers(), data=data, files=files)
             else:
                 r = self.owner._client.post(self.owner.base_url + "/videos",
-                                           headers=self._headers(), json=data)
+                                            headers=self._headers(), json=data)
             if r.status_code >= 400:
                 raise _HttpError(r.status_code, r.text[:200])
             r.raise_for_status()
             return _to_obj(r.json())
 
-        def retrieve(self, video_id):
+        def retrieve(self, video_id, *, extra_headers=None, extra_query=None,
+                     extra_body=None, timeout=None):
+            # PINNED to openai 2.54.0 Videos.retrieve(video_id, *, extra_headers,
+            # extra_query, extra_body, timeout) — no **kw.
+            if extra_headers is not None or extra_query is not None or timeout is not None:
+                raise AssertionError(
+                    "fake Videos.retrieve does not model extra_headers/extra_query/timeout")
             r = self.owner._client.get(f"{self.owner.base_url}/videos/{video_id}",
                                        headers=self._headers())
             if r.status_code == 404:
@@ -410,7 +447,18 @@ def _make_openai_stub():
             r.raise_for_status()
             return _to_obj(r.json())
 
-        def download_content(self, video_id):
+        def download_content(self, video_id, *, variant=None, extra_headers=None,
+                             extra_query=None, extra_body=None, timeout=None):
+            # PINNED to openai 2.54.0 Videos.download_content(video_id, *,
+            # variant, extra_headers, extra_query, extra_body, timeout) — no **kw.
+            # The real return (HttpxBinaryResponseContent) is read via .read()
+            # exactly as the _R below.
+            if variant is not None:
+                raise AssertionError("fake Videos.download_content does not model variant")
+            if extra_headers is not None or extra_query is not None or timeout is not None:
+                raise AssertionError(
+                    "fake Videos.download_content does not model "
+                    "extra_headers/extra_query/timeout")
             r = self.owner._client.get(f"{self.owner.base_url}/videos/{video_id}/content",
                                        headers=self._headers())
             if r.status_code >= 400:
