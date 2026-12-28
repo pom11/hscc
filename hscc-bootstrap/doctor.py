@@ -333,19 +333,20 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
 
     Finding (i) — duplicate skill NAMES — runs over EVERY home (root + every
     named profile): a duplicated name is a resolver landmine whatever the
-    profile. Finding (ii) — reviewer readiness — runs over the REVIEWER-ROLE
-    SET only (``skill_guard.is_reviewer_capable``: the ``*-orch`` set + the
-    reviewer role profile; the root home counts as ``default (root)``,
-    which a spawn CAN target): the dispatcher force-injects ``sdlc-review``
-    for review-lane spawns for ANY assignee, so every profile that can
-    review must resolve it EXACTLY ONCE — using the FULL resolver rule,
-    including the same-root rank gate (identical copies resolve only when
-    their ranks differ; identical equal-rank copies refuse) and
-    ``skills.disabled`` (a disabled name is MISSING for a preload spawn).
-    A non-reviewer profile missing the skill is not listed at all — the card
-    forbids nagging profiles that never review. A reviewer-capable home that
-    carries ``.no-bundled-skills`` and cannot resolve the name is listed like
-    any other broken home, annotated with the marker (never silent).
+    profile. Since card t_3f8b2c29 finding (ii) — review readiness — runs over
+    EVERY home TOO (root + every named profile, reviewer-capable or not): the
+    dispatcher force-injects ``sdlc-review`` for review-lane spawns for ANY
+    assignee, and the December crashes (bc-ai-connector t_b03cd861,
+    t_eb0acf86: reviews dispatched to ``general``, ``hscc-orch``,
+    ``marketing``) proved the REVIEWER-ROLE SET filter under-reported — a
+    profile nobody thinks of as a reviewer still dies on the injected name.
+    Readiness therefore demands EVERY profile resolve it EXACTLY ONCE — using
+    the FULL resolver rule, including the same-root rank gate (identical
+    copies resolve only when their ranks differ; identical equal-rank copies
+    refuse) and ``skills.disabled`` (a disabled name is MISSING for a preload
+    spawn). A home that carries ``.no-bundled-skills`` and cannot resolve the
+    name is listed like any other broken home, annotated with the marker
+    (never silent) — the installer now seeds the review skill there too.
 
     Global-vs-profile duplication is deliberately NOT reported: a profile
     session scans ONLY ``<profile>/skills`` + that profile's
@@ -373,9 +374,9 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
                 dups.setdefault(name, []).extend(paths)
         for name in sorted(dups):
             dup_lines.append(f"{label}: {name} -> " + "; ".join(dups[name]))
-        reviewer = label == "default (root)" or skill_guard.is_reviewer_capable(label)
-        if not reviewer:
-            continue
+        # t_3f8b2c29: NO reviewer-capability filter here — every home is a
+        # home a review spawn can target (dispatcher force-injection, any
+        # assignee), so every home missing the name is a finding.
         res = skill_guard.resolution(
             roots, skill_guard.REVIEW_SKILL,
             disabled=skill_guard.disabled_skills_for_home(path))
@@ -387,7 +388,8 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
         # guard deliberately writes nothing and only the operator can fix it.
         has_marker = skill_guard.bundled_seeding_opted_out(path)
         marker_note = (" (home carries .no-bundled-skills; hscc still seeds "
-                       "this reviewer-capable home on bootstrap)"
+                       "this home on bootstrap — the review skill is seeded "
+                       "everywhere)"
                        if has_marker else "")
         marker_note_guarded = (" (home carries .no-bundled-skills)"
                                if has_marker else "")
@@ -451,8 +453,10 @@ def _skills_duplicates_ok(hermes_home, *, _scan=None) -> "Check":
 
 
 def _reviewer_readiness_ok(hermes_home, *, _scan=None) -> "Check":
-    """Doctor finding (ii): every reviewer-capable profile resolves
-    ``sdlc-review`` exactly once (the skill the dispatcher force-injects).
+    """Doctor finding (ii): EVERY profile (root included) resolves
+    ``sdlc-review`` exactly once — the skill the dispatcher force-injects for
+    a review-lane spawn to ANY assignee (card t_3f8b2c29 widened this from the
+    REVIEWER-ROLE SET after general/hscc-orch/marketing crashed reviews).
 
     Same seam and same ruling as :func:`_skills_duplicates_ok` above — they are two
     renderings of one scan (t_0d991e1d).
@@ -474,7 +478,7 @@ def _reviewer_readiness_ok(hermes_home, *, _scan=None) -> "Check":
                      detail=f"scan skipped ({type(exc).__name__}: {exc})")
     if not rev_lines:
         return Check("reviewer readiness (sdlc-review)", True, fatal=False,
-                     detail="every reviewer-capable profile resolves it once")
+                     detail="every profile resolves sdlc-review exactly once")
     shown = rev_lines[:6]
     more = f"; ... (+{len(rev_lines) - len(shown)} more)" if len(rev_lines) > len(shown) else ""
     return Check(

@@ -261,14 +261,84 @@ class TestGuardedInstall:
         actions = {p["profile"]: p["action"] for p in report["targets"]}
         assert actions["acme-orch"] == "installed"
 
-    def test_missing_skill_skipped_for_non_reviewer(self, tmp_path):
+    def test_missing_skill_installed_for_non_reviewer(self, tmp_path):
+        # Card t_3f8b2c29: the review skill goes to EVERY profile present —
+        # the dispatcher force-injects it for a review-lane spawn to ANY
+        # assignee, and `general`/`marketing` crashed December reviews on its
+        # absence. The old skipped-not-reviewer skip is GONE for this name.
         home = self._home(tmp_path)
         mk_profile(home, "backend-engineer")  # not reviewer-capable
         report = self._run(home)
         actions = {p["profile"]: p["action"] for p in report["targets"]}
-        assert actions["backend-engineer"] == "skipped-not-reviewer"
+        assert actions["backend-engineer"] == "installed"
+        assert (home / "profiles" / "backend-engineer" / "skills"
+                / "devops" / "sdlc-review" / "SKILL.md").is_file()
+        assert report["ok"], report
+
+    def test_extras_still_skipped_for_non_reviewer(self, tmp_path):
+        # The gate survives for the two EXTRA names (reviewer-role preloads):
+        # a non-reviewer home missing them is still skipped-not-reviewer.
+        home = self._home(tmp_path)
+        mk_profile(home, "backend-engineer")
+        report = self._run(home, skills=("systematic-debugging",))
+        plan = next(p for p in report["targets"]
+                    if p["profile"] == "backend-engineer")
+        assert plan["action"] == "skipped-not-reviewer"
         assert not (home / "profiles" / "backend-engineer" / "skills"
-                    / "devops" / "sdlc-review").exists()
+                    / "software-development").exists()
+
+    def test_review_skill_installed_through_the_marker_any_home(self, tmp_path):
+        # t_3f8b2c29 marker law: .no-bundled-skills never blocks sdlc-review,
+        # on ANY home — an operator `--no-skills` opt-out may not guarantee
+        # dead review spawns. Extras keep honouring it on non-reviewer homes.
+        home = self._home(tmp_path)
+        mk_profile(home, "general")
+        (home / "profiles" / "general" / ".no-bundled-skills").write_text(
+            "opted out\n")
+        report = self._run(home, skills=irs.INSTALLABLE)
+        rows = {p.get("skill"): p for p in report["targets"]
+                if p["profile"] == "general"}
+        assert rows["sdlc-review"]["action"] == "installed"
+        assert rows["sdlc-review"].get("opt_out_override")
+        for extra in ("systematic-debugging", "test-driven-development"):
+            # reviewer_only=True (default) stops the extras at the reviewer
+            # gate, before the marker is even consulted.
+            assert rows[extra]["action"] == "skipped-not-reviewer", extra
+        assert (home / "profiles" / "general" / "skills" / "devops"
+                / "sdlc-review" / "SKILL.md").is_file()
+
+    def test_rerun_never_clobbers_a_customized_copy(self, tmp_path):
+        # Idempotence half of the card: copied ONCE, never rewritten. Clobber-
+        # avoidance rule: a copy that RESOLVES is left byte-for-byte alone
+        # even when it differs from the bundle — a no-op verdict, no backup
+        # churn, no mtime touch (module Contract 'Idempotent' + plan_home).
+        home = self._home(tmp_path)
+        mk_profile(home, "general")
+        first = self._run(home)
+        assert any(p["action"] == "installed" for p in first["targets"])
+        target = home / "profiles" / "general" / "skills" / "devops" / \
+            "sdlc-review" / "SKILL.md"
+        target.write_text("# operator rewrote this skill\n")
+        second = self._run(home)
+        plan = next(p for p in second["targets"] if p["profile"] == "general")
+        assert plan["action"] == "noop-resolves-at-target"
+        assert "left as-is" in plan["reason"]
+        assert target.read_text() == "# operator rewrote this skill\n"
+        assert not (home / "profiles" / "general" / "skills-backups").exists()
+
+    def test_disabled_review_skill_blocks_any_home(self, tmp_path):
+        # A non-reviewer home that lists the name under skills.disabled is
+        # blocked too now (S2 verdict + t_3f8b2c29 fleet-wide readiness):
+        # a preload spawn counts it MISSING, a second copy would collide.
+        home = self._home(tmp_path)
+        p = mk_profile(home, "marketing", {"devops/sdlc-review": "x\n"})
+        with open(os.path.join(p, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write("skills:\n  disabled: [sdlc-review]\n")
+        report = self._run(home)
+        plan = next(x for x in report["targets"] if x["profile"] == "marketing")
+        assert plan["action"] == "skip-disabled"
+        assert "marketing (disabled)" in report["blocked"]
+        assert not report["ok"]
 
     def test_existing_category_copy_is_never_touched(self, tmp_path):
         # The card's core rule: name already resolves (here: exactly once) ->
@@ -381,21 +451,25 @@ class TestGuardedInstall:
             assert (home / "profiles" / "acme-orch" / "skills" / cat
                     / name / "SKILL.md").is_file(), name
 
-    def test_marker_binds_on_a_non_reviewer_home(self, tmp_path):
-        # The other half of the B3 decision: OUTSIDE the reviewer-role set the
-        # operator's --no-skills is honoured for every name, which is the only
-        # place the marker still guards anything (default fan-out is
-        # reviewer-only). Reached via reviewer_only=False (--all-profiles).
+    def test_marker_binds_on_a_non_reviewer_home_only_for_extras(self, tmp_path):
+        # The other half of the B3 decision, as amended by t_3f8b2c29:
+        # OUTSIDE the reviewer-role set the marker still binds for the two
+        # EXTRA names — but NEVER for sdlc-review, which is installed through
+        # it (the dispatcher injects that name for any assignee). Reached via
+        # reviewer_only=False (--all-profiles), which no longer changes the
+        # review skill's behaviour at all.
         home = self._home(tmp_path)
         p = mk_profile(home, "plain-worker")
         (home / "profiles" / "plain-worker" / ".no-bundled-skills").write_text("opted out\n")
         report = irs.install_review_skill(home=str(home), repo_root=REPO_ROOT,
                                           stamp="t", skills=irs.INSTALLABLE,
                                           reviewer_only=False)
-        rows = [x for x in report["targets"] if x["profile"] == "plain-worker"]
-        assert rows and all(r["action"] == "skipped-no-bundled-skills" for r in rows), rows
-        assert not (home / "profiles" / "plain-worker" / "skills").exists() \
-            or not any((home / "profiles" / "plain-worker" / "skills").rglob("SKILL.md"))
+        rows = {x.get("skill"): x for x in report["targets"]
+                if x["profile"] == "plain-worker" and "skill" in x}
+        assert rows["sdlc-review"]["action"] == "installed"
+        assert rows["sdlc-review"].get("opted_out")
+        for extra in ("systematic-debugging", "test-driven-development"):
+            assert rows[extra]["action"] == "skipped-no-bundled-skills", extra
 
     def test_legacy_skills_marker_still_recognised(self, tmp_path):
         # The old (wrong-path) marker location is accepted as opt-out too —

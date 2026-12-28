@@ -71,10 +71,28 @@ class TestSkillFindings:
         assert chk.ok is False and chk.fatal is False
         assert "broken-orch" in chk.detail
 
-    def test_non_reviewer_missing_is_not_nagged(self, clean_home):
-        mk_profile(clean_home, "quiet-worker")  # missing, but not reviewer-capable
+    def test_non_reviewer_missing_is_named(self, clean_home):
+        # Card t_3f8b2c29 law: the REVIEWER-ROLE SET filter is GONE. A
+        # deliberately-stripped NON-reviewer profile — the December offenders
+        # were `marketing`/`general`, dispatched a review lane and crashed on
+        # 'Unknown skill(s): sdlc-review' — must be NAMED by the row.
+        mk_profile(clean_home, "marketing")  # missing, not reviewer-capable
         dups, rev = doctor._skill_findings(str(clean_home))
-        assert rev == [] and dups == []
+        assert dups == []
+        assert len(rev) == 1 and "marketing" in rev[0]
+        assert "missing sdlc-review" in rev[0]
+        chk = doctor._reviewer_readiness_ok(str(clean_home))
+        assert chk.ok is False and "marketing" in chk.detail
+
+    def test_clean_home_needs_even_worker_copies(self, clean_home):
+        # The flip-side witness: the fixture is green ONLY because every
+        # profile — including the non-reviewer `backend-engineer` — carries a
+        # copy. Strip it and the row goes red naming it.
+        import shutil
+        shutil.rmtree(clean_home / "profiles" / "backend-engineer"
+                      / "skills" / "devops" / "sdlc-review")
+        _, rev = doctor._skill_findings(str(clean_home))
+        assert any("backend-engineer" in r for r in rev)
 
     def test_collision_is_red_with_all_paths(self, clean_home):
         mk_profile(clean_home, "dupe-orch", {
