@@ -356,3 +356,292 @@ def test_register_wires_instance_into_registry(plugin):
     plugin.register(ctx)
     assert len(ctx.registered) == 1
     assert ctx.registered[0].name == "openai_compat"
+
+
+# ── per-model capabilities (t_cad5684e, MEDIA-09d surface) ───────────────────
+#
+# Core gate being pinned here: tools/video_generation_tool.py _CAPABILITY_PARAMS
+# advertises the `audio` / `upscale` tool args ONLY when capabilities() carries
+# supports_audio / supports_upscale True — so asserting those keys per model IS
+# asserting the tool schema routes the arg for that model.
+
+def test_audio_capable_models_advertise_audio(plugin):
+    """LTX-2.5 and MiniMax-H3 mux native audio into the MP4 by default
+    (media-serving-support-matrix.md addendum §2) — the `audio` tool arg must
+    be routable for every id spelling of them."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("LTX-2.5", "LTX-2.5-Diffusers", "ltx2.5-prod",
+                  "MiniMax-H3", "minimax-h3-ref2va", "minimax_h3_t2va"):
+        caps = p.model_capabilities(model)
+        assert caps["supports_audio"] is True, model
+        assert caps["supports_upscale"] is True, model
+
+
+def test_wan22_stays_silent_but_upscalable(plugin):
+    """Wan2.2 has no audio row (addendum §2): supports_audio stays False.
+    supports_upscale is True because enable_upscaling is a GENERAL /v1/videos
+    input field (addendum §1), not a model-specific declared extension."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    caps = p.model_capabilities("Wan2.2-T2V-A14B")
+    assert caps["supports_audio"] is False
+    assert caps["supports_upscale"] is True
+
+
+def test_unknown_model_gets_base_surface(plugin):
+    """Nothing we cannot point a server-doc row at is advertised — an unknown
+    model (and Wan-Animate-2, a DIFFERENT §2 family row) gets base caps."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("Mystery-Model-9", "Wan-Animate-2"):
+        caps = p.model_capabilities(model)
+        assert caps["supports_audio"] is False, model
+        assert caps["supports_upscale"] is False, model
+        assert caps["supports_seed"] is True, model          # base still applies
+
+
+def test_capabilities_follow_configured_model(plugin):
+    """capabilities() takes no model argument (core's dynamic schema calls it
+    bare) — it resolves the configured model, same precedence generate() uses."""
+    set_cfg(model="LTX-2.5")
+    caps = plugin.OpenAICompatVideoGenProvider().capabilities()
+    assert caps["supports_audio"] is True
+
+
+def test_capabilities_default_to_first_tier_model(plugin):
+    """No config at all => DEFAULT_MODEL (Wan2.2) row: silent."""
+    caps = plugin.OpenAICompatVideoGenProvider().capabilities()
+    assert caps["supports_audio"] is False
+    assert caps["supports_upscale"] is True
+
+
+def test_config_per_model_capabilities_override(plugin):
+    """Operator escape hatch: video_gen.openai_compat.models.<id>.capabilities
+    wins over the shipped family table — and a config key may be a family
+    prefix covering a served alias."""
+    set_cfg(openai_compat={
+        "model": "ltx2.5-prod",
+        "models": {"ltx2.5": {"capabilities": {"supports_audio": False}}},
+    })
+    p = plugin.OpenAICompatVideoGenProvider()
+    caps = p.capabilities()
+    assert caps["supports_audio"] is False       # override flipped the family default
+    assert caps["supports_upscale"] is True      # untouched keys keep family value
+
+
+def test_capabilities_dicts_are_independent(plugin):
+    """Core mutates the caps dict it gets; a second call must not inherit it."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    c1 = p.capabilities()
+    c1["aspect_ratios"].append("99:99")
+    c1["supports_audio"] = True
+    c2 = p.capabilities()
+    assert "99:99" not in c2["aspect_ratios"]
+    assert c2["supports_audio"] is False
+
+
+# ── supports_fl2va: the per-model data row for MEDIA-09a (t_e1730d06) ────────
+#
+# FLF2V (first+last frame -> video) is a per-server-model fact, not a
+# provider-wide one: media-serving-support-matrix.md §4 — MiniMax-H3 serves it
+# ("fl2va" task, first/last/both keyframes), Wan2.2 has "no FLF2V", LTX-2.5 is
+# ✗ server-side. This card lands ONLY the declaration; the end_image_url ->
+# task_type=fl2va request mapping is the child card (t_048064f7).
+
+def test_minimax_h3_declares_fl2va(plugin):
+    """The one family with a matrix ✅ FLF2V row (server task 'fl2va')."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("MiniMax-H3", "minimax-h3-fl2va", "minimax_h3_prod"):
+        assert p.model_capabilities(model)["supports_fl2va"] is True, model
+
+
+def test_other_families_and_unknown_default_to_no_fl2va(plugin):
+    """The safe default: Wan2.2 / LTX-2.5 / any unknown id report NO fl2va.
+
+    LTX-2.5's FLF2V is upstream-only (✗ server-side, matrix §2 row) — being
+    audio-capable must NOT drag fl2va along with it.
+    """
+    p = plugin.OpenAICompatVideoGenProvider()
+    for model in ("Wan2.2-T2V-A14B", "LTX-2.5", "Mystery-Model-9"):
+        caps = p.model_capabilities(model)
+        assert caps["supports_fl2va"] is False, model
+
+
+def test_fl2va_follows_configured_model(plugin):
+    """capabilities() (bare, schema-build path) answers for the configured model."""
+    set_cfg(model="MiniMax-H3")
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is True
+    set_cfg(model="Wan2.2-T2V-A14B")
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is False
+
+
+def test_fl2va_mirrors_supports_end_image_for_the_tool_surface(plugin):
+    """Core's video_generate tool gates ``end_image_url`` on the capability key
+    ``supports_end_image`` (tools/video_generation_tool.py), so the provider
+    must mirror it from the source of truth it actually honours —
+    ``supports_fl2va``. Non-fl2va models expose neither."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    assert p.model_capabilities("MiniMax-H3")["supports_end_image"] is True
+    assert p.capabilities()["supports_end_image"] is False  # default model is Wan2.2
+
+
+def test_fl2va_config_override_both_directions(plugin):
+    """Operator override can deny (licence/rollout) or grant (future served model).
+
+    The licence row matters here: MiniMax H3 grant excludes EU/UK/KR/US — an
+    operator off-limits can flip the shipped True to False via
+    video_gen.openai_compat.models.<id>.capabilities.supports_fl2va.
+    """
+    set_cfg(openai_compat={
+        "model": "minimax-h3-eu-edge",
+        "models": {"minimax-h3-eu-edge": {"capabilities": {"supports_fl2va": False}}},
+    })
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is False
+    set_cfg(openai_compat={
+        "model": "some-new-model",
+        "models": {"some-new-model": {"capabilities": {"supports_fl2va": True}}},
+    })
+    assert plugin.OpenAICompatVideoGenProvider().capabilities()["supports_fl2va"] is True
+
+
+# ── fl2va request mapping: end_image_url -> task_type + last_frame_url ───────
+# (t_048064f7 / MEDIA-09a). The Hermes tool hands the provider an
+# ``end_image_url`` kwarg (already confined/inlined); a fl2va-capable model
+# turns it into ``task_type=fl2va`` + ``last_frame_url``, both through
+# extra_body — openai SDK videos.create() takes no other extension fields
+# (top-level reference_url is a TypeError on 2.54.0; proven by the e2e leg).
+
+def test_fl2va_sends_task_type_and_last_frame_url(plugin, fake_server):
+    """AC1: end_image_url + fl2va-capable model => outbound body carries
+    task_type=fl2va and the second-image field, first frame untouched."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("cat pans to owl", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task_type"] == "fl2va"
+    assert body["last_frame_url"] == "https://example.org/last.png"
+    assert body["reference_url"] == "https://example.org/first.png"
+    assert res["modality"] == "image"
+
+
+def test_fl2va_needs_a_first_frame(plugin, fake_server):
+    """fl2va is first+last: an end frame alone would be a first-frame-less
+    keyframe pair — refused, never guessed."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("pan", model="MiniMax-H3",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert "image_url" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_end_image_url_on_unsupported_model_is_descriptive_error(plugin, fake_server):
+    """AC2: non-fl2va model + end_image_url => refusal naming the missing
+    capability and the fix (leave it out / pick an fl2va id). No silent drop."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert "fl2va" in res["error"] and "Wan2.2-T2V-A14B" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_end_image_url_on_default_model_refuses_without_model_kwarg(plugin, fake_server):
+    """t_b3f330b8 arm (b), the DEFAULT leg: a caller who never passes ``model=``
+    on the shipped default deployment (empty video_gen config => Wan2.2, ruling:
+    default stays first-tier) gets the same descriptive refusal, and it names
+    the model it RESOLVED. The request-time check runs against the resolved id,
+    not against the family table, so the guard holds on the path real traffic
+    takes when an operator leaves the config at its default."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg()  # empty config: the resolution chain ends at DEFAULT_MODEL
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("a cat",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert res["model"] == "Wan2.2-T2V-A14B"
+    assert "fl2va" in res["error"] and "Wan2.2-T2V-A14B" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_end_image_url_respects_config_deny(plugin, fake_server):
+    """A licence denial is effective at request time too: the served id ships
+    True via the family row but the operator override says False => refused."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={
+        "models": {"minimax-h3-eu-edge": {"capabilities": {"supports_fl2va": False}}},
+    })
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("pan", model="minimax-h3-eu-edge",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False
+    assert res["error_type"] == "invalid_request"
+    assert not fake_server.create_calls
+
+
+def test_fl2va_data_url_end_frame_is_not_implemented(plugin, fake_server):
+    """The SDK ships exactly one file part (input_reference = first frame), so
+    a data:/local end frame has no wire form yet — refused with the fix, never
+    silently sent as a keyframe pair missing its end."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    png_b64 = base64.b64encode(b"fake-png-bytes").decode()
+    res = p.generate("pan", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url=f"data:image/png;base64,{png_b64}")
+    assert res["success"] is False
+    assert res["error_type"] == "not_implemented"
+    assert "http" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_fl2va_bytes_first_frame_with_url_end_frame(plugin, fake_server):
+    """input_reference multipart + extra_body fields ride the same form: a
+    data:/local FIRST frame with an http(s) end frame ships working."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    png_b64 = base64.b64encode(b"fake-png-bytes").decode()
+    res = p.generate("pan", model="MiniMax-H3",
+                     image_url=f"data:image/png;base64,{png_b64}",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    ctype, raw = fake_server.create_multipart[-1]
+    assert b"fake-png-bytes" in raw and b"last_frame_url" in raw and b"fl2va" in raw
+
+
+def test_no_end_image_url_request_unchanged(plugin, fake_server):
+    """AC3 (regression guard): a call without end_image_url on the SAME model
+    sends no task_type and no second-frame field at all."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("a cat", model="MiniMax-H3",
+                     image_url="https://example.org/first.png")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert "task_type" not in body and "last_frame_url" not in body
+    assert body["reference_url"] == "https://example.org/first.png"

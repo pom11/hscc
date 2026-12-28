@@ -103,6 +103,25 @@ def test_real_sdk_round_trip_against_fake_server(real_plugin, real_fake_server, 
     assert real_fake_server.content_headers == ["Bearer sk-test-fake"]
 
 
+def test_real_sdk_fl2va_sends_task_and_last_frame_via_extra_body(real_plugin, real_fake_server, tmp_path):
+    """t_048064f7 against the REAL SDK: the shipped SDK takes no top-level
+    extension kwargs (reference_url alone is a TypeError on 2.54.0), so a
+    first+last request must go out with task_type=fl2va, last_frame_url and
+    reference_url as form fields of the one multipart create the SDK emits."""
+    p = real_plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: real_fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("cat pans to owl", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    assert real_fake_server.create_multipart, "SDK sends the videos create as multipart"
+    _ctype, raw = real_fake_server.create_multipart[-1]
+    assert b'name="task_type"' in raw and b"fl2va" in raw
+    assert b'name="last_frame_url"' in raw and b"https://example.org/last.png" in raw
+    assert b'name="reference_url"' in raw and b"https://example.org/first.png" in raw
+
+
 def test_real_sdk_relative_url_download_uses_core_save_url(real_plugin, real_fake_server, tmp_path):
     """mode=url: the completed job hands a root-relative content URL; core
     save_url(trusted_origin) must fetch it from the fake proxy and save."""
