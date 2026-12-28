@@ -218,3 +218,62 @@ def test_stage_advertises_the_four_pins():
                 "delegation.max_tasks_per_call=0",
                 "compression.prepare_ahead=true", "lsp.enabled=false"):
         assert key in body, f"{key} missing from the stage's plan line"
+
+
+# ── the one-time goals stamp correction (PR #1144 review, 2.24.0) ────────────
+
+def test_goals_stamp_250_becomes_20_once(tmp_path):
+    """2.23.0 wrote 250 into homes that had NO value; EXACTLY that stamp
+    converts to the fleet value, is reported, and gets a backup as today."""
+    home = _mk_home(tmp_path,
+                    root_cfg={"goals": {"max_turns": 250}},
+                    profiles={"worker": {"goals": {"max_turns": 250}}})
+    results = pin_settings.sweep(home)
+    assert len(results) == 2
+    for added in results.values():
+        # the other six PINNED keys are absent here too and fill as today;
+        # the marker is what the correction must add on top
+        assert "goals.max_turns (250->20)" in added
+        assert "goals.max_turns" not in added       # never filled AND converted
+    assert _read_cfg(home / "config.yaml")["goals"]["max_turns"] == 20
+    assert _read_cfg(home / "profiles" / "worker" / "config.yaml")["goals"]["max_turns"] == 20
+    assert _bak_count(home / "profiles" / "worker") == 1   # backed up as today
+
+
+def test_goals_other_numbers_stay(tmp_path):
+    """60 from a trial, 20 already, 250 authored as TEXT — all operator
+    statements: hands off. Only the numeric 250 stamp converts."""
+    home = _mk_home(
+        tmp_path,
+        root_cfg=None,
+        profiles={"trial60": {"goals": {"max_turns": 60}},
+                  "done": {"goals": {"max_turns": 20}},
+                  "text": {"goals": {"max_turns": "250"}}})
+    results = pin_settings.sweep(home)   # the other six pins fill (absent);
+    for added in results.values():      # goals keys must NOT be touched
+        assert not any(a.startswith("goals.max_turns") for a in added)
+    for name, want in (("trial60", 60), ("done", 20), ("text", "250")):
+        assert _read_cfg(home / "profiles" / name / "config.yaml")["goals"]["max_turns"] == want
+
+
+def test_goals_absent_still_gets_20(tmp_path):
+    """The fill-when-absent law is untouched by the correction: a goals
+    section WITHOUT the key (or no section at all) receives 20 as a pin."""
+    home = _mk_home(tmp_path,
+                    root_cfg={"goals": {"other": 1}, "display": {}},
+                    profiles={"fresh": {}})
+    results = pin_settings.sweep(home)
+    by_str = {str(k): v for k, v in results.items()}   # sweep keys are str paths
+    assert "goals.max_turns" in by_str[str(home / "config.yaml")]
+    assert "goals.max_turns" in by_str[str(home / "profiles" / "fresh" / "config.yaml")]
+    assert _read_cfg(home / "config.yaml")["goals"]["max_turns"] == 20
+
+
+def test_goals_correction_second_run_changes_nothing(tmp_path):
+    home = _mk_home(tmp_path, root_cfg={"goals": {"max_turns": 250}})
+    assert len(pin_settings.sweep(home)) == 1
+    before = (home / "config.yaml").read_text(encoding="utf-8")
+    baks = _bak_count(home)
+    assert pin_settings.sweep(home) == {}          # steady state: nothing to do
+    assert (home / "config.yaml").read_text(encoding="utf-8") == before
+    assert _bak_count(home) == baks                # no fresh .bak per bootstrap

@@ -73,9 +73,10 @@ PINNED = {
 
 
 def _pin_one(path):
-    """Pin the absent keys in ONE config.yaml. Returns the dotted keys added,
-    or None when the file is not ours to touch (missing, unreadable, not a
-    mapping, or a pinned section is a non-mapping the operator authored)."""
+    """Pin the absent keys in ONE config.yaml. Returns the dotted keys added
+    or converted, or None when the file is not ours to touch (missing,
+    unreadable, not a mapping, or a pinned section is a non-mapping the
+    operator authored)."""
     import yaml
     try:
         with open(path) as fh:
@@ -94,6 +95,17 @@ def _pin_one(path):
             continue                     # explicit already — operator wins
         holder[key] = value
         added.append(dotted)
+    # One-time correction (PR #1144 review, 2.24.0): the 2.23.0 release of this
+    # stage wrote goals.max_turns = 250 (its then-default, made explicit) into
+    # every home that had NO value, and the fill-when-absent law above would
+    # never touch those again. EXACTLY 250 is that 2.23.0 stamp — not an
+    # operator number — so it converts once to the fleet value (20), reported
+    # like a pin: file backed up, the conversion named on the stage line. Any
+    # other number (60 from a trial included) is an operator statement: stays.
+    goals = cfg.get("goals")
+    if isinstance(goals, dict) and goals.get("max_turns") == 250:
+        goals["max_turns"] = PINNED["goals.max_turns"]
+        added.append("goals.max_turns (250->20)")
     if not added:
         return []
     backup_util.backup_file(path)

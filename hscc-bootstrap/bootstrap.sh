@@ -936,6 +936,10 @@ hdr "Install: pin Hermes settings (v1.1.0 changed defaults)"
 # delegation.max_tasks_per_call=0 (HF-01 row 5: the many-helper-agents queue
 # ships OFF — not proven against the 10/3 dispatch caps; an operator trial
 # sets it per home),
+# goals.max_turns: a value of EXACTLY 250 is the 2.23.0 stamp (that release
+# wrote its then-default into every home that had none) — it converts to 20
+# ONCE, named on the stage line, file backed up as today; any other number,
+# 60 from a trial included, is an operator statement and stays.
 # compression.prepare_ahead=true (HF-01 row 2: background long-chat summaries
 # are a fleet decision — named so an upstream flip cannot silence them),
 # lsp.enabled=false (HF-01 row 7: language servers ship OFF; the Dart/Python
@@ -944,7 +948,7 @@ hdr "Install: pin Hermes settings (v1.1.0 changed defaults)"
 # Same deferral posture as config wiring: a home without config.yaml is
 # Hermes' to create — the stage prints NOT WIRED, not a false ok.
 if $DRY_RUN; then
-  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=20, delegation.max_tasks_per_call=0, compression.prepare_ahead=true, lsp.enabled=false where absent ($HERMES_HOME resolved up; --home for one profile)"
+  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=20 (a 250 stamp from 2.23.0 converts once), delegation.max_tasks_per_call=0, compression.prepare_ahead=true, lsp.enabled=false where absent ($HERMES_HOME resolved up; --home for one profile)"
 elif PIN_OUT=$("$PYBIN" "$BOOT_DIR/pin_settings.py" 2>&1); then
   case "$PIN_OUT" in
     *"NOT WIRED"*) warn "$PIN_OUT" ;;
