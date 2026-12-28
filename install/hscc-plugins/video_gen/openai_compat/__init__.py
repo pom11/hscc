@@ -233,6 +233,134 @@ def _config_model_overlay(model_id: str) -> Dict[str, Any]:
     return {}
 
 
+# ── Server tunables (t_5eac6299, MEDIA-09d) ──────────────────────────────────
+# GENERAL ``POST /v1/videos`` input fields (media-serving-support-matrix.md §1),
+# passed through VERBATIM in extra_body — the flattened top-level route every
+# provider-extension field already takes (seed/negative_prompt/task_type).
+# Ruling Q5: no client-side range check, clamp or coercion anywhere — an fps or
+# frame count the model can't do comes back as the server's own 400.
+# Each field is OPT-IN: an unset key is omitted entirely, so the server default
+# stays authoritative (Q5 again — client defaults are defaults, not commands).
+# Sources per field, tool arg > config > absent:
+#   * the four general fields and the two upscale companions ride core's
+#     generic ``model_options`` object — the one existing tool-arg route a
+#     provider can widen without a core change (core validates NAMES against
+#     capabilities()["model_options"], values are the provider's/server's word);
+#   * ``enable_upscaling`` itself is core's existing named ``upscale`` boolean
+#     (_CAPABILITY_PARAMS: advertised only when supports_upscale) — the arg
+#     name is the tool's, the wire name is the server's, mapped 1:1 here;
+#   * fleet defaults: ``video_gen.openai_compat.tunables.<wire field>``.
+# Upscale gate (parent refactor t_cad5684e): the three ``enable_upscaling*``
+# fields ride only with supports_upscale. Tool-requested without the gate is
+# REFUSED (this provider never silently drops an explicit caller input, the
+# ABC-contract rule ``_check_references`` cites); a CONFIG-only value without
+# the gate is omitted with a debug log — an ambient fleet default must not
+# fail every generation on a model that does not upscale.
+_TUNABLE_GENERAL = ("fps", "num_frames", "x264_preset", "output_quality")
+_TUNABLE_UPSCALE = ("enable_upscaling_model_path", "enable_upscaling_scale")
+_UPSCALE_WIRE_FIELDS = ("enable_upscaling",) + _TUNABLE_UPSCALE
+_ALL_TUNABLES = _TUNABLE_GENERAL + _UPSCALE_WIRE_FIELDS
+
+# model_options surface advertised through capabilities(); descriptions carry
+# the advanced-passthrough framing so the tool schema shows them as optional
+# server tunables, not required model knobs.
+_MODEL_OPTION_FIELDS = {
+    "fps": {
+        "type": "number",
+        "description": ("Frames per second of the finished video. Advanced server tunable; "
+                        "omit for the server default (typically 24)."),
+    },
+    "num_frames": {
+        "type": "integer",
+        "description": ("Exact frame count of the finished video — the server derives duration "
+                        "from it. Advanced tunable; omit to let `duration`/the server decide."),
+    },
+    "x264_preset": {
+        "type": "string",
+        "description": ("x264 encoding preset for the output file (e.g. ultrafast, medium, slow). "
+                        "Advanced tunable; omit for the server default."),
+    },
+    "output_quality": {
+        "type": "number",
+        "description": ("Encoding quality knob for the finished file. Advanced tunable; "
+                        "omit for the server default."),
+    },
+    "enable_upscaling_model_path": {
+        "type": "string",
+        "description": ("Path ON THE SERVING NODE to a specific upscaler model, used with the "
+                        "upscale pass. Advanced tunable; omit for the server default upscaler."),
+    },
+    "enable_upscaling_scale": {
+        "type": "number",
+        "description": ("Upscale factor of the upscaling pass (e.g. 2). Advanced tunable; "
+                        "omit for the server default."),
+    },
+}
+
+
+def _model_options_surface(supports_upscale: bool) -> Dict[str, Any]:
+    """Advertised ``model_options`` property map; the upscale companions ride
+    only with the capability (schema-side half of the gate — the request-side
+    half is ``_wired_tunables``)."""
+    surface = {k: dict(v) for k, v in _MODEL_OPTION_FIELDS.items()}
+    if not supports_upscale:
+        for key in _TUNABLE_UPSCALE:
+            surface.pop(key, None)
+    return surface
+
+
+def _wired_tunables(tool_options: Any, upscale: Optional[bool],
+                    supports_upscale: bool) -> "tuple[Dict[str, Any], Optional[str]]":
+    """Resolve the outbound tunable fields for one job. Returns
+    ``(wire_fields, refusal)`` — when ``refusal`` is not None the caller fails
+    with ``invalid_request`` and sends nothing.
+
+    Tool args (core's already-coerced ``upscale`` bool + the ``model_options``
+    dict) beat config ``tunables`` entries beat absence, field by field.
+    A None value is an absence in either source. Values cross verbatim — this
+    function resolves WHICH fields are sent, never WHETHER a value is legal
+    (ruling Q5: the server owns that).
+    """
+    options = tool_options if isinstance(tool_options, dict) else {}
+    cfg = _config_block().get("tunables")
+    cfg = cfg if isinstance(cfg, dict) else {}
+    # Tool layer keyed by WIRE name (the tool-side name of enable_upscaling is
+    # the named ``upscale`` arg, folded in here; companion keys are shared).
+    tool: Dict[str, Any] = {}
+    if upscale is not None:
+        tool["enable_upscaling"] = upscale
+    for key in _TUNABLE_GENERAL + _TUNABLE_UPSCALE:
+        if options.get(key) is not None:
+            tool[key] = options[key]
+    wired: Dict[str, Any] = {}
+    ungated: List[str] = []
+    for key in _ALL_TUNABLES:
+        if key in tool:
+            source_value = tool[key]
+            tool_requested = True
+        elif cfg.get(key) is not None:
+            source_value = cfg[key]
+            tool_requested = False
+        else:
+            continue
+        if key in _UPSCALE_WIRE_FIELDS and not supports_upscale:
+            if tool_requested:
+                ungated.append(key)
+            else:
+                logger.debug(
+                    "openai_compat: tunables.%s left out — the resolved model does not "
+                    "declare supports_upscale", key)
+            continue
+        wired[key] = source_value
+    if ungated:
+        return wired, (
+            f"{', '.join(ungated)} needs a model whose capabilities declare supports_upscale; "
+            "this one does not. Leave the upscale option out, or point video_gen.model at an "
+            "upscaling id (operators: grant/deny per served id via "
+            "video_gen.openai_compat.models.<id>.capabilities.supports_upscale).")
+    return wired, None
+
+
 # ── video_input specs + task_type wire enum (t_53172652) ─────────────────────
 # Contract: docs/design/video-input-capability-spec.md. The video_input spec
 # lives IN the per-model family table above (ONE table of per-model
@@ -554,13 +682,19 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         exactly these), and the flat ``video_input`` clip door — resolves
         PER MODEL through ``model_capabilities()``, never a global constant:
         one provider fronts models with different doors (Wan2.2 T2V takes no
-        references, MiniMax-H3 ref2va takes all three kinds)."""
+        references, MiniMax-H3 ref2va takes all three kinds).
+        The advertised ``model_options`` object (server tunables, t_5eac6299)
+        is built from the SAME resolved surface: the upscale companions appear
+        only when this model's supports_upscale is True, so core's name check
+        refuses them per model without a second table anywhere."""
         try:
-            return self.model_capabilities(self._active_model_id())
+            caps = self.model_capabilities(self._active_model_id())
         except Exception:  # noqa: BLE001 — schema build must not die on config noise
             logger.debug("openai_compat: per-model capability resolution failed; "
                          "serving the base surface", exc_info=True)
-            return _base_capabilities()
+            caps = _base_capabilities()
+        caps["model_options"] = _model_options_surface(bool(caps.get("supports_upscale")))
+        return caps
 
     def get_setup_schema(self) -> Dict[str, Any]:
         return {"name": self.display_name, "badge": "self-hosted",
@@ -647,7 +781,8 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         reference_image_urls: Optional[List[str]] = None, duration: Optional[int] = None,
         aspect_ratio: str = "16:9", resolution: str = "720p",
         negative_prompt: Optional[str] = None, audio: Optional[bool] = None,
-        seed: Optional[int] = None, **kwargs: Any,  # unknown kwargs ignored per ABC contract
+        seed: Optional[int] = None, upscale: Optional[bool] = None,
+        **kwargs: Any,  # unknown kwargs ignored per ABC contract
     ) -> Dict[str, Any]:
         prompt = (prompt or "").strip()
         if not prompt:
@@ -773,6 +908,18 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             # member — it answers "fl2va" with its own 400 at submit, never a
             # silent drop (ruling Q5: the server stays the authority).
             extra_body["last_frame_url"] = end_image_url
+        # ── server tunables (t_5eac6299, MEDIA-09d) ──
+        # Resolution + the supports_upscale gate in one place
+        # (_wired_tunables); values cross VERBATIM — no range/clamp/coercion
+        # client-side, ruling Q5 — and an absent field ships NO key, so the
+        # server default stays authoritative. Judged against the RESOLVED
+        # model's own capabilities, same re-check discipline as fl2va/references.
+        tunables, tunables_refuse = _wired_tunables(
+            kwargs.get("model_options"), upscale,
+            bool(self.model_capabilities(model_id).get("supports_upscale")))
+        if tunables_refuse is not None:
+            return fail(tunables_refuse, "invalid_request")
+        extra_body.update(tunables)
         if extra_body:
             call_kwargs["extra_body"] = extra_body
 
