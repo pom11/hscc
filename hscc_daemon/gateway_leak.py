@@ -1247,22 +1247,33 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
 
     if not (ev["breach"] or ev["ceiling"]):
         if ev["host_pressure"]:
-            # NAMED host-pressure WARN (2.22.1): swap is under the
-            # floor but the gateway is not a material contributor —
-            # restarting it cannot restore host swap (macOS never gives
-            # it back) and would bounce a HEALTHY small gateway every
-            # rate window. The row names itself WARN/host-pressure so
-            # operators can tell it apart from a guard breach; the
-            # event row is named host_swap_pressure; NO executor is
-            # reached, so no restart and no rate-limit claim.
+            # NAMED host-pressure WARN (2.22.1, WARN-shape fixed for
+            # AUDIT t_f73d5f21 F2): swap is under the floor but the
+            # gateway is not a material contributor — restarting it
+            # cannot restore host swap (macOS never gives it back) and
+            # would bounce a HEALTHY small gateway every rate window.
+            # The row names itself WARN/host-pressure so operators can
+            # tell it apart from a guard breach; the event row is named
+            # host_swap_pressure; NO executor is reached, so no restart
+            # and no rate-limit claim.
+            #
+            # `ok` is a BOOLEAN contract (F2): verify's `ok is False`
+            # sweep and trigger.py's `not ok` truth test both read a
+            # string in `ok` as HEALTHY, so a "WARN" here used to make
+            # the episode invisible on two of three surfaces. The WARN
+            # now rides the established warn shape — ok stays True and
+            # the detail field carries the "WARN:" prefix (same law as
+            # the cron_watchers / proxy_router verify rows); the
+            # daemon-streams sweep and `hscc status` surface such
+            # "WARN:"-prefixed details by name.
             bar = (cfg["swap_materiality_ratio"]
                    * cfg["footprint_gb_threshold"])
             fp_txt = ("unknown" if footprint_gb is None
                       else f"{stamp['footprint_gb']} GB")
-            stamp["ok"] = "WARN"
+            stamp["ok"] = True
             stamp["status"] = "host-pressure-swap-low"
             stamp["host_pressure"] = (
-                f"swap free {stamp['swap_free_mb']} MB < "
+                f"WARN: swap free {stamp['swap_free_mb']} MB < "
                 f"{cfg['swap_free_floor_mb']} MB floor; gateway footprint "
                 f"{fp_txt} is below the {bar:.1f} GB materiality bar — "
                 "host pressure, not a gateway leak; no restart")
