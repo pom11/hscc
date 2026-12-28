@@ -115,43 +115,41 @@ def _brief_one(card: dict, board: str, effort_name: str,
                                         add_comment=add_comment)
 
 
-def cmd_brief(args: argparse.Namespace) -> int:
-    name = args.name
-    try:
-        projects = registry.load_registry(args.registry)
-    except registry.RegistryError as exc:
-        return _fail(str(exc))
+def sweep_effort(name, *, registry_path=None, boards=None):
+    """Everything ``cmd_brief`` computes, RETURNED (NESTED 11b point 6):
+    ``{effort, brief, rows, errors}`` — the daemon tick calls THIS, the
+    SAME walk, with no print.
+
+    Faults RAISE, named: RegistryError / TreeError / BriefError, or
+    ValueError for the four verdicts cmd_brief prints via _fail (no tree,
+    no such effort, not an effort, no brief). ``boards`` optionally
+    restricts the walk to the named boards — the tick's cheap skip of
+    cards-unchanged boards; a filtered lane is a filter, not an error.
+    """
+    projects = registry.load_registry(registry_path)
     names = [p.name for p in projects]
-    path = tree.resolve_tree_path(args.registry)
-    try:
-        t = tree.load_tree(str(path), registry_names=names)
-    except tree.TreeError as exc:
-        return _fail(str(exc))
+    path = tree.resolve_tree_path(registry_path)
+    t = tree.load_tree(str(path), registry_names=names)
     if t is None:
-        return _fail(
+        raise ValueError(
             f"no tree file at {path} — nothing is grouped, so no effort "
             f"{name!r} exists (run the tree link command to start one)")
     node = t.node(name)
     if node is None:
-        return _fail(f"{name!r} — no such effort. `project tree` lists "
-                     "every node and kind.")
+        raise ValueError(f"{name!r} — no such effort. `project tree` lists "
+                         "every node and kind.")
     if node.kind != "effort":
-        return _fail(f"{name!r} is kind '{node.kind}', not 'effort' — only "
-                     "an effort has a brief to brief from")
+        raise ValueError(f"{name!r} is kind '{node.kind}', not 'effort' — "
+                         "only an effort has a brief to brief from")
     if not node.brief:
-        return _fail(f"{name!r} has no brief — there is nothing to post; "
-                     "set 'brief:' on the effort node first")
+        raise ValueError(f"{name!r} has no brief — there is nothing to "
+                         "post; set 'brief:' on the effort node first")
 
-    try:
-        digest = brief_core.digest_brief(node.brief)
-    except brief_core.BriefError as exc:
-        return _fail(str(exc))
+    digest = brief_core.digest_brief(node.brief)
 
     from ..core import decisions as decisions_store                # noqa: PLC0415
     decisions = decisions_store.read_decisions(name,
-                                               registry_path=args.registry)
-    body = brief_core.comment_body(effort=name, brief=node.brief,
-                                   digest=digest, decisions=decisions)
+                                               registry_path=registry_path)
 
     by_name = {p.name: p for p in projects}
     owners = _effort_boards(t, by_name)
@@ -168,6 +166,15 @@ def cmd_brief(args: argparse.Namespace) -> int:
                       else f"board not set on registry entry {entry!r}")
             errors.append(f"lane {entry}: UNKNOWN — {reason}")
             continue
+        if boards is not None and board not in boards:
+            continue                       # filtered lane: a filter, not a fact
+        # ONE body per LANE: the Playbook line is the CARD'S PROJECT's
+        # playbook (resolve_orchestrator's ONE derivation, a fault answers
+        # None), so it may differ between lanes of one effort.
+        body = brief_core.comment_body(
+            effort=name, brief=node.brief, digest=digest,
+            decisions=decisions,
+            playbook=_playbook_answer(entry, registry_path))
         try:
             cards = list(read_cards(board) or [])
         except Exception as exc:                                   # noqa: BLE001
@@ -181,22 +188,53 @@ def cmd_brief(args: argparse.Namespace) -> int:
             if note:
                 row["note"] = note
             rows.append(row)
+    return {"effort": name, "brief": node.brief, "rows": rows,
+            "errors": errors}
 
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    try:
+        doc = sweep_effort(args.name, registry_path=args.registry)
+    except (registry.RegistryError, tree.TreeError, brief_core.BriefError,
+            ValueError) as exc:
+        return _fail(str(exc))
     if getattr(args, "json", False):
-        print(_json.dumps({"effort": name, "brief": node.brief,
-                           "rows": rows, "errors": errors}, indent=2))
-        return 1 if errors else 0
-    for r in rows:
+        print(_json.dumps(doc, indent=2))
+        return 1 if doc["errors"] else 0
+    for r in doc["rows"]:
         line = f"{r['board']}/{r['card']}  {r['verdict']}"
         print(line + (f" — {r['note']}" if r.get("note") else ""))
-    for e in errors:
+    for e in doc["errors"]:
         print(e)
-    return 1 if errors else 0
+    return 1 if doc["errors"] else 0
 
 
 # --------------------------------------------------------------------------- #
 # Command
 # --------------------------------------------------------------------------- #
+
+def _playbook_answer(effort_name, registry_path):
+    """The Playbook line's answer (NESTED 11b point 6): PLAYBOOK 03 (PR
+    1134) is on main, so the resolver is ``playbook_status.playbook_path``
+    reached through the SHARED ``resolve_orchestrator`` — cmd_playbook's
+    own path, re-asserting the roles seam at CALL time (t_5ccf3607 law).
+    No second derivation lives here. ANY fault (unknown orchestrator,
+    no playbook lane on this host) answers None: the comment then simply
+    carries no Playbook line — never a blocked brief.
+    """
+    try:
+        import sys                                              # noqa: PLC0415
+        from . import project as _project_cmd                   # noqa: PLC0415
+        roles = str(_project_cmd._ROLES_DIR)
+        if roles not in sys.path:
+            sys.path.insert(0, roles)
+        import playbook_status                                  # noqa: PLC0415
+        ident = _project_cmd.resolve_orchestrator(
+            effort_name, path=registry_path)
+        return playbook_status.playbook_path(ident["profile"])
+    except Exception:                                           # noqa: BLE001
+        return None
+
 
 def _fail(msg: str) -> int:
     print(f"project brief: {msg}", file=sys.stderr)

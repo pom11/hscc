@@ -538,3 +538,90 @@ def test_the_registry_and_tree_files_stay_byte_identical(tmp_path, capsys,
     capsys.readouterr()
     assert (tmp_path / "registry.yaml").read_bytes() == reg
     assert (tmp_path / "tree.yaml").read_bytes() == tree
+
+
+# --------------------------------------------------------------------------- #
+# NESTED 11b point 6 — the Playbook line from the ONE resolver, and the
+# returnable sweep the daemon tick calls.
+# --------------------------------------------------------------------------- #
+
+def test_playbook_line_from_the_one_resolver(tmp_path, capsys, fake_boards,
+                                             monkeypatch):
+    """PLAYBOOK 03 (PR 1134) is on main: the comment's Playbook line is
+    playbook_status.playbook_path's answer, reached through the SHARED
+    resolve_orchestrator. No second derivation may exist."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "hscc-roles"))
+    import playbook_status
+    from flightdeck.commands import brief as cmd
+    monkeypatch.setattr(cmd, "_playbook_answer",
+                        lambda name, reg: playbook_status.playbook_path(
+                            "orch-checkout"))
+    fake_boards["cards"]["shop-api"] = [card("t_1", "Effort: checkout\n")]
+    rc, _ = run_brief(tmp_path, capsys)
+    assert rc == 0
+    lines = fake_boards["comments"]["t_1"][0].splitlines()
+    playbook = [ln for ln in lines if ln.startswith("Playbook: ")]
+    assert playbook and "orch-checkout" in playbook[0]
+    assert playbook[0].endswith("PLAYBOOK.md")
+
+
+def test_a_playbook_fault_answers_none_never_raises(tmp_path, monkeypatch):
+    """The resolver's own contract: ANY fault — unknown orchestrator, no
+    playbook lane on this host — answers None. A None line, never a
+    blocked brief."""
+    import sys
+    import types
+    from flightdeck.commands import brief as cmd
+
+    boom = types.ModuleType("playbook_status")
+
+    def pb(profile):
+        raise RuntimeError("playbook lane gone")
+
+    boom.playbook_path = pb
+    monkeypatch.setitem(sys.modules, "playbook_status", boom)
+    # the seeded registry gives shop-api a real identity; only the
+    # playbook_path call faults — and _playbook_answer swallows it.
+    seed(tmp_path)
+    assert cmd._playbook_answer("shop-api",
+                                str(tmp_path / "registry.yaml")) is None
+
+
+def test_no_playbook_line_when_the_resolver_answers_none(tmp_path, capsys,
+                                                         fake_boards,
+                                                         monkeypatch):
+    from flightdeck.commands import brief as cmd
+    monkeypatch.setattr(cmd, "_playbook_answer", lambda name, reg: None)
+    fake_boards["cards"]["shop-api"] = [card("t_1", "Effort: checkout\n")]
+    rc, _ = run_brief(tmp_path, capsys)
+    assert rc == 0
+    assert "Playbook" not in fake_boards["comments"]["t_1"][0]
+
+
+def test_sweep_effort_returns_what_the_command_prints(tmp_path, capsys,
+                                                      fake_boards):
+    from flightdeck.commands import brief as cmd
+    seed(tmp_path)
+    fake_boards["cards"]["shop-api"] = [card("t_1", "Effort: checkout\n")]
+    doc = cmd.sweep_effort("checkout",
+                           registry_path=str(tmp_path / "registry.yaml"))
+    assert capsys.readouterr().out == ""       # the walk PRINTS nothing
+    assert doc["effort"] == "checkout"
+    assert doc["errors"] == []
+    assert [r["verdict"] for r in doc["rows"]] == ["posted"]
+
+
+def test_sweep_boards_filter_touches_only_listed_boards(tmp_path,
+                                                        fake_boards):
+    from flightdeck.commands import brief as cmd
+    seed(tmp_path)
+    fake_boards["cards"]["shop-api"] = [card("t_1", "Effort: checkout\n")]
+    fake_boards["cards"]["shop-app"] = [card("t_2", "Effort: checkout\n")]
+    doc = cmd.sweep_effort("checkout",
+                           registry_path=str(tmp_path / "registry.yaml"),
+                           boards={"shop-api"})
+    assert {r["board"] for r in doc["rows"]} == {"shop-api"}
