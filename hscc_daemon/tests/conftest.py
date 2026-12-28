@@ -1237,6 +1237,10 @@ def _isolated_dgx_verdict():
         mod = sys.modules.get("hscc_daemon.health")
         if mod is not None:
             mod.reset_dgx_verdict()
+            # Same law for the 2.23.0 stuck-clock rings: per-GPU sample
+            # history is module-global, so a test that ran check_dgx would
+            # otherwise hand its streak to the next test's tick.
+            mod.reset_gpu_clock_state()
 
     _reset()
     yield

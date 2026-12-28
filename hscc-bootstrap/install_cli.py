@@ -31,14 +31,59 @@ bootstrap can SAY what it changed — a silent rewrite is how this bug hid.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import _theme
 
+#: uv/pip cannot write a shebang longer than the kernel's 127-byte limit, so
+#: past that length they emit a POSIX-sh TRAMPOLINE instead: `#!/bin/sh` plus an
+#: `exec` of the real interpreter (measured on macOS 27.2/arm64 — a 134-char
+#: venv-python path, which is what a deep HERMES_HOME gives, produced
+#: `#!/bin/sh` + `'''exec' '<venv>/bin/python3' "$0" "$@"""`). Such a script
+#: RUNS ON THE VENV INTERPRETER, i.e. it satisfies this module's whole purpose.
+#: Refusing it is not conservative, it is unsatisfiable: no force-reinstall can
+#: produce a >127-char shebang, so a deep-venv install would fail forever.
+_TRAMPOLINE_RE = re.compile(r"^#!\s*/(?:bin|usr/bin|usr/local/bin)/sh\s*$")
+_EXEC_RE = re.compile(r"""exec'?\s+['"]?([^'"\s]+)['"]?""")
+
+
 def _expected_shebang(venv_python: Path) -> str:
     return f"#!{venv_python}"
+
+
+def _trampolined_interpreter(entry: Path, venv_python: Path):
+    """The interpreter a trampoline execs, or None when the script is not a
+    well-formed trampoline that names a python of THIS venv's bin dir."""
+    try:
+        head = entry.read_text(errors="replace").splitlines()[1:5]
+    except OSError:
+        return None
+    for line in head:
+        m = _EXEC_RE.search(line)
+        if not m:
+            continue
+        target = Path(m.group(1))
+        if target.parent == venv_python.parent and target.name.startswith("python"):
+            return target
+        return None
+    return None
+
+
+def _shebang_acceptable(current, entry: Path, venv_python: Path):
+    """True + a printable shape when `current` runs the script on the venv's
+    interpreter. Two legal shapes (see _TRAMPOLINE_RE's measurement): a direct
+    `#!<venv_python>` shebang, or uv's long-path trampoline exec'ing a python
+    of the same venv bin dir."""
+    if current == _expected_shebang(venv_python):
+        return True, "direct shebang"
+    if current and _TRAMPOLINE_RE.match(current):
+        target = _trampolined_interpreter(entry, venv_python)
+        if target is not None:
+            return True, f"long-path trampoline -> {target}"
+    return False, "drift"
 
 
 def _resolve_entry(venv_python: Path) -> Path:
@@ -125,19 +170,23 @@ def install_cli(venv_python, cli_dir, *, runner=None):
 
     # 2. Verify the resolved entry point carries the venv shebang.
     current = _shebang_of(entry)
-    if current == expected:
+    ok, shape = _shebang_acceptable(current, entry, venv_python)
+    if ok:
         action = "installed" if not existed_before else "verified"
         return {"action": action, "entry": str(entry), "shebang": current,
-                "expected": expected,
-                "decision": "shebang points at the Hermes venv; nothing to repair"}
+                "expected": expected, "shape": shape,
+                "decision": f"shebang runs the venv interpreter ({shape}); "
+                            "nothing to repair"}
 
     # 3. Drift → force-reinstall so pip regenerates the script w/ venv shebang.
     rc, out = _run_pip(run, venv_python, cli_dir, force=True)
     current = _shebang_of(entry)
-    if rc == 0 and current == expected:
+    ok, shape = _shebang_acceptable(current, entry, venv_python)
+    if rc == 0 and ok:
         return {"action": "repaired", "entry": str(entry), "shebang": current,
-                "expected": expected,
-                "decision": "shebang drifted; force-reinstalled into the Hermes venv"}
+                "expected": expected, "shape": shape,
+                "decision": "shebang drifted; force-reinstalled into the "
+                            f"Hermes venv (now: {shape})"}
     return {"action": "failed", "entry": str(entry), "shebang": current,
             "expected": expected,
             "error": (out or f"force-reinstall gave shebang {current!r}").strip()}

@@ -2695,6 +2695,46 @@ def _refused_gateway_service_identity_check() -> dict:
 # ledger it reads is written by processes that never see HSCC_DIR (t_adb66608,
 # note on that entry).
 # ---------------------------------------------------------------------------
+def _load_playbook_status():
+    """Import ``hscc-roles/playbook_status.py`` for the project-playbooks row.
+
+    The verdict and the ONE wording live with the feature (t_c9c9addf): which
+    facts make a playbook stale, the 8 KB ceiling, the fill-in token, the
+    staleness budget. Doctor only quotes them. Returns None when the tree has
+    no hscc-roles next to it (the row reports UNVERIFIABLE, never silence).
+    """
+    try:
+        import playbook_status
+        return playbook_status
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    roles = os.path.join(repo_root, "hscc-roles")
+    if roles not in sys.path:
+        sys.path.insert(0, roles)
+    try:
+        import playbook_status
+        return playbook_status
+    except Exception:
+        return None
+
+
+#: Must stay byte-identical to playbook_status.CHECK_NAME (pinned in
+#: tests/test_doctor_playbooks.py) so the row prints the same name either way.
+_PLAYBOOKS_CHECK_NAME = "project playbooks (PLAYBOOK.md)"
+
+
+def _refused_playbooks_check() -> dict:
+    """In-suite stand-in when no seam was injected (same fence as the waker's):
+    an ERROR naming the seam, never a silent pass, never a real read of the
+    operator's homes and registry."""
+    return {"name": _PLAYBOOKS_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "project-playbooks check refused inside a pytest "
+                      "process — inject _playbooks_check",
+            "fix": "Pass _playbooks_check=lambda: {...} built from tmp "
+                   "hermes-home/registry fixtures."}
+
+
 FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
     # orch-waker W3 (t_2b34b5c7): is the daemon-resident orchestrator waker
     # enabled and ticking? Its own check (hscc_daemon/orch_waker.py) owns the
@@ -3090,6 +3130,24 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
+    # PLAYBOOK 03 (t_c9c9addf): is each orchestrator's PLAYBOOK.md present,
+    # under 8 KB, filled, and touched this month? A playbook is the operator's
+    # calendar, never an install blocker — the verdict is WARN-only by
+    # construction (playbook_status.doctor_check never returns fatal=True, and
+    # every unverifiable path keeps fatal False). NO row_kwargs, the orch_waker
+    # rule (t_be690204): its readers resolve the profile homes, the registry
+    # and the main identity from HOME/HSCC_REGISTRY at call time; a HSCC_DIR
+    # root would be a directory none of those writers reaches.
+    doctor_rows.FeatureCheckRow(
+        key="project_playbooks", seam_kwarg="_playbooks_check",
+        row_kwargs=(),
+        loader="_load_playbook_status",
+        refusal="_refused_playbooks_check",
+        fallback_name="_PLAYBOOKS_CHECK_NAME",
+        missing_detail="hscc-roles/playbook_status.py not importable — the "
+                       "fleet's playbooks cannot be verified",
+        missing_fix="Deploy hscc-roles next to hscc-bootstrap (re-run "
+                    "bootstrap)."),
 ]
 
 #: The seam keywords the registry owns. run_doctor() validates its
@@ -3331,6 +3389,26 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
                                 fix=gc["fix"], fatal=gc["fatal"]))
         else:
             checks.append(Check(install_gpu_clock_cap.CHECK_NAME, True,
+                                detail="skipped (fleet checks off)", fatal=False))
+    # node clock guard — same self-contained shape as the notifier / GPU-clock
+    # blocks: own module, own check, the transport refuses to exist inside
+    # pytest (inject via install_node_clock_guard.doctor_check(ssh_factory=...)).
+    try:
+        import install_node_clock_guard
+    except ImportError:
+        checks.append(Check("node clock guard (node-recovery)", not fleet_checks,
+                            detail=("install_node_clock_guard.py missing — the guard cannot "
+                                    "be verified" if fleet_checks
+                                    else "skipped (fleet checks off)"),
+                            fix="Restore hscc-bootstrap/install_node_clock_guard.py (re-run bootstrap).",
+                            fatal=False))
+    else:
+        if fleet_checks:
+            cg = install_node_clock_guard.doctor_check(_node_hosts(_cluster_runner))
+            checks.append(Check(name=cg["name"], ok=cg["ok"], detail=cg["detail"],
+                                fix=cg["fix"], fatal=cg["fatal"]))
+        else:
+            checks.append(Check(install_node_clock_guard.CHECK_NAME, True,
                                 detail="skipped (fleet checks off)", fatal=False))
     # sparkrun execution reservations (t_7dd19947, t_5f419e01, t_1df8accd) —
     # same self-contained shape as the notifier / GPU-clock blocks: own

@@ -35,6 +35,17 @@ works, so every environment that passes the import check is additionally
 smoked: one synthetic fact is written to a throwaway SQLite file in a temp
 directory and recalled back (t_0aba2428). A smoke failure is a warning, never
 an install failure: it does not move ``ok`` or the exit code.
+
+An empty sweep is the opposite of a smoke failure and of a full report, and
+it has two named shapes with opposite handling (t_20a3273d, split by
+t_5618ce8a). A MANAGED Hermes (published ``<checkout>/.hermes/bin/hermes``)
+whose environment does not resolve is a hard fail — it used to exit 0 with
+``environments: []``, a green indistinguishable from "every environment is
+covered", which is how a memori outage stayed silent
+(``NO_ENVS_ERROR``). No managed launcher anywhere on the ladder is a
+different fact: an older or hand-made install, where the memory provider is
+simply off and ``hscc bootstrap`` is a legitimate UPDATE run
+(``NOT_MANAGED_ERROR`` — the bootstrap stage warns and goes on).
 """
 
 from __future__ import annotations
@@ -69,12 +80,30 @@ MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3",
 #: update lost it and every orchestrator surface then died with no row
 #: noticing — the same class of loss as memori itself. The tag is owned by
 #: install_orchpad.PIN (a test pins the parity); a tag, never a branch.
-ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.0"
+ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.1"
 
 #: The named six-package ensure set.
 PINS = MEMORI_PINS + (ORCHPAD_PIN,)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+#: Name of the empty-sweep hard fail: a MANAGED Hermes (the launcher
+#: ``<checkout>/.hermes/bin/hermes`` pm publishes exists for the runtime
+#: checkout) whose environment does not resolve. The bootstrap stage greps
+#: for this token to tell "install layout wrong / nothing reachable"
+#: (fatal) from a per-environment install failure (warn). Keep the two
+#: spellings in sync — test_bootstrap_memori_stage.py pins the stage
+#: against THIS constant.
+NO_ENVS_ERROR = "no-environments-resolved"
+
+#: Name of the OTHER empty sweep (t_5618ce8a): no managed launcher on any
+#: homes-ladder candidate at all — an older or hand-made Hermes install.
+#: environments()=[] is legitimate for that user (there is no pm-managed
+#: runtime to carry the SDK; the memory provider is simply off), and they
+#: run ``hscc bootstrap`` to UPDATE hscc — dying here would strand every
+#: later stage of an update that has nothing to do with memori. The
+#: bootstrap stage greps this token too: it warns, loudly, and goes on.
+NOT_MANAGED_ERROR = "hermes-not-managed"
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -119,6 +148,20 @@ def _install_state_dir(hermes_home: Path, agent_dir: Path) -> Path:
     return hermes_home / "installs" / key
 
 
+def _managed_launcher(agent_dir: Path | None) -> Path | None:
+    """The published launcher of one checkout, or ``None``.
+
+    The ONE rule that splits the two empty-sweep classes (t_5618ce8a):
+    pm publishes ``<checkout>/.hermes/bin/hermes`` when it manages an
+    install; its absence means the checkout — however reached — is not a
+    managed Hermes, whatever else it contains.
+    """
+    if agent_dir is None:
+        return None
+    launcher = Path(agent_dir) / ".hermes" / "bin" / "hermes"
+    return launcher if launcher.is_file() else None
+
+
 def _launched_agent_dir(env: dict | None = None) -> Path | None:
     """The runtime checkout a published launcher exists for, via the shared
     homes ladder (same candidates as ``apply_patches.agent_dir_candidates``;
@@ -127,9 +170,42 @@ def _launched_agent_dir(env: dict | None = None) -> Path | None:
     import apply_patches
 
     for cand in apply_patches.agent_dir_candidates(env):
-        if (Path(cand) / ".hermes" / "bin" / "hermes").is_file():
+        if _managed_launcher(Path(cand)) is not None:
             return Path(cand)
     return None
+
+
+def empty_sweep_error(hermes_home: Path, *, agent_dir: Path | None = None,
+                      env: dict | None = None) -> str:
+    """The named message for an empty :func:`environments` result.
+
+    The empty list has two honest shapes with opposite meanings, and
+    bootstrap.sh routes on the name (t_5618ce8a): a MANAGED checkout whose
+    environment does not resolve is a broken install layout (fatal — it is
+    the silent-outage class of 1076), while NO managed launcher anywhere on
+    the ladder is an older or hand-made install: a legitimate posture whose
+    memory provider stays off by design, with the move-to-managed command
+    named so the user can tell why.
+    """
+    if agent_dir is not None:
+        managed = _managed_launcher(agent_dir) is not None
+        where = f"the named checkout {agent_dir}"
+    else:
+        managed = _launched_agent_dir(env) is not None
+        where = "any homes-ladder checkout"
+    if managed:
+        return (f"{NO_ENVS_ERROR}: the live launcher resolved no environment for the "
+                f"runtime checkout under {hermes_home} (1076 law: "
+                "<checkout>/.hermes/bin/hermes published, installs/<install_key>/"
+                "facts.json names a live venv) — nothing to check or install; an "
+                "empty sweep is a failure, not a pass")
+    return (f"{NOT_MANAGED_ERROR}: no managed Hermes launcher "
+            f"(<checkout>/.hermes/bin/hermes) at {where} — this Hermes is not "
+            "a managed install, so there is no managed environment to carry "
+            "the memori SDK and the memory provider stays OFF. Move to a "
+            "managed install with the official quick-install "
+            "(curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash), "
+            "then re-run hscc bootstrap to install the SDK")
 
 
 def environments(hermes_home: Path, *, agent_dir: Path | None = None,
@@ -148,11 +224,9 @@ def environments(hermes_home: Path, *, agent_dir: Path | None = None,
     """
     if agent_dir is None:
         agent_dir = _launched_agent_dir(env)
-    if agent_dir is None:
+    if _managed_launcher(agent_dir) is None:
         return []
     agent_dir = Path(agent_dir)
-    if not (agent_dir / ".hermes" / "bin" / "hermes").is_file():
-        return []
     venv = _launcher_venv(_install_state_dir(hermes_home, agent_dir))
     if venv is None:
         return []
@@ -278,7 +352,12 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
     report: dict = {"environments": [], "ok": True}
     if smoke:
         report["warnings"] = []
-    for python in environments(hermes_home, agent_dir=agent_dir):
+    envs = environments(hermes_home, agent_dir=agent_dir)
+    if not envs:
+        report["ok"] = False
+        report["error"] = empty_sweep_error(hermes_home, agent_dir=agent_dir)
+        return report
+    for python in envs:
         env = {"python": str(python)}
         missing: list[str] = []
         if not has_sdk(python, run):
