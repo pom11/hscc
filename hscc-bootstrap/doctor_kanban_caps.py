@@ -26,6 +26,16 @@ import sys
 
 CHECK_NAME = "kanban dispatch caps synced to every profile"
 
+#: Twin literal of ``cluster_template.CAPS_RECORD_NAME`` (hscc-cluster): the
+#: bootstrap leg never imports the cluster leg, and a shared module for one
+#: filename invites a drift nobody can bisect. Written there by
+#: ``_apply_caps_declaration`` beside the config it resolves; a governed
+#: bootstrap fill (enable_plugins) records nothing — only template apply
+#: owns this record, which is the comparison WANTED 3 asked for: LIVE root
+#: caps vs the last values a governed run resolved, NEVER vs the template
+#: (a fresh-install start pair; template-vs-live 6/2-vs-10/3 is not drift).
+RECORD_NAME = "caps-last-set.json"
+
 
 def refused() -> dict:
     """In-suite refusal: the live home is the operator's, never a fixture's."""
@@ -91,7 +101,62 @@ def doctor_check(hermes_home=None) -> dict:
                 "fix": "re-run bootstrap (enable_plugins.py) — "
                        "ensure_kanban_caps_everywhere writes root's caps into "
                        "every profile"}
+
+    # ── live-vs-last-set dimension (t_598fae61 WANTED 3) ────────────────────
+    # Compare the LIVE root values against the last values a governed
+    # template apply RESOLVED (caps-last-set.json beside the config). The
+    # template is NOT an input here: its 6/2 is a fresh-install start pair
+    # and comparing live against it is the release-check false alarm this
+    # card retired. Absence of a record is benign — bootstrap-fill-only
+    # homes never had an apply to record; a CORRUPT record is never green
+    # (a read that only LOOKED empty is how caps get "fixed" into drift).
+    import json
+    rec_path = os.path.join(root, RECORD_NAME)
+    rec_note = "no caps-last-set record yet"
+    if os.path.isfile(rec_path):
+        try:
+            with open(rec_path) as fh:
+                rec = json.load(fh)
+            resolved = rec.get("resolved") if isinstance(rec, dict) else None
+            if not isinstance(resolved, dict):
+                raise ValueError("resolved is not a mapping")
+            generated = str(rec.get("generated_at", "?"))
+            drift = []
+            for key, entry in sorted(resolved.items()):
+                if key not in ep.KANBAN_CAP_KEYS:
+                    continue                   # a foreign key is history
+                if not isinstance(entry, dict) or "value" not in entry:
+                    raise ValueError(f"{key}: entry malformed")
+                v = entry["value"]
+                try:
+                    want_v = int(float(v))      # mirrors the writer's
+                except (TypeError, ValueError):  # _root_kanban_caps
+                    raise ValueError(f"{key}: value {v!r} not int-like")
+                live = want.get(key)
+                if live != want_v:
+                    drift.append(f"{key}: live "
+                                 f"{'missing' if live is None else live}"
+                                 f", last set {want_v}")
+            if drift:
+                return {"name": name, "ok": False, "fatal": False,
+                        "detail": "caps moved since the last governed run: "
+                                  + "; ".join(drift)
+                                  + f" (record {generated})",
+                        "fix": "move caps deliberately: re-run bootstrap or "
+                               "template apply WITH HSCC_MAX_IN_PROGRESS / "
+                               "HSCC_MAX_IN_PROGRESS_PER_PROFILE set, or "
+                               "'hscc template apply <t> --force-caps' — any "
+                               "other edit must land back on the last-set "
+                               "values"}
+            rec_note = f"record agrees (last set {generated})"
+        except (OSError, ValueError) as e:
+            return {"name": name, "ok": False, "fatal": False,
+                    "detail": f"{RECORD_NAME} unreadable ({e}) — cannot "
+                              "compare live caps with the last-set values",
+                    "fix": "re-run a governed apply to re-record, or remove "
+                           "the corrupt record"}
     return {"name": name, "ok": True, "fatal": False,
             "detail": f"{checked} profile(s) carry root's caps ("
-                      + ", ".join(f"{k}={v}" for k, v in sorted(want.items())) + ")",
+                      + ", ".join(f"{k}={v}" for k, v in sorted(want.items()))
+                      + f"); {rec_note}",
             "fix": ""}
