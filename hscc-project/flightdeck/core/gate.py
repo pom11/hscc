@@ -139,6 +139,12 @@ class GateError(Exception):
     a normal answer."""
 
 
+class NoSuchBoardError(GateError):
+    """A board FILE that does not exist, from the READ door (NESTED 11b
+    point 2). A read must never create what it reads; the typo'd ref is the
+    fault, so it arrives NAMED: 'no such board'."""
+
+
 # --------------------------------------------------------------------------- #
 # The host-wide lock file — stale-owner liveness included
 # --------------------------------------------------------------------------- #
@@ -299,16 +305,30 @@ class BoardsAdapter:
     """
 
     def get_running(self, board: str, task_id: str):
-        from hermes_cli import kanban_db as _kb                    # noqa: PLC0415
+        """Read ONE task row, READ-ONLY — never through hermes' connect().
+
+        connect() CREATES and MIGRATES a missing board file, so a typo in a
+        ``Waits for: <board>/<task>`` ref used to leave an empty board on
+        disk (NESTED 11b point 2). A read opens ``file:...?mode=ro`` (the
+        door hscc_daemon.board_pin uses), closes it, and answers a missing
+        file with a NAMED :class:`NoSuchBoardError` — the lint per-ref catch
+        turns it into a fail-closed hold naming 'no such board'.
+        """
+        import sqlite3                                           # noqa: PLC0415
+        from hermes_cli import kanban_db as _kb                  # noqa: PLC0415
+        path = _kb.kanban_db_path(board)
         try:
-            from hermes_cli import kanban_db_connect as _conn_mod  # noqa: PLC0415
-            connect = _conn_mod.connect
-        except ImportError:                                        # noqa: PLC0415
-            connect = _kb.connect                                  # compat shim
-        with connect(_kb.kanban_db_path(board)) as conn:
+            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                                   timeout=1)
+        except sqlite3.OperationalError as exc:
+            raise NoSuchBoardError(
+                f"no such board '{board}' ({path}): {exc}") from exc
+        try:
             row = conn.execute(
                 "SELECT status, worker_pid, worker_started_at, completed_at "
                 "FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        finally:
+            conn.close()
         if row is None:
             return None
         return {"status": str(row[0]), "worker_pid": row[1],

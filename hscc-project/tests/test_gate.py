@@ -1179,3 +1179,107 @@ def test_ordinary_card_never_touches_the_wait_resolver(tmp_path):
     g, _ = make_gate(tmp_path, boards=boards)
     assert g.check(Task("t_plain", "ordinary body"), "shop-app") is None
     assert boards.reads == []
+
+
+# --------------------------------------------------------------------------- #
+# NESTED 11b point 2 — a READ must not create a board
+#
+# BoardsAdapter.get_running used hermes' connect(), which CREATES and
+# MIGRATES a missing board file: a typo in `Waits for: <board>/<task>` left
+# an empty board on disk. The read door now opens `file:...?mode=ro` (the
+# board_pin door's own idiom), closes the connection, and answers a missing
+# file with a NAMED NoSuchBoardError — 'no such board'. These tests fake the
+# hermes module so the adapter's OWN code runs, and pin that hermes'
+# creating connect() is never reached.
+# --------------------------------------------------------------------------- #
+
+def _install_fake_hermes(monkeypatch, root):
+    """Fake hermes_cli modules mirroring hermes' PURE path math (verified
+    against kanban_db.py: kanban_db_path computes, never mkdirs)."""
+    import sys
+    import types
+    from pathlib import Path
+
+    root = Path(root)
+
+    def kanban_db_path(board=None):
+        if not board or board == "default":
+            return root / "kanban.db"
+        return root / "boards" / str(board) / "kanban.db"
+
+    kanban = types.ModuleType("hermes_cli.kanban_db")
+    kanban.kanban_db_path = kanban_db_path
+
+    def creating_connect(*a, **k):
+        raise AssertionError(
+            "hermes connect() must not be used by a read — it CREATES and "
+            "MIGRATES a missing board file")
+
+    conn_mod = types.ModuleType("hermes_cli.kanban_db_connect")
+    conn_mod.connect = creating_connect
+
+    cli = types.ModuleType("hermes_cli")
+    cli.kanban_db = kanban
+    monkeypatch.setitem(sys.modules, "hermes_cli", cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db", kanban)
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_db_connect", conn_mod)
+    return kanban_db_path
+
+
+def test_get_running_missing_board_raises_no_such_board(tmp_path, monkeypatch):
+    _install_fake_hermes(monkeypatch, tmp_path / "hermes")
+    with pytest.raises(gate.NoSuchBoardError) as ei:
+        gate.BoardsAdapter().get_running("shop-ap", "t_1")   # typo'd slug
+    assert "no such board" in str(ei.value)
+    assert "shop-ap" in str(ei.value)
+
+
+def test_get_running_leaves_the_boards_folder_unchanged(tmp_path, monkeypatch):
+    """THE law of this point: after a read of a missing board, the boards
+    folder is byte-for-byte what it was — no empty kanban.db, no dir."""
+    pathfn = _install_fake_hermes(monkeypatch, tmp_path / "hermes")
+    boards_root = tmp_path / "hermes" / "boards"
+    boards_root.mkdir(parents=True)
+    (boards_root / "real-board").mkdir()      # a pre-existing board
+    with pytest.raises(gate.NoSuchBoardError):
+        gate.BoardsAdapter().get_running("ghost", "t_1")
+    assert sorted(p.name for p in boards_root.iterdir()) == ["real-board"]
+    assert not pathfn("ghost").exists()
+
+
+def test_get_running_reads_a_real_board_and_closes(tmp_path, monkeypatch):
+    import sqlite3
+
+    pathfn = _install_fake_hermes(monkeypatch, tmp_path / "hermes")
+    p = pathfn("shop-api")
+    p.parent.mkdir(parents=True)
+    conn = sqlite3.connect(p)
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT,"
+                 " worker_pid INTEGER, worker_started_at TEXT,"
+                 " completed_at INTEGER)")
+    conn.execute("INSERT INTO tasks VALUES "
+                 "('t_9','archived',NULL,NULL,1798000000)")
+    conn.commit()
+    conn.close()
+    adapter = gate.BoardsAdapter()
+    rec = adapter.get_running("shop-api", "t_9")
+    assert rec["status"] == "archived"
+    assert rec["completed_at"] == 1798000000
+    assert adapter.get_running("shop-api", "t_gone") is None
+    # A read door leaves no sidecar: no -wal/-journal parked next to it.
+    assert sorted(q.name for q in p.parent.iterdir()) == ["kanban.db"]
+
+
+def test_gate_wait_on_typo_board_holds_no_such_board(tmp_path, monkeypatch):
+    """End-to-end through check(): the lint per-ref fail-closed catch turns
+    the raise into a reason naming 'no such board' — nothing on disk."""
+    pathfn = _install_fake_hermes(monkeypatch, tmp_path / "hermes")
+    g, home = make_gate(tmp_path, boards=gate.BoardsAdapter())
+    reason = g.check(waits_task("t_new", "shop-ap/t_dep"), "shop-app")
+    assert reason is not None
+    assert "shop-ap/t_dep" in reason and "cannot be verified" in reason
+    assert "no such board" in reason
+    assert not (tmp_path / "hermes" / "boards" / "shop-ap").exists()
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == []
