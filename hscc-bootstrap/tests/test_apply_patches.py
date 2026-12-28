@@ -157,6 +157,40 @@ def test_carrier_files_and_manifest_rows_agree():
     assert rows == files
 
 
+# ── From: headers must carry a PUBLIC address (reviewer, 12-28) ──────────────
+# This repo is public and every From: header here becomes the author identity
+# of a commit in every checkout the carrier set is applied to. A personal
+# address in one of these lines is therefore published twice: once in the
+# blob, once in every patched runtime's history. Allowed: a GitHub noreply
+# address, @localhost, or @example.com (the three identities already in use).
+
+
+def _carrier_from_email(patch):
+    """The address inside the format-patch ``From:`` header, lowercased;
+    '' if the header exists without a <...>, None if there is no header."""
+    for line in patch.read_text(errors="replace").splitlines():
+        if line.startswith("From: "):
+            head, sep, rest = line.partition("<")
+            return rest.partition(">")[0].strip().lower() if sep else ""
+    return None
+
+
+def _from_address_is_public(email):
+    domain = email.rsplit("@", 1)[-1]
+    return ("noreply" in email or domain in ("localhost", "example.com")
+            or domain.endswith(".example.com"))
+
+
+def test_carrier_from_headers_carry_public_addresses():
+    offenders = []
+    for p in apply_patches.list_patches("hermes"):
+        email = _carrier_from_email(p)
+        if email is None or not _from_address_is_public(email):
+            offenders.append(p.name)
+    assert not offenders, (
+        "private From: address in the public carrier set: " + ", ".join(offenders))
+
+
 def test_check_green_when_set_already_applied(tmp_path, monkeypatch):
     """Regression (RT-6): a fully-patched checkout must --check ok:true with
     each patch marked already. Pre-fix, git apply --check of the applied 0001

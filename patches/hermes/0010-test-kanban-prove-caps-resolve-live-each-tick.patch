@@ -1,5 +1,5 @@
 From e0c5a9562b7ddf0759aefa18bb699f73b4d0cd10 Mon Sep 17 00:00:00 2001
-From: pom11 <parsecoriginalmastercraft@gmail.com>
+From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 16:17:12 +0200
 Subject: [PATCH] test(kanban): prove caps resolve live each tick, not cached
  at boot

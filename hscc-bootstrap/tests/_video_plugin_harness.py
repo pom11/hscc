@@ -9,12 +9,79 @@ mirror docs/design/media-serving.md §2.
 
 import importlib.util
 import json
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+
+# ── pinned-server surface (media-combine wire table, verbatim) ───────────────
+# Fields of VideoGenerationsRequest at the image the media recipes pin
+# (lmsysorg/sglang v0.5.22-cu130):
+#   multimodal_gen/runtime/entrypoints/openai/protocol.py:120-170
+#   multimodal_gen/runtime/entrypoints/openai/video_api.py:474-508 (Form sig)
+#   multimodal_gen/configs/task_type.py:23-36 (ModelTaskType members)
+# The fake server below REJECTS anything outside these — the real server is
+# extra="allow" and swallows unknown JSON keys silently, so strictness lives
+# here: a field the pinned server does not read may never be sent.
+# ``last_frame_url`` is DELIBERATELY absent from the field set — it is not a
+# request field at this build; ``_unknown_task`` allows it ONLY bundled with
+# the fl2va task (the A-lane pair, which the pinned server 400s on task
+# first). An orphan last_frame_url is a bug, here always.
+_SERVER_JSON_FIELDS = frozenset({
+    "prompt", "enhance_prompt", "input_reference", "reference_url",
+    "video_path", "video_url", "task_type", "model", "n",
+    "num_outputs_per_prompt", "seconds", "size", "fps", "num_frames",
+    "seed", "generator_device", "width", "height", "num_inference_steps",
+    "guidance_scale", "guidance_scale_2", "true_cfg_scale",
+    "negative_prompt", "max_sequence_length", "flow_shift",
+    "enable_teacache", "enable_frame_interpolation",
+    "frame_interpolation_exp", "frame_interpolation_scale",
+    "frame_interpolation_model_path", "enable_upscaling",
+    "upscaling_model_path", "upscaling_scale", "output_quality",
+    "output_compression", "x264_preset", "output_path",
+    "diffusers_kwargs", "perf_dump_path", "profile",
+    "num_profiled_timesteps", "profile_all_stages",
+    "last_frame_url",  # gated: only legal beside task_type=fl2va (see above)
+})
+# create_video multipart signature, video_api.py:474-508:
+_MULTIPART_FORM_FIELDS = frozenset({
+    "prompt", "model", "input_reference", "reference_url", "video_reference",
+    "video_url", "video_path", "task_type", "n", "seconds", "size", "fps",
+    "num_frames", "seed", "generator_device", "width", "height",
+    "num_inference_steps", "guidance_scale", "guidance_scale_2",
+    "true_cfg_scale", "negative_prompt", "max_sequence_length", "flow_shift",
+    "enhance_prompt", "enable_teacache", "enable_frame_interpolation",
+    "frame_interpolation_exp", "frame_interpolation_scale",
+    "frame_interpolation_model_path", "enable_upscaling",
+    "upscaling_model_path", "upscaling_scale", "output_quality",
+    "output_compression", "x264_preset", "output_path",
+})
+# ModelTaskType members at the pin, video-side (task_type.py:23-36);
+# "fl2va" is the plugin's A-lane spelling — NOT a server member, legal here
+# only as the sent-then-400'd pair pinned by the fl2va route tests.
+_SERVER_TASKS = {"T2V", "I2V", "TI2V", "T2I", "I2I", "TI2I", "I2M",
+                 "VLA_ACTION", "V2V", "F2V"}
+
+
+def _unknown_task(text: str):
+    """400 detail when a body names a task the pinned server cannot parse,
+    or an orphan last_frame_url. Mirrors ModelTaskType.parse
+    (``strip().upper()`` by ENUM NAME, task_type.py:40-48)."""
+    m = re.search(r"(?:\"task_type\"\s*:\s*\"([^\"]*)\"|name=\"task_type\"\r\n"
+                  r"(?:[^\r\n]*\r\n)*?\r\n([^\r\n]+))", text)
+    task = None
+    if m:
+        task = (m.group(1) or m.group(2) or "").strip()
+    if task is not None and task:
+        if task.upper() not in _SERVER_TASKS and task != "fl2va":
+            return (f"Unknown task_type {task!r}; choose from "
+                    f"{sorted(_SERVER_TASKS)}")
+    if "last_frame_url" in text and task != "fl2va":
+        return "last_frame_url is not a request field of the pinned server"
+    return None
 
 _PLUGIN_PATH = (Path(__file__).resolve().parents[2]
                 / "install" / "hscc-plugins" / "video_gen" / "openai_compat" / "__init__.py")
@@ -120,6 +187,7 @@ def _to_obj(d):
 class FakeSGLang:
     def __init__(self):
         self.mode = "happy"          # happy | url | fail | poll404 | create400
+        self.create400_message = "Invalid size: 1024x1024 is not supported"
         self.base_url = ""
         self.create_calls = []       # parsed JSON bodies of POST /v1/videos
         self.create_multipart = []   # (content_type, raw_body) when multipart
@@ -148,6 +216,20 @@ def make_handler(fake: FakeSGLang):
         def log_message(self, fmt, *args):  # silence per-request stderr spam
             pass
 
+        def _read_body(self):
+            # The real openai SDK POSTs this endpoint chunked (no content-length).
+            if self.headers.get("transfer-encoding", "").lower() == "chunked":
+                raw = b""
+                while True:
+                    size = int(self.rfile.readline().strip(), 16)
+                    if size == 0:
+                        break
+                    raw += self.rfile.read(size)
+                    self.rfile.readline()  # CRLF after chunk data
+                self.rfile.readline()  # stream-terminating CRLF
+                return raw
+            return self.rfile.read(int(self.headers.get("content-length", 0)))
+
         def _record_auth(self):
             auth = self.headers.get("authorization", "")
             fake.auth_seen.add(auth)
@@ -161,20 +243,55 @@ def make_handler(fake: FakeSGLang):
             self.end_headers()
             self.wfile.write(body)
 
+        def _create400(self, detail):
+            return self._json(400, {"error": {
+                "message": f"Invalid request body: {detail}",
+                "type": "invalid_request_error"}})
+
         def do_POST(self):
             auth = self._record_auth()
             if self.path == "/v1/videos":
                 ctype = self.headers.get("content-type", "")
-                raw = self.rfile.read(int(self.headers.get("content-length", 0)))
+                raw = self._read_body()
                 if fake.mode == "create400":
                     return self._json(400, {"error": {
-                        "message": "Invalid size: 1024x1024 is not supported",
+                        "message": fake.create400_message,
                         "type": "invalid_request_error"}})
                 model = None
                 if "multipart/form-data" in ctype:
+                    # Part names and text fields the pinned create_video
+                    # signature declares (video_api.py:474-508). A part
+                    # name or form field the real server does not declare
+                    # never reaches create_multipart (the JSON-extra fold,
+                    # video_api.py:591-599, is the only way a text field
+                    # beyond the signature is read — mirrored by allowing
+                    # any _SERVER_JSON_FIELDS name).
+                    names = {n.decode() for n in re.findall(rb'\bname="([^"]+)"', raw)}
+                    bad_fields = sorted(n for n in names
+                                        if n not in _MULTIPART_FORM_FIELDS
+                                        and n not in _SERVER_JSON_FIELDS)
+                    if bad_fields:
+                        return self._create400(
+                            f"unknown form field(s) {bad_fields} are not "
+                            "fields of the pinned server")
+                    bad = _unknown_task(raw.decode("utf-8", "replace"))
+                    if bad:
+                        return self._create400(bad)
                     fake.create_multipart.append((ctype, raw))
                 else:
                     body = json.loads(raw or b"{}")
+                    unknown = sorted(set(body) - _SERVER_JSON_FIELDS)
+                    if unknown:
+                        # The pinned server is extra="allow" (it swallows
+                        # unknowns); THIS fake is the strict face — the card
+                        # law is that we never SEND one, and a test that
+                        # invents a field must die here, not on a real unit.
+                        return self._create400(
+                            f"unknown field(s) {unknown} are not request fields "
+                            "of the pinned server")
+                    bad = _unknown_task(json.dumps(body, sort_keys=True))
+                    if bad:
+                        return self._create400(bad)
                     fake.create_calls.append(body)
                     model = body.get("model")
                 return self._json(200, {"id": "job1", "object": "video", "status": "queued",
@@ -245,6 +362,33 @@ def _make_openai_stub():
         def close(self):
             self._client.close()
 
+        def post(self, path, *, cast_to, body=None, content=None, options=None,
+                 files=None, stream=False, stream_cls=None):
+            # Signature PINNED to openai 2.54.0 OpenAI.post(path, *, cast_to,
+            # body, content, options, files, stream, stream_cls) — no **kw.
+            # Models the one combination the plugin uses (body+files =
+            # multipart) the way _base_client does it: body fields become form
+            # fields, files become file parts, Authorization rides the client.
+            # A manually forced "Content-Type: multipart/form-data" header —
+            # what videos.create sets, and what our clip route mirrors — is
+            # DROPPED here because httpx regenerates it WITH the boundary,
+            # exactly as the real client's request builder does.
+            if content is not None or stream or stream_cls is not None:
+                raise AssertionError("fake OpenAI.post models body+files only")
+            if options not in (None, {}, {"headers": {"Content-Type": "multipart/form-data"}}):
+                raise AssertionError(
+                    f"fake OpenAI.post does not model options={options!r} "
+                    "beyond the multipart Content-Type header")
+            if not isinstance(cast_to, type):
+                raise AssertionError("fake OpenAI.post expects a cast_to type")
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            r = self._client.post(self.base_url + path, headers=headers,
+                                  data=body or {}, files=files)
+            if r.status_code >= 400:
+                raise _HttpError(r.status_code, r.text[:200])
+            r.raise_for_status()
+            return _to_obj(r.json())
+
     class _Videos:
         def __init__(self, owner):
             self.owner = owner
@@ -252,8 +396,20 @@ def _make_openai_stub():
         def _headers(self):
             return {"Authorization": f"Bearer {self.owner.api_key}"}
 
-        def create(self, *, prompt, model=None, seconds=None, size=None, extra_body=None,
-                   input_reference=None, reference_url=None, **kw):
+        def create(self, *, prompt, input_reference=None, model=None, seconds=None,
+                   size=None, extra_headers=None, extra_query=None,
+                   extra_body=None, timeout=None):
+            # Signature PINNED to openai 2.54.0 Videos.create — exactly these
+            # parameters, NO **kw (t_d1e65628). The old shape accepted
+            # video_reference, reference_url and **kw, so the plugin's
+            # `videos.create(video_reference=bytes)` — a TypeError on the real
+            # library — was green here. test_fake_harness_matches_real_sdk_signatures
+            # (the e2e file, gated on openai being importable) enforces parity.
+            # extra_query/timeout carry no transport here; refusing them non-None
+            # keeps the fake from swallowing a call whose effect it cannot model.
+            if extra_headers is not None or extra_query is not None or timeout is not None:
+                raise AssertionError(
+                    "fake Videos.create does not model extra_headers/extra_query/timeout")
             data = {"prompt": prompt, "model": model}
             if seconds:
                 data["seconds"] = seconds
@@ -261,23 +417,29 @@ def _make_openai_stub():
                 data["size"] = size
             if extra_body:
                 data.update(extra_body)
-            if reference_url:
-                data["reference_url"] = reference_url
             if input_reference is not None:
                 # multipart: prompt etc. as fields, the bytes as a file part —
-                # the wire shape POST /v1/videos multipart expects.
+                # the wire shape POST /v1/videos multipart expects. This is the
+                # IMAGE row (input_reference); a clip upload has no create
+                # parameter on 2.54.0 and ships through OpenAI.post instead.
                 files = {"input_reference": ("reference.png", bytes(input_reference))}
                 r = self.owner._client.post(self.owner.base_url + "/videos",
                                             headers=self._headers(), data=data, files=files)
             else:
                 r = self.owner._client.post(self.owner.base_url + "/videos",
-                                           headers=self._headers(), json=data)
+                                            headers=self._headers(), json=data)
             if r.status_code >= 400:
                 raise _HttpError(r.status_code, r.text[:200])
             r.raise_for_status()
             return _to_obj(r.json())
 
-        def retrieve(self, video_id):
+        def retrieve(self, video_id, *, extra_headers=None, extra_query=None,
+                     extra_body=None, timeout=None):
+            # PINNED to openai 2.54.0 Videos.retrieve(video_id, *, extra_headers,
+            # extra_query, extra_body, timeout) — no **kw.
+            if extra_headers is not None or extra_query is not None or timeout is not None:
+                raise AssertionError(
+                    "fake Videos.retrieve does not model extra_headers/extra_query/timeout")
             r = self.owner._client.get(f"{self.owner.base_url}/videos/{video_id}",
                                        headers=self._headers())
             if r.status_code == 404:
@@ -285,7 +447,18 @@ def _make_openai_stub():
             r.raise_for_status()
             return _to_obj(r.json())
 
-        def download_content(self, video_id):
+        def download_content(self, video_id, *, variant=None, extra_headers=None,
+                             extra_query=None, extra_body=None, timeout=None):
+            # PINNED to openai 2.54.0 Videos.download_content(video_id, *,
+            # variant, extra_headers, extra_query, extra_body, timeout) — no **kw.
+            # The real return (HttpxBinaryResponseContent) is read via .read()
+            # exactly as the _R below.
+            if variant is not None:
+                raise AssertionError("fake Videos.download_content does not model variant")
+            if extra_headers is not None or extra_query is not None or timeout is not None:
+                raise AssertionError(
+                    "fake Videos.download_content does not model "
+                    "extra_headers/extra_query/timeout")
             r = self.owner._client.get(f"{self.owner.base_url}/videos/{video_id}/content",
                                        headers=self._headers())
             if r.status_code >= 400:
@@ -299,6 +472,24 @@ def _make_openai_stub():
             return _R()
 
     mod.OpenAI = OpenAI
+    # `openai.types.video` import surface: the plugin's _upload_clip does
+    # `from openai.types.video import Video` (the real client's cast_to).
+    # Register the package chain so the import resolves without the real
+    # package; the fake post() below never instantiates Video.
+    types_mod = type(sys)("openai.types")
+    types_mod.__path__ = []  # package, so openai.types.video resolves
+    video_mod = type(sys)("openai.types.video")
+
+    class Video:  # shape-only cast_to; fake post() returns _Obj dicts
+        pass
+
+    video_mod.Video = Video
+    types_mod.video = video_mod
+    mod.types = types_mod
+    # Extra sys.modules entries the plugin fixture must install/restore
+    # alongside "openai" itself.
+    mod._stub_submodules = {"openai.types": types_mod,
+                            "openai.types.video": video_mod}
     return mod
 
 
@@ -329,6 +520,7 @@ def plugin(tmp_path):
 
     hermes_cli_config = _mod("hermes_cli.config", load_config_readonly=lambda: {"video_gen": _CFG})
 
+    openai_stub = _make_openai_stub()
     stubs = {
         "agent": agent_mod,
         "agent.secret_scope": _mod("agent.secret_scope", get_secret_str=_SecretScope.get_secret_str),
@@ -343,14 +535,23 @@ def plugin(tmp_path):
         ),
         "hermes_cli": _mod("hermes_cli"),
         "hermes_cli.config": hermes_cli_config,
-        "openai": _make_openai_stub(),
+        "openai": openai_stub,
+        # fake openai.types(.video) package chain — see _make_openai_stub.
+        **openai_stub._stub_submodules,
     }
     saved = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)
+    # 3.14 @dataclass resolves the class's string annotations through
+    # sys.modules[cls.__module__] — an importlib-loaded module that was never
+    # registered there reads as None and the decorator dies. Register it (and
+    # the stubs stay restorable because the plugin name was never in
+    # sys.modules before).
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
         yield module
     finally:
+        sys.modules.pop(spec.name, None)
         for name, obj in saved.items():
             if obj is None:
                 sys.modules.pop(name, None)
