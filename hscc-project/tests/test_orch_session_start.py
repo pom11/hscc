@@ -141,6 +141,7 @@ def test_pull_noop_with_named_reason_when_no_tree_file(tmp_path):
 
 
 def test_pull_answers_with_the_efforts_dated_decisions_in_order(tmp_path):
+    seed(tmp_path)
     decide(tmp_path, "checkout", "gate on claim")
     decide(tmp_path, "checkout", "freeze the schema",
            stamp="2026-12-25T10:00:00+02:00")
@@ -160,6 +161,7 @@ def test_pull_answers_with_the_efforts_dated_decisions_in_order(tmp_path):
 def test_pull_carries_a_non_entry_line_verbatim(tmp_path):
     """The store returns hand-edited lines verbatim; the pull passes them
     through — visible, dropped by nobody."""
+    seed(tmp_path)
     path = tmp_path / "decisions" / "checkout.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("reviewed with the operator\n", encoding="utf-8")
@@ -170,6 +172,7 @@ def test_pull_carries_a_non_entry_line_verbatim(tmp_path):
 
 
 def test_pull_bounds_to_the_recent_tail_and_counts_the_earlier(tmp_path):
+    seed(tmp_path)
     for i in range(25):
         decide(tmp_path, "checkout", f"d{i:02d}",
                stamp=f"2026-12-{(i % 28) + 1:02d}T09:00:00+02:00")
@@ -183,6 +186,7 @@ def test_pull_bounds_to_the_recent_tail_and_counts_the_earlier(tmp_path):
 
 
 def test_pull_respects_a_smaller_limit(tmp_path):
+    seed(tmp_path)
     for i in range(5):
         decide(tmp_path, "checkout", f"d{i}")
 
