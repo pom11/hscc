@@ -2,7 +2,7 @@
 
 An author/committer identity on any commit here must be one of:
 
-  * the operator's pom11 identity (name ``pom11``, either public email), or
+  * the operator's pom11 identity (name ``pom11``, the noreply email), or
   * a fleet role name — the identifiers under ``hscc-roles/roles/`` (e.g.
     ``backend-engineer``, ``ios-engineer``), the identities worker commits
     have carried historically (``<role> <role@hscc.local>`` and friends).
@@ -27,9 +27,11 @@ import os
 #: The operator's identity name as it appears on main.
 POM11 = "pom11"
 
-#: Both public pom11 emails seen in ``git log origin/main`` history.
+#: The operator's public identity: the GitHub noreply address. The personal
+#: mailbox seen in old history is deliberately NOT an allowed identity — a
+#: private address must not be recognised by, let alone written into, a
+#: public repo's policy (t_c921576a; no history rewrite is an operator call).
 POM11_EMAILS = frozenset({
-    "parsecoriginalmastercraft@gmail.com",
     "60760299+pom11@users.noreply.github.com",
 })
 
