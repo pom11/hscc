@@ -197,17 +197,18 @@ The sparkrun `model_info.mode` mapping stays the M0 §8 Q4 upstream-PR track.
 
 ## 7. Follow-up cards (cut at completion)
 
-1. **APPLY-RECLAIM** — implement `--take-node` per §3 (guard order, quiesce,
-   serving.json entry removal, rollback, env/`--force-caps` interaction;
-   tests incl. the reclaim-occupied-node pin promoted from manual procedure
-   to one verb).
-2. **DAEMON-MEDIA-LIVENESS** — F3 prerequisite: media-unit liveness =
-   `GET /v1/models` reachability; wedge/strike math must not run chat-token
-   probes against diffusion ports; unit-kill decision for a wedged media
-   unit = relaunch only.
-3. **BOOTSTRAP-MEDIA-ENABLE** — enable the media provider config (per-model
-   capabilities already designed in the MEDIA 09 addendum §4) gated on a
-   media unit being present in serving.json; wire model ids from D2.
+1. **APPLY-RECLAIM** — `t_eaba8f04` — implement `--take-node` per §3 (guard
+   order, quiesce, serving.json entry removal, rollback, env/`--force-caps`
+   interaction; tests incl. the reclaim-occupied-node pin promoted from
+   manual procedure to one verb).
+2. **DAEMON-MEDIA-LIVENESS** — `t_f0f93e87` — F3 prerequisite: media-unit
+   liveness = `GET /v1/models` reachability; wedge/strike math must not run
+   chat-token probes against diffusion ports; unit-kill decision for a
+   wedged media unit = relaunch only.
+3. **BOOTSTRAP-MEDIA-ENABLE** — `t_c618b57b` — enable the media provider
+   config (per-model capabilities already designed in the MEDIA 09 addendum
+   §4) gated on a media unit being present in serving.json; wire model ids
+   from D2.
 
 ## 8. What this design does NOT decide
 
