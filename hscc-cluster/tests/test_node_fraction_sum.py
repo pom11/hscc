@@ -139,16 +139,14 @@ class TestBoundIsHard:
             _model("chat.yaml", 0.55)]}])
         ti.resolve(tpl, _topo(1), _coster=_coster())
 
-    def test_single_unit_over_the_cap_fails_named(self):
-        # 0.8 bounds the NODE, not the co-location count: a solo unit may
-        # not claim 0.9 either (the remainder is headroom, not slack —
-        # flash-next-all header).
+    def test_a_single_unit_alone_on_its_node_is_not_bound(self):
+        # The design rule is "across units on a node". A lone model at 0.9 is
+        # a normal setting and must still apply after an upgrade.
         tpl = _tpl([{"name": "hog", "workers": 1,
                      "models": [_model("big.yaml", 0.9)]}])
-        with pytest.raises(ti.TemplateIntentError) as ei:
-            ti.resolve(tpl, _topo(1), _coster=_coster())
-        assert "0.9" in str(ei.value)
-        assert "per-node cap" in str(ei.value)
+        plan = ti.resolve(tpl, _topo(1), _coster=_coster())
+        assert [u.gpu_memory_utilization for u in plan.all_units
+                if u.gpu_memory_utilization is not None] == [0.9]
 
     def test_undeclared_fractions_are_not_counted(self):
         # None = recipe default wins; a number never stated cannot be

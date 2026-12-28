@@ -517,7 +517,7 @@ def _fraction_unit_label(unit: "ResolvedUnit") -> str:
 
 
 def check_node_fraction_sums(plan: "ResolvedPlan") -> None:
-    """Hard-fail when any node's declared gpu_memory_utilization sum > 0.8.
+    """Hard-fail when units sharing a node declare more than 0.8 together.
 
     Semantics this pins (docs/design/media-serving.md §5, t_e44b9e68):
 
@@ -529,6 +529,9 @@ def check_node_fraction_sums(plan: "ResolvedPlan") -> None:
       (Templates that rely on recipe defaults keep resolving byte-identically;
       this is the same "declared intent only" posture as every other check in
       resolve().)
+    * A unit ALONE on its node is not bound: the rule is about units that
+      share a card, and 0.85 to 0.9 for a single model is a normal setting
+      that keeps working after an upgrade.
     * Cross-family and cross-role co-tenancy is NOT the problem being caught —
       a node holding image 0.25 + chat 0.55 is legal (§8 Q6). Only the SUM
       over the declared fractions binds.
@@ -546,6 +549,8 @@ def check_node_fraction_sums(plan: "ResolvedPlan") -> None:
             per_node.setdefault(node_ip, []).append(u)
     for node_ip in sorted(per_node):
         contribs = per_node[node_ip]
+        if len(contribs) < 2:
+            continue
         total = sum(u.gpu_memory_utilization for u in contribs)
         if total > PER_NODE_FRACTION_SUM_MAX + _FRACTION_SUM_EPS:
             detail = ", ".join(
