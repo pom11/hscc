@@ -611,6 +611,25 @@ def _live_stream_intervals():
         return {}
 
 
+def _declared_worst_cases():
+    """Return the live streams' declared worst-case tick durations
+    (stream -> seconds), read from ``daemon_ops.declared_worst_cases()``.
+
+    A declared DURATION is orthogonal to a cadence interval: the interval
+    says how often a stream wakes, the duration says how long one legal
+    tick may run before it re-stamps (AUDIT gateway-leak F5 — the
+    drain+kickstart+verify sequence spends ~690 s before its tail stamp).
+    Purely defensive like ``_live_stream_intervals``: if the read ever
+    fails, return an empty map and every stream keeps the plain
+    cadence-based limit (the pre-F5 behaviour). Never raises.
+    """
+    try:
+        from .daemon_ops import declared_worst_cases
+        return dict(declared_worst_cases())
+    except Exception:
+        return {}
+
+
 def _json_shape_name(value):
     """Short, stable name for a JSON value's shape, used when a state file is
     reported as ``unrecognized schema`` (GAP-F-1): the operator should see
@@ -717,7 +736,8 @@ def _non_stream_state_names():
     return _watcher_stream_names() | _NON_STREAM_STATE_NAMES
 
 
-def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
+def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None,
+                         stream_worst_cases=None):
     """Check all daemon state files are healthy and recent.
 
     OK if every *.json has ok==True and last_check within max_age_s of now,
@@ -768,6 +788,16 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     get room for real jitter while fast streams stay tight and any genuinely
     dead stream is still caught within ~2 missed ticks. ``stream_intervals``
     is injectable for tests; defaulting to the live cadence.
+
+    A stream may also DECLARE a worst-case tick duration
+    (``daemon_ops.declared_worst_cases()`` — AUDIT gateway-leak F5). A cadence
+    bounds when a stamp is MISSING; a duration bounds how long a stamp may
+    legitimately age while the stream is INSIDE one legal tick. The limit
+    grows to ``declared + JITTER`` for declaring streams (gateway_leak
+    declares 690 s: drain 600 + kickstart 30 + restart-verify 60, all before
+    its tail stamp — the guard used to read stale mid-drain). The cadence
+    arms still decide: a declaration only ever WIDENS a limit, and a stream
+    that declares nothing is judged exactly as before.
     """
     if state_dir is None:
         state_dir = os.path.expanduser("~/.hscc/state")
@@ -778,6 +808,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         max_age_s = 600
     if stream_intervals is None:
         stream_intervals = _live_stream_intervals()
+    if stream_worst_cases is None:
+        stream_worst_cases = _declared_worst_cases()
     # Non-stream files are excluded here, before the count, so the healthy
     # total stays "streams the daemon owns": cron-watcher stamps are judged by
     # the doctor row, and launch records / token ledgers refresh on a schedule
@@ -793,9 +825,21 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
 
     def _limit_for(stream):
         interval = stream_intervals.get(stream)
-        if not interval:
-            return max_age_s
-        return max(max_age_s, _EXTRA_CYCLES * interval + _JITTER_S)
+        limit = max_age_s
+        if interval:
+            limit = max(limit, _EXTRA_CYCLES * interval + _JITTER_S)
+        declared = stream_worst_cases.get(stream)
+        if (isinstance(declared, (int, float))
+                and not isinstance(declared, bool) and declared > 0):
+            # A declared DURATION never doubles (that is the cadence arm's
+            # "2 missed ticks" law — a duration has no missed-tick notion:
+            # one full worst-case tick is a COMPLETE tick, not a missed
+            # one). One jitter margin covers the read racing the tick's
+            # tail write; the cadence arms stay in the max, so a stream
+            # whose declaration under-cuts its own cadence cannot
+            # TIGHTEN below the cadence rule.
+            limit = max(limit, declared + _JITTER_S)
+        return limit
 
     try:
         if not os.path.isdir(state_dir):
