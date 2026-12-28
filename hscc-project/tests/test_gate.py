@@ -39,6 +39,7 @@ TREE_DOC = {
     "nodes": [
         {"name": "shop", "kind": "umbrella", "resources": [
             {"name": "staging", "mode": "one-writer"},
+            {"name": "db", "mode": "one-writer"},
             {"name": "production", "mode": "operator-only"},
         ]},
         {"name": "checkout", "kind": "effort", "parent": "shop",
@@ -718,3 +719,72 @@ def test_non_waiting_status_is_stale_immediately(tmp_path):
         assert g.check(writer_task("t_b"), "shop-checkout") is None, status
         assert read_json(lease_path(base / "flightdeck",
                                     "staging"))["task"] == "t_b", status
+
+
+# --------------------------------------------------------------------------- #
+# Law 11 — ALL resources are evaluated under ONE lock; leases are written
+# only when ALL are free (PR 1149 review, NESTED 05b hole 2: two resources)
+# --------------------------------------------------------------------------- #
+
+def two_writer_task(task_id, first="staging", second="db"):
+    return Task(task_id, f"Effort: checkout\n"
+                         f"Uses: {first} (write)\nUses: {second} (write)\n")
+
+
+def test_held_second_resource_writes_no_lease_for_the_first(tmp_path):
+    """The old loop claimed staging, found db taken, and was HELD — keeping
+    the staging lease. Two cards, X+Y and Y+X, each keep their first lease
+    and block each other for ever. The check of EVERY resource now happens
+    under one critical section and nothing is written unless all are free."""
+    boards = FakeBoards({("shop-api", "t_y"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    # t_y legitimately holds db:
+    assert g.check(writer_task("t_y", resource="db"), "shop-api") is None
+    # a new card wants staging + db, in that order:
+    reason = g.check(two_writer_task("t_ab"), "shop-checkout")
+    assert reason is not None and "db" in reason
+    # ...and staging is UNTOUCHED — no half-claim:
+    assert not lease_path(home, "staging").exists()
+
+
+def test_held_first_resource_writes_no_lease_for_the_second(tmp_path):
+    """Order must not matter: a card held on its FIRST resource also leaves
+    the second claimable for the next tick — nothing was half-written."""
+    boards = FakeBoards({("shop-api", "t_s"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    assert g.check(writer_task("t_s", resource="staging"), "shop-api") is None
+    reason = g.check(two_writer_task("t_ba", first="db", second="staging"),
+                     "shop-checkout")
+    assert reason is not None and "staging" in reason
+    assert not lease_path(home, "db").exists()
+
+
+def test_all_free_writes_every_lease(tmp_path):
+    """The pass side of the law: all resources free -> every lease written."""
+    g, home = make_gate(tmp_path)
+    assert g.check(two_writer_task("t_both"), "shop-checkout") is None
+    assert read_json(lease_path(home, "staging"))["task"] == "t_both"
+    assert read_json(lease_path(home, "db"))["task"] == "t_both"
+
+
+def test_x_plus_y_vs_y_plus_x_never_deadlock(tmp_path):
+    """The review's deadlock face, in the real order of events: t_xy passes
+    for staging then holds db from a third card; t_yx arrives wanting
+    db+staging. Because a held card keeps NOTHING, t_yx is simply held on
+    the taken db and staging stays free for when t_xy's work ends — no
+    cycle is possible."""
+    boards = FakeBoards({("shop-api", "t_other"): {
+        "status": "running", "worker_pid": 222, "fingerprint": "fp-222"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    # t_other already holds db.
+    assert g.check(writer_task("t_other", resource="db"), "shop-api") is None
+    # t_xy (staging+db): held on db, claims nothing.
+    assert g.check(two_writer_task("t_xy"), "shop-checkout") is not None
+    # t_yx (db+staging): held too, and staging was never half-claimed —
+    # a third card can still take staging alone.
+    assert g.check(two_writer_task("t_yx", first="db", second="staging"),
+                   "shop-app") is not None
+    assert g.check(writer_task("t_free", resource="staging"), "shop-app") is None
+    assert read_json(lease_path(home, "staging"))["task"] == "t_free"

@@ -451,6 +451,7 @@ class Gate:
             if reasons:
                 return "; ".join(reasons)
             declared = [u for u in _cl.parse_card_lines(body).uses]
+            writes = []
             for u in declared:
                 if u.mode != "write":
                     continue                      # a read never holds
@@ -460,21 +461,33 @@ class Gate:
                 scan_hold = self._scan_hold(u.resource, task_id)
                 if scan_hold is not None:
                     return scan_hold              # a running writer, lease or not
-                lock = self.host_lock()
-                if not lock.acquire(timeout=self._lock_timeout):
-                    return (f"host lock busy (timeout {self._lock_timeout}s); "
-                            f"resource '{u.resource}' not claimed this tick")
-                try:
+                writes.append(u)
+            if not writes:
+                return None
+            # ONE critical section for the WHOLE card (NESTED 05b-2): every
+            # resource is evaluated under the same lock, and leases are
+            # written only if ALL resources came out free. A card that is
+            # held keeps NOTHING — two cards, X+Y and Y+X, can therefore
+            # never deadlock on half-claims.
+            lock = self.host_lock()
+            if not lock.acquire(timeout=self._lock_timeout):
+                return (f"host lock busy (timeout {self._lock_timeout}s); "
+                        "resources not claimed this tick")
+            try:
+                pending = []
+                for u in writes:
                     verdict = self._evaluate(u.resource, task_id, board)
                     if isinstance(verdict, dict):
                         continue                    # OWN live lease: no re-write
                     if verdict is not None:
-                        return verdict
-                    self._write_lease(Lease(resource=u.resource, type=WORKER,
-                                            board=board, task=task_id,
-                                            claimed_at=self._now()))
-                finally:
-                    lock.release()
+                        return verdict              # all-or-nothing: nothing written
+                    pending.append(Lease(resource=u.resource, type=WORKER,
+                                         board=board, task=task_id,
+                                         claimed_at=self._now()))
+                for lease in pending:
+                    self._write_lease(lease)
+            finally:
+                lock.release()
             return None
         except GateError as exc:
             return f"gate error: {exc}"
