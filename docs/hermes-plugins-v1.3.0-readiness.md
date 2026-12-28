@@ -34,6 +34,8 @@ replacement — executed against a clean v1.1.1 checkout in a throwaway venv
 | `workflow.py:605` | `from hermes_cli.profiles import get_active_profile_name` | resolves | same as above | **replacement exists** |
 | `workflow.py:206,375` | `from hermes_cli import kanban_db as _kb` → `_kb.get_task`, `_kb.add_comment` | resolves | **none exists** — `hermes_sdk.hooks.kanban` emits events only (dispatch tick, task claimed/completed/blocked/updated, worker spawned/exited); there is no public kanban row read *or* comment-write service at v1.1.1 | port needs an upstream kanban service, or route through `hermes kanban` CLI via subprocess |
 | `workflow.py:215,380` | `from hermes_cli import kanban_db_connect as _kbc` → `_kbc.connect` | resolves | **none exists** (same reason) | keep the two-step binding it already has — see probe finding 2 below |
+| `hscc-cluster/__init__.py` (0021 carrier, NESTED 05) | `from hermes_cli.kanban_dispatch_gate import register_dispatch_gate` | resolves only with patch 0021 applied (our carrier) | **none exists** — a pre-dispatch veto hook is the upstream ask (Table 2's 0019 class of ask, narrowed to a registered callable) | stays a patch-pair (carrier + 0021); pin the module name, propose a pre-dispatch gate hook upstream — see proposed card 8 |
+| `hscc-cluster/dispatch_gate.py` (0021 carrier) | `from hermes_cli import kanban_dispatch_gate` (patch-provided module; re-export guard) | resolves only with 0021 | **none exists** (same ask) | stays with the carrier above |
 
 Both profiles imports already sit in `try/except ImportError` fallbacks, so
 they degrade rather than crash — but a silent "no resolver" is still a lost
@@ -166,3 +168,12 @@ veto hook — the smallest upstream asks that would retire them.
 plugin paths and asserts the exact set of Hermes-internal imports equals the
 register pinned in this doc. A new internal import reddens CI with the
 plugin name and site; a vanished one says so too, so the table cannot drift.
+
+8. **0021 carrier — the pre-dispatch gate hook, filed as the upstream ask.**
+   `hscc-cluster/__init__.py` + `dispatch_gate.py` import
+   `hermes_cli.kanban_dispatch_gate` — a module that exists ONLY with our
+   patch 0021. It is the narrowest pre-dispatch veto surface we know
+   (register one callable, answer a hold reason or None). The v1.3.0-proof
+   endgame is a Hermes-side hook of exactly this shape; until then the two
+   carrier imports are pinned to the patch pair, never to be treated as
+   portable.
