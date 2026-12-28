@@ -234,6 +234,14 @@ class FakeGh:
     def __call__(self, argv, cwd=None, **kwargs):
         argv = list(argv)
         self.calls.append(argv)
+        if argv[:2] == ["gh", "api"] and any(
+                str(a).startswith("--") for a in argv[3:]):
+            # The real gh 2.106.0 answers ANY `--` flag to `gh api` with
+            # "unknown flag" and rc=1 (measured 2026-12-28). A flag here
+            # is exactly the bug that kept the capacity probe and the
+            # head confirmation dead all day (t_9e80430b) — pagination
+            # travels in the endpoint's query string, never as a flag.
+            raise AssertionError(f"gh api takes no -- flags: {argv}")
         if argv[:3] == ["gh", "pr", "view"]:
             pr = int(argv[3])
             return SimpleNamespace(returncode=0, stdout=json.dumps(
@@ -270,7 +278,8 @@ class FakeGh:
             body = {"contexts": list(self.required_checks), "checks": []}
             return SimpleNamespace(returncode=0, stdout=json.dumps(body),
                                    stderr="")
-        if argv[:2] == ["gh", "api"] and str(argv[2]).endswith("/check-runs"):
+        if argv[:2] == ["gh", "api"] and str(argv[2]).split("?")[0] \
+                .endswith("/check-runs"):
             # The current-head confirmation read (t_2de75d30): asked only
             # before a rollup red is acted on. Default answer is
             # UNREADABLE so pre-existing red tests keep their verdicts.
@@ -296,8 +305,8 @@ class FakeGh:
                 stdout=json.dumps({"total_count": len(jobs),
                                    "jobs": jobs}),
                 stderr="")
-        if argv[:2] == ["gh", "api"] and str(argv[2]).endswith(
-                "/annotations"):
+        if argv[:2] == ["gh", "api"] and str(argv[2]).split("?")[0] \
+                .endswith("/annotations"):
             # A job_id NOT listed answers the empty list (a real job with no
             # annotations); only a never-asked-listed RUN/JOBS read is
             # treated unreadable above — annotations default to a real
@@ -310,7 +319,7 @@ class FakeGh:
             self.reruns.append(argv)
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if (argv[:2] == ["gh", "api"] and "/pulls/" in str(argv[2])
-                and str(argv[2]).endswith("/commits")):
+                and str(argv[2]).split("?")[0].endswith("/commits")):
             pr = int(str(argv[2]).split("/pulls/")[1].split("/")[0])
             body = [{"commit": {"author": {"name": name, "email": email}}}
                     for name, email in self.commit_authors.get(pr, [])]
@@ -5307,6 +5316,35 @@ def _tick_with_claim(tmp_path, state, registry, gh):
     return result, handed
 
 
+@contextlib.contextmanager
+def _clock_ahead(seconds):
+    """Move ``merge_queue``'s clock ``seconds`` past the real now.
+
+    Used where a law measures a GAP (the 20-minute capacity-rerun
+    pacing, t_9e80430b): stamps land at the shifted instant and the
+    next shifted read sees the gap, without a real sleep.
+    """
+    import datetime as _dt
+    real = mq._now_iso
+    mq._now_iso = lambda: (
+        _dt.datetime.now(_dt.timezone.utc)
+        + _dt.timedelta(seconds=seconds)).isoformat()
+    try:
+        yield
+    finally:
+        mq._now_iso = real
+
+
+def _alerts_catcher(monkeypatch):
+    """Capture every ``alerts.post_alert`` (the hscc notify feed seam)."""
+    from hscc_daemon import alerts
+    posted = []
+    monkeypatch.setattr(
+        alerts, "post_alert",
+        lambda title, body="", **kw: posted.append((title, body, kw)))
+    return posted
+
+
 def test_a_superseded_red_on_the_pushed_head_holds_not_red_ci(tmp_path):
     """Rollup red + current head only QUEUED -> the claim holds, flagged
     waiting_on_current_head; the red-ci hand-back needs a red ON the sha."""
@@ -5481,9 +5519,11 @@ def test_an_unlabelled_failure_grades_red_never_reruns(tmp_path):
     assert handed == ["t_pr33"]
 
 
-def test_capacity_reruns_are_bounded_three_per_claim(tmp_path):
-    """The loop cap, pinned end to end: ticks 1-3 each re-run the victim,
-    tick 4 escalates — a red-ci hand-back naming the spent tries."""
+def test_capacity_reruns_are_bounded_three_per_claim(tmp_path, monkeypatch):
+    """The loop cap end to end (t_9e80430b law): ticks 1-3 each re-run
+    the victim at least 20 min apart, tick 4 issues NO fourth re-run,
+    NO fix card and NO comment — one hscc-notify alert, and the PR is
+    released to the wait list. A worker cannot fix a missing runner."""
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"], gates=["true"],
                          gate_comments=True)
@@ -5497,21 +5537,30 @@ def test_capacity_reruns_are_bounded_three_per_claim(tmp_path):
                 annotations=_KILL_ANNOTATIONS)
     state = _state(tmp_path)
     _plant_ci_claim(tmp_path, state, pair, 34)
+    posted = _alerts_catcher(monkeypatch)
 
     for expected in (1, 2, 3):
-        result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+        with _clock_ahead(1200 * expected):
+            result, handed = _tick_with_claim(tmp_path, state, registry, gh)
         assert result["processed"][0]["result"] == "ci-pending", result
         assert result["processed"][0]["capacity_try"] == expected, result
         assert len(gh.reruns) == expected
-        assert gh.reruns[-1] == [["gh", "run", "rerun", _KILL_RUN, "--job",
-                                  _VICTIM]][0]
+        assert gh.reruns[-1] == ["gh", "run", "rerun", _KILL_RUN, "--job",
+                                 _VICTIM]
         assert handed == [] and gh.comments == []
 
-    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
-    assert result["processed"][0]["result"] == "red-ci", result
+    with _clock_ahead(1200 * 4):
+        result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+    assert result["processed"][0]["result"] == "waiting", result
+    assert result["processed"][0]["norunner_exhausted"] is True, result
     assert len(gh.reruns) == 3, "the cap must not issue a fourth re-run"
-    assert handed == ["t_pr34"]
-    assert "3/3" in gh.comments[0][-1], gh.comments[0][-1]
+    assert handed == [] and gh.comments == [], "no fix card for no runner"
+    assert len(posted) == 1, posted
+    assert "cannot get a runner" in posted[0][0]
+    assert posted[0][2].get("key") == "merge-queue-norunner-alpha-34"
+    ps = mq.load_state(state)["projects"]["alpha"]
+    assert ps["in_flight"] is None
+    assert [e["pr"] for e in ps["waiting"]] == [34]
 
 
 def test_an_unreadable_jobs_read_grades_red_fail_closed(tmp_path):
@@ -5725,7 +5774,8 @@ def test_a_wait_list_capacity_kill_re_runs_instead_of_handing_back(tmp_path):
     drain()                       # tick 1: refreshed onto the current main
     assert gh.updates == [9] and handed == []
 
-    drain()                       # tick 2: red again — but it is a kill
+    with _clock_ahead(1200):
+        drain()                       # tick 2: red again — but it is a kill
     assert gh.reruns == [["gh", "run", "rerun", _1074_RUN, "--job",
                           _1074_VICTIM, "--repo", str(pair["repo"])]], \
         gh.reruns
@@ -5735,15 +5785,28 @@ def test_a_wait_list_capacity_kill_re_runs_instead_of_handing_back(tmp_path):
     entry = _waiting(state, "alpha", 9)
     assert entry["capacity_reruns"] == 1
     assert entry["capacity_rerun_sha"] == pair["head"]
+    assert entry.get("capacity_rerun_at"), \
+        "the pacer's stamp must survive on the entry (restart-persistent)"
     assert not entry.get("handed_back_main_sha")
 
-    drain()                       # try 2 on the SAME head, still bounded
+    drain()                       # inside the 20-min gap: NO second try
+    assert len(gh.reruns) == 1, \
+        "two tries less than 20 min apart are not allowed"
+    assert _waiting(state, "alpha", 9)["capacity_reruns"] == 1
+    assert any("less than 1200s" in line for line in logged), logged
+
+    with _clock_ahead(2400):
+        drain()                   # try 2 on the SAME head, past the gap
     assert len(gh.reruns) == 2
     assert _waiting(state, "alpha", 9)["capacity_reruns"] == 2
 
 
-def test_wait_list_capacity_reruns_are_bounded_then_hand_back(tmp_path):
-    """3 re-runs on one head, then the hand-back proceeds — and says so."""
+def test_wait_list_capacity_reruns_are_bounded_then_alert_not_hand_back(
+        tmp_path, monkeypatch):
+    """3 paced re-runs on one head; then NO 4th try and NO hand-back —
+    one hscc-notify alert and the entry keeps waiting (t_9e80430b:
+    a fix card for a runner GitHub never acquired asks a worker to
+    change nothing)."""
     pair = _repo_pair(tmp_path)
     registry = _registry(tmp_path, pair["repo"], gates=["true"],
                          gate_comments=True)
@@ -5759,24 +5822,245 @@ def test_wait_list_capacity_reruns_are_bounded_then_hand_back(tmp_path):
           entries=[_waiting_entry(9, pair["branch"])])
     handed, logged = [], []
     drain = _drain_fn(cfg, state, gh, handed, logged)
+    posted = _alerts_catcher(monkeypatch)
 
     drain()                                    # refresh
-    for _ in range(3):
-        drain()                                # three re-runs
+    for shift in (1200, 2400, 3600):
+        with _clock_ahead(shift):
+            drain()                            # three paced re-runs
     assert len(gh.reruns) == 3 and handed == []
     assert _waiting(state, "alpha", 9)["capacity_reruns"] == 3
+    assert posted == [], "the alert belongs to the EXHAUSTED cap, not a try"
 
-    drain()                                    # the cap is the cap
+    with _clock_ahead(4800):
+        drain()                                # the cap is the cap
     assert len(gh.reruns) == 3                 # never a 4th
-    assert len(handed) == 1 and len(gh.comments) == 1
-    body = gh.comments[0][-1]
-    assert "already spent 3/3 capacity re-run tries" in body
-    assert "Failing check(s): legs" in body
-    assert _waiting(state, "alpha", 9)["handed_back_main_sha"] == \
-        _origin_sha(pair)
+    assert handed == [] and gh.comments == [], "no fix card for no runner"
+    assert len(posted) == 1, posted
+    assert "cannot get a runner" in posted[0][0]
+    assert posted[0][2].get("key") == "merge-queue-norunner-alpha-9"
+    assert not _waiting(state, "alpha", 9).get("handed_back_main_sha")
 
-    drain()                                    # once per main sha
-    assert len(handed) == 1 and len(gh.reruns) == 3
+    with _clock_ahead(6000):
+        drain()                                # the next tick asks again
+    # One POST PER TICK would reach the feed only if the key did not
+    # dedupe: every ask carries the SAME key, which the real
+    # `alerts.post_alert` collapses to one alert until an ack.
+    assert len(posted) == 2 and posted[0][2]["key"] == posted[1][2]["key"], \
+        posted
+    assert handed == [] and len(gh.reruns) == 3
+
+
+# ── today's measured no-runner run, 2026-12-28 (card t_9e80430b) ──────────
+#
+# Verbatim gh-fetched rows of run 52266212010 (branch wt/t_f28a2f97),
+# the morning of the macOS arm64 runner-acquisition starvation that
+# burned a green PR: the 0-step CANCELLED victim carrying "The job was
+# not acquired by Runner of type hosted even after multiple attempts",
+# the derived FAILED `legs` aggregator — AND, today's distinguishing
+# shape, two legs that really answered (10 steps each). The mixed run
+# grades red; the pure one (every other leg green) is a no-runner
+# rerun, never a fix card.
+
+_TODAY_RUN = "52266212010"
+_TODAY_VICTIM = "161632011041"      # leg hscc_daemon 2/2, 0 steps
+_TODAY_AGG = "161659103592"         # legs, derived
+_TODAY_RED = "161632011034"         # leg scripts, answered, 10 steps
+_TODAY_RED2 = "161632011105"        # leg memori_byodb, answered, 10 steps
+
+
+def _today_url(job_id):
+    return (f"https://github.com/pom11/hscc/actions/runs/{_TODAY_RUN}"
+            f"/job/{job_id}")
+
+
+def _today_rows():
+    return [
+        {"name": "leg hscc_daemon 2/2", "status": "COMPLETED",
+         "conclusion": "CANCELLED", "html_url": _today_url(_TODAY_VICTIM)},
+        {"name": "legs", "status": "COMPLETED",
+         "conclusion": "FAILURE", "html_url": _today_url(_TODAY_AGG)},
+    ]
+
+
+def _today_jobs(with_real_reds=True):
+    jobs = [
+        {"id": int(_TODAY_VICTIM), "name": "leg hscc_daemon 2/2",
+         "conclusion": "cancelled", "steps": []},
+        {"id": 161631769318, "name": "select",
+         "conclusion": "success", "steps": [{"name": "Select"}]},
+        {"id": int(_TODAY_AGG), "name": "legs", "conclusion": "failure",
+         "steps": [{"name": "Verdict", "conclusion": "failure"}]},
+    ]
+    if with_real_reds:
+        jobs.insert(1, {"id": int(_TODAY_RED), "name": "leg scripts",
+                        "conclusion": "failure",
+                        "steps": [{"name": f"Step {n}"} for n in range(10)]})
+        jobs.insert(2, {"id": int(_TODAY_RED2), "name": "leg memori_byodb",
+                        "conclusion": "failure",
+                        "steps": [{"name": f"Step {n}"} for n in range(10)]})
+    return jobs
+
+
+_TODAY_ANNOTATIONS = {
+    _TODAY_VICTIM: [
+        {"annotation_level": "failure", "title": "",
+         "message": "The job was not acquired by Runner of type hosted "
+                    "even after multiple attempts"},
+        {"annotation_level": "notice", "title": "",
+         "message": "Due to capacity constraints, jobs targeting macOS "
+                    "arm64 runners may experience longer queue times."},
+    ],
+    _TODAY_AGG: [
+        {"annotation_level": "failure", "title": "",
+         "message": "Process completed with exit code 1."},
+        {"annotation_level": "failure", "title": "",
+         "message": "a leg job was cancelled/timeout (matrix result "
+                    "abandoned) — no step reported; a capacity kill, not "
+                    "a test failure — re-run the leg"},
+    ],
+}
+
+
+def test_the_probe_reads_ask_gh_api_without_flags(tmp_path):
+    """Regression pin for today's real root cause: `gh api
+    <endpoint> --per-page 100` answers "unknown flag" rc=1 on gh
+    2.106.0, so BOTH the head-confirmation and the capacity probe sat
+    fail-closed ALL DAY and every rollup red graded red unconfirmed.
+    FakeGh now rejects any gh-api argv carrying a `--` flag, so a
+    completed no-runner rerun is the proof the reads travel as
+    endpoint queries."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    gh = _kill_gh(55, pair)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 55)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["capacity_rerun"] == 1, result
+    assert handed == []
+    api = [c for c in gh.calls if c[:2] == ["gh", "api"]]
+    assert any("check-runs?per_page=" in str(c[2]) for c in api), api
+    assert any("actions/runs/" in str(c[2]) for c in api), api
+
+
+def test_todays_pure_norunner_run_reruns_and_holds_not_red(tmp_path):
+    """Item 1+4's pure shape: run 52266212010 WITHOUT its two answered
+    legs — every other leg green today — is a 0-step not-acquired
+    cancel plus the derived aggregator: rerun the victim, hold the
+    claim, no comment."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    gh = FakeGh({56: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={56: [{"statusCheckRollup": red}]},
+                head_check_runs=_today_rows(),
+                run_jobs={_TODAY_RUN: _today_jobs(with_real_reds=False)},
+                annotations=_TODAY_ANNOTATIONS)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 56)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert gh.reruns == [["gh", "run", "rerun", _TODAY_RUN, "--job",
+                          _TODAY_VICTIM]], gh.reruns
+    assert handed == [] and gh.comments == []
+
+
+def test_todays_mixed_run_one_real_red_leg_is_red(tmp_path, monkeypatch):
+    """Item 4 verbatim: run 52266212010 AS MEASURED — a no-runner leg
+    AND two legs that answered — grades red-ci, zero reruns, zero
+    alerts. The no-runner leg never masks the answered ones."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    red = [{"__typename": "CheckRun", "name": "legs", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    gh = FakeGh({57: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={57: [{"statusCheckRollup": red}]},
+                head_check_runs=_today_rows(),
+                run_jobs={_TODAY_RUN: _today_jobs()},   # with the real reds
+                annotations=_TODAY_ANNOTATIONS)
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 57)
+    posted = _alerts_catcher(monkeypatch)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+
+    assert result["processed"][0]["result"] == "red-ci", result
+    assert gh.reruns == [] and posted == []
+    assert handed == ["t_pr57"] and gh.comments
+
+
+def test_a_second_norunner_rerun_inside_twenty_minutes_is_held(tmp_path):
+    """Item 2's gap, claim side: the tick right after a re-run must NOT
+    spend try 2 — the claim holds, unescalated, until the 20-minute
+    window passes."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    gh = _kill_gh(58, pair)
+    gh.views[58] = gh.views[58] * 3          # red holds across all 3 ticks
+    state = _state(tmp_path)
+    _plant_ci_claim(tmp_path, state, pair, 58)
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+    assert result["processed"][0]["capacity_try"] == 1, result
+    flight = mq.load_state(state)["projects"]["alpha"]["in_flight"]
+    assert flight["capacity_reruns"] == 1 and flight["capacity_rerun_at"]
+
+    result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+    assert result["processed"][0]["result"] == "ci-pending", result
+    assert result["processed"][0]["capacity_pace"] is True, result
+    assert len(gh.reruns) == 1, "no second try inside the gap"
+    assert handed == [] and gh.comments == []
+    with _clock_ahead(1200):
+        result, handed = _tick_with_claim(tmp_path, state, registry, gh)
+    assert result["processed"][0]["capacity_try"] == 2, result
+    assert len(gh.reruns) == 2
+
+
+def test_a_network_failure_on_the_pr_view_never_drops_the_entry(tmp_path):
+    """Item 5, the outage shape from today: `gh pr view` cannot answer
+    (network down). That was `_retry_or_drop` — attempts were SPENT per
+    tick and at MAX_ERROR_ATTEMPTS the entry VANISHED from the ledger.
+    A read that cannot answer is no verdict: the entry keeps its FIFO
+    slot, no attempt is spent, and every tick asks again."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    calls = []
+
+    def gh_down(argv, cwd=None, **kwargs):
+        calls.append(list(argv))
+        return SimpleNamespace(
+            returncode=1, stdout="",
+            stderr="dial tcp: lookup api.github.com: no such host")
+
+    state = _state(tmp_path)
+    mq.add_to_queue("alpha", 70, path=state)
+
+    for _ in range(mq.MAX_ERROR_ATTEMPTS + 2):
+        result = mq.tick(state_path=state, root=str(tmp_path / "queue"),
+                         registry_path=registry, gh_runner=gh_down,
+                         git_runner=subprocess.run)
+        assert result["processed"][-1]["result"] == "read-failed", result
+
+    ps = mq.load_state(state)["projects"]["alpha"]
+    assert [e["pr"] for e in ps["queue"]] == [70], \
+        "an unreachable GitHub never removes a PR from the queue"
+    assert ps["queue"][0]["attempts"] == 0, \
+        "a failed read is not an attempt"
+    assert ps["in_flight"] is None and not ps["waiting"]
+    assert not [row for row in [ps["last"]] if row and row.get("result")
+                == "error"]
+    assert any(c[:3] == ["gh", "pr", "view"] for c in calls), calls
 
 
 def test_a_genuine_or_unprovable_wait_red_still_hands_back(tmp_path):
