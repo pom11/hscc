@@ -227,3 +227,65 @@ class TestRender:
 
     def test_render_empty_says_so(self):
         assert gh.render_holds([]) == []
+
+
+# ---------------------------------------------------------------------------
+# NESTED 11b point 4 — a held REVIEW card is a hold too
+#
+# The 0021 carrier as merged (PR 1154) also vets a dispatch of a card in
+# ``review`` whose lease was lost (a fresh lease of a review card is live
+# too) — so a ``dispatch_gated`` row can sit on a review card. collect_holds
+# read only ``ready`` and hard-coded the row's status; the surface and the
+# alert now show the REAL status of the held card.
+# ---------------------------------------------------------------------------
+
+class TestReviewHolds:
+    def test_review_card_with_gate_event_is_a_hold(self):
+        import sqlite3
+        kb = _FakeKb({})
+        conn = _mk_board("b1")
+        kb._conns["b1"] = conn
+        _task(conn, "t1", status="review")
+        _gate(conn, "t1", "resource 'x' claimed by other card (other/b2)", 300)
+        out = _holds(kb)
+        assert [h["id"] for h in out["holds"]] == ["t1"]
+        h = out["holds"][0]
+        assert h["status"] == "review"          # the REAL status, shown
+        assert "other/b2" in h["reason"]
+
+    def test_ready_and_review_holds_both_listed(self):
+        kb = _FakeKb({})
+        conn = _mk_board("b1")
+        kb._conns["b1"] = conn
+        _task(conn, "t1", status="ready")
+        _task(conn, "t2", status="review")
+        _gate(conn, "t1", "ready-hold", 300)
+        _gate(conn, "t2", "review-hold", 310)
+        got = {h["id"]: h for h in _holds(kb)["holds"]}
+        assert set(got) == {"t1", "t2"}
+        assert got["t1"]["status"] == "ready" and got["t2"]["status"] == "review"
+
+    def test_a_clearing_event_still_clears_a_review_hold(self):
+        # 'claimed' etc. remain the clear side — a review card whose gate row
+        # predates a later transition is NOT held.
+        kb = _FakeKb({})
+        conn = _mk_board("b1")
+        kb._conns["b1"] = conn
+        _task(conn, "t1", status="review")
+        _gate(conn, "t1", "old veto", 250)
+        _event(conn, "t1", "review", None, 280)   # entered review AFTER the veto
+        assert _holds(kb)["holds"] == []
+
+    def test_alert_body_names_the_real_status(self):
+        import json
+        kb = _FakeKb({})
+        conn = _mk_board("b1")
+        kb._conns["b1"] = conn
+        _task(conn, "t1", status="review")
+        _gate(conn, "t1", "resource 'x' claimed by other card (other/b2)",
+              NOW - 7 * 3600)
+        posts = []
+        gh.hold_alerts(kanban_db=kb, now=NOW, alert_fn=posts.append)
+        assert len(posts) == 1
+        assert "review" in posts[0]["body"]
+        assert not posts[0]["body"].startswith("ready")

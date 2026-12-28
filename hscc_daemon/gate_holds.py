@@ -21,7 +21,10 @@ Three functions, one each per design surface + the alert:
   alerts.py's per-key dedupe — "one alert" — actually holds.
 * :func:`render_holds` — the shared line shape every surface prints.
 
-A hold is LIVE while the card is ``ready`` and the newest ``dispatch_gated``
+A hold is LIVE while the card is ``ready`` or ``review`` (the 0021 carrier
+as merged in PR 1154 also vetoes a dispatch of a REVIEW card whose lease
+was lost — NESTED 11b point 4; the row shows the REAL status) and the
+newest ``dispatch_gated``
 event is not older than the newest event that ENDED a dispatch attempt
 (:data:`_CLEAR_KINDS`). Fail direction of the reader: an unparseable payload
 degrades to its raw text, never a dropped hold — a silent not-started is the
@@ -97,10 +100,11 @@ def collect_holds(kanban_db=None, registered_only: bool = False,
             with board_pin.silent_read(), \
                     board_pin.open_board_ro(kanban_db, board, multi=multi) as conn:
                 gate = conn.execute(
-                    "SELECT t.id AS id, t.title AS title, e.payload AS payload, "
-                    "       e.created_at AS ts "
+                    "SELECT t.id AS id, t.title AS title, "
+                    "       t.status AS status, "
+                    "       e.payload AS payload, e.created_at AS ts "
                     "FROM tasks t JOIN task_events e ON e.task_id = t.id "
-                    "WHERE t.status = 'ready' AND e.kind = ? "
+                    "WHERE t.status IN ('ready', 'review') AND e.kind = ? "
                     "ORDER BY t.id, e.created_at", (HOLD_KIND,)).fetchall()
                 clear = {r["task_id"]: r["cleared"] for r in conn.execute(
                     f"SELECT task_id, MAX(created_at) AS cleared "
@@ -114,8 +118,8 @@ def collect_holds(kanban_db=None, registered_only: bool = False,
         for r in gate:
             tid = r["id"]
             run = by_task.setdefault(
-                tid, {"title": r["title"] or "", "events": [],
-                      "clear": clear.get(tid, 0)})
+                tid, {"title": r["title"] or "", "status": str(r["status"]),
+                      "events": [], "clear": clear.get(tid, 0)})
             run["events"].append((int(r["ts"]), r["payload"]))
 
         for tid, run in by_task.items():
@@ -125,7 +129,7 @@ def collect_holds(kanban_db=None, registered_only: bool = False,
             ts, payload = live[-1]
             holds.append({
                 "board": label, "id": tid, "title": run["title"],
-                "status": "ready", "reason": _reason_of(payload),
+                "status": run["status"], "reason": _reason_of(payload),
                 "held_since": ts, "first_held": live[0][0],
                 "held_s": max(0.0, now - ts),
             })
@@ -183,7 +187,8 @@ def hold_alerts(kanban_db=None, registered_only: bool = False,
             "title": (f"gate hold past 6h: {h['board']}/{h['id']} "
                       f"({h['title']})" if h["title"] else
                       f"gate hold past 6h: {h['board']}/{h['id']}"),
-            "body": f"ready but held since {since} — {h['reason']}",
+            "body": (f"{h.get('status', 'ready')} but held since {since} — "
+                     f"{h['reason']}"),
             "level": "action",
         }
         posts.append(post)
