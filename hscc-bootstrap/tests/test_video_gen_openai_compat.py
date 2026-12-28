@@ -361,7 +361,7 @@ REF_GATE_KEYS = ("max_reference_images", "max_reference_videos", "max_reference_
 def test_capabilities_carry_the_tool_gate_keys_per_model(plugin):
     """The video_generate tool gates reference_*_urls on EXACTLY these
     capabilities keys (its _REFERENCE_ARGS table — audio is PLURAL there).
-    All four per-model fields are present for the configured default model."""
+    All of them are present, 0, for the configured default model."""
     p = plugin.OpenAICompatVideoGenProvider()
     caps = p.capabilities()
     for key in REF_GATE_KEYS:
@@ -372,14 +372,19 @@ def test_capabilities_carry_the_tool_gate_keys_per_model(plugin):
 def test_tool_gate_triple_pinned(plugin):
     """The gate triple (tool arg, capability key) as read from
     tools/video_generation_tool.py _REFERENCE_ARGS — if upstream renames a
-    key, THIS test is where the drift surfaces."""
-    assert plugin.ModelCapabilities.__dataclass_fields__  # dataclass is first-class
+    key, THIS test is where the drift surfaces. The single-family-table
+    merge (media-combine) retired the dataclass, so the pin is the shipped
+    values themselves plus their presence in every model view."""
     gate = {"reference_image_urls": "max_reference_images",
             "reference_video_urls": "max_reference_videos",
             "reference_audio_urls": "max_reference_audios"}
-    fields_ = plugin.ModelCapabilities.__dataclass_fields__
-    assert set(gate.values()) <= set(fields_), "a gate key lost from ModelCapabilities"
-    assert "supports_keyframes" in fields_
+    minimax = plugin._MODEL_CAPS["minimaxh3"]
+    assert {minimax[k] for k in gate.values()} == {2, 1, 1}
+    assert "supports_keyframes" not in minimax  # merged table spells fl2va; key retired
+    base = plugin._base_capabilities()
+    for key in gate.values():
+        assert key in base, f"gate key {key!r} lost from the capabilities surface"
+    assert "supports_keyframes" in base
 
 
 def test_minimax_preset_is_queryable_per_model(plugin):
@@ -388,18 +393,20 @@ def test_minimax_preset_is_queryable_per_model(plugin):
     plus the shipped flat ``video_input`` spec (t_53172652)."""
     p = plugin.OpenAICompatVideoGenProvider()
     view = p.model_capabilities("MiniMax-H3")
-    assert {k: v for k, v in view.items() if k != "video_input"} == {
+    assert {k: view[k] for k in REF_GATE_KEYS} == {
         "max_reference_images": 2, "max_reference_videos": 1,
-        "max_reference_audios": 1, "supports_keyframes": True}
+        "max_reference_audios": 1}
+    assert view["supports_fl2va"] is True
     assert view["video_input"] == {
         "params": ["duration", "resolution", "negative_prompt", "seed"],
         "resolutions": ["768p"],
         "note": "edit/restyle a source clip",
         "task_types": ["V2V"]}
     # An unregistered model id stays refuse-closed at the all-zero default.
-    assert p.model_capabilities("SomeOtherModel") == {
-        "max_reference_images": 0, "max_reference_videos": 0,
-        "max_reference_audios": 0, "supports_keyframes": False}
+    other = p.model_capabilities("SomeOtherModel")
+    assert all(other[k] == 0 for k in REF_GATE_KEYS)
+    assert other["supports_fl2va"] is False
+    assert "video_input" not in other
 
 
 def test_capabilities_follow_the_configured_model(plugin):
@@ -409,7 +416,8 @@ def test_capabilities_follow_the_configured_model(plugin):
     p = plugin.OpenAICompatVideoGenProvider()
     caps = p.capabilities()
     assert (caps["max_reference_images"], caps["max_reference_videos"],
-            caps["max_reference_audios"], caps["supports_keyframes"]) == (2, 1, 1, True)
+            caps["max_reference_audios"]) == (2, 1, 1)
+    assert caps["supports_fl2va"] is True
 
 
 def test_config_models_block_overrides_the_preset(plugin):
@@ -422,9 +430,9 @@ def test_config_models_block_overrides_the_preset(plugin):
             "supports_keyframes": "false", "bogus_key": 7, "not_a_number": "x"}}}})
     p = plugin.OpenAICompatVideoGenProvider()
     view = p.model_capabilities("MiniMax-H3")
-    assert {k: v for k, v in view.items() if k != "video_input"} == {
-        "max_reference_images": 4, "max_reference_videos": 1,   # preset kept
-        "max_reference_audios": 0, "supports_keyframes": False}  # clamp + coerce
+    assert view["max_reference_images"] == 4            # config raises
+    assert view["max_reference_videos"] == 1            # preset kept
+    assert view["max_reference_audios"] == 0            # negative clamps to 0
 
 
 def test_generate_rejects_video_audio_refs_the_model_does_not_take(plugin, fake_server):
@@ -528,19 +536,21 @@ def _v2v_provider(plugin, fake_server, model="MiniMax-H3"):
 
 
 def test_video_input_table_pinned_to_contract(plugin):
-    """§1.3's declared entry + §2's video task enum, verbatim. aspect_ratio's
-    ABSENCE from params is the §1.3 companion rule (a params entry without an
-    aspect_ratios list ships an advertised-and-refused control; no
-    tier x ratio row is documented). No duration caps: ruling Q5."""
-    assert plugin._VIDEO_INPUT_SPECS == {
-        "MiniMax-H3": {
-            "params": ["duration", "resolution", "negative_prompt", "seed"],
-            "resolutions": ["768p"],
-            "note": "edit/restyle a source clip",
-            "task_types": ["V2V"],
-        },
+    """§1.3's declared entry + §2's video task enum, verbatim — now folded
+    into the ONE _MODEL_CAPS family table (media-combine: one table, not
+    two). aspect_ratio's ABSENCE from params is the §1.3 companion rule (a
+    params entry without an aspect_ratios list ships an advertised-and-
+    refused control; no tier x ratio row is documented). No duration caps:
+    ruling Q5. The enum is exactly the video-side members of the image the
+    recipes pin (v0.5.22 task_type.py:23-36) — S2V/FL2VA are NOT members
+    there, so the client set never spells them."""
+    assert plugin._MODEL_CAPS["minimaxh3"]["video_input"] == {
+        "params": ["duration", "resolution", "negative_prompt", "seed"],
+        "resolutions": ["768p"],
+        "note": "edit/restyle a source clip",
+        "task_types": ["V2V"],
     }
-    assert plugin._VIDEO_TASK_TYPES == {"T2V", "I2V", "TI2V", "S2V", "V2V", "F2V"}
+    assert plugin._VIDEO_TASK_TYPES == {"T2V", "I2V", "TI2V", "V2V", "F2V"}
 
 
 def test_capabilities_advertise_video_input_as_flat_dict(plugin):
@@ -790,8 +800,8 @@ def test_f2v_ships_unrouted_config_is_the_only_door(plugin, fake_server):
     default in the provider ever spells F2V onto the wire. An explicit
     F2V-only entry flips it: config, verified on the wire."""
     assert "F2V" in plugin._VIDEO_TASK_TYPES
-    for spec in plugin._VIDEO_INPUT_SPECS.values():
-        assert "F2V" not in spec.get("task_types", [])
+    for caps in plugin._MODEL_CAPS.values():
+        assert "F2V" not in caps.get("video_input", {}).get("task_types", [])
     # Shipped preset: a clip request emits V2V regardless of caller intent.
     p = _v2v_provider(plugin, fake_server)
     res = p.generate("extend", video_url="https://example.org/clip.mp4")
