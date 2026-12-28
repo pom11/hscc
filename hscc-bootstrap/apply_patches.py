@@ -38,8 +38,8 @@ SETS = {"hermes": PATCH_DIR / "hermes", "sparkrun": PATCH_DIR / "sparkrun"}
 SPARKRUN_DIR = Path(os.path.expanduser("~/sparkrun"))
 
 
-def list_patches(set_name: str) -> list[Path]:
-    d = SETS.get(set_name)
+def list_patches(set_name: str, patch_dir: Path | None = None) -> list[Path]:
+    d = patch_dir if patch_dir is not None else SETS.get(set_name)
     if not d or not d.is_dir():
         return []
     return sorted(d.glob("*.patch"))
@@ -148,6 +148,41 @@ def _git(target: Path, *args, timeout=60) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=timeout)
 
 
+def _target_base_tag(target: Path) -> str | None:
+    """Nearest tag behind the target's HEAD, commit suffix stripped.
+
+    ``v1.1.2-15-gabc123`` -> ``v1.1.2``. A carrier-patched checkout sits N
+    commits above its tag, so the EXACT-match describe fails once the first
+    patch lands; the nearest tag is the upstream base the patch set was
+    re-rolled for. None (no tags, describe failed) = unversioned = base dir.
+
+    ``--match "v[0-9]*"`` on purpose: experiment tags ride closer than the
+    base release on a dev checkout (a ``canary.…-v1.1.2-14-g…`` tag won
+    describe on the 2026-12-28 reroll tree) and would mis-resolve; a
+    non-release tag is never a base. Measured: t_54280de9."""
+    r = _git(target, "describe", "--tags", "--match", "v[0-9]*", "--always")
+    if r.returncode != 0:
+        return None
+    tag = r.stdout.strip()
+    m = re.match(r"^(v?\d[^-]*(?:\.[^-.]*)*)-\d+-g[0-9a-f]+$", tag)
+    return m.group(1) if m else (tag or None)
+
+
+def _versioned_dir(patch_dir: Path, target: Path) -> Path:
+    """``<patch_dir>/<base-tag>/`` when it exists, else ``patch_dir``.
+
+    Patches are re-rolled per upstream release; 1.1.2-ready carriers live
+    side by side with the 1.1.1 set under ``patches/hermes/v1.1.2/`` and are
+    selected by the target checkout's own base tag. The base set stays the
+    fail-safe default: a target whose tag cannot be read, or has no version
+    directory, gets exactly today's flat set (never a silent empty apply)."""
+    tag = _target_base_tag(target)
+    if not tag:
+        return patch_dir
+    cand = patch_dir / tag
+    return cand if cand.is_dir() else patch_dir
+
+
 def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
     """Apply (or --check) a patch set onto target. Returns a result dict.
 
@@ -183,13 +218,21 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
         # receive the kanban review/resume patches. Fail loud instead.
         return {"ok": False, "set": set_name, "mode": "check",
                 "error": f"patch directory not found: {patch_dir}"}
-    patches = list_patches(set_name)
+    patches = list_patches(set_name, patch_dir)
     if not patches:
         # Intentionally empty patch set (patches landed upstream) — quiet success.
+        # An EMPTY VERSION dir is never that: it falls back to the base set.
         return {"ok": True, "set": set_name, "mode": "check", "patches": []}
     # A normal checkout has a .git dir; a worktree/submodule has a .git file.
     if not (target / ".git").exists():
         return {"ok": False, "set": set_name, "error": f"{target} is not a git checkout"}
+    # Version side-by-side selection (v1.1.2 prep, t_54280de9): the target's own
+    # base tag picks ``<patch_dir>/<tag>/`` when that directory exists, so a
+    # v1.1.1 checkout keeps the flat set while a v1.1.2 checkout gets the set
+    # re-rolled for it. Unreadable tag / no version dir = the base set, i.e.
+    # exactly today's behavior (fail-safe: never a silent empty apply).
+    patch_dir = _versioned_dir(patch_dir, target)
+    patches = list_patches(set_name, patch_dir)
 
     present = _history_subjects(target)
     if present is None:
@@ -208,7 +251,8 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
             results.append({"patch": p.name, "applies": ok,
                             "error": (r.stderr.strip() or None) if not ok else None})
         all_ok = all(x["applies"] for x in results)
-        return {"ok": all_ok, "set": set_name, "mode": "check", "patches": results}
+        return {"ok": all_ok, "set": set_name, "mode": "check",
+                "patch_dir": str(patch_dir), "patches": results}
 
     # apply for real via git am (preserves author/message); abort cleanly on fail
     applied_count = 0
@@ -226,7 +270,7 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
                     "patches": results}
         applied_count += 1
         results.append({"patch": p.name, "applied": True})
-    return {"ok": True, "set": set_name, "mode": "apply",
+    return {"ok": True, "set": set_name, "mode": "apply", "patch_dir": str(patch_dir),
             "applied_count": applied_count, "patches": results}
 
 
