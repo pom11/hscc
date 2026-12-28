@@ -2502,6 +2502,10 @@ _GATEWAY_SERVICE_IDENTITY_CHECK_NAME = (
 #: _PROCESS_POSTURE_CHECK_NAME).
 _MEMORI_CHECK_NAME = "memori (capture, augmentation, prefetch, last 24h)"
 
+#: Fallback name for the model-cache row (t_f28a2f97), equal to
+#  ``doctor_memori_model.CHECK_NAME`` (pinned by its own suite).
+_MEMORI_MODEL_CACHE_CHECK_NAME = "memori model cache (offline-start complete)"
+
 
 def _load_doctor_memori():
     """Import the memori-truth row module (t_b4d646e7).
@@ -2540,6 +2544,36 @@ def _refused_memori_check() -> dict:
                    "doctor_memori.doctor_check(root=<tmp fixture>) against a "
                    "fixture home; a suite must never open the operator's "
                    "live state.db, memori DB or gateway log."}
+
+
+def _load_doctor_memori_model():
+    """Import the model-cache row module (t_f28a2f97).
+
+    Same loader idiom as :func:`_load_doctor_memori`: not-deployed is an
+    UNVERIFIABLE row, never a vanished one.
+    """
+    try:
+        import doctor_memori_model
+        return doctor_memori_model
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        return None
+
+
+def _refused_memori_model_check() -> dict:
+    mod = _load_doctor_memori_model()
+    refused_hook = getattr(mod, "refused", None)
+    if callable(refused_hook):
+        verdict = refused_hook()
+        if isinstance(verdict, dict):
+            return verdict
+    return {"name": _MEMORI_MODEL_CACHE_CHECK_NAME, "ok": False,
+            "fatal": False,
+            "detail": "memori model-cache row refused inside a pytest "
+                      "process — inject _memori_model_cache_check",
+            "fix": "Pass _memori_model_cache_check=lambda: {...}, or call "
+                   "doctor_memori_model.doctor_check(cache_dir=<tmp "
+                   "fixture>); a suite must never read the operator's "
+                   "~/.cache/fastembed."}
 
 
 def _load_doctor_kanban_caps():
@@ -3069,6 +3103,25 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
         missing_detail="hscc-bootstrap/doctor_memori.py not importable — "
                        "whether memori capture, augmentation and prefetch are "
                        "producing cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # t_f28a2f97 (the offline worker-death window): is the shared fastembed
+    # model cache COMPLETE, i.e. can a worker load the embedder without ever
+    # reaching huggingface.co? Half-warm = every worker runs memory-off
+    # (the provider gate), no warm at all = ditto until
+    # ``ensure_memori_sdk.py --warm-model`` succeeds. row_kwargs=() : the
+    # cache dir resolves from HOME / FASTEMBED_CACHE_DIR exactly as the
+    # provider itself resolves it — a handed HSCC_DIR root would be a
+    # directory no writer can reach (t_be690204 rule).
+    doctor_rows.FeatureCheckRow(
+        key="memori_model_cache", seam_kwarg="_memori_model_cache_check",
+        row_kwargs=(),
+        loader="_load_doctor_memori_model",
+        refusal="_refused_memori_model_check",
+        fallback_name="_MEMORI_MODEL_CACHE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_memori_model.py not importable "
+                       "— whether the embedding model cache can start a "
+                       "worker offline cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
     # t_100699c2: the 2026-12-25 incident class — a profile config without
