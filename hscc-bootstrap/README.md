@@ -90,7 +90,31 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
    `install_gpu_clock_cap.py --uninstall --apply --hosts ...`). The default is
    a read-only plan; only `--apply` writes. Doctor check:
    `GPU clock cap (node-recovery)`.
-4d. **Install: gateway launchd plist invariants** — `ensure_gateway_plist.py`
+4d. **Install: node clock guard** — `install_node_clock_guard.py` applies
+   ONLY on nodes whose GPU name (`nvidia-smi`) contains **GB10**; any other
+   name, or no GPU name at all, reports `not needed` and is left completely
+   untouched (the gate is the node script's own first step in every mutating
+   mode). On a GB10 node it keeps the node clock source deterministic:
+   **chrony owns system time** (installed,
+   enabled, active), `systemd-timesyncd` is **disabled and masked** (a merely
+   disabled timesyncd is D-Bus-activatable), and **no active `rtcsync`
+   directive survives** in the chrony conf — on GB10 a kernel write to the
+   hardware clock may hang the power controller and leave the GPU stuck at
+   500-850 MHz (NVIDIA has not published the cause). Detection is a scan of
+   the effective conf, not a byte-compare
+   against our files: a node guarded **by hand** scans clean and is a
+   zero-write, zero-mutation no-op (that is the fleet's current state). The
+   managed drop-in `/etc/chrony/conf.d/99-hscc-clock-guard.conf` (comment-only,
+   states the `# rtcsync` opt-out and why) lands only when the pass actually
+   changes something. `sudo -n` on the node, sparkrun transport, read-back
+   verified. Default is a read-only plan; only `--apply` writes. Opt-out
+   `node_recovery: {clock_guard: false}` in `~/.hscc/cluster.json` (off does
+   NOT undo an applied guard). **Rollback**: `install_node_clock_guard.py
+   --uninstall --apply --hosts ...` — removes the drop-in, unmasks and
+   re-enables timesyncd, disables chrony; rtcsync comment lines stay
+   commented by design (a stopped chrony never reads them). Doctor check:
+   `node clock guard (node-recovery)`.
+4e. **Install: gateway launchd plist invariants** — `ensure_gateway_plist.py`
    re-checks the three things HSCC depends on in the gateway's launchd job
    definition: the unscoped `ai.hermes.gateway` Label that every supervisor
    transport and restart hint names, a runtime-venv `ProgramArguments`, and the

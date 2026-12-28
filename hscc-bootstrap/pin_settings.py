@@ -10,8 +10,11 @@ change fleet behavior under us. Measured against a pristine v1.1.0 tree
   display.prompt_suggestions  (default True)  False — a model call per reply
   plugins.auto_apply          (default True)  False — our plugins are pinned by hscc
   cron.proactive              (default True)  False — cron runs only what we ask
-  goals.max_turns             (default 250)   250   — named, so a future upstream
-                                                      default change cannot move it
+  goals.max_turns             (default 250)   20    — fleet decision (HF-01 row 4,
+                                                      2.24.0): the 250-turn budget is
+                                                      NOT fleet policy; 20 stays,
+                                                      pinned so no upstream default
+                                                      moves it silently
 
 Discipline, identical to the config-wiring stage this runs beside:
 
@@ -43,14 +46,37 @@ PINNED = {
     "display.prompt_suggestions": False,
     "plugins.auto_apply": False,
     "cron.proactive": False,
-    "goals.max_turns": 250,
+    # HF-01 row 4 (2.24.0): the fleet KEEPS 20. Upstream raised its default to
+    # 250; a 60-turn trial on one orch runs only as an explicit per-operator
+    # override (never a shipped value), see docs/hermes-features-01-evidence.md.
+    "goals.max_turns": 20,
+    # HF-01 row 5: the many-helper-agents QUEUE is `delegation.max_tasks_per_call`
+    # (0 = the per-batch concurrency limit only; raise it to queue extra tasks).
+    # ABSENT == 0 == queue off, but that silently inherits any future upstream
+    # default; the fleet ships it OFF explicitly — a queue is not exercised
+    # against the 10/3 dispatch caps (kanban.max_in_progress=10 /
+    # max_in_progress_per_profile=3), and "must respect the 10/3 caps, else off"
+    # has not been proven on this cluster. An operator trial sets it per home.
+    "delegation.max_tasks_per_call": 0,
+    # HF-01 row 2: background long-chat summaries are USEd (card decision);
+    # `compression.prepare_ahead` True is the v1.1.1 switch. It happens to be
+    # the upstream default TODAY — naming it is exactly the pin's point, so an
+    # upstream default flip can never silently turn the fleet's background
+    # summaries off. (Extra-load measurement: docs/hermes-features-01-evidence.md.)
+    "compression.prepare_ahead": True,
+    # HF-01 row 7: language servers stay OFF in shipped config (upstream
+    # default is already False since they shipped opt-in). The Dart/Python
+    # worker trial runs per operator home with memory measured on the Mac —
+    # never a fleet-wide flip.
+    "lsp.enabled": False,
 }
 
 
 def _pin_one(path):
-    """Pin the absent keys in ONE config.yaml. Returns the dotted keys added,
-    or None when the file is not ours to touch (missing, unreadable, not a
-    mapping, or a pinned section is a non-mapping the operator authored)."""
+    """Pin the absent keys in ONE config.yaml. Returns the dotted keys added
+    or converted, or None when the file is not ours to touch (missing,
+    unreadable, not a mapping, or a pinned section is a non-mapping the
+    operator authored)."""
     import yaml
     try:
         with open(path) as fh:
@@ -69,6 +95,17 @@ def _pin_one(path):
             continue                     # explicit already — operator wins
         holder[key] = value
         added.append(dotted)
+    # One-time correction (PR #1144 review, 2.24.0): the 2.23.0 release of this
+    # stage wrote goals.max_turns = 250 (its then-default, made explicit) into
+    # every home that had NO value, and the fill-when-absent law above would
+    # never touch those again. EXACTLY 250 is that 2.23.0 stamp — not an
+    # operator number — so it converts once to the fleet value (20), reported
+    # like a pin: file backed up, the conversion named on the stage line. Any
+    # other number (60 from a trial included) is an operator statement: stays.
+    goals = cfg.get("goals")
+    if isinstance(goals, dict) and goals.get("max_turns") == 250:
+        goals["max_turns"] = PINNED["goals.max_turns"]
+        added.append("goals.max_turns (250->20)")
     if not added:
         return []
     backup_util.backup_file(path)
