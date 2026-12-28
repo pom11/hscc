@@ -108,6 +108,57 @@ def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
     assert st["host_pressure"].startswith("WARN:")
 
 
+def test_host_pressure_warn_surfaces_on_both_consumer_surfaces(tmp_path):
+    """Flipping ok to True may not make the episode INVISIBLE.
+
+    The sweep composes its own detail from the files, so a healthy
+    stream's named WARN needs a channel: a top-level string starting
+    with "WARN: " is surfaced verbatim by check_daemon_streams (row
+    stays ok=True — a WARN is not a fault), and the `hscc status`
+    table's _status_for renders such a stamp as WARN, never OK.
+    """
+    from hscc_daemon import verify
+    from hscc_daemon.cli import _status_for
+
+    _ok, st = _TICK(tmp_path, footprint=1.7, swap=303.0)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "gateway_leak.json").write_text(json.dumps(st))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is True, res["detail"]
+    assert "gateway_leak.json" in res["detail"] and "WARN: swap free" \
+        in res["detail"], res["detail"]
+
+    # The failure path keeps the law (F2's aside rule): a WARN is never
+    # hidden behind another stream's real failure.
+    (state / "nas.json").write_text(json.dumps({
+        "ok": False,
+        "last_check": datetime.now(timezone.utc).isoformat(),
+    }))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is False
+    assert "WARN: swap free" in res["detail"], res["detail"]
+
+    # CLI surface: the row shows WARN, not the old string-in-ok hack
+    # and not a plain OK.
+    assert _status_for(st)[0] == "WARN"
+
+
+def test_healthy_stamp_without_warn_detail_stays_plain_ok(tmp_path):
+    """Negative control: no "WARN:" field, no WARN on any surface."""
+    from hscc_daemon import verify
+    from hscc_daemon.cli import _status_for
+
+    _ok, st = _TICK(tmp_path)          # the healthy tick
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "gateway_leak.json").write_text(json.dumps(st))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is True
+    assert "WARN" not in res["detail"], res["detail"]
+    assert _status_for(st) == ("OK", "✓")
+
+
 # ── F4 — a second episode may never clobber a KEPT (unreleased) trail ────
 
 def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):

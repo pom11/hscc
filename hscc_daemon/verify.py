@@ -768,6 +768,18 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     get room for real jitter while fast streams stay tight and any genuinely
     dead stream is still caught within ~2 missed ticks. ``stream_intervals``
     is injectable for tests; defaulting to the live cadence.
+
+    WARN channel (AUDIT t_f73d5f21 F2). ``ok`` is a boolean contract — there
+    is no third state a stream may put in it (a string sails past the
+    ``ok is False`` sweep unnoticed). A stream that is healthy but wants to
+    NAME a degradation therefore rides the repo's established warn shape (the
+    cron-watcher and proxy-router rows do the same): ``ok: True`` plus a
+    top-level detail field whose value starts with ``"WARN: "``. This sweep
+    composes its own detail from the files, so without a channel those
+    episodes would be visible nowhere; every judged file is scanned for such
+    a field and each hit is named verbatim on EVERY verdict path, under the
+    same law as ``aside`` above — a failure must never hide a named WARN, and
+    a WARN never changes this row's ok (it is not a fault).
     """
     if state_dir is None:
         state_dir = os.path.expanduser("~/.hscc/state")
@@ -827,6 +839,7 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     expected_operator = []  # t_97f2b38c: excused by the stay-down record
     unchecked = []      # GAP-F-2: dict-shaped but nothing assertable
     unrecognized = []   # GAP-F-1: non-dict JSON (e.g. the cards-monitor ledger)
+    warned = []         # F2: named "WARN: " details carried by judged stamps
     checked = 0
     window_verdict = _intentional_window_verdict()
     window_label = (_intentional_window_label(window_verdict)
@@ -880,6 +893,12 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
             continue
 
         checked += 1
+        # F2 WARN channel (see docstring): a healthy stamp may NAME its
+        # degradation in a "WARN:"-prefixed top-level field — collect it
+        # verbatim regardless of this file's own verdict, so a real failure
+        # elsewhere never hides it and a WARN never becomes a fault.
+        warned.extend(f"{fn}: {val}" for val in data.values()
+                      if isinstance(val, str) and val.startswith("WARN: "))
         if ok is False:
             # A stream is excused ONLY when an intentional autodown window is
             # in effect (down by design or waking) AND the stream itself says
@@ -921,6 +940,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     # ok/timestamp) is surfaced by name on EVERY verdict path, so a real
     # failure can never hide the un-verifiable files and vice versa.
     aside = "; ".join(unrecognized + unchecked)
+    # F2: named WARNs ride EVERY path — never dropped, never a fault.
+    warn_note = "; ".join(warned)
 
     # Both excuses render through the SAME convention — "<label>: <the streams it
     # covers>" — and are joined, because a fleet can genuinely mix them: the
@@ -942,6 +963,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
             detail = f"{expected_note}; REAL FAILURES: {detail}"
         if aside:
             detail = f"{detail}; {aside}"
+        if warn_note:
+            detail = f"{detail}; {warn_note}"
         return {"name": "daemon_streams", "ok": False, "detail": detail}
 
     # Nothing failed. But a file this check could not assert anything about
@@ -954,11 +977,18 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         return {
             "name": "daemon_streams", "ok": None if partial else True,
             "detail": (f"ok={checked - excused} healthy, {expected_note}"
-                       + (f"; {aside}" if aside else "")),
+                       + (f"; {aside}" if aside else "")
+                       + (f"; {warn_note}" if warn_note else "")),
         }
     if partial:
         return {"name": "daemon_streams", "ok": None,
-                "detail": f"{head}; {aside}"}
+                "detail": f"{head}; {aside}"
+                          + (f"; {warn_note}" if warn_note else "")}
+    if warn_note:
+        # Healthy row, named WARN(s): ok stays True — a WARN is the
+        # stream telling the truth while healthy, not a fault (F2 law).
+        return {"name": "daemon_streams", "ok": True,
+                "detail": f"{head}; {warn_note}"}
 
     return {"name": "daemon_streams", "ok": True, "detail": head}
 
