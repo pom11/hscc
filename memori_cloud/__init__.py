@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +37,72 @@ except Exception:  # noqa: BLE001
 
 logger = logging.getLogger(__name__)
 
+#: How long ``shutdown()`` waits for accepted captures to finish before it
+#: stops waiting and NAMES what it left behind (``SYNC_STATE_DRAIN_TIMEOUT``).
 SYNC_JOIN_TIMEOUT_SECS = 5.0
 HERMES_PLATFORM = "hermes"
+
+# ── sync-capture pool (F6 sibling — docs/audit/2026-12/AUDIT-memori-plugin.md) ──
+# The SAME shape PR 1085 shipped for ``memori_byodb``: one provider is active
+# at a time, so the knobs keep the generic (non-provider-specific) names —
+# one operator config tunes whichever memori provider is loaded. Read at call
+# time, like the BYODB prefetch knobs.
+#: Capture worker threads per provider. A turn never waits for capture, so a
+#: backlog is only honest while it is bounded.
+SYNC_WORKERS_ENV = "HSCC_MEMORI_SYNC_WORKERS"
+#: Turns allowed to WAIT behind the workers. Past the cap a turn is DROPPED and
+#: counted — an unbounded queue would be the same thread pile the pool
+#: replaces, just one layer down.
+SYNC_QUEUE_ENV = "HSCC_MEMORI_SYNC_QUEUE"
+
+SYNC_WORKERS_DEFAULT = 2
+SYNC_QUEUE_DEFAULT = 32
+
+#: The pool's states, spelled out so a log line is greppable and a drop can
+#: never again be an absence. ``sync_capture_stats()["state"]`` always carries
+#: one of these, and a drop WARNING carries the same string verbatim.
+SYNC_STATE_HEALTHY = "memori sync-capture healthy"
+SYNC_STATE_BACKLOG = "memori sync-capture backlog (turn dropped)"
+SYNC_STATE_DRAIN_TIMEOUT = "memori sync-capture drain timeout (capture still running)"
+
+#: Every drop is counted; only the log is throttled, because a drop is a
+#: per-turn event on a saturated pool and a WARNING per turn is a flood that
+#: buries the very signal it reports.
+SYNC_DROP_LOG_EVERY = 10
+
+#: A worker polls its queue this often instead of blocking on it forever, so
+#: a shutdown can reach a worker that has nothing to do.
+SYNC_WORKER_POLL_SECS = 0.25
+
+
+def _sync_knob(name: str, default: int) -> int:
+    """Read one pool knob from the environment, default on absence.
+
+    Unparseable -> default (the knob intent is unreadable, not "off").
+    Callers clamp to >= 1: a knob below 1 is not "disable capture", which a
+    silently never-remembering provider would make worse than a pool of one.
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+@dataclass
+class _SyncPool:
+    """One generation of the capture pool.
+
+    Workers keep a reference to the pair they were started with, so a straggler
+    from a retired generation can neither eat the next generation's work nor
+    outlive its own stop signal.
+    """
+
+    queue: "queue.Queue[Any]"
+    stop: threading.Event
+    workers: list[threading.Thread] = field(default_factory=list)
 
 
 @dataclass
@@ -208,7 +274,21 @@ class MemoriMemoryProvider(MemoryProvider):
         self._session_id = ""
         self._project_id = ""
         self._agent_identity = ""
-        self._sync_thread: threading.Thread | None = None
+        # ── sync-capture pool (F6 sibling of memori_byodb, PR 1085) ──
+        # Pre-fix, every turn spawned its own capture thread: nothing bounded
+        # the pile, and once a turn stopped waiting for capture the loss was
+        # invisible. The pool bounds the workers AND the turns waiting behind
+        # them, and counts everything it refuses. Guarded by ``_pool_lock``.
+        self._pool_lock = threading.Lock()
+        self._pool_prefix = f"memori-sync-{id(self):x}-"
+        self._sync_pool: _SyncPool | None = None
+        self._sync_worker_seq = 0
+        self._sync_workers_cap = 0
+        self._sync_queue_cap = 0
+        self._sync_accepted = 0
+        self._sync_dropped = 0
+        self._sync_outstanding = 0
+        self._sync_drain_timeouts = 0
 
     @property
     def name(self) -> str:
@@ -288,11 +368,21 @@ was not provided."""
         session_id: str = "",
         messages: list[dict[str, Any]] | None = None,
     ) -> None:
+        """Hand this turn to the capture pool. Never blocks, never raises.
+
+        Pre-fix this joined the still-running previous capture for up to
+        ``SYNC_JOIN_TIMEOUT_SECS`` — so a slow API round-trip put a
+        multi-second stall on the turn — and then spawned a new capture
+        anyway, stacking one live thread per turn with no ceiling. Both
+        halves of that are gone: submission is a ``put_nowait`` into a
+        bounded queue, and work that cannot fit is refused out loud
+        (counted, and named as ``SYNC_STATE_BACKLOG`` on the first
+        occurrence and every ``SYNC_DROP_LOG_EVERY`` after it). See
+        ``docs/audit/2026-12/AUDIT-memori-plugin.md`` F6 and its sibling fix
+        for ``memori_byodb`` (PR 1085).
+        """
         if self._client is None:
             return
-
-        if self._sync_thread and self._sync_thread.is_alive():
-            self._sync_thread.join(timeout=SYNC_JOIN_TIMEOUT_SECS)
 
         active_session = session_id or self._session_id
         trace = _derive_trace_from_messages(
@@ -300,12 +390,144 @@ was not provided."""
             user_content=user_content,
             assistant_content=assistant_content,
         )
-        self._sync_thread = threading.Thread(
-            target=self._sync_turn_background,
-            args=(user_content, assistant_content, active_session, trace),
-            daemon=True,
+        self._submit_capture(
+            (user_content, assistant_content, active_session, trace)
         )
-        self._sync_thread.start()
+
+    def _submit_capture(self, job: tuple[Any, ...]) -> None:
+        """Queue one capture, or count the refusal. Bounded by construction.
+
+        A capture is a background nicety: a turn must never fail because the
+        pool behind it could not be built, so the whole thing is fail-open
+        with a WARNING.
+        """
+        try:
+            with self._pool_lock:
+                self._ensure_pool_locked()
+                pool = self._sync_pool
+                assert pool is not None  # _ensure_pool_locked guarantees it
+                try:
+                    pool.queue.put_nowait(job)
+                except queue.Full:
+                    self._sync_dropped += 1
+                    self._warn_backlog_locked()
+                    return
+                self._sync_accepted += 1
+                self._sync_outstanding += 1
+                self._ensure_capacity_locked(pool)
+        except Exception as exc:  # noqa: BLE001 — a capture never breaks a turn
+            logger.warning("memori sync-capture submit skipped: %s", exc)
+
+    def _ensure_pool_locked(self) -> None:
+        """Build the pool on first use, or re-open it after a shutdown.
+
+        Knobs are read at call time (same convention as the BYODB prefetch
+        knobs). A knob below 1 clamps to 1 rather than disabling capture —
+        "0 workers" is unreadable intent, and silently never remembering is
+        a worse outcome than a pool of one.
+        """
+        if self._sync_pool is not None and not self._sync_pool.stop.is_set():
+            return
+        workers = _sync_knob(SYNC_WORKERS_ENV, SYNC_WORKERS_DEFAULT)
+        depth = _sync_knob(SYNC_QUEUE_ENV, SYNC_QUEUE_DEFAULT)
+        self._sync_workers_cap = max(workers, 1)
+        self._sync_queue_cap = max(depth, 1)
+        self._sync_pool = _SyncPool(
+            queue=queue.Queue(maxsize=self._sync_queue_cap),
+            stop=threading.Event(),
+        )
+
+    def _ensure_capacity_locked(self, pool: _SyncPool) -> None:
+        """Start workers up to the cap, one per queued job."""
+        pool.workers = [t for t in pool.workers if t.is_alive()]
+        pending = min(
+            self._sync_workers_cap - len(pool.workers), pool.queue.qsize()
+        )
+        for _ in range(max(pending, 0)):
+            self._sync_worker_seq += 1
+            worker = threading.Thread(
+                target=self._capture_worker,
+                args=(pool.queue, pool.stop),
+                name=f"{self._pool_prefix}w{self._sync_worker_seq}",
+                daemon=True,
+            )
+            pool.workers.append(worker)
+            worker.start()
+
+    def _capture_worker(
+        self,
+        job_queue: "queue.Queue[Any]",
+        stop: threading.Event,
+    ) -> None:
+        """One pool worker: capture queued turns until told to stop.
+
+        The queue is polled (``queue.Empty`` every
+        ``SYNC_WORKER_POLL_SECS``) rather than blocked on forever so a worker
+        cannot sleep through its own shutdown, and a worker holds only its
+        generation's queue/stop pair — an old worker can never eat a new
+        generation's work.
+        """
+        while not stop.is_set():
+            try:
+                job = job_queue.get(timeout=SYNC_WORKER_POLL_SECS)
+            except queue.Empty:
+                continue
+            try:
+                self._sync_turn_background(*job)
+            except Exception as exc:  # noqa: BLE001 — a worker never dies quietly
+                logger.warning("memori sync-capture worker failed: %s", exc)
+            finally:
+                with self._pool_lock:
+                    self._sync_outstanding = max(0, self._sync_outstanding - 1)
+
+    def _warn_backlog_locked(self) -> None:
+        """Say the backlog out loud — the first time, then on every 10th drop.
+
+        Every drop is still counted in ``sync_capture_stats()``; only the log
+        line is throttled.
+        """
+        dropped = self._sync_dropped
+        if dropped != 1 and dropped % SYNC_DROP_LOG_EVERY:
+            return
+        pool = self._sync_pool
+        logger.warning(
+            "%s: workers=%d queue_cap=%d queued=%d dropped=%d — "
+            "this turn was NOT captured",
+            SYNC_STATE_BACKLOG,
+            self._sync_workers_cap,
+            self._sync_queue_cap,
+            pool.queue.qsize() if pool is not None else 0,
+            dropped,
+        )
+
+    def sync_capture_stats(self) -> dict[str, Any]:
+        """The pool's own accounting — the surface that makes a backlog visible.
+
+        ``state`` is always one of the named states; ``dropped`` is the
+        cumulative count of turns refused for want of a free slot, i.e. the
+        lost writes the pre-fix pool could only have silently.
+        """
+        with self._pool_lock:
+            pool = self._sync_pool
+            queued = pool.queue.qsize() if pool is not None else 0
+            live = (
+                sum(1 for t in pool.workers if t.is_alive())
+                if pool is not None
+                else 0
+            )
+            return {
+                "workers": self._sync_workers_cap,
+                "live_workers": live,
+                "queued": queued,
+                "in_flight": max(0, self._sync_outstanding - queued),
+                "queue_cap": self._sync_queue_cap,
+                "accepted": self._sync_accepted,
+                "dropped": self._sync_dropped,
+                "drain_timeouts": self._sync_drain_timeouts,
+                "state": (
+                    SYNC_STATE_BACKLOG if self._sync_dropped else SYNC_STATE_HEALTHY
+                ),
+            }
 
     def _sync_turn_background(
         self,
@@ -390,8 +612,61 @@ was not provided."""
         return json.dumps({"error": f"Unknown Memori tool: {tool_name}"})
 
     def shutdown(self) -> None:
-        if self._sync_thread and self._sync_thread.is_alive():
-            self._sync_thread.join(timeout=SYNC_JOIN_TIMEOUT_SECS)
+        """Give accepted captures a bounded drain, then stop the pool.
+
+        Pre-fix this joined one capture thread and returned — with whatever
+        pile had stacked behind it uncounted and unnamed. The budget is
+        ``SYNC_JOIN_TIMEOUT_SECS`` for the whole call; anything still running
+        when it expires is NAMED in a WARNING and counted in
+        ``sync_capture_stats()["drain_timeouts"]``, never swallowed. (They are
+        daemon threads, so a straggler may still finish writing after the
+        pool is gone — that is the residual this warning exists to state.)
+
+        A later ``sync_turn`` re-opens the pool, so an instance that outlives
+        a session-end — ``on_session_end`` calls this — keeps working.
+        """
+        with self._pool_lock:
+            pool = self._sync_pool
+            if pool is None:
+                return
+            pool.stop.set()
+            workers = [t for t in pool.workers if t.is_alive()]
+
+        deadline = time.monotonic() + SYNC_JOIN_TIMEOUT_SECS
+        outstanding = self._wait_until_drained(deadline)
+        stragglers = self._join_until(workers, deadline)
+        with self._pool_lock:
+            self._sync_pool = None
+            if outstanding or stragglers:
+                self._sync_drain_timeouts += 1
+        if outstanding or stragglers:
+            logger.warning(
+                "%s: budget=%.1fs queued_or_running=%d workers_still_running=%d "
+                "— pool stopped",
+                SYNC_STATE_DRAIN_TIMEOUT,
+                SYNC_JOIN_TIMEOUT_SECS,
+                outstanding,
+                stragglers,
+            )
+
+    def _wait_until_drained(self, deadline: float) -> int:
+        """Poll the outstanding count to 0 or the deadline; return what is left."""
+        while True:
+            with self._pool_lock:
+                outstanding = self._sync_outstanding
+            if outstanding <= 0 or time.monotonic() >= deadline:
+                return outstanding
+            time.sleep(SYNC_WORKER_POLL_SECS)
+
+    def _join_until(
+        self, workers: list[threading.Thread], deadline: float
+    ) -> int:
+        """Join workers against one shared deadline; count the stragglers."""
+        for worker in workers:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                worker.join(timeout=remaining)
+        return sum(1 for worker in workers if worker.is_alive())
 
     def get_config_schema(self) -> list[dict[str, Any]]:
         return [
