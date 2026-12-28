@@ -51,6 +51,7 @@ nodes:
     brief: ~/briefs/checkout.md
 parents:
   shop-api: shop
+  shop-app: shop
 """
 
 
@@ -156,7 +157,7 @@ def test_tree_json_carries_the_same_facts(tmp_path, capsys):
     doc = json.loads(capsys.readouterr().out)
     assert doc["version"] == 1
     assert [n["name"] for n in doc["nodes"]] == ["shop", "checkout"]
-    assert doc["parents"] == {"shop-api": "shop"}
+    assert doc["parents"] == {"shop-api": "shop", "shop-app": "shop"}
     assert doc["lock"]["active"] is False
 
 
