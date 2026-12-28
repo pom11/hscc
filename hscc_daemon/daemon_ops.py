@@ -168,6 +168,10 @@ PERIODIC_INTERVALS = {
     # healthy, breach/restart outcomes), so verify's per-stream rule
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
     # guard, and a red row means "still leaking" — never "guard unwell".
+    # A MUTATION tick is a different bound than the idle one: the drain +
+    # kickstart + verify-green sequence legally spends ~690 s before the
+    # tail stamp, which is why this stream also appears in
+    # declared_worst_cases() below (AUDIT gateway-leak F5).
     "gateway_leak": 60,
     # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
     # detector tick (gpu_low_power_wedge.check_gpu_low_power_wedge). 60 s is
@@ -180,6 +184,34 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on it.
     "gpu_low_power_wedge": 60,
 }
+
+
+def declared_worst_cases():
+    """stream -> declared worst-case TICK DURATION (seconds), for streams
+    that declare one. AUDIT gateway-leak F5.
+
+    ``PERIODIC_INTERVALS`` answers how often a stream WAKES; nothing
+    today answered how long one legal tick may TAKE — so a stream whose
+    mutation path legitimately runs past the 600 s floor (gateway_leak:
+    drain 600 + kickstart 30 + restart-verify 60, all BEFORE the tail
+    stamp) read STALE while performing its one designed duty. The fix is
+    a second, orthogonal map: each stream DECLARES its own bound, next to
+    the code that spends it (``gateway_leak.worst_case_tick_s`` sums its
+    own CONFIG_DEFAULTS), and this registry is the one place consumers
+    (verify's sweep, report_audit's rows) ask.
+
+    Lazy and fail-open PER entry, mirroring verify's
+    ``_live_stream_intervals`` discipline: a stream that cannot be asked
+    declares nothing and keeps the plain cadence rule — the pre-F5
+    behaviour, never a crash and never a silently-wide tolerance.
+    """
+    cases = {}
+    try:
+        from . import gateway_leak
+        cases["gateway_leak"] = gateway_leak.worst_case_tick_s()
+    except Exception:  # noqa: BLE001 — a missing declaration is not a fault
+        pass
+    return cases
 
 
 # ── Durable liveness heartbeat ────────────────────────────────────────────

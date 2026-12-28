@@ -180,6 +180,49 @@ def load_config(path=None):
 
 
 # --------------------------------------------------------------------------
+# Declared worst-case tick duration (AUDIT gateway-leak F5)
+# --------------------------------------------------------------------------
+
+#: The kickstart subprocess call's own ceiling: ``_default_kickstart`` runs
+#: through ``_run_argv``, whose default ``timeout=30`` is the most that
+#: step can spend. Named here, next to the code that spends it.
+_KICKSTART_BUDGET_S = 30.0
+
+
+def worst_case_tick_s(cfg=None):
+    """The config-bounded worst case of one legal tick, in seconds.
+
+    A mutation tick spends, ALL of it before the tail stamp lands
+    (``_tick`` -> ``run_restart``): ``drain_timeout_s`` waiting for
+    RUNNING workers to reach 0, up to ``_KICKSTART_BUDGET_S`` for the
+    kickstart subprocess, and ``restart_verify_timeout_s`` polling for
+    green (``_await_green``). With CONFIG_DEFAULTS that is
+    600 + 30 + 60 = 690 s — past verify's flat 600 s floor, which is how
+    a guard performing its one designed duty read STALE mid-sequence
+    (AUDIT t_f73d5f21 F5).
+
+    What is deliberately NOT declared: the hold/release gate
+    bookkeeping — one ``hermes kanban`` CLI call per held card, bounded
+    only by the fleet's card count. verify's per-stream jitter margin
+    is its allowance; a gate-heavy tick that exceeds this sum PLUS that
+    margin reads stale on purpose — a bound that quietly absorbed
+    unbounded work would hide the one stall class this guard must keep
+    visible. The default config declares the bound: a hand-boosted
+    ``drain_timeout_s`` is an operator choice whose staleness consequence
+    stays visible rather than silently widening a consumer's tolerance.
+
+    Consumers (``daemon_ops.declared_worst_cases`` ->
+    ``verify.check_daemon_streams`` / ``report_audit.rows_from_states``)
+    read a duration, never a cadence: a cadence says how often a stream
+    WAKES; this says how long one legal run may TAKE.
+    """
+    if cfg is None:
+        cfg = CONFIG_DEFAULTS
+    return (float(cfg["drain_timeout_s"]) + _KICKSTART_BUDGET_S
+            + float(cfg["restart_verify_timeout_s"]))
+
+
+# --------------------------------------------------------------------------
 # Persisted record (rate-limit timestamps) — atomic write, outside state/
 # --------------------------------------------------------------------------
 
