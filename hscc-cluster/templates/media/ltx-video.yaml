@@ -1,0 +1,43 @@
+# Client-facing defaults — media alias `ltx-video` (MEDIA 09 / t_5cb98093,
+# M6 surface per docs/design/media-serving.md §4).
+#
+# NOT an apply input. No IPs/ports. Drift-compare never reads this file; its
+# hash is NOT unit identity (§4, deliberate).
+#
+# Consumers: hermes video_gen `openai_compat` provider config (per-model
+# capabilities per the support-matrix MEDIA 09 addendum §4 — this file is
+# where the concrete model id + default tier come from), the M5 ComfyUI node
+# pack, humans.
+#
+# Served by: 4node/media-video.yaml's media unit (SGLang Diffusion,
+# LTX-2.5-Diffusers, online FP8), served-model-name `ltx-video`. One backend
+# per media alias (§3) — video jobs are process-local and sticky: poll and
+# content requests must reach the unit that ACCEPTED the job; the plugin's
+# fail-fast on poll-404 is the visible consequence.
+
+kind: video
+
+# The request `model` id to send to the :4000 proxy:
+model: ltx-video
+
+# Request defaults (§8 Q5 ruling: NO client-side deadline, NO size/seconds
+# caps — these are DEFAULTS, the server validates against model-supported
+# values and answers 400 otherwise):
+size: 960x544          # the cookbook's only published measured tier
+                       # (960x544 x 49 frames, BF16 peak 71.1 GB / FP8
+                       # 53.5 GB) — UNVERIFIED on GB10 (matrix C2)
+seconds: null          # server default duration
+fps: null              # server default
+steps: null            # server default
+seed: null             # null = random per request
+
+# Async job pacing (§2 contract + §8 Q5: the ONLY client rule is the
+# polling interval):
+poll_interval_s: 5     # GET /v1/videos/{id} cadence until
+                       # completed|failed; no client deadline
+
+# Capability truth this alias can honestly advertise TODAY (MEDIA 09
+# addendum §2/§4): T2V + I2V/TI2V. NOT FLF2V, NOT extend (f2v: no
+# implementing pipeline upstream), NOT V2V edit. The openai_compat
+# provider keeps refusing those wire fields (pinned by
+# hscc_daemon/tests/test_video_f2v_extend_expected_but_skipped.py).
