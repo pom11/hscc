@@ -603,13 +603,15 @@ else
   fi
 fi
 
-# Guarded review-skill fan-out (t_bc611809): the dispatcher force-injects
-# sdlc-review for review-lane spawns for ANY assignee, so every reviewer-capable
-# profile must resolve it exactly once. install_review_skill.py is collision-
-# guarded (skips wherever the name already resolves elsewhere), idempotent,
-# never deletes and never overwrites a resolving copy, and --dry-run plans
-# without writing. Warn-not-die: a residual collision is operator data to
-# adjudicate (the doctor's two skill findings report it with every path).
+# Guarded review-skill fan-out (t_bc611809, widened by t_3f8b2c29): the
+# dispatcher force-injects sdlc-review for review-lane spawns for ANY
+# assignee, so EVERY profile present — reviewer-capable or not, orch
+# profiles included — must resolve it exactly once. install_review_skill.py
+# is collision-guarded (skips wherever the name already resolves elsewhere),
+# idempotent, never deletes and never overwrites a resolving copy, and
+# --dry-run plans without writing. Warn-not-quit: a residual collision is
+# operator data to adjudicate (the doctor's two skill findings report it
+# with every path).
 #
 # STAGE ORDER IS LOAD-BEARING (B1, round-2 review): this stage MUST run AFTER
 # both profile-provisioning stages above. `generate` and `orch-all` CREATE the
