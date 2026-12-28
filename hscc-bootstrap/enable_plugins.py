@@ -681,6 +681,33 @@ def ensure_plugins_tier_for_new_home(home):
     return {"tier": tier, "added": added, "pruned": pruned}
 
 
+def _caps_env_override() -> dict:
+    """``{cap key: int}`` for the two operator variables EXPLICITLY passed to
+    this run (t_598fae61).
+
+    Before this card the env vars only moved the DEFAULT — a value no
+    existing config asked for — so an operator who passed them against a
+    stricter/lower existing pair believed a move that never happened. An
+    explicit directive now applies, up or down. A garbage value RAISES: a
+    half-read directive is an operator statement we cannot honour, and
+    silently falling back to a default is the fail-open class.
+    """
+    out = {}
+    for key, env in (("max_in_progress", "HSCC_MAX_IN_PROGRESS"),
+                     ("max_in_progress_per_profile",
+                      "HSCC_MAX_IN_PROGRESS_PER_PROFILE")):
+        raw = os.environ.get(env)
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            out[key] = int(str(raw).strip())
+        except ValueError:
+            raise ValueError(
+                f"{env}={raw!r} is not an int — refusing to guess the "
+                "dispatch cap this run was meant to set")
+    return out
+
+
 def _ensure_kanban_routing(cfg):
     """Route catch-all kanban work to a worker + size concurrency. Returns the
     keys changed.
@@ -690,6 +717,14 @@ def _ensure_kanban_routing(cfg):
     ``failure_limit`` in this function: a lower operator value is deliberate
     (STRICTER — limits concurrency or escalates sooner), so we preserve it.
     Only fill when absent or invalid (not an int).
+
+    t_598fae61 adds the two exits the preserve rule never had: an EXPLICITLY
+    passed HSCC_MAX_IN_PROGRESS / HSCC_MAX_IN_PROGRESS_PER_PROFILE now
+    overrides an existing value (it used to only move the fill default), and
+    EVERY cap key reports its resolution with its SOURCE on stdout — kept /
+    explicit env / fresh-install default — because a bootstrap run that
+    silently keeps or moves a live pair is what the release check could not
+    attribute after the fact.
     """
     k = cfg.setdefault("kanban", {})
     if not isinstance(k, dict):
@@ -698,6 +733,7 @@ def _ensure_kanban_routing(cfg):
     if not (k.get("default_assignee") or "").strip():
         k["default_assignee"] = DEFAULT_ASSIGNEE
         changed.append("default_assignee")
+    env_over = _caps_env_override()
     for key, want in (("max_in_progress", MAX_IN_PROGRESS),
                       ("max_in_progress_per_profile", MAX_IN_PROGRESS_PER_PROFILE)):
         cur = k.get(key)
@@ -706,9 +742,20 @@ def _ensure_kanban_routing(cfg):
         # number. Accept int-like values (a cap stored as "6" or 6.0 is still
         # an operator-set cap) so we never clobber a deliberate low cap back to
         # the default — the exact concurrency-reversion footgun this guards.
-        if not _is_int_like(cur):
-            k[key] = want
+        if key in env_over:
+            val = env_over[key]
+            src = "explicit env (operator directive for this run)"
+        elif not _is_int_like(cur):
+            val = want
+            src = "fresh-install default (fleet answer)"
+        else:
+            val, src = cur, ("kept existing value in root config "
+                             "(pass HSCC_MAX_IN_PROGRESS / "
+                             "HSCC_MAX_IN_PROGRESS_PER_PROFILE to move it)")
+        if cur != val:
+            k[key] = val
             changed.append(key)
+        print(f"kanban.{key}={val!r} — {src}")
     # WS4: auto_review pairing — only fill when absent (operator override kept).
     # If the key exists but is not a dict, preserve it (operator intent) and warn.
     if "auto_review" not in k:

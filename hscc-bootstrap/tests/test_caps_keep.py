@@ -30,11 +30,19 @@ LIVE = {"max_in_progress": 10, "max_in_progress_per_profile": 3}
 
 def _routing(kanban):
     # default_assignee pre-set: _ensure_kanban_routing reports EVERY changed
-    # key, and this file only speaks about the two caps keys.
+    # key, and this file only speaks about the two caps keys. Callers assert
+    # on the two caps keys ONLY — the function also fills its own defaults
+    # (auto_review et al.), which are not this card's subject.
     cfg = {"kanban": {"default_assignee": "worker"}}
     cfg["kanban"].update(kanban)
     lines = ep._ensure_kanban_routing(cfg)
-    return cfg["kanban"], lines
+    caps = {k: cfg["kanban"][k] for k in
+            ("max_in_progress", "max_in_progress_per_profile")}
+    return caps, lines
+
+
+def _caps_lines(lines):
+    return [x for x in lines if x.startswith("max_in_progress")]
 
 
 def test_explicit_env_moves_an_existing_pair(tmp_path, monkeypatch, capsys):
@@ -45,7 +53,8 @@ def test_explicit_env_moves_an_existing_pair(tmp_path, monkeypatch, capsys):
     kanban, lines = _routing(dict(LIVE))
     assert kanban["max_in_progress"] == 12
     assert kanban["max_in_progress_per_profile"] == 4
-    assert "max_in_progress" in lines and "max_in_progress_per_profile" in lines
+    assert _caps_lines(lines) == ["max_in_progress",
+                                  "max_in_progress_per_profile"]
     out = capsys.readouterr().out
     assert "explicit env" in out and "12" in out
 
@@ -55,7 +64,7 @@ def test_no_env_keeps_the_existing_pair_and_says_so(capsys):
     variables, no flag → 10/3 stays, printed as kept with its source."""
     kanban, lines = _routing(dict(LIVE))
     assert kanban == dict(LIVE)
-    assert lines == []
+    assert _caps_lines(lines) == []
     out = capsys.readouterr().out
     assert "kept existing" in out
     assert "10" in out and "3" in out
@@ -76,7 +85,7 @@ def test_int_like_string_existing_is_kept(capsys):
     kanban, lines = _routing({"max_in_progress": "10",
                               "max_in_progress_per_profile": 3})
     assert kanban["max_in_progress"] == "10"
-    assert lines == []
+    assert _caps_lines(lines) == []
     assert "kept existing" in capsys.readouterr().out
 
 
@@ -94,4 +103,4 @@ def test_existing_higher_than_default_still_never_rewritten():
     kanban, lines = _routing({"max_in_progress": 30,
                               "max_in_progress_per_profile": 10})
     assert kanban == {"max_in_progress": 30, "max_in_progress_per_profile": 10}
-    assert lines == []
+    assert _caps_lines(lines) == []
