@@ -20,7 +20,7 @@ import pytest
 # ── pinned-server surface (media-combine wire table, verbatim) ───────────────
 # Fields of VideoGenerationsRequest at the image the media recipes pin
 # (lmsysorg/sglang v0.5.22-cu130):
-#   multimodal_gen/runtime/entrypoints/openai/protocol.py:120-169
+#   multimodal_gen/runtime/entrypoints/openai/protocol.py:120-170
 #   multimodal_gen/runtime/entrypoints/openai/video_api.py:474-508 (Form sig)
 #   multimodal_gen/configs/task_type.py:23-36 (ModelTaskType members)
 # The fake server below REJECTS anything outside these — the real server is
