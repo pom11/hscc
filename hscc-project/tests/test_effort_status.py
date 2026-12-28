@@ -166,7 +166,7 @@ def test_a_use_that_is_not_a_registry_entry_is_named_never_dropped(capsys):
     doc = es.collect_effort_status(t.node("checkout"), t, [proj],
                                    cards_for=lambda b: {"ready": 1},
                                    holds_for=lambda boards: {},
-                                   decisions_for=lambda n: None)
+                                   decisions_for=lambda n, registry=None: None)
     assert [l["entry"] for l in doc["lanes"]] == ["shop-api", "shop-ghost"]
     ghost = doc["lanes"][1]
     assert ghost["cards"] is None
@@ -289,23 +289,24 @@ def test_injected_decisions_render_in_order(tmp_path, capsys, monkeypatch):
     from flightdeck.commands import effort_status as es
     monkeypatch.setattr(es, "read_lane_cards", fake_cards({}))
     monkeypatch.setattr(es, "read_decisions",
-                        lambda name: ["2026-12-24: ship the rewrite",
-                                      "2026-12-26: freeze the schema"])
+                        lambda name, registry: ["2026-12-24: ship the rewrite",
+                                                "2026-12-26: freeze the schema"])
     main(seed(tmp_path) + ["status", "checkout"])
     out = capsys.readouterr().out
     i, j = out.index("ship the rewrite"), out.index("freeze the schema")
     assert i < j
 
 
-def test_an_unwired_decisions_reader_says_not_wired_never_zero(
+def test_wired_decisions_reader_answers_none_recorded_never_absent(
         tmp_path, capsys, monkeypatch):
-    """The decisions store is NESTED 09's. Until it exists the status must say
-    NOT WIRED — printing "decisions: 0" would claim a recorded nothing."""
+    """NESTED 09 wired the store: with no file yet the status says
+    'none recorded' — a checked nothing. 'not wired' was the pre-store
+    answer and belongs to a store that no longer has to be promised."""
     from flightdeck.commands import effort_status as es
     monkeypatch.setattr(es, "read_lane_cards", fake_cards({}))
     main(seed(tmp_path) + ["status", "checkout"])
     out = capsys.readouterr().out
-    assert "not wired" in out
+    assert "decisions: none recorded" in out
 
 
 # --------------------------------------------------------------------------- #
@@ -323,7 +324,7 @@ def test_json_and_text_carry_the_same_facts(tmp_path, capsys, monkeypatch):
             [_hold("shop-api", "t_1", "resource 'staging' is writer-locked")],
         )(boards))
     monkeypatch.setattr(es, "read_decisions",
-                        lambda name: ["2026-12-24: ship the rewrite"])
+                        lambda name, registry: ["2026-12-24: ship the rewrite"])
     prefix = seed(tmp_path)
 
     main(prefix + ["status", "checkout"])
