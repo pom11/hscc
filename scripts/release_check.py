@@ -947,6 +947,12 @@ def _fake_hermes_checkout(agent: Path, kind: str, artifact_root: Path):
 
 
 def _bump_tag(tag: str, delta: int) -> str:
+    """FIXTURE-ONLY arithmetic bump. The sole caller (_fake_hermes_checkout)
+    immediately creates this tag on a throwaway git repo, so a fabricated
+    name is fine there. NEVER use it to name a tag another machine must have:
+    at patch==0 it returns the sentinel v<major>.<minor-1>.99, which is not
+    a release tag and 404s at artifact download (t_dfc2bc5a, 2.24.0 smoke —
+    rows 1/2/3/10). Real-history resolution is _prior_release_tag."""
     m = re.match(r"^v(\d+)\.(\d+)\.(\d+)", tag or "")
     if not m:
         return tag
@@ -955,6 +961,49 @@ def _bump_tag(tag: str, delta: int) -> str:
     if patch < 0:
         minor, patch = minor - 1, 99
     return f"v{major}.{minor}.{patch}"
+
+
+_RELEASE_TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)$")
+
+
+def _release_tags(repo: Path):
+    """Every full release tag (v<major>.<minor>.<patch>) in this checkout,
+    as (version-tuple, name) sorted ascending. Comparison is on the parsed
+    tuple, never the string: lexicographic order is wrong at the 2.9 -> 2.10
+    crossing, so `git tag | sort` and any string max are both invalid."""
+    rc, out, _, _ = run(["git", "-C", str(repo), "tag", "-l", "v*"],
+                        timeout=60)
+    if rc != 0:
+        return []
+    seen = set()
+    for line in out.splitlines():
+        m = _RELEASE_TAG_RE.match(line.strip())
+        if m:
+            seen.add((tuple(int(x) for x in m.groups()), line.strip()))
+    return sorted(seen)
+
+
+def _prior_release_tag(tag: str, back: int, repo: Path = REPO) -> str:
+    """The `back`-th real release tag strictly below `tag`, from git tag
+    history — the release-check runbook's prior/prior2. Works BEFORE the
+    window's own tag is cut (runbook step 1 runs the gate with
+    --current-tag = the tag once pushed): comparison is strictly-below, so
+    an untagged current resolves fine. Too little history is a loud
+    RuntimeError naming the flags — never an arithmetic guess that 404s
+    mid-gate."""
+    m = _RELEASE_TAG_RE.match(tag or "")
+    if not m:
+        raise RuntimeError(
+            f"cannot resolve the prior of {tag!r}: current tag is not "
+            "v<major>.<minor>.<patch> — pass --prior-tag/--prior2-tag")
+    cur = tuple(int(x) for x in m.groups())
+    below = [name for ver, name in _release_tags(repo) if ver < cur]
+    if len(below) < back:
+        raise RuntimeError(
+            f"no {back} release tag(s) below {tag} in this checkout "
+            f"({len(below)} found) — 'git fetch --tags', or pass "
+            "--prior-tag/--prior2-tag")
+    return below[-back]
 
 
 @_row(7, "one hermes patch does not apply: clear warning, lock reported not active")
@@ -1456,9 +1505,12 @@ class Ctx:
         if which == "current":
             tag = cur
         elif which == "prior":
-            tag = self.args.prior_tag or _bump_tag(cur, -1)
+            # REAL tag history, never the _bump_tag sentinel (t_dfc2bc5a:
+            # the arithmetic prior of a minor bump is v<m>.<n-1>.99 — no
+            # such tag exists, and rows 1/2/3/10 404 at artifact download).
+            tag = self.args.prior_tag or _prior_release_tag(cur, 1)
         else:
-            tag = self.args.prior2_tag or _bump_tag(cur, -2)
+            tag = self.args.prior2_tag or _prior_release_tag(cur, 2)
         self._tags[which] = tag
         return tag
 
