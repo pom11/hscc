@@ -2658,6 +2658,59 @@ def _refused_gateway_service_identity_check() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# NESTED 13 (t_7aa1591d): the three nested-project rows. Names must stay
+# byte-identical to doctor_nested.CHECK_NAME_* (pinned in
+# tests/test_doctor_nested_t_7aa1591d.py) so a row prints the same name
+# either way — the _KANBAN_CAPS_CHECK_NAME convention.
+# ---------------------------------------------------------------------------
+
+_NESTED_TREE_CHECK_NAME = "nested tree health (tree.yaml)"
+_NESTED_LOCK_CHECK_NAME = ("one-writer lock (0021 dispatch gate in the "
+                           "Hermes checkout)")
+_NESTED_SYNC_CHECK_NAME = ("nested sync drift (registry entries vs the "
+                           "Hermes projects store)")
+
+
+def _load_doctor_nested():
+    """Import ``hscc-bootstrap/doctor_nested.py`` for the NESTED 13 rows."""
+    try:
+        import doctor_nested
+    except ImportError:
+        return None
+    return doctor_nested
+
+
+def _refused_nested_tree_check() -> dict:
+    return {"name": _NESTED_TREE_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "nested tree-health check refused inside a pytest "
+                      "process — inject _nested_tree_check",
+            "fix": "Call doctor_nested.check_tree_health(_load_flightdeck="
+                   "<fake>, tree_path=<tmp>) on a fixture, or pass "
+                   "_nested_tree_check=lambda: {...}; a suite must never "
+                   "read the operator's ~/.flightdeck."}
+
+
+def _refused_nested_lock_check() -> dict:
+    return {"name": _NESTED_LOCK_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "one-writer lock check refused inside a pytest "
+                      "process — inject _nested_lock_check",
+            "fix": "Call doctor_nested.check_lock_state(hermes_root=<fake>,"
+                   " patches_dir=<fake>, _history=lambda root: [...]), or "
+                   "pass _nested_lock_check=lambda: {...}; a suite must "
+                   "never read the live Hermes checkout."}
+
+
+def _refused_nested_sync_check() -> dict:
+    return {"name": _NESTED_SYNC_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "nested sync-drift check refused inside a pytest "
+                      "process — inject _nested_sync_check",
+            "fix": "Call doctor_nested.check_sync_drift(entries=[...], "
+                   "_load_sync=<fake hermes_sync>), or pass "
+                   "_nested_sync_check=lambda: {...}; a suite must never "
+                   "open the shared projects.db."}
+
+
+# ---------------------------------------------------------------------------
 # FEATURE ROW REGISTRY (t_32a06db9)
 #
 # The five rows above used to be wired into run_doctor() by hand: one call plus
@@ -3148,6 +3201,56 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "fleet's playbooks cannot be verified",
         missing_fix="Deploy hscc-roles next to hscc-bootstrap (re-run "
                     "bootstrap)."),
+    # NESTED 13 (t_7aa1591d, design Upgrading section): the three facts a
+    # half-done nested upgrade turns on, none of which any other row reads.
+    # Tree health: is tree.yaml loadable (a broken file must be REPORTED —
+    # core/tree.py never rewrites it, so doctor is the only surface that
+    # tells the operator it exists and is unusable). Lock state: is the 0021
+    # dispatch-gate carrier patch actually applied — design law: "the lock
+    # says whether it is real ... It is never implied". Sync drift: does the
+    # shared Hermes store match the registry (a green row means
+    # `hscc project sync-hermes` would write nothing; "nothing changes until
+    # they opt in" means drift is WARN, never a blocker).
+    # All three WARN-only (fatal=False): doctor is bootstrap's Stage-1 gate
+    # and the half-done-upgrade law forbids nested drift from hard-stopping
+    # an install. Row_kwargs carry ONLY the row's dispatch name (the doctor
+    # CHECK_NAME constant run_doctor supplies) — never a root
+    # (t_be690204 reasoning): ~/.flightdeck, the runtime checkout and the
+    # shared store all have HOME-bound writers; the feature module keeps
+    # per-check caller seams instead.
+    doctor_rows.FeatureCheckRow(
+        key="nested_tree_health", seam_kwarg="_nested_tree_check",
+        row_kwargs=("tree_row",),
+        loader="_load_doctor_nested",
+        refusal="_refused_nested_tree_check",
+        fallback_name="_NESTED_TREE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_nested.py not importable — "
+                       "whether tree.yaml is loadable cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # (same feature module; see the block comment above the tree row)
+    doctor_rows.FeatureCheckRow(
+        key="nested_lock_state", seam_kwarg="_nested_lock_check",
+        row_kwargs=("lock_row",),
+        loader="_load_doctor_nested",
+        refusal="_refused_nested_lock_check",
+        fallback_name="_NESTED_LOCK_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_nested.py not importable — "
+                       "whether the 0021 dispatch gate is applied cannot be "
+                       "verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # (same feature module; see the block comment above the tree row)
+    doctor_rows.FeatureCheckRow(
+        key="nested_sync_drift", seam_kwarg="_nested_sync_check",
+        row_kwargs=("sync_row",),
+        loader="_load_doctor_nested",
+        refusal="_refused_nested_sync_check",
+        fallback_name="_NESTED_SYNC_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_nested.py not importable — "
+                       "registry-vs-store sync drift cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
 ]
 
 #: The seam keywords the registry owns. run_doctor() validates its
@@ -3260,7 +3363,12 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
         pin_row=_HERMES_RUNTIME_PIN_CHECK_NAME,
         memori_row=_MEMORI_ENVS_CHECK_NAME,
         plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME,
-        identity_row=_GATEWAY_SERVICE_IDENTITY_CHECK_NAME)
+        identity_row=_GATEWAY_SERVICE_IDENTITY_CHECK_NAME,
+        # NESTED 13: the three doctor_nested rows dispatch on these same
+        # constants (t_ca46414d pattern, no new string vocabulary).
+        tree_row=_NESTED_TREE_CHECK_NAME,
+        lock_row=_NESTED_LOCK_CHECK_NAME,
+        sync_row=_NESTED_SYNC_CHECK_NAME)
     if fleet_checks:
         # A pytest process must never acquire sparkrun's production ssh
         # transport, even when a test forces fleet_checks=True: the transport
