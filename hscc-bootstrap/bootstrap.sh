@@ -266,6 +266,31 @@ fi
 SUGGEST=$("$PYBIN" -c "import sys;sys.path.insert(0,'$BOOT_DIR');import suggest_template as s;print(s.pick_template(${#HOST_ARR[@]}) or '')" 2>/dev/null)
 [ -n "$SUGGEST" ] && say "template: $SUGGEST (apply: hscc template apply $SUGGEST --confirm)"
 
+# ── Stage 3b: upgrading? (NESTED 13b, t_cc341c35 — REPORT-ONLY, first) ─────
+# Design docs/design/2026-12-24-nested-projects.md (Upgrading): an upgrade is
+# `brew upgrade hscc` (or `git pull`) + `hscc bootstrap --yes`, and bootstrap
+# "states the version it needs and the version it found" and "does not move a
+# Hermes checkout that has local commits or edits; it stops with
+# instructions". This stage says the whole truth about the machine BEFORE the
+# first Stage-4 write: fresh vs upgrade (registry presence), pinned Hermes vs
+# the runtime checkout, the config keys Stage 4 may set, the opt-in +
+# rollback lines. A STOP (exit 2 from the module — the one number, pinned by
+# test_bootstrap_upgrade_stage.py) ENDS the run at exit 0: nothing has been
+# written, so it is a stop, not a death. The report is upgrade_report.py's
+# alone — bootstrap keeps zero git logic.
+hdr "Upgrading (report only — nothing written yet)"
+if $DRY_RUN; then
+  plan "upgrade report: $BOOT_DIR/upgrade_report.py — state, Hermes pin vs checkout, config keys, opt-in + rollback lines (a real run READS git only and writes NOTHING)"
+else
+  "$PYBIN" "$BOOT_DIR/upgrade_report.py"
+  UP_RC=$?
+  if [ "$UP_RC" -eq 2 ]; then
+    say "bootstrap stopped before any write — nothing was modified."
+    exit 0
+  fi
+  [ "$UP_RC" -eq 0 ] || die "upgrade report failed (rc=$UP_RC) — re-run \`$PYBIN $BOOT_DIR/upgrade_report.py\` for the traceback"
+fi
+
 # ── Stage 4: install ───────────────────────────────────────────────────────
 hdr "Install: plugin files"
 # Copy the plugin tree from the work repo into the Hermes runtime dir
