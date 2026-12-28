@@ -642,7 +642,15 @@ def _family_provider_alias(fam: Any, plan: Any) -> str:
     family drop keeps entries this plan does not define out).
     """
     units = getattr(fam, "units", None) or []
-    return _unit_alias(units[0], plan) if units else "worker-model"
+    if not units:
+        return "worker-model"
+    # A family whose units are media (non-chat) has no chat alias to declare:
+    # its proxy target answers to the units' concrete name (same rule as
+    # _unit_serve_names' media exception; every unit in a family shares one
+    # recipe, so units[0].model is representative).
+    if getattr(units[0], "kind", "chat") != "chat":
+        return units[0].model
+    return _unit_alias(units[0], plan)
 
 
 def _unit_serve_names(u: Any, plan: Any) -> str:
@@ -659,7 +667,17 @@ def _unit_serve_names(u: Any, plan: Any) -> str:
     now resolves to every unit in the pool, which is the whole point. Keeping
     routing single-valued means the probe-before-write gate keeps working
     unchanged.
+
+    MEDIA EXCEPTION (t_4ed233c6): a non-chat unit (``kind: image|video``)
+    advertises NO role alias — it returns "" and renders with its concrete
+    model name only. ``worker-model``/``orchestrator-model`` are CHAT aliases;
+    a diffusion backend answering one of them is exactly the "proxy listed
+    it under chat" failure docs/design/media-serving.md §3 forbids (one
+    backend per media alias, distinct names, autodiscovery — a media unit is
+    never a pool member no matter what uniform_pool says).
     """
+    if getattr(u, "kind", "chat") != "chat":
+        return ""
     if getattr(plan, "uniform_pool", False):
         return "worker-model orchestrator-model"
     return _unit_alias(u, plan)
@@ -681,7 +699,11 @@ def _render_serve_cmd(cluster: str, hosts_arg: str, port: int, recipe: str,
     cmd = ["sparkrun", "run", os.path.expanduser(recipe),
            "--cluster", cluster, "--hosts", hosts_arg,
            "--port", str(port), "--no-follow", "--ensure"]
-    cmd.extend(["--served-model-name", f"{concrete} {alias}"])
+    # Empty alias = media unit (see _unit_serve_names): concrete name only,
+    # never a chat role alias. The join keeps the CHAT render byte-identical
+    # (non-empty alias → same single space as before).
+    cmd.extend(["--served-model-name",
+                " ".join(n for n in (concrete, alias) if n)])
     # ALWAYS emit --tp, including tp=1. Omitting it let the RECIPE's own
     # `tensor_parallel` default win, so a template could not pin a
     # tp=2-by-default recipe down to a single node — it silently tried to span
@@ -2471,10 +2493,19 @@ def _structural_validate(raw: dict, tpl: Any,
     # depending on which backend the proxy picked — a correctness bug, not a
     # performance one. Refuse it here rather than serve a lottery.
     if tpl.uniform_pool:
-        recipes = {tpl.orchestrator.recipe}
+        # CHAT units only. A non-chat unit (kind: image|video) is NOT a pool
+        # member in the alias sense: media model names are distinct and never
+        # pool aliases (docs/design/media-serving.md §3 — one backend per
+        # media alias, autodiscovery, no fan-out), so a media recipe cannot
+        # turn a shared alias into a lottery. The uniformity requirement
+        # binds exactly the units that DO share aliases: the chat ones.
+        recipes = set()
+        if tpl.orchestrator.kind == "chat":
+            recipes.add(tpl.orchestrator.recipe)
         for fam in tpl.families:
             for m in fam.models:
-                recipes.add(m.recipe)
+                if m.kind == "chat":
+                    recipes.add(m.recipe)
         if len(recipes) > 1:
             errors.append(
                 "uniform_pool: every unit must use the SAME recipe (found "

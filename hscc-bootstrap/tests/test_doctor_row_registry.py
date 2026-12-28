@@ -101,8 +101,8 @@ def test_registry_exists_and_covers_the_feature_rows():
                     "orch_wake_subs", "process_posture", "orchpad",
                     "hermes_runtime_pin", "memori_envs",
                     "gateway_plist_env", "gateway_service_identity",
-                    "memori", "kanban_caps", "project_playbooks",
-    "fl2va_smoke"], \
+                    "memori", "memori_model_cache", "kanban_caps",
+                    "project_playbooks", "fl2va_smoke"], \
         "registry order is row order"
 
 
@@ -152,6 +152,7 @@ def test_registry_seam_names_match_the_run_doctor_signature():
                                      "_gateway_plist_env_check",
                                      "_gateway_service_identity_check",
                                      "_memori_check",
+                                     "_memori_model_cache_check",
                                      "_playbooks_check",
                                      "_fl2va_smoke_check"}
     assert "_main_board_check" not in declared, \
@@ -470,7 +471,11 @@ def test_the_daemon_state_rows_declare_no_root_context():
     by_key = {s.key: s for s in doctor.FEATURE_CHECK_ROWS}
     for key in ("orch_waker", "kanban_enforce", "node_pauses",
                 "node_pause_expiry", "process_posture",
-                "project_playbooks", "fl2va_smoke"):
+                # t_f28a2f97: its subject is ~/.cache/fastembed (or
+                # FASTEMBED_CACHE_DIR) — resolved from HOME by the provider
+                # itself; a handed root is a directory no writer reaches.
+                "memori_model_cache", "project_playbooks",
+                "fl2va_smoke"):
         assert by_key[key].row_kwargs == (), (
             f"the {key} row must declare no per-row context: a handed root "
             "splits the reader from writers that resolve from HOME (t_be690204)")
