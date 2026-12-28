@@ -744,6 +744,18 @@ def test_fresh_lease_whose_owner_row_says_claimed_holds(tmp_path):
     assert reason is not None and "t_a" in reason
 
 
+def test_fresh_lease_whose_owner_row_says_review_holds(tmp_path):
+    """The dispatcher also starts cards that sit in 'review' (the reviewer
+    run), through the same hook: before the claim their row says 'review',
+    so a fresh lease in that status is the same claim-to-spawn window."""
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "review", "worker_pid": None, "fingerprint": None}})
+    g, home = make_gate(tmp_path, boards=boards)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    reason = g.check(writer_task("t_b"), "shop-checkout")
+    assert reason is not None and "t_a" in reason
+
+
 def test_ready_owner_past_the_grace_is_stale(tmp_path):
     """The grace is a WINDOW, not an amnesty: a lease whose owner is still
     'ready' past the spawn grace is the old stale verdict — a wedged board
