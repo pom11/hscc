@@ -1,5 +1,5 @@
 From c006b2f5884e524732f9bc6c13553dcb3643da8e Mon Sep 17 00:00:00 2001
-From: pom11 <parsecoriginalmastercraft@gmail.com>
+From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 17:59:57 +0200
 Subject: [PATCH] fix(kanban): resolve a card whose active_pr PR is already
  merged
