@@ -2267,7 +2267,20 @@ def _conflicted_files(worktree, git_runner):
 
 
 def _rebase_onto(worktree, base, git_runner):
-    """Real ``git rebase origin/<base>``; returns (ok, conflicted, output)."""
+    """Real ``git rebase origin/<base>``; returns (ok, conflicted, output).
+
+    Nothing-to-rebase is detected BEFORE invoking rebase (t_075ed406): when
+    ``origin/<base>`` is already an ANCESTOR of HEAD, the head contains the
+    base, and a rebase there only replays commits — flattening any merge
+    commit the branch carries (``git rebase`` drops merges by default),
+    which reports a conflict for a branch GitHub calls CLEAN. The caller
+    then merges that exact head after the SAME gates: the legs run on this
+    head either way, so no gate gets weaker.
+    """
+    anc = _git(["merge-base", "--is-ancestor", f"origin/{base}", "HEAD"],
+               worktree, git_runner)
+    if anc is not None and anc.returncode == 0:
+        return True, [], ""
     proc = _git(["rebase", f"origin/{base}"], worktree, git_runner,
                 timeout=DEFAULT_GATE_TIMEOUT_S)
     if proc is not None and proc.returncode == 0:

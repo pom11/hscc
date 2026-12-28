@@ -686,6 +686,57 @@ def _load_persistence():
 
 _STORE_READ = {"reason": "", "warned": False}
 
+#: Paths already named to the operator this process (t_075ed406 defect 5).
+_STORE_SKIPPED: set = set()
+
+
+class StoreSkipped(Exception):
+    """A session store a 5 s --live loop must not keep re-opening: the file
+    opens as a legal EMPTY sqlite database (0 bytes, or a database with no
+    tables), so every table-not-found would raise a fresh full traceback per
+    tick. :func:`_open_store_ro` names the file once and raises this; every
+    caller already reads a raising store as a dash."""
+
+
+def _store_is_tableless(path) -> bool:
+    """True when this file is a store that will only ever raise.
+
+    One raw ``sqlite_master`` peek, read-only: 0 bytes, a non-database
+    (``file is not a database``), or a database with zero tables all mean
+    the public door raises its table-not-found on every 5 s tick forever.
+    An OSError reading the file is NOT a verdict — the door judges that
+    itself, as before."""
+    try:
+        if os.path.getsize(path) == 0:
+            return True
+        with contextlib.closing(
+                sqlite3.connect(f"file:{path}?mode=ro", uri=True,
+                                timeout=1)) as conn:
+            return conn.execute(
+                "SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+    except sqlite3.OperationalError:
+        # Locked or momentarily unopenable is not "no tables": the door judges.
+        return False
+    except sqlite3.Error:
+        return True
+    except OSError:
+        return False
+
+
+def _open_store_ro_precheck(path):
+    """Skip + name a table-less store once per process (t_075ed406).
+
+    The door correctly refuses to create/migrate a store, which means a
+    0-byte ``state.db`` (one from August was enough) raised
+    table-not-found every tick of the live loop — a full traceback each
+    5 s. One skip, one named WARN, forever-quiet afterwards."""
+    if _store_is_tableless(path):
+        if path not in _STORE_SKIPPED:
+            _STORE_SKIPPED.add(path)
+            log(f"kanban monitor: skipping session store {path} — "
+                "empty database (no tables); named once", "WARN")
+        raise StoreSkipped(path)
+
 
 def _note_store_unreadable(reason):
     """Remember the last whole-door failure; WARN once per process, not per tick."""
@@ -704,6 +755,7 @@ def _clear_store_note():
 @contextlib.contextmanager
 def _open_store_ro(path):
     """One read-only public handle over one session store, closed on exit."""
+    _open_store_ro_precheck(path)
     try:
         ns = _load_persistence()
     except Exception as e:  # noqa: BLE001 — the ONE failure worth a WARN:
