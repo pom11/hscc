@@ -17,6 +17,7 @@ injected: no test touches a real ``~/.flightdeck`` or a live board.
 """
 
 import json
+from types import SimpleNamespace
 
 from flightdeck.cli import build_parser, main
 
@@ -150,20 +151,28 @@ def test_an_effort_says_what_it_is(tmp_path, capsys, monkeypatch):
     assert "staging (one-writer)" in out and "production (operator-only)" in out
 
 
-def test_a_use_that_is_not_a_registry_entry_is_named_never_dropped(
-        tmp_path, capsys, monkeypatch):
-    """``uses`` naming a name the registry does not have is a real defect —
-    the row says so instead of silently shrinking the effort."""
+def test_a_use_that_is_not_a_registry_entry_is_named_never_dropped(capsys):
+    """A ``uses`` name the registry lacks is a defect, answered twice over:
+    the tree's own load law refuses it at the CLI, and the collector — which a
+    later task may hand a tree of its own — keeps the lane as a NAMED UNKNOWN
+    row instead of silently shrinking the effort."""
     from flightdeck.commands import effort_status as es
-    tree = TREE_DOC.replace("uses: [shop-api, shop-app]",
-                            "uses: [shop-api, shop-ghost]")
-    prefix = seed(tmp_path, tree_text=tree)
-    monkeypatch.setattr(es, "read_lane_cards",
-                        fake_cards({"shop-api": CARDS_API}))
-    assert main(prefix + ["status", "checkout"]) == 0
-    out = capsys.readouterr().out
-    assert "shop-ghost" in out
-    assert "no such registry entry" in out
+    from flightdeck.core import tree as tree_core
+
+    t = tree_core.Tree(
+        nodes=[tree_core.Node(name="checkout", kind="effort",
+                              uses=["shop-api", "shop-ghost"])])
+    proj = SimpleNamespace(name="shop-api", board="shop-api")
+    doc = es.collect_effort_status(t.node("checkout"), t, [proj],
+                                   cards_for=lambda b: {"ready": 1},
+                                   holds_for=lambda boards: {},
+                                   decisions_for=lambda n: None)
+    assert [l["entry"] for l in doc["lanes"]] == ["shop-api", "shop-ghost"]
+    ghost = doc["lanes"][1]
+    assert ghost["cards"] is None
+    assert "no such registry entry" in ghost["unknown"]
+    assert any("shop-ghost" in e for e in doc["errors"])
+    assert "shop-ghost" in "\n".join(es.render_status(doc))
 
 
 def test_a_lane_entry_without_a_board_says_board_not_set(
@@ -253,7 +262,8 @@ def test_hold_lines_use_the_shared_reader_shape(tmp_path, capsys, monkeypatch):
             errors=["board enumeration failed: no such file"])(boards))
     main(seed(tmp_path) + ["status", "checkout"])
     out = capsys.readouterr().out
-    assert any(line.startswith("shop-api/t_1 — ") for line in out.splitlines())
+    assert any(line.lstrip().startswith("shop-api/t_1 — ")
+               for line in out.splitlines())
     assert "held 2h" in out
     assert "UNKNOWN" in out and "enumeration failed" in out
 
