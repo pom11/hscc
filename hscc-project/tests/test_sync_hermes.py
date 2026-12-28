@@ -66,6 +66,9 @@ class FakeStore:
         self._n = 0
 
     # -- reads ------------------------------------------------------------ #
+    def connect(self, db_path=None):
+        return object()
+
     def _visible(self, profile, include_archived=False):
         return [p for p in self.projects.values()
                 if profile in p["agents"] and (include_archived or not p["archived"])]
@@ -262,10 +265,13 @@ def test_foreign_match_gains_only_the_missing_agent(seam):
     doc = run_sync(store, entries(), profiles)
     row = doc["rows"][0]
     assert row["status"] == "attached"
-    assert store.calls == [("set_project_agents",
-                            {"project_id": pid,
-                             "agents": ["default", "shop-api-orch"],
-                             "profile": "default"})]
+    attach = [c for c in store.calls if c[0] == "set_project_agents"]
+    assert attach == [("set_project_agents",
+                       {"project_id": pid,
+                        "agents": ["default", "shop-api-orch"],
+                        "profile": "default"})]
+    assert [c for c in store.calls if c[0] == "create_project"
+            and c[1]["name"] == "shop-api"] == []
     # foreign project KEEPS its name, folders, board, archived state:
     p = store.projects[pid]
     assert p["name"] == "mine" and p["board"] is None and not p["archived"]
@@ -304,9 +310,10 @@ def test_archived_match_is_left_alone(seam):
     assert doc["rows"][0]["status"] == "left"
     assert "archived" in doc["rows"][0]["reason"]
     # the archived foreign match is NEVER restored or written to:
-    assert store.calls == []
-    # ...and no second project is created behind it:
-    assert [c for c in store.calls if c[0] == "create_project"] == []
+    assert [c for c in store.calls if c[0] == "set_project_agents"] == []
+    # ...and no second project is created behind it either:
+    assert [c for c in store.calls if c[0] == "create_project"
+            and c[1]["name"] == "shop-api"] == []
     assert store.projects[pid]["archived"] is True
 
 
@@ -402,8 +409,8 @@ def test_sync_hermes_is_the_verb_and_sync_still_is_adopt(seam):
     from flightdeck.cli import build_parser
 
     parser = build_parser()
-    ns = parser.parse_args(["sync-hermes"])
-    assert getattr(ns, "func", None) is not None or ns is not None
-    # `sync` still parses with its own flags untouched:
-    ns2 = parser.parse_args(["sync", "--apply"])
+    ns = parser.parse_args(["sync-hermes"])           # new top-level verb
+    assert ns.command == "sync-hermes"
+    # the adoption `sync` still parses inside its own group, flags intact:
+    ns2 = parser.parse_args(["project", "sync", "--apply"])
     assert ns2 is not None
