@@ -1124,3 +1124,43 @@ def test_no_end_image_url_request_unchanged(plugin, fake_server):
     body = fake_server.create_calls[-1]
     assert "task_type" not in body and "last_frame_url" not in body
     assert body["reference_url"] == "https://example.org/first.png"
+
+
+# ── combination law: last frame + clip, references + clip (media-combine) ────
+# One decision point on the product side (``_task_type_for``), pinned here.
+# Every other route-level test asserts one arm; these two assert how the
+# A-lane (fl2va) and B-lane (V2V) features interact IN ONE REQUEST.
+
+
+def test_last_frame_plus_clip_is_refused_in_one_place(plugin, fake_server):
+    """end_image_url + video_url in ONE request: REFUSED with a clear
+    message before anything is read or submitted. The clip route takes its
+    task_type from the declared video_input entry and no declared task
+    consumes an end frame — so the combination dies at the single
+    task_type decision, never as two features overwriting each other's
+    field on the wire."""
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle neon", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png",
+                     video_url="https://example.org/clip.mp4")
+    assert res["success"] is False and res["error_type"] == "invalid_request", res
+    assert "cannot be combined" in res["error"] and "V2V" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_references_plus_clip_is_one_v2v_request(plugin, fake_server):
+    """reference_image_urls + video_url in ONE request: SUPPORTED —
+    ref2va's documented shape (image + video references with a V2V task,
+    support-matrix addendum §2). First reference lands as
+    ``reference_url``, the clip as ``video_url``, one explicit
+    ``task_type=V2V`` — all three in a single submitted body."""
+    p = _v2v_provider(plugin, fake_server)
+    res = p.generate("restyle neon", model="MiniMax-H3", resolution="768p",
+                     reference_image_urls=["https://example.org/style.png"],
+                     video_url="https://example.org/clip.mp4")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task_type"] == "V2V"
+    assert body["video_url"] == "https://example.org/clip.mp4"
+    assert body["reference_url"] == "https://example.org/style.png"

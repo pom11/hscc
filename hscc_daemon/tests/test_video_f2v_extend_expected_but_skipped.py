@@ -65,24 +65,27 @@ def test_f2v_task_type_never_reaches_the_wire(plugin, fake_server):
 
 
 def test_f2v_extend_inputs_are_dropped_not_forwarded(plugin, fake_server):
-    """Extend-shaped inputs ride in as unknown kwargs (ignored per the
-    provider ABC contract) and must NOT leak onto the wire. This is the
-    tracked gap made visible: a user asking to extend a clip gets a plain
-    T2V render, NOT a continuation — until an F2V pipeline exists server-
-    side, no client-side stub may pretend otherwise (matrix §4: do not
-    stub, track upstream)."""
+    """Extend-shaped inputs on a model with NO declared video_input (the
+    configured Wan2.2 default): REFUSED, never silently dropped. media-combine
+    supersedes this pin's original 'plain T2V render' expectation — a
+    video_url on the call is now a first-class input the v2v route judges
+    against the model's declared door, and a clip that cannot be honoured
+    must never degrade into a silent T2V job (that silent job WAS the defect
+    this pin was documenting). The remaining extend-ish kwargs
+    (video_reference/video_path/task_type/start_frame_url) are unknown to
+    the tool surface and stay off the wire; here the refusal happens before
+    any of them could ride."""
     set_key(HSCC_PROXY_API_KEY=KEY)
     p = plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: fake_server.base_url
     p._poll_interval = lambda: 0.05
     res = p.generate("continue this clip", model="Wan2.2-T2V-A14B",
                      **_EXTENDISH_KWARGS)
-    assert res["success"] is True, res
-    body = fake_server.create_calls[-1]
-    assert "task_type" not in body
-    for field in ("video_url", "video_reference", "video_path"):
-        assert field not in body, f"{field} leaked to the wire with no pipeline behind it"
-    assert res["modality"] == "text"  # no image was taken
+    assert res["success"] is False, res
+    assert res["error_type"] == "invalid_request"
+    assert "declares no video_input" in res["error"]
+    # nothing was submitted at all — no task_type-less fallback job either
+    assert not fake_server.create_calls
 
 
 def test_f2v_capability_flags_stay_closed(plugin):
