@@ -70,8 +70,12 @@ STREAM = "gateway_leak"
 #
 # Operator knobs live in ``~/.hscc/gateway-leak.json`` — the same
 # one-JSON-file-per-feature convention as orch-waker.json /
-# main-wakeups.json. Absent/corrupt file => defaults (fail-open to the
-# guard ENABLED: a broken config must not silently disable leak
+# main-wakeups.json. The COMMAND is the operator surface for that file:
+# ``hscc gateway-leak status`` shows every limit with its value and
+# source, ``hscc gateway-leak set <key> <value>`` / ``unset <key>`` write
+# it (validated, atomic; no daemon restart — the tick re-reads it).
+# Absent/corrupt file => defaults (fail-open to the guard ENABLED: a
+# broken config must not silently disable leak
 # protection — the opposite of autodown, whose default is OFF because
 # its actions are destructive to fleet capacity; a kickstart of a
 # 34 GB gateway is not).
@@ -101,6 +105,11 @@ CONFIG_DEFAULTS = {
     # How long to wait for the gateway liveness check to go GREEN
     # after kickstart before declaring the restart failed.
     "restart_verify_timeout_s": 60.0,
+    # A REFUSED kickstart (workers held the floor) retries after this,
+    # not after the full rate_limit_s window: a refusal is not a
+    # restart, and burning 6 h of blindness on one left the guard
+    # silent while the gateway kept growing (t_3b31491c).
+    "refused_retry_s": 1800.0,
 }
 
 #: Floors: a zero/negative threshold would make every tick a breach; a
@@ -118,6 +127,9 @@ _KNOB_FLOOR = {
     # and re-open the 2.22.1 misfire the gate exists to close.
     "swap_materiality_ratio": 0.05,
     "restart_verify_timeout_s": 5.0,
+    # A sub-minute retry cadence on a refusal re-opens the drain-thrash
+    # class (every tick would re-hold the ready cards for a fresh grace).
+    "refused_retry_s": 300.0,
 }
 
 
@@ -180,9 +192,50 @@ def load_config(path=None):
 
 
 # --------------------------------------------------------------------------
-# Declared worst-case tick duration (AUDIT gateway-leak F5)
+# Config provenance — the reader behind `hscc gateway-leak status`
 # --------------------------------------------------------------------------
 
+def load_config_with_sources(path=None):
+    """``(cfg, sources)`` — load_config plus WHERE each value came from.
+
+    ``sources[key]`` is one of:
+      * ``"default"``      — the file does not carry the key,
+      * ``"file"``         — the file value survived coercion as written,
+      * ``"file-invalid"`` — the file CARRIES the key but the value is
+        wrong (bad type, NaN/inf, or under the floor), so the value in
+        force is the DEFAULT. "A bad value silently becomes the
+        default" was the operator trap; the CLI refuses such values at
+        the door, and status names the ones a hand-edit already left
+        behind.
+    """
+    cfg = load_config(path)
+    sources = {key: "default" for key in CONFIG_DEFAULTS}
+    file = config_path(path)
+    try:
+        with open(file) as f:
+            doc = json.load(f)
+    except (FileNotFoundError, OSError, ValueError):
+        doc = None
+    if isinstance(doc, dict):
+        for key in CONFIG_DEFAULTS:
+            if key not in doc:
+                continue
+            value = doc[key]
+            if key == "enabled":
+                sources[key] = "file"
+                continue
+            bad = (isinstance(value, bool)
+                   or not isinstance(value, (int, float))
+                   or value != value
+                   or value in (float("inf"), float("-inf"))
+                   or value < _KNOB_FLOOR[key])
+            sources[key] = "file-invalid" if bad else "file"
+    return cfg, sources
+
+
+# --------------------------------------------------------------------------
+# Declared worst-case tick duration (AUDIT gateway-leak F5)
+# --------------------------------------------------------------------------
 #: The kickstart subprocess call's own ceiling: ``_default_kickstart`` runs
 #: through ``_run_argv``, whose default ``timeout=30`` is the most that
 #: step can spend. Named here, next to the code that spends it.
@@ -493,6 +546,38 @@ def _default_swap_free_mb():
     if total is not None and total <= 0:
         return None               # no swap configured, not swap exhausted
     return free / 1024.0 ** 2 if free is not None else None
+
+
+# --------------------------------------------------------------------------
+# Uptime — read-only, for `hscc gateway-leak status`
+# --------------------------------------------------------------------------
+
+def _parse_etime(text):
+    """``ps -o etime=`` -> whole seconds, or None (UNKNOWN).
+
+    Shapes (BSD and GNU agree): ``MM:SS``, ``HH:MM:SS``, ``DD-HH:MM:SS``.
+    A bare number or anything unparseable is None — status prints
+    "unknown" rather than a guessed uptime.
+    """
+    if not text:
+        return None
+    m = re.fullmatch(r"(?:(\d+)-)?(\d+):(\d+)(?::(\d+))?",
+                     text.strip())
+    if not m:
+        return None
+    days, a, b, c = m.groups()
+    if c is None:                       # MM:SS
+        return int(a) * 60 + int(b)
+    return (int(days or 0) * 86400 + int(a) * 3600 + int(b) * 60
+            + int(c))
+
+
+def _default_uptime_s(pid):
+    """Elapsed time of ``pid`` in seconds, or None (UNKNOWN)."""
+    if pid is None:
+        return None
+    out = _probe_argv(["ps", "-o", "etime=", "-p", str(int(pid))])
+    return _parse_etime(out.strip() if out else None)
 
 
 # --------------------------------------------------------------------------
@@ -1022,19 +1107,39 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         emit_fn = emit_event
 
     last = record.get("last_restart_at") or 0.0
+    waits = []
     try:
-        since = now - float(last) if last else None
+        if last:
+            since = now - float(last)
+            if since < cfg["rate_limit_s"]:
+                # The window bounds the LOCKOUT too, not just re-entry
+                # (AUDIT t_f73d5f21 F7): a clock step-back makes `since`
+                # negative, and an unclamped wait would then be
+                # rate_limit_s + skew — a 1 h step stretching the
+                # guard's blind period to 7 h. The promise is "at most
+                # one restart per 6 h", so 6 h is also the most it can
+                # ever ask nobody to wait.
+                waits.append(min(cfg["rate_limit_s"] - since,
+                                 cfg["rate_limit_s"]))
     except (TypeError, ValueError):
-        since = None  # garbage timestamp: treat as "never", fail open to acting
-    if since is not None and since < cfg["rate_limit_s"]:
-        # The window bounds the LOCKOUT too, not just re-entry
-        # (AUDIT t_f73d5f21 F7): a clock step-back makes `since` negative,
-        # and an unclamped wait would then be rate_limit_s + skew — a 1 h
-        # step stretching the guard's blind period to 7 h. The promise is
-        # "at most one restart per 6 h", so 6 h is also the most it can
-        # ever ask nobody to wait.
-        wait = min(cfg["rate_limit_s"] - since, cfg["rate_limit_s"])
-        return {"action": "rate-limited", "seconds_until_next": round(wait, 1)}
+        pass  # garbage timestamp: treat as "never", fail open to acting
+    refused_at = record.get("last_refused_at") or 0.0
+    try:
+        if refused_at:
+            since_r = now - float(refused_at)
+            # t_3b31491c: a REFUSAL is its own, much shorter gate. The
+            # 6 h window is spent only by a real restart attempt that
+            # reached the kickstart; a drain that concluded
+            # "workers-still-running" retries after refused_retry_s.
+            # Same F7 clamp shape as the restart gate.
+            if since_r < cfg["refused_retry_s"]:
+                waits.append(min(cfg["refused_retry_s"] - since_r,
+                                 cfg["refused_retry_s"]))
+    except (TypeError, ValueError):
+        pass  # garbage: that gate reads as "never refused"
+    if waits:
+        return {"action": "rate-limited",
+                "seconds_until_next": round(min(waits), 1)}
 
     hold_reason = (f"{HOLD_REASON_PREFIX} ({reason}) — do not "
                    "dispatch; resumes automatically")
@@ -1103,7 +1208,33 @@ def run_restart(cfg, record, reason, *, now, ceiling,
                     f"running-count {n!r} past the "
                     f"{cfg['drain_timeout_s']} s grace — NOT restarting "
                     "(workers hold the floor; the leak stays actionable "
-                    "next rate window)", "ERROR")
+                    "after the refusal-retry window)", "ERROR")
+                # t_3b31491c: retire the claim. A refusal is NOT a
+                # restart, so it must not spend the 6 h promise — the
+                # durable record of this episode is last_refused_at,
+                # retried after refused_retry_s (default 30 min, floor
+                # 5 min). The claim stays on disk only until THIS save
+                # lands, which is exactly the crash marker
+                # claim-before-action exists to leave behind: a daemon
+                # killed between the claim save and this one keeps the
+                # full window (never a double restart). Read the FRESH
+                # disk record — the holds trail written during this
+                # episode is not in our in-memory copy, and clobbering
+                # it here is the forever-block class (t_e97a0f2e).
+                record = _load_record(record_path)
+                record["last_refused_at"] = now
+                record["last_refused_reason"] = reason
+                record["last_refused_kind"] = refused
+                record.pop("last_restart_at", None)
+                record.pop("last_restart_reason", None)
+                try:
+                    save_fn(record, record_path)
+                except OSError as e:
+                    log(f"gateway-leak: refusal state not persisted ({e}) "
+                        "— the restart CLAIM stays on record, so the next "
+                        "attempt waits the full rate window (the old "
+                        "blindness, chosen over an unpersisted retry)",
+                        "WARN")
                 return {"action": "kickstart-refused", "drain": drain,
                         "refused": refused, "running": n, "held": held}
 
