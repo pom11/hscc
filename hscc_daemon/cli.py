@@ -17,6 +17,7 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 
 from .cli_theme import (
     esc,
@@ -425,15 +426,46 @@ def _open_proxy_alarm(proxy_state):
 
 
 def _status_for(state):
-    """Derive a human status string + ok sign from a stream state row."""
+    """Derive a human status string + ok sign from a stream state row.
+
+    ``ok`` is a boolean contract (AUDIT t_f73d5f21 F2): a stream that is
+    healthy but wants to NAME a degradation keeps ``ok: True`` and puts
+    the episode in a top-level field whose value starts with "WARN: "
+    (the same warn shape the cron-watcher / proxy-router verify rows
+    use). Such a stamp reads WARN here — the episode was invisible the
+    moment it left ``ok``; only ever when the stamp is NOT stale, the
+    same law disk_pressure applies to its watermark rows.
+    """
     ok = state.get("ok", state.get("blocked", "?"))
     if state.get("blocked"):
         return "BLOCKED", "▌"
     if ok is True:
+        if not _status_stamp_stale(state.get("timestamp")):
+            for val in state.values():
+                if isinstance(val, str) and val.startswith("WARN: "):
+                    return "WARN", "!"
         return "OK", "✓"
     if ok is False:
         return "FAIL", "✗"
     return str(ok), "—"
+
+
+def _status_stamp_stale(ts, max_age_s=900):
+    """True when a status stamp's own ``timestamp`` is older than ~2
+    gateway_leak-class ticks (the table refreshes every 60s; 900s is a
+    generous floor). A stale stamp is UNKNOWN, not a live WARN — an
+    old episode must not haunt a recovered stream forever. Unparseable
+    or missing: treated as fresh, so a stamp that cannot date itself
+    still names its WARN (naming beats burying)."""
+    if not ts:
+        return False
+    try:
+        t = datetime.fromisoformat(str(ts))
+    except (ValueError, TypeError):
+        return False
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - t > timedelta(seconds=max_age_s)
 
 
 def cmd_status():
@@ -591,6 +623,9 @@ def cmd_status():
                 row_status = "[warn]UNKNOWN (probe failed)[/warn]"
             elif status_str == "FAIL":
                 row_status = f"[error]{status_str}[/error]"
+            elif status_str == "WARN":
+                # F2 warn-shape: named, colored — never silent, never FAIL.
+                row_status = f"[warn]{status_str}[/warn]"
             elif status_str == "BLOCKED":
                 row_status = f"[warn]{status_str}[/warn]"
             else:

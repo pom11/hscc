@@ -314,7 +314,10 @@ def test_tick_swap_low_small_gateway_warns_never_restarts(tmp_path):
                        (et, payload, k)))
     assert calls == []
     assert ok is True
-    assert st["ok"] == "WARN" and st["status"] == "host-pressure-swap-low"
+    # F2 law (AUDIT t_f73d5f21): ok is a BOOLEAN contract — the WARN
+    # rides the "WARN:"-prefixed detail, never the ok field.
+    assert st["ok"] is True and st["status"] == "host-pressure-swap-low"
+    assert st["host_pressure"].startswith("WARN:")
     assert "1.7 GB" in st["host_pressure"]
     assert "no restart" in st["host_pressure"]
     assert events[0][0] == "host_swap_pressure"

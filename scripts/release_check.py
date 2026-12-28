@@ -3,25 +3,31 @@
 
 One runnable script for the whole table. Every row builds a THROWAWAY home from
 fixtures and runs against a RELEASED ARTIFACT (the GitHub tag tarball the tap
-installs), never against a live home and never against this checkout's code
-(only rows 7 and 12 mix in checkout code, and say so). Each row PRINTS its
-evidence — the actual command, the actual rc, the actual file diff — so a
-`PASS` on the board is a `PASS` an operator can re-check by hand.
+installs), never against a live home and never against this checkout's code.
+Each row PRINTS its evidence — the actual command, the actual rc, the actual
+file diff — so a `PASS` on the board is a `PASS` an operator can re-check by
+hand.
 
 Usage
 -----
-    scripts/release_check.py                    # run the 2.23.0 gate rows
-    scripts/release_check.py --rows 1,4,9       # run specific rows
-    scripts/release_check.py --all              # all 12 rows
-    scripts/release_check.py --current-tag v2.23.0 --gate 2.23.0
+    scripts/release_check.py                    # all 12 rows — the 2.24.0 gate
+    scripts/release_check.py --rows 1,4,9       # run specific rows (triage)
+    scripts/release_check.py --current-tag v2.24.0 --gate 2.24.0
 
 Gate posture (the design's law, encoded in exit codes)
 ------------------------------------------------------
-GATE_ROWS are release blockers for 2.23.0: rows 2, 3, 4, 5, 6, 9, 11. A gate
-row that cannot run (no uv, no gh, no tap reachability, no network) is reported
-SKIP and still fails the exit code — a blocker is never allowed to retire by
-going unscheduled. Rows 1, 7, 8, 10, 12 are wired now but only report; they
-gate at 2.24.0.
+As of 2.24.0, GATE_ROWS is ALL 12 rows — the design's full-check table
+exists for exactly this. A gate row that cannot run (no uv, no gh, no tap
+reachability, no network) is reported SKIP and still fails the exit code —
+a blocker is never allowed to retire by going unscheduled. The 2.23.0 lane
+gated only rows 2,3,4,5,6,9,11; rows 1,7,8,10,12 were report-only and each
+carried a named gap that made it unable to gate honestly — every gap is
+closed here: row 1 reads the tree at the registry sibling, row 7 passes the
+artifact root to _fake_hermes_checkout and demands the named
+lock-not-active report, row 8 drives the shipped `sync-hermes` verb twice
+with the store laws, row 10 runs an old-version command after the
+rollback, and row 12 IS the acceptance list — six named items executed on
+the artifact, where a missing lane file is a FAIL, never a SKIP.
 
 Machines
 --------
@@ -38,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import re
@@ -53,10 +60,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 BOOTSTRAP_REL = "hscc-bootstrap/bootstrap.sh"
 
-#: Rows that block a 2.23.0 release (the design's card law). Anything else
-#: reports but does not gate. Never widen this set silently — it is the
-#: definition of "release blocker" for this repo.
-GATE_ROWS = (2, 3, 4, 5, 6, 9, 11)
+#: Rows that block a release. As of 2.24.0 this is the WHOLE table — the
+#: design's full-check law (docs/design/2026-12-24-nested-projects.md).
+#: Never shrink this set silently — it is the definition of "release
+#: blocker" for this repo. (The 2.23.0 lane shipped (2,3,4,5,6,9,11).)
+GATE_ROWS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 
 #: The payload dirs a released tarball actually ships (mirrors
 #: hscc-bootstrap/tests/test_bootstrap_dry_run.py::TREE_DIRS — one source for
@@ -636,7 +644,10 @@ def row_1(ctx):
               f"{dt:.0f}s; 'Done' in output: {'yes' if 'Done' in log else 'no'}")
     if not ok:
         ev.append("tail: " + _short(log, 600))
-    tree = sb.hscc / "tree.yaml"
+    tree = sb.registry.parent / "tree.yaml"
+    # 2.23.0 checked .hscc/tree.yaml — a path nothing ever writes: the
+    # design puts tree.yaml NEXT TO THE REGISTRY ("hscc owns the tree, in a
+    # NEW file next to the registry"), so the old check was vacuously true.
     ev.append(f"{tree.relative_to(sb.home)} exists: {tree.exists()} (must be False)")
     ok = ok and not tree.exists()
     return ("PASS" if ok else "FAIL"), ev
@@ -996,13 +1007,17 @@ def row_7(ctx):
     art = ctx.artifact("current")     # released bootstrap + patches
     sb = make_sandbox(ctx.workdir, "r7", ctx.venv)
     agent = sb.hermes / "hermes-agent"
-    _fake_hermes_checkout(agent, "local", ctx)   # at pin + a commit: clean base
-    # Real patches against a fabricated upstream: patch 0001 cannot apply —
+    # 2.23.0 passed the Ctx object where a Path was needed — the row died in
+    # _pinned_tag's file read. The artifact root is the argument's contract
+    # (row 6 passes it correctly).
+    _fake_hermes_checkout(agent, "local", art)   # at pin + a commit
+    # Real patches against a fabricated upstream: they cannot apply —
     # exactly the user state the row names.
     boot = art / BOOTSTRAP_REL
     rc, out, err, _ = run(["bash", str(boot), "--yes", "--skip-patches",
                            *STAGE_SKIPS], env=sb.env, timeout=1200)
-    rc2, out2, err2, _ = bootstrap(sb, art, extra=())   # patches NOT skipped
+    ev.append(f"baseline install (patches skipped) rc={rc}")
+    rc2, out2, err2, _ = bootstrap(sb, art)   # patches NOT skipped
     log = out2 + err2
     warn = [ln for ln in log.splitlines()
             if "NOT applicable" in ln or "drift" in ln or "FAILED" in ln]
@@ -1010,47 +1025,259 @@ def row_7(ctx):
               f"{len(warn)}")
     for w in warn[:6]:
         ev.append(f"  {w.strip()}")
-    ok = bool(warn) and ("skipped" not in log or rc2 == 0)
     if not warn:
         ev.append("no warning line found — the row fails closed")
-        ok = False
+    # The Upgrading section's second half: a NOT-active lock is NAMED, never
+    # implied — by `hscc doctor` AND by `project tree`, from the RELEASED
+    # console script, over this unpatched fabricated checkout.
+    hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    (sb.registry.parent / "tree.yaml").write_text(
+        "version: 1\nnodes:\n  - name: shop\n    kind: umbrella\n")
+    rc_t, out_t, err_t, _ = run([str(hscc), "project", "tree"],
+                                env=sb.env, timeout=300)
+    rc_d, out_d, err_d, _ = run([str(hscc), "doctor"],
+                                env=sb.env, timeout=600)
+    lock_tree = [ln for ln in (out_t + err_t).splitlines()
+                 if "one-writer lock" in ln and "NOT active" in ln]
+    lock_doc = [ln for ln in (out_d + err_d).splitlines()
+                if "one-writer lock NOT active" in ln]
+    ev.append(f"`hscc project tree` rc={rc_t} lock lines: {len(lock_tree)}; "
+              f"`hscc doctor` rc={rc_d} lock lines: {len(lock_doc)}")
+    for ln in (lock_tree + lock_doc)[:4]:
+        ev.append(f"  {ln.strip()[:180]}")
+    ok = bool(warn) and bool(lock_tree) and bool(lock_doc)
+    if not ok:
+        ev.append("needs the warning AND both named lock-not-active lines "
+                  "(design: 'doctor, project tree and project status say "
+                  "\"one-writer lock NOT active\" — never implied')")
     return ("PASS" if ok else "FAIL"), ev
 
 
-@_row(8, "user already has Hermes projects: all kept, none taken over")
+#: Fixture-only `hermes_cli` package for row 8. The RELEASED
+#: `hscc project sync-hermes` reaches the shared store through
+#: hermes_cli.projects_db's PUBLIC surface only (the NESTED 12 law) — so the
+#: sandbox's fabricated hermes-agent checkout needs a `hermes_cli` to import.
+#: This implements exactly the calls hermes_sync makes, backed by one JSON
+#: file inside the sandbox: a stand-in for the store, NOT a reimplementation
+#: of hermes. The foreign rows it plants are the row's whole point.
+_ROW8_PACKAGES_PY = '"""Fixture-only stand-in (release_check row 8)."""\n'
+
+_ROW8_PROFILES_PY = '''"""Fixture-only hermes_cli.profiles (release_check row 8)."""
+import os
+
+
+def profile_exists(name):
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    return os.path.isdir(os.path.join(home, "profiles", name))
+'''
+
+_ROW8_PROJECTS_DB_PY = '''"""Fixture-only hermes_cli.projects_db (release_check row 8).
+
+Implements ONLY what flightdeck.core.hermes_sync calls, over one JSON file:
+connect / find_by_primary_path / set_project_agents / create_project. A
+release-window row helper, never shipped, never a product module.
+"""
+import json
+import os
+import tempfile
+
+
+def _path(db_path=None):
+    if db_path:
+        return str(db_path)
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    return os.path.join(home, "projects-fake-store.json")
+
+
+class _Project(object):
+    def __init__(self, d):
+        self.__dict__.update(d)
+        self.id = d["slug"]
+
+
+class Db(object):
+    def __init__(self, path):
+        self.path = path
+
+    def _load(self):
+        if not os.path.exists(self.path):
+            return {"projects": []}
+        with open(self.path) as f:
+            return json.load(f)
+
+    def _save(self, doc):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path))
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+        os.replace(tmp, self.path)
+
+    def close(self):
+        pass
+
+
+def connect(db_path=None):
+    return Db(_path(db_path))
+
+
+def find_by_primary_path(db, path, include_archived=False, profile=None):
+    for p in db._load()["projects"]:
+        if p["primary_path"] != path:
+            continue
+        if not include_archived and p["archived"]:
+            continue
+        if profile is not None and profile not in p["agents"]:
+            continue
+        return _Project(dict(p))
+    return None
+
+
+def set_project_agents(db, pid, agents, profile=None):
+    doc = db._load()
+    for p in doc["projects"]:
+        if p["slug"] == pid:
+            p["agents"] = list(agents)
+    db._save(doc)
+
+
+def create_project(db, name, folders, primary_path, agents, profile=None):
+    doc = db._load()
+    doc["projects"].append({
+        "slug": name, "folders": list(folders),
+        "primary_path": primary_path, "agents": list(agents),
+        "archived": False, "board_slug": None})
+    db._save(doc)
+    return name
+'''
+
+
+def _plant_fake_hermes_cli(sb: Sandbox):
+    pkg = sb.hermes / "hermes-agent" / "hermes_cli"
+    pkg.mkdir(parents=True, exist_ok=True)
+    for name, src in (("__init__.py", _ROW8_PACKAGES_PY),
+                      ("profiles.py", _ROW8_PROFILES_PY),
+                      ("projects_db.py", _ROW8_PROJECTS_DB_PY)):
+        (pkg / name).write_text(src, encoding="utf-8")
+
+
+def _row8_store(sb: Sandbox) -> Path:
+    return sb.hermes / "projects-fake-store.json"
+
+
+def _row8_foreign(sb: Sandbox) -> list:
+    """The user's OWN Hermes projects — hscc never created these."""
+    return [
+        # One ALREADY owns a registry repo's folder: sync may only ADD the
+        # missing orch agent — never rename, re-board or take over.
+        {"slug": "keepme", "folders": [str(sb.home / "repos" / "alphaone")],
+         "primary_path": str(sb.home / "repos" / "alphaone"),
+         "agents": ["default"], "archived": False,
+         "board_slug": "keepme-board"},
+        {"slug": "alsome", "folders": [str(sb.home / "foreign" / "alsome")],
+         "primary_path": str(sb.home / "foreign" / "alsome"),
+         "agents": ["default"], "archived": False, "board_slug": None},
+    ]
+
+
+def _foreign_keep(v: dict) -> tuple:
+    """The identity fields a foreign project must keep EXACTLY (agents is
+    the one surface sync is allowed to grow)."""
+    return (v["slug"], tuple(v["folders"]), v["primary_path"],
+            bool(v["archived"]), v.get("board_slug"))
+
+
+@_row(8, "user already has Hermes projects: all kept, none taken over; "
+         "sync twice writes nothing")
 def row_8(ctx):
     ev = []
     art = ctx.artifact("current")
     sb = make_sandbox(ctx.workdir, "r8", ctx.venv)
-    # Seed two HERMES-owned projects (hscc never created them).
-    store = sb.hermes / "projects"
-    store.mkdir(parents=True, exist_ok=True)
-    for name, folder in (("keepme", str(sb.home / "foreign" / "keepme")),
-                         ("alsome", str(sb.home / "foreign" / "alsome"))):
-        (store / f"{name}.json").write_text(
-            f'{{"name": "{name}", "folders": ["{folder}"]}}\n')
-    before = hash_tree(store)
-    rc1, _, _, _ = bootstrap(sb, art)
+    _plant_fake_hermes_cli(sb)
+    store = _row8_store(sb)
+    foreign = _row8_foreign(sb)
+    store.write_text(json.dumps({"projects": [dict(p) for p in foreign]},
+                                indent=1, sort_keys=True), encoding="utf-8")
+    seeded = {_foreign_keep(p): p["slug"] for p in foreign}
+    ev.append(f"planted {len(foreign)} foreign Hermes projects (one owns a "
+              f"registry repo's folder)")
+    # The design's part-5 precondition: a sync row needs a real orch profile.
+    names = re.findall(r"- name: (\w+)", sb.registry.read_text())
+    for name in names:
+        (sb.hermes / "profiles" / f"{name}-orch").mkdir(parents=True,
+                                                        exist_ok=True)
+    ev.append(f"orch profiles present for registry entries: {names}")
+    h0 = store.read_bytes()
+    rc1, _, err1, _ = bootstrap(sb, art)
+    ev.append(f"bootstrap rc={rc1}")
     if rc1 != 0:
-        return "FAIL", [f"bootstrap rc={rc1}"]
-    # The design's part 6 (`hscc project sync`) is 2.24.0 work and NOT yet a
-    # shipped verb: a missing verb is reported, not faked. The shipped part of
-    # this row is bootstrap itself — an upgrade must never write foreign
-    # Hermes projects — asserted byte-identical on the foreign store.
-    rc3, out3, err3, _ = run(
-        [str(sb.hermes / "hermes-agent/venv/bin/hscc"), "project", "sync"],
-        env=sb.env, timeout=600)
-    sync_note = (f"`hscc project sync` ran (rc={rc3})" if rc3 == 0 else
-                 "`hscc project sync` not shipped on this artifact "
-                 f"(rc={rc3}: {_short((out3 + err3), 120)}) — design part 6 "
-                 "targets 2.24.0; the row reports this, it does not fake it")
-    after = hash_tree(store)
-    d = diff_trees(before, after)
-    ev.append(f"foreign projects: {len(before)} files before, {len(d)} "
-              f"changed after bootstrap; {sync_note}")
-    for line in d[:20]:
-        ev.append(f"  {line}")
-    ok = not d
+        return "FAIL", ev + ["tail: " + _short(err1, 400)]
+    ev.append(f"bootstrap touched the foreign store: "
+              f"{store.read_bytes() != h0} (must be False)")
+    if store.read_bytes() != h0:
+        return "FAIL", ev
+
+    hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    # 2.23.0 drove the OLD `sync` verb and reported a missing
+    # `sync-hermes` as acceptable. The verb SHIPS in 2.24.0 — a failing
+    # sync is now a FAIL, never a report.
+    rc_a, out_a, err_a, _ = run([str(hscc), "project", "sync-hermes"],
+                                env=sb.env, timeout=600)
+    ev.append(f"`hscc project sync-hermes` run 1 rc={rc_a}")
+    for line in (out_a + err_a).strip().splitlines()[:8]:
+        ev.append(f"    {line[:180]}")
+    if rc_a != 0:
+        return "FAIL", ev + ["the 2.24.0 artifact's sync-hermes verb failed"]
+    h1 = store.read_bytes()
+    try:
+        projects = json.loads(h1)["projects"]
+    except (OSError, ValueError) as exc:
+        return "FAIL", ev + [f"store unreadable after sync: {exc}"]
+    violations = []
+    slugs = [p["slug"] for p in projects]
+    primaries = [p["primary_path"] for p in projects]
+    if len(set(slugs)) != len(slugs):
+        violations.append(f"duplicate slugs: {slugs}")
+    if len(set(primaries)) != len(primaries):
+        violations.append(f"duplicate primary_path: {primaries}")
+    for p in projects:
+        keep = _foreign_keep(p)
+        if keep in seeded:
+            continue
+        if p["slug"] not in names:
+            violations.append(f"store carries {p['slug']!r} — neither a "
+                              f"foreign seed nor a registry entry")
+            continue
+        # hscc-created rows: no board, EVER (design part 6 / RISK note).
+        if p.get("board_slug") is not None:
+            violations.append(f"{p['slug']}: board set to "
+                              f"{p['board_slug']!r} — board links are law-off")
+    # Every registry folder is owned by EXACTLY ONE store project after a
+    # sync (the verb's own contract — checked on the store, not its stdout).
+    foreign_slugs = {f["slug"] for f in foreign}
+    for name in names:
+        repo = str(sb.home / "repos" / name)
+        owners = [p for p in projects if p["primary_path"] == repo]
+        if len(owners) != 1:
+            violations.append(f"{name}: {len(owners)} store rows own "
+                              f"{repo!r} (must be exactly 1)")
+        elif owners[0]["slug"] not in set(names) | foreign_slugs:
+            violations.append(f"{name}: owned by unexpected "
+                              f"{owners[0]['slug']!r}")
+    for p in projects:
+        # Anything in the store is a foreign seed or a registry entry.
+        keep = _foreign_keep(p)
+        if any(k[0] == keep[0] for k in seeded) and keep not in seeded:
+            violations.append(f"foreign {keep[0]!r} identity changed: {keep}")
+    for v in violations:
+        ev.append(f"  VIOLATION: {v}")
+    # Sync twice: the second pass writes NOTHING (hermes_sync's own law,
+    # asserted on bytes here, not on printed counts).
+    rc_b, out_b, err_b, _ = run([str(hscc), "project", "sync-hermes"],
+                                env=sb.env, timeout=600)
+    ev.append(f"`hscc project sync-hermes` run 2 rc={rc_b}; store bytes "
+              f"changed by run 2: {store.read_bytes() != h1} (must be False)")
+    if store.read_bytes() != h1:
+        violations.append("second sync wrote the store")
+    ok = rc_b == 0 and not violations
     return ("PASS" if ok else "FAIL"), ev
 
 
@@ -1104,9 +1331,21 @@ def row_10(ctx):
     # Roll back: reinstall prior over the same home.
     rc3, _, _, _ = bootstrap(sb, prior)
     ev.append(f"rollback to prior rc={rc3}")
+    # "old version works" is RUN, not inferred: the rolled-back install's
+    # own console script must answer. (tree.yaml sitting on disk proves the
+    # file survived, never that the old binary still works.)
+    hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    rc_old, out_old, err_old, _ = run([str(hscc), "project", "list"],
+                                      env=sb.env, timeout=300)
+    ev.append(f"old version `hscc project list` rc={rc_old} (must be 0 — "
+              f"the row's 'old version works' half)")
     # Upgrade again.
     rc4, out4, err4, _ = bootstrap(sb, cur)
     ev.append(f"upgrade again rc={rc4}")
+    rc_new, out_new, err_new, _ = run([str(hscc), "project", "tree"],
+                                      env=sb.env, timeout=300)
+    ev.append(f"upgraded `hscc project tree` rc={rc_new} (must be 0 — the "
+              f"tree came back readable)")
     tree_after = hash_tree(tree.parent)
     d = diff_trees(tree_before, tree_after)
     tree_now = tree.read_text() if tree.is_file() else "<missing>"
@@ -1114,7 +1353,7 @@ def row_10(ctx):
     ev.append(f"~/.hscc diff across rollback+reupgrade: {len(d)} files")
     for line in d[:20]:
         ev.append(f"  {line}")
-    ok = (rc2 == 0 and rc3 == 0 and rc4 == 0
+    ok = (rc2 == 0 and rc3 == 0 and rc4 == 0 and rc_old == 0 and rc_new == 0
           and tree.read_text() == "version: 1\nnodes:\n"
           "  - name: shop\n    kind: umbrella\n")
     return ("PASS" if ok else "FAIL"), ev
@@ -1155,33 +1394,77 @@ def row_11(ctx):
     return ("PASS" if ok else "FAIL"), ev
 
 
+#: The design's ACCEPTANCE list (docs/design/2026-12-24-nested-projects.md,
+#: "Acceptance"), one entry per item, each mapped to the lane file whose
+#: runnable law decides it. Row 12 EXECUTES these on the released artifact —
+#: this table IS the acceptance list, not a stand-in for it.
+ACCEPTANCE_ITEMS = (
+    ("two ready cards on two boards both write to one resource, both boards "
+     "tick at once, 100+ rounds: never two running",
+     "tests/test_gate_race.py"),
+    ("kill a worker that holds the resource: the next card starts without "
+     "cleanup",
+     "tests/test_gate.py"),
+    ("a card without the new lines behaves the same with and without the "
+     "plugin",
+     "tests/test_gate.py"),
+    ("gate raises: declared cards are held with the reason, others start",
+     "tests/test_gate.py"),
+    ("an effort over two boards, one unreadable: status says unknown for it",
+     "tests/test_effort_status.py"),
+    ("sync twice: no duplicate projects, no board set, foreign projects "
+     "untouched",
+     "tests/test_sync_hermes.py"),
+)
+
+_SUMMARY_RE = re.compile(r"(\d+) (passed|failed|errors?|skipped)")
+
+
+def _summary_count(log: str, labels: tuple) -> int:
+    return sum(int(n) for n, lbl in _SUMMARY_RE.findall(log)
+               if lbl in labels)
+
+
 @_row(12, "the acceptance list, green on the released artifact")
 def row_12(ctx):
     ev = []
     art = ctx.artifact("current")
-    # The acceptance list lives in the design doc; the runnable form of every
-    # line is the nested-projects test lane, executed with THIS artifact's
-    # plugin tree first on sys.path.
-    tests = art / "hscc-project" / "tests"
-    if not tests.is_dir():
-        return "SKIP", [f"artifact has no hscc-project/tests ({tests})"]
+    proj = art / "hscc-project"
+    # 2.23.0 returned SKIP here. Row 12 GATES 2.24.0: an artifact without
+    # its acceptance lanes is a release blocker, never a shrug.
+    missing = sorted({rel for _t, rel in ACCEPTANCE_ITEMS
+                      if not (proj / rel).is_file()})
+    if missing:
+        return "FAIL", [f"released artifact carries no acceptance lane "
+                        f"{m} — row 12 is a release blocker, not a skip"
+                        for m in missing]
+    for n, (text, rel) in enumerate(ACCEPTANCE_ITEMS, 1):
+        ev.append(f"item {n}: {text}")
+        ev.append(f"    -> hscc-project/{rel}")
+    files = sorted({rel for _t, rel in ACCEPTANCE_ITEMS})   # dedupe lanes
+    # Throwaway home law: the pytest run gets a SEALED sandbox env (HOME
+    # moved, gh/hermes stubbed) — never the operator's session env (the
+    # 2.23.0 wiring leaked os.environ into the run).
+    sb = make_sandbox(ctx.workdir, "r12", ctx.venv)
+    env = dict(sb.env)
+    env["PYTHONPATH"] = str(art)
     rc, out, err, dt = run(
-        [str(ctx.venv / "bin/python"), "-m", "pytest", str(tests),
-         "-q", "-p", "no:cacheprovider"],
-        env={**sb_env(ctx), "PYTHONPATH": str(art)}, timeout=1800)
-    tail = (out + err).strip().splitlines()
-    ev.append(f"pytest hscc-project/tests on the ARTIFACT tree: rc={rc} "
-              f"({dt:.0f}s)")
-    for line in tail[-6:]:
+        [str(ctx.venv / "bin/python"), "-m", "pytest", *files,
+         "-q", "-rs", "-p", "no:cacheprovider"],
+        env=env, cwd=proj, timeout=1800)
+    log = (out + err)
+    passed = _summary_count(log, ("passed",))
+    failed = _summary_count(log, ("failed", "error", "errors"))
+    skipped = _summary_count(log, ("skipped",))
+    for line in log.strip().splitlines()[-8:]:
         ev.append(f"  {line[:180]}")
-    return ("PASS" if rc == 0 else "FAIL"), ev
-
-
-def sb_env(ctx):
-    import json  # noqa: F401  (kept out of module scope on purpose)
-    env = dict(os.environ)
-    env.pop("HERMES_HOME", None)
-    return env
+    # "all green" means zero failed AND zero skipped — a skipped acceptance
+    # item is not evidence, and gates.
+    ok = rc == 0 and failed == 0 and skipped == 0 and passed > 0
+    ev.append(f"ARTIFACT acceptance lanes: {passed} passed, {failed} failed, "
+              f"{skipped} skipped — rc={rc} ({dt:.0f}s). Law: 0 failed, "
+              f"0 skipped, >0 passed.")
+    return ("PASS" if ok else "FAIL"), ev
 
 
 ROWS = {fn.row: fn for fn in (row_1, row_2, row_3, row_4, row_5, row_6,
@@ -1262,12 +1545,14 @@ class Ctx:
 
 # ── runner ──────────────────────────────────────────────────────────────────
 
-def main(argv=None):
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--rows", default=None,
-                    help="comma list, e.g. 2,4,9 (default: the 2.23.0 gate rows)")
-    ap.add_argument("--all", action="store_true", help="run all 12 rows")
-    ap.add_argument("--gate", default="2.23.0",
+                    help="comma list, e.g. 2,4,9 (default: all 12 gate rows)")
+    ap.add_argument("--all", action="store_true",
+                    help="all 12 rows (the default posture; kept explicit "
+                         "for muscle memory)")
+    ap.add_argument("--gate", default="2.24.0",
                     help="release the gate rows belong to (printed)")
     ap.add_argument("--current-tag", default=None)
     ap.add_argument("--prior-tag", dest="prior_tag", default=None)
@@ -1283,6 +1568,11 @@ def main(argv=None):
                          "past the 127-byte shebang limit, where uv writes a "
                          "trampoline the released installer refuses — see "
                          "SHEBANG_LIMIT.")
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     rows = sorted(ROWS) if args.all else sorted(
