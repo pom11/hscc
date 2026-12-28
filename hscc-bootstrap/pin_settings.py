@@ -50,6 +50,14 @@ PINNED = {
     # 250; a 60-turn trial on one orch runs only as an explicit per-operator
     # override (never a shipped value), see docs/hermes-features-01-evidence.md.
     "goals.max_turns": 20,
+    # HF-01 row 5: the many-helper-agents QUEUE is `delegation.max_tasks_per_call`
+    # (0 = the per-batch concurrency limit only; raise it to queue extra tasks).
+    # ABSENT == 0 == queue off, but that silently inherits any future upstream
+    # default; the fleet ships it OFF explicitly — a queue is not exercised
+    # against the 10/3 dispatch caps (kanban.max_in_progress=10 /
+    # max_in_progress_per_profile=3), and "must respect the 10/3 caps, else off"
+    # has not been proven on this cluster. An operator trial sets it per home.
+    "delegation.max_tasks_per_call": 0,
 }
 
 

@@ -86,6 +86,7 @@ def test_pinned_table_is_exactly_the_four_keys():
         "plugins.auto_apply": False,
         "cron.proactive": False,
         "goals.max_turns": 20,
+        "delegation.max_tasks_per_call": 0,
     }
 
 
@@ -211,5 +212,6 @@ def test_stage_advertises_the_four_pins():
     # to see WHICH defaults are being forced, without opening the module.
     body = _stage_body()
     for key in ("display.prompt_suggestions=false", "plugins.auto_apply=false",
-                "cron.proactive=false", "goals.max_turns=20"):
+                "cron.proactive=false", "goals.max_turns=20",
+                "delegation.max_tasks_per_call=0"):
         assert key in body, f"{key} missing from the stage's plan line"
