@@ -714,6 +714,9 @@ def _store_is_tableless(path) -> bool:
                                 timeout=1)) as conn:
             return conn.execute(
                 "SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+    except sqlite3.OperationalError:
+        # Locked or momentarily unopenable is not "no tables": the door judges.
+        return False
     except sqlite3.Error:
         return True
     except OSError:

@@ -35,7 +35,7 @@ def test_stream_fully_explained_by_recorded_pause_is_skipped(tmp_path):
     res = verify.check_daemon_streams(
         state_dir=str(tmp_path),
         covering_fn=lambda h: {"reason": "maintenance window"}
-        if h == "dgx2" else None)
+        if h == "dgx2:8001" else None)
     assert res["ok"] is True, res
     assert "skipped" in res["detail"] and "maintenance window" in res["detail"]
 
@@ -72,11 +72,27 @@ def test_a_pause_covering_a_span_node_excuses_too(tmp_path):
         "down": ["dgx-span:8000"], "paused": ["dgx-span:8000"]})
 
     def cov(h):
-        return {"reason": "tp span parked"} if h == "dgx-span" else None
+        return {"reason": "tp span parked"} if h == "dgx-span:8000" else None
 
     res = verify.check_daemon_streams(state_dir=str(tmp_path),
                                       covering_fn=cov)
     assert res["ok"] is True, res
+
+
+def test_real_shapes_unit_name_and_overlay_file(tmp_path, monkeypatch):
+    # The shapes as the daemon writes them: the stream names the UNIT, the
+    # overlay is keyed by host and lists that unit. No injected lookup.
+    from hscc_daemon import node_pauses
+    unit = "family-coding-model-x-248-8002"
+    monkeypatch.setattr(node_pauses, "load", lambda directory=None: {"pauses": {
+        "dgx2": {"reason": "cable swap", "units": [unit],
+                 "span_nodes": ["dgx2"], "stopped": True}}})
+    _workers_stream(tmp_path, [unit], [unit])
+    res = verify.check_daemon_streams(state_dir=str(tmp_path))
+    assert res["ok"] is True, res
+    assert "dgx2: cable swap" in res["detail"]
+    _workers_stream(tmp_path, ["other-unit"], ["other-unit"])
+    assert verify.check_daemon_streams(state_dir=str(tmp_path))["ok"] is False
 
 
 # ── chat_roundtrip row ───────────────────────────────────────────────────────

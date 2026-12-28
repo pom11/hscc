@@ -596,6 +596,21 @@ def _stay_down_probe_verdict(witnesses, deliberately_down_fn=None, now=None):
     return _operator_down_label(record)
 
 
+def _pause_covering_unit(label):
+    """The recorded pause that parked the unit a stream calls ``label``.
+
+    Streams name a unit by its unit NAME (``workers.json``) or by
+    ``host:port``; the overlay entry lists the unit names it stopped in
+    ``units``. Name first, then the host part.
+    """
+    from . import node_pauses
+    label = str(label)
+    for host, entry in (node_pauses.load().get("pauses") or {}).items():
+        if isinstance(entry, dict) and label in (entry.get("units") or []):
+            return dict(entry, host=host)
+    return node_pauses.covering(label.rsplit(":", 1)[0])
+
+
 def _pause_covered_reasons(hosts, covering_fn=None):
     """A recorded pause holding ALL of ``hosts`` — a skip with its reason.
 
@@ -621,6 +636,7 @@ def _pause_covered_reasons(hosts, covering_fn=None):
         if not isinstance(entry, dict):
             return None
         reason = entry.get("reason")
+        h = entry.get("host") or h
         parts.append(f"{h}: {reason.strip()}"
                      if isinstance(reason, str) and reason.strip()
                      else f"{h}: pause recorded without a reason")
@@ -943,8 +959,8 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None,
                 # its recorded reason — a stale/paused-in-the-meantime
                 # stream (overlay no longer covering) stays a real failure.
                 why = _pause_covered_reasons(
-                    sorted({str(lbl).rsplit(":", 1)[0]
-                            for lbl in data["paused"]}), covering_fn)
+                    sorted({str(lbl) for lbl in data["paused"]}),
+                    covering_fn or _pause_covering_unit)
                 if why:
                     expected_pause.append(
                         f"{fn}: skipped — node(s) paused ({why})")
