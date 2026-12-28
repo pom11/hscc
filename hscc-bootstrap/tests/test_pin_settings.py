@@ -87,6 +87,8 @@ def test_pinned_table_is_exactly_the_four_keys():
         "cron.proactive": False,
         "goals.max_turns": 20,
         "delegation.max_tasks_per_call": 0,
+        "compression.prepare_ahead": True,
+        "lsp.enabled": False,
     }
 
 
@@ -213,5 +215,6 @@ def test_stage_advertises_the_four_pins():
     body = _stage_body()
     for key in ("display.prompt_suggestions=false", "plugins.auto_apply=false",
                 "cron.proactive=false", "goals.max_turns=20",
-                "delegation.max_tasks_per_call=0"):
+                "delegation.max_tasks_per_call=0",
+                "compression.prepare_ahead=true", "lsp.enabled=false"):
         assert key in body, f"{key} missing from the stage's plan line"

@@ -58,6 +58,17 @@ PINNED = {
     # max_in_progress_per_profile=3), and "must respect the 10/3 caps, else off"
     # has not been proven on this cluster. An operator trial sets it per home.
     "delegation.max_tasks_per_call": 0,
+    # HF-01 row 2: background long-chat summaries are USEd (card decision);
+    # `compression.prepare_ahead` True is the v1.1.1 switch. It happens to be
+    # the upstream default TODAY — naming it is exactly the pin's point, so an
+    # upstream default flip can never silently turn the fleet's background
+    # summaries off. (Extra-load measurement: docs/hermes-features-01-evidence.md.)
+    "compression.prepare_ahead": True,
+    # HF-01 row 7: language servers stay OFF in shipped config (upstream
+    # default is already False since they shipped opt-in). The Dart/Python
+    # worker trial runs per operator home with memory measured on the Mac —
+    # never a fleet-wide flip.
+    "lsp.enabled": False,
 }
 
 
