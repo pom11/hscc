@@ -377,26 +377,26 @@ class TestCaps:
 
 
 class TestShippedTemplateCapsMatchSOT:
-    """GAP-E-3 (audit E t_f7d94a76): template and operator SOT must not diverge.
+    """GAP-E-3 tripwire, RE-HOMED by card t_598fae61: this pin is the
+    FRESH-INSTALL START pair — no longer an "operator SOT" claim.
 
-    ``_apply_caps_declaration`` (cluster_template.py:4009) writes whatever the
-    template DECLARES, so a shipped template whose caps differ from the
-    operator's live config turns one ``hscc template apply --confirm`` into a
-    silent rewrite of the live values. That was real: flash-next-all shipped
-    declaring per-profile 2 (77be50d1, 2026-10-29) while the operator's live
-    kanban caps had moved to 12/3 — apply would have stomped 3 back to 2.
-    The live caps later moved to 6/2; every shipped flash-next template is
-    checked against the same pair.
+    History: the templates once tracked the operator's live pair (12/3, then
+    6/2), and this test forced both to move together. Since 2026-12-03 the
+    live fleet runs 10/3 and the templates STAY at 6/2 on purpose — a
+    fresh install gets numbers safe for a small cluster. That is only safe
+    because the apply path now KEEPS a root pair it finds (the
+    never-lower law, tests/caps_never_lower.py); the moment that law
+    regresses, an apply of this template would again stomp a live 10/3
+    down to 6/2 — the release-check finding this card retired.
 
-    The SOT pair is pinned explicitly below — it is NOT CAPS_MIGRATION_DEFAULTS
-    (30/10), which is the bootstrap fill-if-absent default (enable_plugins.py,
-    own test above) and a different thing entirely. If the operator moves the
-    live caps again, move BOTH the template's caps block and OPERATOR_CAPS_SOT
-    together; this test is the tripwire that forces that to be a conscious,
-    atomic change instead of a silent divergence.
+    So the pin keeps its bite for a different reason: 6/2 must stay a
+    CONSCIOUS start value (raise it and the fresh-install default silently
+    grows every new fleet; lower it and you re-cut the same footgun).
+    Live-value drift is no longer this test's subject: the doctor row
+    (caps-last-set.json comparison) answers live posture now.
     """
 
-    OPERATOR_CAPS_SOT = {"max_in_progress": 6, "max_in_progress_per_profile": 2}
+    TEMPLATE_START_CAPS = {"max_in_progress": 6, "max_in_progress_per_profile": 2}
     SHIPPED = ("flash-next-all", "flash-next-hibrid48")
 
     def _shipped_caps(self, stem):
@@ -406,29 +406,29 @@ class TestShippedTemplateCapsMatchSOT:
         return (yaml.safe_load(open(path)) or {}).get("caps") or {}
 
     @pytest.mark.parametrize("stem", SHIPPED)
-    def test_declared_caps_equal_the_operator_sot(self, stem):
+    def test_declared_caps_are_the_pinned_start_pair(self, stem):
         caps = self._shipped_caps(stem)
-        assert {k: caps.get(k) for k in self.OPERATOR_CAPS_SOT} == \
-            self.OPERATOR_CAPS_SOT, (
-            f"{stem} caps diverged from the operator SOT 6/2 — "
-            "`hscc template apply` would rewrite the live config to the "
-            "template's numbers (GAP-E-3 footgun)")
+        assert {k: caps.get(k) for k in self.TEMPLATE_START_CAPS} == \
+            self.TEMPLATE_START_CAPS, (
+            f"{stem} caps diverged from the pinned start pair 6/2 — a "
+            "fresh-install default may only move as a conscious change")
 
     @pytest.mark.parametrize("stem", SHIPPED)
-    def test_apply_against_live_sot_config_rewrites_nothing(self, tmp_path, stem):
-        """The footgun itself, made unmissable: apply the SHIPPED template
-        against a config seeded with the live 6/2 and nothing may move."""
+    def test_apply_against_the_start_pair_rewrites_nothing(self, tmp_path, stem):
+        """The historical GAP-E-3 footgun, kept unmissable at the boundary
+        the templates still own: apply the SHIPPED template against a config
+        already carrying exactly this pair and nothing may move."""
         conf = tmp_path / "config.yaml"
-        yaml.safe_dump({"kanban": dict(self.OPERATOR_CAPS_SOT),
+        yaml.safe_dump({"kanban": dict(self.TEMPLATE_START_CAPS),
                         "model": {"default": "m"}}, conf.open("w"))
         tpl = ct._load_intent("4node-" + stem)
         res = ct._apply_caps_declaration(tpl, config_yaml=conf)
-        assert res["declared"] == self.OPERATOR_CAPS_SOT
+        assert res["declared"] == self.TEMPLATE_START_CAPS
         assert res["changed"] is False, (
             "template apply would have rewritten the live caps — template and "
             "SOT diverged (GAP-E-3)")
         on_disk = yaml.safe_load(conf.read_text())
-        assert on_disk["kanban"] == self.OPERATOR_CAPS_SOT
+        assert on_disk["kanban"] == self.TEMPLATE_START_CAPS
         assert on_disk["model"] == {"default": "m"}  # siblings untouched
 
 
