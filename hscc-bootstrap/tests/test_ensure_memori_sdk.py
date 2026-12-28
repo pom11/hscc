@@ -405,3 +405,95 @@ def test_refused_orchpad_stays_out_of_an_install_that_actually_runs(tmp_path, mo
     assert entry["missing_packages"] == ["orchpad"]
     assert "HSCC_ORCHPAD_NO_PACKAGE" in entry["orchpad_refused"]
     assert report["ok"] is True
+# ── 0 resolved environments is a hard fail, never a green (t_20a3273d) ──────
+# The memori outage this guards against was SILENT: bootstrap's memori stage
+# ran with environments=[] and passed — a vacuous green indistinguishable
+# from "every environment already carries the SDK". An empty sweep must be
+# named, non-zero, and matchable by bootstrap.sh as its own failure class.
+# Post-1076 the sweep is a RESOLUTION, so "empty" has honest shapes: a
+# checkout with no published launcher, or one with no live launcher record.
+
+
+def test_managed_launcher_with_unresolvable_environment_names_no_envs(tmp_path):
+    """A published launcher whose install carries no facts.json record
+    resolves nothing — the sweep must name THAT class: the install layout
+    is broken, and bootstrap has to treat it as fatal."""
+    checkout = _launcher_checkout(tmp_path)
+    report = ems.ensure(tmp_path, apply=True, run=FakeRunner(have=set()),
+                        uv="uv", agent_dir=checkout)
+    assert report["environments"] == []
+    assert report["ok"] is False
+    assert report["error"].startswith(ems.NO_ENVS_ERROR)
+    assert str(tmp_path) in report["error"]
+
+
+def test_no_managed_launcher_anywhere_names_hermes_not_managed(tmp_path, monkeypatch):
+    """t_5618ce8a: an older/hand-made Hermes publishes no launcher on any
+    ladder candidate — the empty sweep is legitimate for that user (memory
+    is simply off) and carries its OWN name. Sealed, not incidental: on an
+    operator host the unpatched ladder reaches a real checkout with a
+    launcher, which would silently make this the other class."""
+    monkeypatch.setattr(ems, "_launched_agent_dir", lambda env=None: None)
+    report = ems.ensure(tmp_path, apply=True, run=FakeRunner(have=set()),
+                        uv="uv")
+    assert report["environments"] == []
+    assert report["ok"] is False
+    assert report["error"].startswith(ems.NOT_MANAGED_ERROR)
+    assert ems.NO_ENVS_ERROR not in report["error"]
+
+
+def test_explicit_agent_dir_without_a_published_launcher_is_not_managed(tmp_path):
+    """No monkeypatch this time: a caller that NAMES a checkout with no
+    <checkout>/.hermes/bin/hermes gets hermes-not-managed too — the two
+    classes are decided by the launcher's existence, however the checkout
+    was reached."""
+    checkout = tmp_path / "hermes-agent"
+    checkout.mkdir()                      # a hand-made checkout: files, no launcher
+    report = ems.ensure(tmp_path, apply=True, run=FakeRunner(have=set()),
+                        uv="uv", agent_dir=checkout)
+    assert report["ok"] is False
+    assert report["error"].startswith(ems.NOT_MANAGED_ERROR)
+    assert "install.sh" in report["error"], \
+        "the message must tell this user how to move to a managed install"
+
+
+def test_main_exits_nonzero_on_an_unresolvable_managed_env(tmp_path, monkeypatch, capsys):
+    """CLI face of the fatal class: a managed checkout resolves nothing, so
+    main() exits 1 and the JSON names no-environments-resolved. Patched to
+    the managed shape — an unpatched run would resolve a class off the
+    machine, not off the code."""
+    checkout = _launcher_checkout(tmp_path)
+    monkeypatch.setattr(ems, "_launched_agent_dir", lambda env=None: checkout)
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert ems.NO_ENVS_ERROR in out
+    assert '"ok": false' in out
+
+
+def test_main_exits_nonzero_and_names_the_unmanaged_class(tmp_path, monkeypatch, capsys):
+    """The CLI still fails (nothing was ensured) but names the UNMANAGED
+    class — bootstrap.sh routes on that name to warn-and-continue, so a
+    green-looking zero here would erase the signal and an unnamed error
+    would kill an update run that must survive."""
+    monkeypatch.setattr(ems, "_launched_agent_dir", lambda env=None: None)
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert ems.NOT_MANAGED_ERROR in out
+    assert '"ok": false' in out
+
+
+def test_main_exits_zero_on_a_healthy_sweep(tmp_path, monkeypatch, capsys):
+    """The hard fail must bite only on an empty sweep — a launcher env the
+    record resolves and whose imports pass must still ride green through
+    main()."""
+    checkout = _launcher_checkout(tmp_path)
+    _runtime_env(tmp_path, checkout)
+    monkeypatch.setattr(ems, "_launched_agent_dir", lambda env=None: checkout)
+    monkeypatch.setattr(ems, "has_sdk", lambda python, run: True)
+    monkeypatch.setattr(ems, "has_orchpad", lambda python, run: True)
+    monkeypatch.setattr(ems, "smoke_byodb", lambda python, run: True)
+    rc = ems.main(["--hermes-home", str(tmp_path)])
+    assert rc == 0
+    assert '"ok": true' in capsys.readouterr().out
