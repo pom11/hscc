@@ -47,10 +47,14 @@ decoupled from counting: once ``misses >= N`` the finding is shown on
 EVERY pass, advanced or not — an unread status cannot hide one.
 
 Staleness limit is verify's per-stream rule, ONE formula:
-``max(600, 2*interval + 90)`` (``verify.check_daemon_streams`` is the SOT
-of that shape; the same constants exist there as function-locals —
-verify deliberately keeps them private, so they are restated here as
-module constants and pinned equal in tests).
+``max(600, 2*interval + 90)``, widened to ``declared + 90`` for a stream
+that declares a worst-case TICK DURATION (``daemon_ops
+.declared_worst_cases()`` — AUDIT gateway-leak F5: the gateway_leak
+drain+kickstart+verify sequence legally spends ~690 s before its tail
+stamp). ``verify.check_daemon_streams`` is the SOT of that shape; the
+same constants exist there as function-locals — verify deliberately
+keeps them private, so they are restated here as module constants and
+pinned equal in tests.
 """
 
 import json
@@ -85,7 +89,10 @@ BLIND_STATUSES = (UNVERIFIABLE, UNCHECKED, UNKNOWN, STALE)
 # Staleness constants — mirrors of verify.check_daemon_streams'
 # function-local (_EXTRA_CYCLES=2, _JITTER_S=90) and flat max_age_s=600
 # fallback. test_report_audit pins them equal to verify's documented
-# values so the two cannot drift silently.
+# values so the two cannot drift silently. _JITTER_S doubles as the
+# margin over a stream's declared worst-case tick duration (F5) —
+# verify's _limit_for adds the SAME one margin to the declared arm, and
+# the equivalence is pinned behaviourally in the same test file.
 _STALE_FLOOR_S = 600
 _EXTRA_CYCLES = 2
 _JITTER_S = 90
@@ -197,7 +204,8 @@ def classify(state, *, stream, now, stale_after_s=None, cycle_s=None):
                f"ok={ok!r} is not a recognised verdict")
 
 
-def rows_from_states(states, *, now=None, intervals=None):
+def rows_from_states(states, *, now=None, intervals=None,
+                     declared_worst_cases=None):
     """Rows for every daemon stream from ``read_all_states()`` output.
 
     The audited set is EXACTLY the cadence map's streams — the daemon's
@@ -210,6 +218,13 @@ def rows_from_states(states, *, now=None, intervals=None):
     per the t_a3636f8f false-red lesson), and a record that never refreshes
     can only ever answer "stale". Those files belong to other verdicts,
     not to this audit.
+
+    A stream that declares a worst-case TICK DURATION
+    (``daemon_ops.declared_worst_cases()``, AUDIT gateway-leak F5) gets
+    verify's widened limit — the same ``declared + _JITTER_S`` arm,
+    defaulting to the live registry and injectable for tests — so this
+    audit and ``verify.check_daemon_streams`` cannot disagree about
+    whether a guard mid-drain is stale.
     """
     if intervals is None:
         try:
@@ -217,6 +232,12 @@ def rows_from_states(states, *, now=None, intervals=None):
             intervals = dict(PERIODIC_INTERVALS)
         except Exception:
             intervals = {}
+    if declared_worst_cases is None:
+        try:
+            from .daemon_ops import declared_worst_cases as _dw
+            declared_worst_cases = dict(_dw())
+        except Exception:
+            declared_worst_cases = {}
     now = now or datetime.now(timezone.utc)
     states = states or {}
     rows = []
@@ -228,6 +249,12 @@ def rows_from_states(states, *, now=None, intervals=None):
                         and interval > 0)
         if has_interval:
             limit = max(_STALE_FLOOR_S, _EXTRA_CYCLES * interval + _JITTER_S)
+        declared = declared_worst_cases.get(name)
+        if (isinstance(declared, (int, float))
+                and not isinstance(declared, bool) and declared > 0):
+            # verify._limit_for's declared arm, mirrored EXACTLY: the
+            # declaration only widens, and the one jitter margin is shared.
+            limit = max(limit or 0, declared + _JITTER_S)
         rows.append(classify(states.get(name), stream=name, now=now,
                              stale_after_s=limit,
                              cycle_s=interval if has_interval else None))

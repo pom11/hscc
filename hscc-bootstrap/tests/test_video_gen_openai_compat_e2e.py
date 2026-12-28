@@ -56,6 +56,13 @@ def real_plugin(tmp_path, monkeypatch):
     stubbed suite)."""
     monkeypatch.setenv("HSCC_PROXY_API_KEY", "sk-test-fake")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # cache/generated/videos lands here
+    # t_56a587d0: HOME too — the fl2va proof gate reads
+    # ~/.hscc/video_gen_fl2va_smoke.json, and this suite must neither read
+    # nor grade itself against the OPERATOR's smoke records. Tests that want
+    # an fl2va request to go out plant a record under this fake home.
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".hscc").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
     import importlib.util
     spec = importlib.util.spec_from_file_location("hscc_openai_compat_real", _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None
@@ -138,7 +145,13 @@ def test_real_sdk_fl2va_sends_task_and_last_frame_via_extra_body(real_plugin, re
     """t_048064f7 against the REAL SDK: the shipped SDK takes no top-level
     extension kwargs (reference_url alone is a TypeError on 2.54.0), so a
     first+last request must go out with task_type=fl2va, last_frame_url and
-    reference_url as form fields of the one multipart create the SDK emits."""
+    reference_url as form fields of the one multipart create the SDK emits.
+
+    t_56a587d0: the request is UNLOCKED first with a passing smoke record in
+    the fake home — belief alone now refuses (pinned in the stubbed suite)."""
+    import fl2va_smoke
+    fl2va_smoke.write_pass_record("MiniMax-H3", "fixture-node",
+                                  root=str(tmp_path / "fake-home" / ".hscc"))
     p = real_plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: real_fake_server.base_url
     p._poll_interval = lambda: 0.05
@@ -245,6 +258,106 @@ def test_core_registry_accepts_the_plugin(real_plugin):
 
     real_plugin.register(_Ctx())
     assert len(registered) == 1 and registered[0].name == "openai_compat"
+
+
+def test_real_sdk_scalar_extra_body_stays_one_form_field(real_plugin, real_fake_server):
+    """t_11753ae4 mechanism control, GREEN: the scalar extension fields the
+    09a/09b routes ship DO survive the real create()'s forced multipart —
+    each lands as exactly one form field under its own name. This is what
+    makes the ref2va failure below a SHAPE problem and not 'the SDK cannot
+    carry extension fields', and it is why the 09a/09b e2e arms were green
+    while the conditions route never was: they only ever ship scalars.
+
+    Proven here rather than asserted: seed/negative_prompt ride extra_body
+    on the fl2va pair, and both must appear as plain single fields."""
+    p = real_plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: real_fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("cat pans to owl", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png",
+                     seed=7, negative_prompt="blurry")
+    assert res["success"] is True, res.get("error")
+    _ctype, raw = real_fake_server.create_multipart[-1]
+    names = _multipart_names(raw)
+    assert {"task_type", "last_frame_url", "reference_url", "seed",
+            "negative_prompt"} <= names, names
+    for scalar in (b'name="seed"', b'name="negative_prompt"'):
+        assert raw.count(scalar) == 1, f"{scalar!r} must be ONE field, not exploded"
+
+
+def test_real_sdk_ref2va_conditions_reach_the_server(real_plugin, real_fake_server):
+    """MEDIA-09c against the REAL SDK: the max declared envelope (2 images +
+    1 video + 1 audio) plus the -1 keyframe must reach the server as the
+    docs' task/conditions PAIR — a conditions list of per-object entries —
+    exactly as the 90 stubbed cases assert it does over JSON.
+
+    This is the arm the parent card's e2e leg never had, and the reason the
+    route shipped green without ever having been put on a real wire.
+    t_66a388b7 fixed the route: the pair now ships as the docs §4 JSON
+    create via _create_json, and this arm is what that fix turns green —
+    the strict xfail pin was deleted at the green, per the pin's rule."""
+    from _video_plugin_harness import _unknown_conditions
+
+    p = real_plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: real_fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("restyle", model="MiniMax-H3",
+                     reference_image_urls=["https://example.org/a.png",
+                                           "https://example.org/b.png"],
+                     reference_video_urls=["https://example.org/clip.mp4"],
+                     reference_audio_urls=["https://example.org/voice.wav"],
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+
+    # Whatever create() chose to send, the server must be able to re-read
+    # the pair in the shape the H3 pipeline declares — that is the only
+    # contract that matters on a real wire, and it is transport-agnostic.
+    bodies = list(real_fake_server.create_calls)
+    for _ctype, raw in real_fake_server.create_multipart:
+        bodies.append(_reassemble_conditions_form(raw))
+    assert bodies, "the create never reached the fake server at all"
+    for body in bodies:
+        assert _unknown_conditions(body) is None, (
+            f"the server cannot read the shipped pair: {body}")
+
+
+def _reassemble_conditions_form(raw):
+    """Best-effort re-parse of a multipart create back into the JSON body a
+    server would build, so the same `_unknown_conditions` gate judges BOTH
+    transports. Recognises the flat scalar fields, the SDK's exploded
+    `name[][key]` list-of-objects form, and a JSON-string `conditions`."""
+    import json
+    import re
+
+    text = raw.decode("utf-8", "replace")
+    parts = re.findall(
+        r'name="([^"]+)"(?:; filename="[^"]*")?\r\n\r\n(.*?)\r\n?--', text, re.S)
+    body = {}
+    for name, value in parts:
+        exploded = re.fullmatch(r"(.+)\[\]\[(.+)\]", name)
+        if exploded:
+            base, key = exploded.groups()
+            body.setdefault(base, []).append({key: value})
+        elif name in ("conditions", "diffusers_kwargs"):
+            try:
+                body[name] = json.loads(value)
+            except ValueError:
+                body[name] = value
+        else:
+            body[name] = value
+    # Merge the SDK's per-key groups back into objects positionally — the
+    # most generous reading a server could make of that shape.
+    conds = body.get("conditions")
+    if isinstance(conds, list) and conds and all(isinstance(c, dict) for c in conds):
+        merged = []
+        for c in conds:
+            if not merged or set(merged[-1]) & set(c):
+                merged.append(dict(c))
+            else:
+                merged[-1].update(c)
+        body["conditions"] = merged
+    return body
 
 
 def test_real_httpx_client_close_is_invoked(real_plugin, real_fake_server, monkeypatch):
