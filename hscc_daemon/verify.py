@@ -1937,6 +1937,23 @@ def check_chat_roundtrip(serving_path=None, probe=None, timeout=None,
         return {"name": "chat_roundtrip", "ok": None,
                 "detail": "unverified: no units in serving.json to probe"}
 
+    # MEDIA gate (F3, t_f0f93e87): a ``kind: image|video`` unit is a diffusion
+    # server with NO token stream — this chat-completions probe is meaningless
+    # against its port BY DESIGN (media-serving.md §5 rule 4) and would fail
+    # a healthy media unit forever. No chat probe path may reach a non-chat
+    # unit: media units are EXCUSED here, named, and are monitored instead by
+    # the engine_wedge stream's GET /v1/models media liveness branch.
+    media_units = [u for u in units if _health is not None
+                   and getattr(_health, "_is_media_unit", lambda _: False)(u)]
+    units = [u for u in units if u not in media_units]
+    if not units:
+        return {"name": "chat_roundtrip", "ok": True,
+                "detail": "no chat units in serving.json; media unit(s) "
+                          "excused (no token stream — probed by "
+                          "engine_wedge GET /v1/models): "
+                          + ", ".join(u.get("id") or str((u.get("nodes") or ["?"])[0])
+                                      for u in media_units)}
+
     failures = []
     checked = 0
     for u in units:

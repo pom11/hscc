@@ -7531,6 +7531,95 @@ def _engine_wedge_unit_key(u):
     return f"{nodes[0] if nodes else '?'}:{u.get('port') or '?'}"
 
 
+# ── media-unit liveness (F3, t_f0f93e87) ───────────────────────────────────
+# docs/design/media-4node-shape-t_5cb98093.md §4 F3 + media-serving.md §5
+# rule 4: a ``kind: image|video`` unit is a SGLang-Diffusion server — it has
+# NO token stream, so a chat-completions probe against its port is
+# meaningless BY DESIGN and must never be sent. Its liveness probe is
+# GET /v1/models reachability ONLY. Wedge remediation for a media unit is a
+# relaunch of that unit (recover_engine_wedge's generic stop+up), nothing
+# more; in-flight media jobs die with it (accepted M0 §2/§3 semantics).
+# Strike math is per-unit (``_engine_wedge_units`` keyed by unit id) — a
+# media unit's streak is its own, never coupled to chat-family strikes.
+MEDIA_UNIT_KINDS = ("image", "video")
+
+# Wall-clock bound for the media reachability GET. Deliberately short: the
+# probe requests no generation, so any legitimate answer is a fast HTTP
+# round-trip. Kept below ENGINE_WEDGE_TIMEOUT so a media unit never costs a
+# tick more than a chat unit.
+ENGINE_WEDGE_MEDIA_TIMEOUT = int(
+    os.environ.get("HSCC_ENGINE_WEDGE_MEDIA_TIMEOUT", "5"))
+
+
+def _is_media_unit(u):
+    """True iff the serving.json unit record declares a media kind.
+
+    Chat units omit ``kind`` (the byte-identity convention from
+    template_intent.to_dict — every pre-media unit round-trips unchanged),
+    so absent ≠ suspicious: it means chat. Only the exact media vocabulary
+    routes to the media probe.
+    """
+    return (u.get("kind") or "chat") in MEDIA_UNIT_KINDS
+
+
+def _probe_unit_models(node, port, timeout=None):
+    """GET a unit's own /v1/models — the media liveness probe, never raises.
+
+    Returns ``{"ok": bool, "status": int|None, "error": str}`` with the
+    three shapes check_engine_wedge's media branch distinguishes:
+      * ok                      — HTTP 2xx + a parseable JSON body (the
+                                  OpenAI-compatible surface the design names)
+      * error "down"            — connection REFUSED/unreachable: nothing is
+                                  listening. That is the F1 failure class
+                                  (generic keepalive/self-heal relaunch), not
+                                  a wedge — not this stream's job.
+      * error "wedged"          — HTTP did not answer correctly: timeout,
+                                  mid-request reset, HTTP error status, or
+                                  an unparseable body. Process up, HTTP not
+                                  answering — the F3 shape.
+    """
+    import urllib.request
+    import urllib.error
+    import socket
+    import errno
+
+    timeout = float(timeout or ENGINE_WEDGE_MEDIA_TIMEOUT)
+    url = "http://%s:%s/v1/models" % (node, port)
+    try:
+        try:
+            with urllib.request.urlopen(
+                    urllib.request.Request(url), timeout=timeout) as resp:
+                status = resp.status
+                body = resp.read()
+        except urllib.error.HTTPError as e:
+            # The HTTP layer ANSWERED with an error status — a listening
+            # process behaving wrongly is the F3 shape, not an absent one.
+            return {"ok": False, "status": e.code, "error": "wedged"}
+        try:
+            json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:
+            return {"ok": False, "status": status, "error": "wedged"}
+        return {"ok": True, "status": status, "error": ""}
+    except (socket.timeout, ConnectionResetError, BrokenPipeError) as e:
+        return {"ok": False, "status": None, "error": "wedged"}
+    except urllib.error.URLError as e:
+        reason = getattr(e, "reason", None)
+        if isinstance(reason, socket.timeout):
+            return {"ok": False, "status": None, "error": "wedged"}
+        if isinstance(reason, ConnectionRefusedError) or (
+                isinstance(reason, OSError)
+                and getattr(reason, "errno", None)
+                in (errno.ECONNREFUSED, errno.EHOSTUNREACH,
+                    errno.ENETUNREACH)):
+            return {"ok": False, "status": None, "error": "down"}
+        # Unparseable/unknown transport failure: assume the process may be
+        # up and the request died — wedge shape, so the debounce + relaunch
+        # path (never more than a restart of THAT unit) applies.
+        return {"ok": False, "status": None, "error": "wedged"}
+    except Exception:
+        return {"ok": False, "status": None, "error": "wedged"}
+
+
 def _unit_busy(node, port):
     """Busy signal for a unit via its vLLM /metrics endpoint.
 
@@ -8033,6 +8122,12 @@ def check_engine_wedge():
         flags the stream stale nor fails it during a deliberate teardown.
       * unit still loading (unseen within the load grace) => report "loading",
         not a wedge candidate.
+      * media units (``kind: image|video`` in serving.json) => probed with
+        GET /v1/models reachability ONLY (F3, media-serving.md §5 rule 4):
+        the streaming chat-completions path never runs against a diffusion
+        port. Unanswered reachability on the debounced streak IS the media
+        wedge signal; a refused connection is "down" (generic path), not a
+        wedge. Remediation stays recover.py's relaunch of that one unit.
       * never alert on a single slow response => consecutive-failure debounce
         (``ENGINE_WEDGE_THRESHOLD``).
       * LOAD-AWARE verdict: a probe that answers 200 with ZERO tokens is
@@ -8108,6 +8203,57 @@ def check_engine_wedge():
         if now_wall - st["first_seen"] < ENGINE_WEDGE_LOAD_GRACE:
             loading.append({"unit": label, "node": node, "port": port,
                             "status": "loading"})
+            continue
+
+        # ── media units: GET /v1/models reachability ONLY (F3, t_f0f93e87) ─
+        # A diffusion server has no token stream; the streaming-chat probe
+        # below is meaningless against this port and must never be sent
+        # (media-serving.md §5 rule 4). No /metrics busy-signal corroboration
+        # either — that is vLLM's surface, not the diffusion server's; the
+        # reachability answer IS the whole truth for this unit. Streaks stay
+        # per-unit (this unit's own ``st``): a media strike is never a chat
+        # strike. The cross-process probe SHARE path is skipped on purpose —
+        # it exists to stop duplicate GENERATION probes at one engine; a GET
+        # /v1/models is a plain cheap read and re-probing it costs nothing.
+        if _is_media_unit(u):
+            kind = u.get("kind")
+            mprobe = _probe_unit_models(node, port)
+            if mprobe["ok"]:
+                st["consecutive_failures"] = 0
+                st["inconclusive"] = 0
+                st["last_success"] = now_wall
+                ok_units.append({"unit": label, "node": node, "port": port,
+                                 "status": "ok", "kind": kind,
+                                 "probe": "GET /v1/models"})
+                continue
+            if mprobe["error"] == "down":
+                # Nothing listening (F1): recorded, NOT a wedge — the generic
+                # keepalive/self-heal relaunch owns a dead process, exactly
+                # as for a chat unit, so the escalation never double-fires.
+                st["consecutive_failures"] = 0
+                st["inconclusive"] = 0
+                down.append({"unit": label, "node": node, "port": port,
+                             "status": "down", "kind": kind,
+                             "message": "connection refused/unreachable"})
+                continue
+            st["consecutive_failures"] += 1
+            if st["consecutive_failures"] >= ENGINE_WEDGE_THRESHOLD:
+                stalled_s = (now_wall - st["last_success"]) if st["last_success"] else None
+                wedged.append({
+                    "unit": label, "node": node, "port": port,
+                    "status": "wedged", "kind": kind,
+                    "message": "media unit: GET /v1/models unanswered within "
+                               "%ds on %d consecutive checks (relaunch this "
+                               "unit)" % (ENGINE_WEDGE_MEDIA_TIMEOUT,
+                                          st["consecutive_failures"]),
+                    "last_success": st["last_success"] or None,
+                    "stalled_for_s": round(stalled_s) if stalled_s else None})
+            else:
+                loading.append({"unit": label, "node": node, "port": port,
+                                "status": "checking", "kind": kind,
+                                "consecutive_failures":
+                                    st["consecutive_failures"],
+                                "note": "GET /v1/models unanswered (debouncing)"})
             continue
 
         # Per-unit probe bound: the flat ENGINE_WEDGE_TIMEOUT unless the unit

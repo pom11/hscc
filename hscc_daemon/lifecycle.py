@@ -284,17 +284,26 @@ def _registered_serving_unit(node, port):
 
 
 def _engine_serves(node, port, timeout):
-    """True when the unit on (node, port) streams real generated text.
+    """True when the unit on (node, port) actually SERVES.
 
     THE same streaming probe engine-wedge uses — imported by NAME at call time
     (health does the same lazy dance against lifecycle at import, so a
     module-level import would deadlock on the cycle). A unit whose served model
     cannot be listed falls back to the probe's documented "x" placeholder.
+
+    MEDIA EXCEPTION (F3, t_f0f93e87): when the serving.json unit owning this
+    (node, port) declares ``kind: image|video``, the chat-stream probe is
+    meaningless against a diffusion port and would report a healthy relaunch
+    as a hollow one forever. A media unit is verified SERVED by the same
+    reachability probe the engine_wedge media branch uses: GET /v1/models.
     """
     try:
-        from .health import _probe_unit_generation
+        from .health import _probe_unit_generation, _probe_unit_models
     except ImportError:  # pragma: no cover — defensive, package imports cleanly
         return False
+    unit = _registered_serving_unit(node, port)
+    if unit is not None and (unit.get("kind") or "chat") in ("image", "video"):
+        return bool(_probe_unit_models(node, port, timeout=timeout).get("ok"))
     res = _probe_unit_generation(node, port, timeout=timeout) or {}
     return bool(res.get("ok"))
 
