@@ -1348,3 +1348,114 @@ def test_references_plus_clip_is_one_v2v_request(plugin, fake_server):
     assert body["task_type"] == "V2V"
     assert body["video_url"] == "https://example.org/clip.mp4"
     assert body["reference_url"] == "https://example.org/style.png"
+
+
+# ── MEDIA-09c gap arms (t_11753ae4) ─────────────────────────────────────────
+# The parent card pinned the max 2/1/1 envelope, the image-side count gate
+# and the hybrid keyframe. These close the remaining rows of the same table:
+# each SINGLE non-image kind routing on its own, the per-kind count gates the
+# card asked for ("exceeding max_reference_*" is plural), and a negative
+# control for the harness gate itself. Card law throughout: anything the
+# model does not advertise dies before the wire.
+
+def test_ref2va_video_only_refs_take_the_conditions_route(plugin, fake_server):
+    """reference_video_urls ALONE crosses into the conditions route —
+    _needs_conditions_route fires on any video ref, there is no legacy
+    video slot. The first-frame slot stays empty and the generic clip
+    video_url field (a different door) is never written."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3",
+                     reference_video_urls=["https://example.org/clip.mp4"])
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task"] == "ref2va"
+    assert body["conditions"] == [
+        {"type": "video", "uri": "https://example.org/clip.mp4", "role": "reference"}]
+    assert "reference_url" not in body and "video_url" not in body
+
+
+def test_ref2va_audio_only_ref_takes_the_conditions_route(plugin, fake_server):
+    """An audio reference alone (no image, no end frame): audio has no
+    legacy slot at all, so the route must fire and the entry must be typed
+    `audio` with role `reference` and NO frame_index."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("speak", model="MiniMax-H3",
+                     reference_audio_urls=["https://example.org/voice.wav"])
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task"] == "ref2va"
+    assert body["conditions"] == [
+        {"type": "audio", "uri": "https://example.org/voice.wav", "role": "reference"}]
+    assert "audio_url" not in body, "the refused avatar field never rides along"
+
+
+def test_ref2va_video_refs_beyond_advertised_max_are_refused(plugin, fake_server):
+    """max_reference_videos=1: a 2nd video ref dies at the count gate
+    naming the arg and the cap. The addendum documents no wider video
+    envelope, so nothing may reach the wire."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3",
+                     reference_image_urls=["https://example.org/a.png"],
+                     reference_video_urls=["https://example.org/c1.mp4",
+                                           "https://example.org/c2.mp4"])
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "reference_video_urls" in res["error"] and "at most 1" in res["error"]
+    assert fake_server.create_calls == []
+
+
+def test_ref2va_audio_refs_beyond_advertised_max_are_refused(plugin, fake_server):
+    """max_reference_audios=1: same gate on the audio kind."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("speak", model="MiniMax-H3",
+                     reference_image_urls=["https://example.org/a.png"],
+                     reference_audio_urls=["https://example.org/v1.wav",
+                                           "https://example.org/v2.wav"])
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "reference_audio_urls" in res["error"] and "at most 1" in res["error"]
+    assert fake_server.create_calls == []
+
+
+def test_conditions_pair_gate_rejects_a_malformed_pair():
+    """Negative control for the harness: ``_unknown_conditions`` is the only
+    thing between a wrong ref2va payload and a green test, and a gate that
+    never fires is decoration. Each docs-forbidden shape must trip it —
+    including the two the client currently relies on never producing: an
+    orphan/absent conditions and a frame_index on a reference."""
+    from _video_plugin_harness import _unknown_conditions
+
+    legal = {"task": "ref2va", "conditions":
+             [{"type": "image", "uri": "https://e.org/a.png", "role": "reference"},
+              {"type": "image", "uri": "https://e.org/z.png",
+               "role": "keyframe", "frame_index": -1}]}
+    assert _unknown_conditions(legal) is None, "the legal hybrid pair must pass"
+    assert _unknown_conditions({}) is None, "no pair at all is not this gate's case"
+
+    def _ref(role="reference", **extra):
+        return {"type": "image", "uri": "https://e.org/a.png", "role": role, **extra}
+
+    bad = {
+        "orphan task": {"task": "ref2va"},
+        "orphan conditions": {"conditions": [_ref()]},
+        "unknown task": {"task": "ref99", "conditions": [_ref()]},
+        "conditions not a list": {"task": "ref2va", "conditions": {"uri": "x"}},
+        "condition not an object": {"task": "ref2va", "conditions": ["https://e/a.png"]},
+        "unknown type": {"task": "ref2va", "conditions":
+                         [{"type": "text", "uri": "https://e/a.png", "role": "reference"}]},
+        "unknown role": {"task": "ref2va", "conditions":
+                         [{"type": "image", "uri": "https://e/a.png", "role": "subject"}]},
+        "empty uri": {"task": "ref2va", "conditions":
+                      [{"type": "image", "uri": "", "role": "reference"}]},
+        "frame_index on a reference": {"task": "ref2va", "conditions":
+                                       [_ref(frame_index=0)]},
+        "keyframe without frame_index": {"task": "ref2va", "conditions": [_ref("keyframe")]},
+        "keyframe index outside 0/-1": {"task": "ref2va", "conditions":
+                                        [_ref("keyframe", frame_index=2)]},
+        "ref2va with keyframes only": {"task": "ref2va", "conditions":
+                                       [_ref("keyframe", frame_index=0)]},
+        "fl2va carrying a reference": {"task": "fl2va", "conditions": [_ref()]},
+        "t2va carrying conditions": {"task": "t2va", "conditions": [_ref()]},
+        "two task planes in one body": {"task": "ref2va", "task_type": "V2V",
+                                        "conditions": [_ref()]},
+    }
+    for name, body in bad.items():
+        assert _unknown_conditions(body), f"{name}: the strict gate let it through"
