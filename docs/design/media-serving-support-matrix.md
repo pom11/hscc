@@ -297,6 +297,49 @@ cap) or an upstream integration that does not exist yet (LongCat-Video
 continuation, F2V pipeline). Nothing about that is a GB10 hardware limit —
 128 GB unified is not the constraint for any row above (§C5 + vendor numbers).
 
+## 4.1 EXTEND (`task_type=f2v`) — tracked, not implemented (t_008d5848)
+
+The decision for the *extend* path, written down so the next implementer
+does not re-research it:
+
+1. **The enum and wire semantics are a done deal.** `F2V` is a first-class
+   `task_type` in the SGLang Diffusion server API — "F2V denotes video-prefix
+   conditioning" (§1) — i.e. continue an existing clip. It shares the `V2V`
+   wire family: source clip via `video_reference` (multipart upload),
+   `video_url` or `video_path`, per
+   `python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py`.
+   Unsupported task or missing conditioning is the server's HTTP 400;
+   discovery is per-model via `supported_task_types` on `GET /v1/models`.
+2. **No implementing pipeline exists.** No pipeline in SGLang Diffusion
+   `multimodal_gen` was found that implements `F2V`. The server accepts the
+   shape; nothing behind it fulfils it. The gap is pipeline-side (and
+   model-side), never wire-side.
+3. **Closest model-native candidate: LongCat-Video** (Meituan, 13.6B, **MIT**
+   weights — §2 row): native video-continuation (multi-condition-frame,
+   minutes-long rollouts) is exactly the extend task. **No server
+   integration** — no SGLang/vLLM-Omni/diffusers pipeline found, so it is
+   not servable on our units today.
+4. **Recommendation: track upstream SGLang Diffusion releases for an `F2V`
+   pipeline; do NOT stub an implementation.** A client-side stub would
+   render a fresh T2V clip and pass it off as a continuation — a silently
+   wrong answer, which the pin test below exists to prevent. Re-check on
+   each SGLang Diffusion release note: an `F2V`-implementing pipeline, or a
+   LongCat-Video pipeline landing in `multimodal_gen`.
+5. **CI knows the path is expected-but-skipped.**
+   `hscc_daemon/tests/test_video_f2v_extend_expected_but_skipped.py` (listed
+   in `.github/scripts/leg_split.py`, `hscc_daemon` leg) pins the contract:
+   no `task_type` — and specifically never `f2v` — reaches the wire from the
+   `openai_compat` provider, extend-shaped inputs (`video_url`,
+   `video_reference`, `video_path`) are dropped, not forwarded, and the
+   capability surface keeps `video` out of `modalities`. It is a *passing*
+   assertion that the gap still holds, not a `skip()` that hides drift. When
+   it reddens, the real work is §4 MEDIA-09b's mapping (per-model
+   capabilities + a genuine pipeline), and this file is deleted.
+
+Until then the honest user-facing answer to "extend this clip" is: the
+provider renders a new clip; continuation is not supported by any served
+model. Say so rather than let the task quietly mean something else.
+
 ## 5. UNVERIFIED flags added by this addendum
 
 1. **Nothing video here ran on GB10/sm_121.** Every memory/time figure is the
