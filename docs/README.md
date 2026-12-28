@@ -46,6 +46,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/WHY.md` — why HSCC exists: the gaps stock Hermes leaves open (cluster control, role roster, review dispatch, autonomy, bootstrap) against what HSCC adds, plus a worked end-to-end example. Linked from the root README. **live**
 - `docs/COMPAT-7.30.md` — compat audit of hermes-agent upstream v2026.7.30 (v0.19.1) vs the HSCC fork+patches (patches 0001–0006). **superseded** by `docs/audits/NOTES_t_507108a7.md` (patches re-carried onto v2026.9.11); the live pins live in `hscc-bootstrap/runtime-versions.json`. **record**
 - `docs/hermes-017-new-features.md` — feature digest of hermes-agent 0.17.0 (kanban lifecycle hooks etc.) as adopted by HSCC. **superseded** by later runtime bumps (pin is v2026.9.24 per `hscc-bootstrap/runtime-versions.json`). **record**
+- `docs/hermes-features-01-tool-permissions.md` — HERMES FEATURES 01 (t_173988a7): whether Hermes v1.1.1 per-tool `approvals.tools` allow/ask/deny rules can enforce fleet rules without relying on agent memory — rule grammar and invariants, the four fleet-rule recipes (BC env, cluster-tools-for-two-profiles, no-mail/Teams, sandbox-publish), kanban-worker refusal behaviour (instant `BLOCKED:`, no hang), the terminal walk-around ceiling, and a scratch-HERMES_HOME proof. **live**
 - `docs/hermes-plugins-v1.3.0-readiness.md` — register of every Hermes-internal import in the shipped plugins vs the `hermes_sdk` surface at the v1.1.1 pin (live-probed), which patches could become plugins, and one proposed card per plugin. Pinned by `hscc_daemon/tests/test_plugin_internals_register.py`. **active**
 - `docs/UPSTREAM-kanban-wake-once-gate.md` — upstream proposal (t_f26d89c0): make one kanban event wake its recipient once across the two emitters — the hermes root cause (`uuid4` wake identity), the board-DB wake claim, and what `orch_waker` retires when it lands. **live** (pending upstream decision)
 - `docs/RELEASE-PLAN-hermes-1.0-deps.md` — release plan (review artifact, not executed): cut the shared runtime from `v0.23.0` + the seven-commit HSCC patch set onto upstream `v1.0.2` (the 2026-12-04 MCP registration-drift reconcile), safe pattern — venv moved ASIDE with `mv`, never `rm`; `apply_patches`; `ensure_memori_sdk.py --apply` on every env; dispatch caps 10/3 re-checked live; autodown stays disabled. Carries the exact inverse rollback, the cold-MCP acceptance check, and the six memori-line PRs (#932–#937) in scope. **live** (t_2fca5602)
@@ -131,6 +132,12 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   with the post-boot, recovery and API paths that call it), why there is no
   `--include-paused`, the span rules, the orchestrator-model refusal, and how the
   daemon keeps a past `--until` as a timer. **live**
+- `docs/orchestrator-playbook.md` — the per-orchestrator `PLAYBOOK.md`: where it
+  lives (the profile home, never the repo), the create-once law (a later run
+  answers `kept` and leaves an edited file byte-identical), the
+  `created`/`kept`/`failed:<why>` report token on the profile step, the
+  `hscc-roles/playbook-template.md` seed with its 11 headings, and why the
+  Branch line ships as `fill in`. **live** (t_35bb94b4)
 - `docs/ops/orch-waker.md` — the built-in orchestrator waker: the eight wake-worthy
   events, batch/debounce/rate rules, skip rules, `~/.hscc/orch_waker.json` config,
   `hscc orch waker status|enable|disable` verbs, state + audit schemas, the doctor
