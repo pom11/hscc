@@ -248,6 +248,19 @@ def _to_obj(d):
     return d
 
 
+class _ForceMultipartDict(dict):
+    """Mirror of openai._base_client.ForceMultipartDict (measured 2.54.0):
+    an EMPTY dict that is truthy. httpx chooses multipart off the
+    truthiness of ``files``, and the real ``_build_request`` swaps in this
+    when a caller forced multipart/form-data with no file — which is why
+    ``videos.create()`` is ALWAYS multipart, file or no file (t_11753ae4).
+    Anything that wants the form transport without a file part passes this.
+    """
+
+    def __bool__(self):
+        return True
+
+
 # ── the fake server (SGLang-Diffusion-shaped /v1/videos) ────────────────────
 
 class FakeSGLang:
@@ -451,8 +464,24 @@ def _make_openai_stub():
             if not isinstance(cast_to, type):
                 raise AssertionError("fake OpenAI.post expects a cast_to type")
             headers = {"Authorization": f"Bearer {self.api_key}"}
-            r = self._client.post(self.base_url + path, headers=headers,
-                                  data=body or {}, files=files)
+            # Transport mirrors the real _build_request's two branches
+            # (measured 2.54.0, t_66a388b7): a forced multipart Content-Type
+            # (or any file) turns body into form fields with httpx
+            # regenerating the header WITH the boundary; with neither, body
+            # goes out as application/json verbatim — the branch
+            # _create_json rides. The real client also swaps a falsy files
+            # for a truthy ForceMultipartDict under the forced header;
+            # mirror that so a forced-header post with no file is still
+            # multipart here, never the urlencoded shape the real client
+            # can never send.
+            forced = options == {"headers": {"Content-Type": "multipart/form-data"}}
+            if forced or files:
+                r = self._client.post(self.base_url + path, headers=headers,
+                                      data=body or {},
+                                      files=files or _ForceMultipartDict())
+            else:
+                r = self._client.post(self.base_url + path, headers=headers,
+                                      json=body or {})
             if r.status_code >= 400:
                 raise _HttpError(r.status_code, r.text[:200])
             r.raise_for_status()

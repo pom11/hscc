@@ -273,19 +273,6 @@ def test_real_sdk_scalar_extra_body_stays_one_form_field(real_plugin, real_fake_
         assert raw.count(scalar) == 1, f"{scalar!r} must be ONE field, not exploded"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="t_11753ae4 FINDING: the ref2va route is green only in the stub. "
-           "The stub's create() posts JSON when input_reference is None "
-           "(_video_plugin_harness._Videos.create: `json=data`), but the real "
-           "videos.create() ALWAYS forces multipart, and the SDK's multipart "
-           "encoder explodes a list-of-objects into repeated `conditions[]["
-           "<key>]` form fields grouped per key. The pinned server declares no "
-           "such field: the real request 400s. Fix = ship the pair so the "
-           "server reads the docs shape, and make the stub faithful to the "
-           "real create() (always multipart) so this class cannot recur. "
-           "Delete this marker when it goes green.",
-)
 def test_real_sdk_ref2va_conditions_reach_the_server(real_plugin, real_fake_server):
     """MEDIA-09c against the REAL SDK: the max declared envelope (2 images +
     1 video + 1 audio) plus the -1 keyframe must reach the server as the
@@ -293,7 +280,10 @@ def test_real_sdk_ref2va_conditions_reach_the_server(real_plugin, real_fake_serv
     exactly as the 90 stubbed cases assert it does over JSON.
 
     This is the arm the parent card's e2e leg never had, and the reason the
-    route shipped green without ever having been put on a real wire."""
+    route shipped green without ever having been put on a real wire.
+    t_66a388b7 fixed the route: the pair now ships as the docs §4 JSON
+    create via _create_json, and this arm is what that fix turns green —
+    the strict xfail pin was deleted at the green, per the pin's rule."""
     from _video_plugin_harness import _unknown_conditions
 
     p = real_plugin.OpenAICompatVideoGenProvider()

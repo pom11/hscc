@@ -347,9 +347,20 @@ def _size_for(resolution: Optional[str], aspect_ratio: Optional[str]) -> Optiona
 # — NOT a ``{reference_images: [...], ...}`` dict; the decomposer shorthand
 # on the card does not exist server-side, the docs list is law. Both fields
 # are MINIMAX request fields, forwarded only when the active model declares
-# them, i.e. they ride the model-specific channel (matrix §1): ``extra_body``
-# on this client, and they are NOT the generic ``task_type`` enum — the
+# them (matrix §1), and they are NOT the generic ``task_type`` enum — the
 # 09a/09b task_type/last_frame_url emitters never co-fire with them.
+#
+# Transport (t_66a388b7): every §4 example is a JSON request —
+# ``curl -X POST /v1/videos -H "Content-Type: application/json" -d
+# '{"task": "ref2va", "conditions": [ … a real list … ]}'`` — so the pair
+# ships as a JSON body through ``_create_json``, NOT through
+# ``videos.create``: create() forces ``Content-Type: multipart/form-data``
+# unconditionally (openai/resources/videos.py:122) and its encoder
+# ``_serialize_multipartform`` explodes a list-of-objects into repeated
+# ``conditions[][<key>]`` flat fields (measured on 2.54.0) — names the
+# pinned server declares on no surface, so the pair would 400 before the
+# H3 pipeline ever reads it. Scalars (seed, negative_prompt) survive
+# either transport, which is why 09a/09b rode extra_body untouched.
 # The docs are explicit that H3 does not lower the generic
 # ``video_path``/``video_url``/``video_reference`` fields into reference
 # conditions — the clip door and the conditions route are two different
@@ -425,6 +436,40 @@ def _upload_clip(client: Any, call_kwargs: Dict[str, Any], clip_bytes: bytes) ->
                                     call_kwargs["input_reference"], "image/png")
     return client.post("/videos", cast_to=Video, body=body, files=files,
                        options={"headers": {"Content-Type": "multipart/form-data"}})
+
+
+def _create_json(client: Any, call_kwargs: Dict[str, Any]) -> Any:
+    """Submit the create the SDK's ``videos.create`` cannot *encode*: the
+    MiniMax ``task``/``conditions`` pair, a list-of-objects the docs request
+    as JSON (module header: every §4 example is
+    ``-H "Content-Type: application/json"`` with a real conditions list).
+
+    This is the inverse door of ``_upload_clip``: that one exists because
+    create() has no parameter for a clip FILE; this one exists because
+    create() has no non-multipart transport, and its multipart serializer
+    ``_serialize_multipartform`` explodes a list-of-objects into repeated
+    ``conditions[][type]``-style fields the pinned server reads nowhere
+    (t_11753ae4, measured 400 on 2.54.0). Mirrors the SDK's OWN JSON
+    branch instead of inventing one: ``client.post`` WITHOUT the forced
+    multipart header leaves ``_base_client`` to send body as
+    ``application/json`` verbatim — same client (base_url, bearer key,
+    keepalive http_client), same ``/videos`` path, same ``cast_to=Video``.
+    client.post has no extra_body option, so extra_body merges into body —
+    the _upload_clip precedent, identical flatten-top-level outcome.
+
+    No file part can ride a JSON body. ``input_reference`` here is
+    unreachable — the 09 combination law refuses ``image_url`` beside any
+    reference list, and this route fires only on the lists — so it raises
+    (refuse, never drop, the ABC contract) rather than strip.
+    """
+    from openai.types.video import Video
+
+    if call_kwargs.get("input_reference") is not None:
+        raise ValueError("a JSON create carries no file part")
+    body = {k: v for k, v in call_kwargs.items()
+            if k not in ("extra_body", "input_reference")}
+    body.update(call_kwargs.get("extra_body") or {})
+    return client.post("/videos", cast_to=Video, body=body)
 
 
 def _config_block() -> Dict[str, Any]:
@@ -985,6 +1030,12 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                     # Clip FILE route — the only shape videos.create cannot
                     # take on 2.54.0 (see _upload_clip).
                     job = _upload_clip(client, call_kwargs, clip_upload)
+                elif conds is not None:
+                    # ref2va route — the shape create() cannot ENCODE: it
+                    # forces multipart and explodes the task/conditions
+                    # pair into form names the pinned server has nowhere
+                    # to read (t_66a388b7). Ship the docs §4 JSON request.
+                    job = _create_json(client, call_kwargs)
                 else:
                     job = client.videos.create(**call_kwargs)
                 # Poll until terminal — ruling Q5: no client deadline. The ONLY
