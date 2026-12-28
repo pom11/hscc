@@ -56,6 +56,14 @@ _WAITS_VALUE_RE = re.compile(r"^(?P<board>[^\s/]+)/(?P<task>[^\s/]+)$")
 
 _USES_MODE_HINT = "expected '<resource> (write)' or '<resource> (read)'"
 
+#: Status(es) of a wait target that release the wait (design part 3:
+#: "`Waits for:` holds a ready card until the named card is done",
+#: NESTED 06 t_c097bd82; NESTED 11b point 1: a card archived AFTER
+#: completion is done-and-tidied — "archived" with completed_at set
+#: releases too). Every other answer, including a target that merely
+#: EXISTS, holds the waiting card.
+WAIT_DONE = "done"
+
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -170,10 +178,12 @@ def _is_declaration(raw: str) -> bool:
 
 
 def declares_text(body: str) -> bool:
-    """Does this body carry (possibly broken) declaration lines?
+    """Does this body carry declaration lines — valid or broken?
 
-    The gate's fail-direction probe: a body whose lines cannot parse still
-    DECLARES — such a card must be held, never treated as ordinary.
+    The gate's fast-path predicate and fail-direction probe: a label at
+    line start participates, whether or not its value parses (a body whose
+    lines cannot parse still DECLARES and must be held, never treated as
+    ordinary); a mid-sentence ``uses:`` stays prose.
     """
     return any(_is_declaration(raw) for raw in body.splitlines())
 
@@ -204,9 +214,18 @@ def lint_card_lines(
       the card omits ``Effort:`` (design: it "may be left out when the board
       belongs to exactly one effort"). The CALLER decides which effort that
       is; this function only applies it.
-    * ``resolve`` — ``card_status(wait_ref) -> str | None`` for each wait
-      target: any live state (``"ready"``, ``"running"``…) passes;
-      ``"archived"`` / ``None`` (missing) hold with that reason. With NO
+    * ``resolve`` — ``target(wait_ref) -> str | dict | None`` for each wait
+      target: a bare status, or the target RECORD (``{"status",
+      "completed_at", ...}`` — what the gate's get_running actually reads);
+      ``None`` = missing. ``"done"`` releases, and so does ``"archived"``
+      WITH ``completed_at`` set (NESTED 11b point 1: the fleet archives
+      finished cards routinely); every other live status holds NAMING that
+      status, and an archived target WITHOUT completed_at holds as
+      archived-UNFINISHED. A resolver that RAISES — unreadable board,
+      unregistered
+      ref — yields a per-ref "cannot be verified" reason naming the ref
+      and the fault: an unresolvable wait is a named fail-closed hold,
+      never a pass, and never an exception out of lint. With NO
       resolver wired, a declared wait CANNOT be verified — fail-closed.
 
     Never raises: a malformed body is reported as a reason.
@@ -245,15 +264,45 @@ def lint_card_lines(
                 f"line {w.line}: Waits for: {w.qualified} — "
                 "card status cannot be verified (no resolver wired)")
             continue
-        status = resolve(w)
+        try:
+            target = resolve(w)
+        except Exception as exc:                                # noqa: BLE001
+            # Unresolvable ref = named fail-closed hold (NESTED 06): the
+            # resolver reads live boards; a fault is an ANSWER ("not
+            # knowable"), never something lint may leak or pass over.
+            reasons.append(
+                f"line {w.line}: Waits for: {w.qualified} — "
+                f"card {w.qualified} cannot be verified "
+                f"({type(exc).__name__}: {exc})")
+            continue
+        # A resolver may answer a bare status (the NESTED 06 shape) or the
+        # TARGET RECORD — what the gate's get_running actually reads. The
+        # record adds the ONE signal a bare status lacks: completed_at.
+        if isinstance(target, Mapping):
+            status = target.get("status")
+            completed_at = target.get("completed_at")
+        else:
+            status, completed_at = target, None
         if status is None:
             reasons.append(
                 f"line {w.line}: Waits for: {w.qualified} — "
                 f"card {w.qualified} is missing")
+        elif status == WAIT_DONE or (status == "archived" and completed_at):
+            # FINISHED either way: 'done', or archived AFTER completion — the
+            # fleet archives finished cards routinely (NESTED 11b point 1);
+            # a waiter on one has waited for nothing.
+            pass
         elif status == "archived":
             reasons.append(
                 f"line {w.line}: Waits for: {w.qualified} — "
-                f"card {w.qualified} is archived")
+                f"card {w.qualified} was archived unfinished "
+                f"(status 'archived', no completed_at)")
+        else:
+            # "holds a ready card until the named card is done" — the
+            # wait's own status names the hold.
+            reasons.append(
+                f"line {w.line}: Waits for: {w.qualified} — "
+                f"card {w.qualified} is not done (status '{status}')")
 
     return reasons
 

@@ -53,6 +53,12 @@ PERIODIC_INTERVALS = {
     # post-crash recovery tolerates minutes, not seconds (fast per-repair
     # healing stays with engine-wedge recovery / check_workers).
     "post_boot": 180,
+    # NESTED 11b (points 3+6, t_84d79606): the nested-projects watch — the
+    # 6 h gate-hold alert (hold_alerts finally HAS a caller) and the brief
+    # sweep for cards that entered an effort. 60 s matches the tick's own
+    # HOLD_MIN_S throttle floor; each pass is a handful of read-only board
+    # queries and a watermark skip on top.
+    "project_watch": 60,
     # t_2b34b5c7 (orch-waker W3): the built-in orchestrator waker tick
     # (check_orch_waker -> orch_waker.waker_tick -> run_tick). 30 s matches
     # the stopgap's POLL_S and orch_waker.CONFIG_DEFAULTS["poll_s"]; the
@@ -864,6 +870,7 @@ def run_daemon_loop():
     from . import orch_waker
     from . import main_wakeups
     from . import kanban_pause
+    from . import project_watch
     from . import env_republish
     from . import node_pause_exec
     from . import gateway_leak
@@ -971,6 +978,11 @@ def run_daemon_loop():
         # thread machinery as every stream; the tick never raises and stamps
         # state/main_wakeups.json on every path (including all-disabled).
         "main_wakeups": main_wakeups.check_main_wakeups,
+        # NESTED 11b (t_84d79606): nested-projects watch (gate-hold alerts
+        # + effort briefs). Same supervised thread as every stream above;
+        # the tick never raises and stamps state/project_watch.json on
+        # every path, faults named inside it.
+        "project_watch": project_watch.check_project_watch,
         # GAP-F-4 (t_51931733): the paused-board enforcer's check body. Same
         # machinery as every stream above: its own supervised
         # _run_supervised_periodic thread (error isolation + respawn), and its

@@ -249,3 +249,17 @@ def register(ctx) -> None:
             ctx.register_hook("transform_tool_result", budget_watch.on_transform_tool_result)
         except Exception:
             pass
+    # NESTED 05 (t_950d9f54): the one-writer dispatch gate, registered on the
+    # carrier 0021 surface. UNPATCHED hermes = no kanban_dispatch_gate module
+    # = nothing registered = dispatch unchanged (the 0021 no-hook law is
+    # already pinned hermetically upstream, so a plain ImportError here is
+    # the DESIGNED no-op, not a swallowed fault — unlike the hooks above,
+    # this import is the only thing that can fail and it is expected to).
+    # The gate body returns None FAST for non-declaring cards, so ordinary
+    # cards start as today on a patched host too.
+    try:
+        from hermes_cli.kanban_dispatch_gate import register_dispatch_gate  # noqa: PLC0415
+        from .dispatch_gate import build_default_gate                       # noqa: PLC0415
+        register_dispatch_gate(build_default_gate().hook())
+    except ImportError:
+        pass

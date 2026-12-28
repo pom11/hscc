@@ -266,8 +266,10 @@ def test_lint_clean_design_card():
         "Uses: staging (write)\n"
         "Waits for: shop-api/t_1234abcd\n"
     )
+    # NESTED 06 tightened this pin: a wait is satisfied by "done" only —
+    # a target merely "ready" means the card is NOT yet done waiting.
     reasons = card_lines.lint_card_lines(
-        d, tree=_tree(), resolve=_resolve("ready"))
+        d, tree=_tree(), resolve=_resolve("done"))
     assert reasons == []
 
 
@@ -367,6 +369,80 @@ def test_lint_surfaces_parse_errors_as_reasons_never_raises():
 
 
 # --------------------------------------------------------------------------- #
+# 3b. Waits — NESTED 06 (t_c097bd82): only DONE releases a wait
+# --------------------------------------------------------------------------- #
+#
+# Design part 3: "Waits for: holds a ready card until the named card is
+# done. A waited-for card that is archived or missing holds with that
+# reason." NESTED 03's resolver contract — ANY live state passes — verified
+# only that the ref resolves to something; a card released while its target
+# is merely "ready" starts before the thing it waits for has happened.
+# NESTED 06 makes the wait's own status answer the question: "done" is the
+# only release, every other status holds NAMING that status.
+#
+# Second law, same task: an UNRESOLVABLE ref is a named fail-closed hold.
+# The resolver reads real boards (the gate injects it); a ref whose board
+# cannot be read must hold the waiting card with a reason naming the ref
+# and the fault — lint never leaks the resolver's exception, and never
+# passes a wait it could not read.
+
+def test_lint_wait_target_done_is_clean():
+    d = card_lines.parse_card_lines("Waits for: shop-api/t_1234abcd\n")
+    assert card_lines.lint_card_lines(d, resolve=_resolve("done")) == []
+
+
+@pytest.mark.parametrize("status", [
+    "todo", "ready", "claimed", "running", "blocked", "review", "triage"])
+def test_lint_wait_target_not_done_holds_naming_the_status(status):
+    d = card_lines.parse_card_lines("Waits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(d, resolve=_resolve(status))
+    assert len(reasons) == 1
+    assert "not done" in reasons[0]
+    assert f"'{status}'" in reasons[0]          # the status itself is named
+    assert "line 1" in reasons[0]
+    assert "Waits for: shop-api/t_1234abcd" in reasons[0]
+
+
+def test_lint_wait_resolver_fault_holds_named_fail_closed():
+    def resolver(ref):
+        raise RuntimeError("board 'ghost' is not registered")
+    d = card_lines.parse_card_lines("Waits for: ghost/t_9\n")
+    reasons = card_lines.lint_card_lines(d, resolve=resolver)
+    assert len(reasons) == 1
+    assert "ghost/t_9" in reasons[0]
+    assert "cannot be verified" in reasons[0]
+    assert "board 'ghost' is not registered" in reasons[0]
+
+
+def test_lint_text_wait_resolver_fault_never_raises():
+    # The gate-facing entry point: a raising board read is a REASON, not a
+    # crash — the 0021 boundary's fail-closed law needs lint to be total.
+    def resolver(ref):
+        raise OSError("unreadable board db")
+    reasons = card_lines.lint_card_lines_text(
+        "Waits for: ghost/t_9\n", resolve=resolver)
+    assert len(reasons) == 1
+    assert "ghost/t_9" in reasons[0]
+    assert "unreadable board db" in reasons[0]
+
+
+def test_lint_wait_resolver_fault_is_per_ref_not_whole_card():
+    # One unreadable board must not swallow the other refs' answers:
+    # every wait gets its own verdict (the card is still held — by ALL
+    # of its reasons, not a single blanket fault).
+    def resolver(ref):
+        if ref.board == "ghost":
+            raise RuntimeError("board 'ghost' is not registered")
+        return "done"
+    d = card_lines.parse_card_lines(
+        "Waits for: ghost/t_9\n"
+        "Waits for: shop-api/t_done\n")
+    reasons = card_lines.lint_card_lines(d, resolve=resolver)
+    assert len(reasons) == 1
+    assert "ghost/t_9" in reasons[0]
+
+
+# --------------------------------------------------------------------------- #
 # 4. Wait cycles across cards are reported
 # --------------------------------------------------------------------------- #
 
@@ -450,3 +526,57 @@ def test_parse_never_rewrites_the_input():
     body = "Effort: checkout\nUses: staging (write)\n"
     card_lines.parse_card_lines(body)
     assert body == "Effort: checkout\nUses: staging (write)\n"
+
+
+# --------------------------------------------------------------------------- #
+# NESTED 11b point 1 — archived FINISHED releases; archived UNFINISHED holds
+#
+# Finished cards get archived all the time (~290 archived cards on the fleet
+# boards carry completed_at). A resolver that answers the TARGET RECORD
+# ({"status", "completed_at", ...} — what gate.get_running actually reads)
+# releases the wait on status "done" OR on "archived" with completed_at set;
+# an archived target WITHOUT completed_at holds with a text saying it was
+# archived unfinished. A bare status string keeps its old meaning (the
+# NESTED 06 law) — a record merely adds the completed_at signal.
+# --------------------------------------------------------------------------- #
+
+def _rec(status, completed_at=None):
+    return lambda ref: {"status": status, "completed_at": completed_at,
+                        "worker_pid": None, "fingerprint": None}
+
+
+def test_waits_archived_finished_record_releases():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("archived", 1798000000))
+    assert reasons == []
+
+
+def test_waits_archived_unfinished_record_holds_naming_unfinished():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("archived", None))
+    assert len(reasons) == 1
+    assert "archived" in reasons[0] and "unfinished" in reasons[0]
+    assert "shop-api/t_1234abcd" in reasons[0]
+
+
+def test_waits_done_record_releases_and_other_statuses_still_hold():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    assert card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("done")) == []
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("running", 1798000000))
+    assert len(reasons) == 1
+    assert "not done" in reasons[0] and "'running'" in reasons[0]
+
+
+def test_waits_record_missing_target_holds_missing():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=lambda ref: None)
+    assert len(reasons) == 1 and "missing" in reasons[0]

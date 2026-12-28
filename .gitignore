@@ -103,3 +103,7 @@ wt/
 *.sqlite3-wal
 *.sqlite3-shm
 *.sqlite3-journal
+
+# Generated lockfiles: hscc-project/uv.lock keeps reappearing in PRs (third
+# time on PR 1149) — a local uv resolve is not a reviewable artifact.
+hscc-project/uv.lock

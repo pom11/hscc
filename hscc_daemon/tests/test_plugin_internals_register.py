@@ -36,6 +36,14 @@ PLUGIN_FILES = ("kanban_seal.py", "spawn_guard.py")
 # Measured against origin/main and re-verified against the Hermes v1.1.1 tag;
 # semantics of every row are in the doc table.
 REGISTER: dict[str, tuple[str, ...]] = {
+    "hscc-cluster/__init__.py": (
+        # 0021 carrier (NESTED 05): registers the dispatch gate hook at
+        # plugin load; the module is our patch, the import is Hermes-internal.
+        "hermes_cli.kanban_dispatch_gate.register_dispatch_gate",
+    ),
+    "hscc-cluster/dispatch_gate.py": (
+        "hermes_cli.kanban_dispatch_gate",
+    ),
     "hscc-cluster/orch_message.py": ("hermes_cli.profiles.current_profile_name",),
     "hscc-cluster/workflow.py": (
         "hermes_cli.kanban_db",  # `from hermes_cli import kanban_db` x2
