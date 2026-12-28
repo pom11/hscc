@@ -115,3 +115,25 @@ def test_command_never_writes(tmp_path):
     project_cmd.cmd_playbook(_args())
     project_cmd.cmd_playbook(_args(check=True))
     assert (path.stat().st_mtime_ns, path.read_bytes()) == before
+
+
+def test_verb_survives_leg_path_hygiene(tmp_path, capsys, monkeypatch):
+    """t_5ccf3607: the verb's call-time import re-asserts its own seam.
+
+    The module header puts hscc-roles on sys.path at IMPORT time, but this
+    leg is path-hygienic — ``test_project_lifecycle_orch_provision``'s
+    ``_import_flat`` strips that dir back off between cases (and the
+    merge-queue gate proved a playbook case landing after it dies with
+    ModuleNotFoundError). Strip the dir and evict the module first, then
+    the plain verb must still print path + text.
+    """
+    import sys
+
+    roles = str(project_cmd._ROLES_DIR)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != roles])
+    monkeypatch.delitem(sys.modules, "playbook_status", raising=False)
+    path = _seed_playbook(tmp_path)
+    assert project_cmd.cmd_playbook(_args()) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == str(path)
+    assert "# mine" in out
