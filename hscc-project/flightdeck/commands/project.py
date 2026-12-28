@@ -52,6 +52,7 @@ from ..core import session_discovery
 from ..core import bindings
 from ..core import digest as digest_core
 from ..core import tmux_chat
+from ..core import tree as tree_core
 from ._theme import esc, escape, make_console, panel, status_panel, table
 
 # --------------------------------------------------------------------------- #
@@ -240,11 +241,113 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 # --------------------------------------------------------------------------- #
 # remove — registry entry only by default; --purge is the full retirement (W2-5)
+#
+# Tree guard (NESTED 02b): a registry entry the tree points at — a `parents`
+# key or an effort's `uses` — may not vanish silently: the whole tree.yaml
+# becomes unreadable on the next load. `remove`/`remove --purge` name every
+# such link and REFUSE, until --drop-tree-links asks them to drop exactly
+# those references from the tree first (whole document re-validated, saved
+# via core save_tree: backup + atomic replace). The registry file keeps the
+# bytes this command always kept it — guard reads only.
 # --------------------------------------------------------------------------- #
+
+def _tree_file_next_to(reg_path):
+    """tree.yaml sits next to the registry, resolved by core's own law.
+    A non-yaml registry path resolves to ITSELF under resolve_tree_path
+    (released quirk of the tree surface) — read that as 'no tree file'
+    rather than mistaking the registry for one."""
+    tp = tree_core.resolve_tree_path(reg_path)
+    if reg_path is not None and tp == Path(os.path.expanduser(reg_path)):
+        return None
+    return tp
+
+
+def _tree_links_to(name, reg_path):
+    """Read-only. Returns (refs, error): human strings naming every tree
+    reference to registry entry ``name``, or the read error. The schema
+    parse runs WITHOUT registry cross-checks — an unrelated pre-existing
+    mismatch is not this remove's business; a file that will not parse at
+    all is (fail closed)."""
+    tp = _tree_file_next_to(reg_path)
+    if tp is None or not tp.exists():
+        return [], None
+    try:
+        t = tree_core.load_tree(str(tp))
+    except tree_core.TreeError as exc:
+        return [], str(exc)
+    refs = []
+    if name in t.parents:
+        refs.append(f"{name} -> {t.parents[name]} (tree parents link)")
+    for n in t.nodes:
+        if n.uses and name in n.uses:
+            refs.append(f"effort {n.name!r} uses {name!r}")
+    return refs, None
+
+
+def _tree_drop_refs(name, reg_path):
+    """Drop every reference to registry entry ``name`` from the tree file.
+    Validated as a WHOLE document against the registry WITHOUT ``name``,
+    then saved via core's single writer. Returns an error string or None."""
+    tp = _tree_file_next_to(reg_path)
+    if tp is None or not tp.exists():
+        return None
+    try:
+        t = tree_core.load_tree(str(tp))
+    except tree_core.TreeError as exc:
+        return f"cannot read {tp}: {exc}"
+    t.parents.pop(name, None)
+    for n in t.nodes:
+        if n.uses and name in n.uses:
+            n.uses = [u for u in n.uses if u != name]
+    names = [p.name for p in registry.load_registry(reg_path)
+             if p.name != name]
+    try:
+        tree_core.parse_tree(t.to_doc(), names,
+                             source=f"drop {name!r} from the tree")
+    except tree_core.TreeError as exc:
+        return str(exc)
+    try:
+        tree_core.save_tree(t, str(tp))
+    except tree_core.TreeError as exc:
+        return str(exc)
+    return None
+
 
 def cmd_remove(args: argparse.Namespace) -> int:
     name = args.name
     purge = bool(getattr(args, "purge", False))
+    drop = bool(getattr(args, "drop_tree_links", False))
+
+    refs, tree_err = _tree_links_to(name, args.registry)
+    if tree_err is not None:
+        print(f"error: refusing to remove {name!r}: cannot read the project "
+              f"tree: {tree_err} — repair or remove the tree file first",
+              file=sys.stderr)
+        return 2
+    if args.apply:
+        if refs and not drop:
+            print(f"error: refusing to remove {name!r}: the project tree "
+                  "still points at it:", file=sys.stderr)
+            for r in refs:
+                print(f"  {r}", file=sys.stderr)
+            print("pass --drop-tree-links to remove those references too "
+                  "(the tree is re-validated and saved atomically before "
+                  "anything else is touched)", file=sys.stderr)
+            return 2
+        if refs and drop:
+            err = _tree_drop_refs(name, args.registry)
+            if err is not None:
+                print(f"error: refusing to remove {name!r}: cannot clean the "
+                      f"project tree: {err}", file=sys.stderr)
+                return 2
+            for r in refs:
+                print(f"dropped tree reference: {r}")
+    elif refs:
+        # dry-run posture: say it, change nothing.
+        print(f"note: the project tree still points at {name!r}:")
+        for r in refs:
+            print(f"  {r}")
+        print("add --drop-tree-links to remove those references when applying.")
 
     if not purge:
         plan_lines = [
@@ -1290,6 +1393,13 @@ def build_subparser(sub: argparse._SubParsersAction) -> None:
                     help=argparse.SUPPRESS)  # hidden seam for purge tests
     sp.add_argument("--queue-path", dest="queue_path", default=None,
                     help=argparse.SUPPRESS)  # hidden seam for purge tests
+    sp.add_argument("--drop-tree-links", dest="drop_tree_links",
+                    action="store_true",
+                    help="also drop this entry's references from tree.yaml "
+                         "(parents rows and effort uses) before removing — "
+                         "validated as a whole document and saved "
+                         "atomically. Without it, a remove of a linked or "
+                         "used entry is refused.")
     _add_apply(sp)
     sp.set_defaults(func=cmd_remove)
 
