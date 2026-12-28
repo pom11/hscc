@@ -667,6 +667,25 @@ def cmd_status():
     # nothing persists. Renders nothing on a clean fleet.
     _print_self_audit(console, states)
 
+    # NESTED 07: gate-held cards stay `ready`, so no stream row would ever
+    # name them — design demands the hold reason on `hscc status`. Reads the
+    # dispatch_gated plane through gate_holds (the ONE reader); renders
+    # nothing while no board answers a hold, and an honest UNKNOWN line when
+    # a board cannot be read. A broken extra must never take the status
+    # surface down (same silence contract as the wedge block above), EXCEPT
+    # that a failed read is itself the named condition, so faults print.
+    try:
+        from . import gate_holds as _gh
+        _held = _gh.collect_holds(registered_only=True)
+        _lines = _gh.render_holds(_held["holds"], _held["errors"])
+        if _lines:
+            console.print(make_panel(
+                "gate holds (ready, refused)",
+                "\n".join(esc(l) for l in _lines),
+            ))
+    except Exception as e:                                     # noqa: BLE001
+        console.print(f"[warn]gate holds: UNKNOWN (reader failed: {esc(e)})[/warn]")
+
 
 def _print_self_audit(console, states):
     """Named findings for rows that have not verified anything for N passes.

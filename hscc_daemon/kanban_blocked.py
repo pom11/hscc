@@ -477,16 +477,24 @@ def cmd_blocked(rest, json_mode, theme_name=None):
     # Otherwise: list blocked tasks on REGISTERED project boards only.
     result = list_blocked_tasks(registered_only=True)
     tasks = result["tasks"]
+    # NESTED 07: a card the one-writer gate holds stays READY — it would be
+    # invisible here forever. Design: the hold reason is shown in
+    # `hscc kanban blocked`. Read through the same dispatch_gated plane the
+    # 0021 carrier books; never a silent not-started.
+    from . import gate_holds as _gh                            # noqa: PLC0415
+    held = _gh.collect_holds(registered_only=True)
 
     if json_mode:
         print(json.dumps({
             "boards": result["boards"],
             "tasks": tasks,
-            "errors": result["errors"],
+            "errors": result["errors"] + held["errors"],
+            "holds": held["holds"],
         }))
     else:
         console = _console(theme_name)
-        if not tasks and not result["errors"]:
+        if not tasks and not result["errors"] and not held["holds"] \
+                and not held["errors"]:
             console.print(theme.make_status_panel(
                 "no blocked cards on any board",
                 status="ok", title="kanban"))
@@ -513,9 +521,17 @@ def cmd_blocked(rest, json_mode, theme_name=None):
                 table.add_row(theme.esc(t["board"]), theme.esc(t["id"]),
                               theme.esc(kind), theme.esc(age), theme.esc(why))
             console.print(table)
-        if result["errors"]:
+        hold_lines = _gh.render_holds(held["holds"])
+        if hold_lines:
+            print("gate-held cards (ready, refused by the one-writer gate):")
+            for line in hold_lines:
+                # render_holds output is board-DB DATA (reasons can quote
+                # paths); plain print is markup-inert — no Rich in this path.
+                print("  " + line)
+        all_errors = result["errors"] + held["errors"]
+        if all_errors:
             print("\nWarnings (boards not fully scanned):", file=sys.stderr)
-            for e in result["errors"]:
+            for e in all_errors:
                 print(f"  - {e}", file=sys.stderr)
     return 0
 
