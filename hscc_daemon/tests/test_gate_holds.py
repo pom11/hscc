@@ -277,7 +277,6 @@ class TestReviewHolds:
         assert _holds(kb)["holds"] == []
 
     def test_alert_body_names_the_real_status(self):
-        import json
         kb = _FakeKb({})
         conn = _mk_board("b1")
         kb._conns["b1"] = conn
@@ -285,7 +284,123 @@ class TestReviewHolds:
         _gate(conn, "t1", "resource 'x' claimed by other card (other/b2)",
               NOW - 7 * 3600)
         posts = []
-        gh.hold_alerts(kanban_db=kb, now=NOW, alert_fn=posts.append)
+        gh.hold_alerts(kanban_db=kb, now=NOW, alert_fn=posts.append,
+                       recheck=False)             # liveness is point 5's law
         assert len(posts) == 1
         assert "review" in posts[0]["body"]
         assert not posts[0]["body"].startswith("ready")
+
+
+# ---------------------------------------------------------------------------
+# _task/_mk_board gain a body column (the re-ask needs the card body).
+# Existing 5-value inserts are unaffected.
+# ---------------------------------------------------------------------------
+
+def _task_body(conn, tid, body, status="ready"):
+    conn.execute("INSERT INTO tasks (id, title, assignee, status, created_at,"
+                 " body) VALUES (?,?,?,?,?,?)",
+                 (tid, "t", None, status, 100, body))
+
+
+def _mk_board_with_body(slug):
+    """_mk_board + the body column the re-ask reads."""
+    conn = _mk_board(slug)
+    conn.execute("ALTER TABLE tasks ADD COLUMN body TEXT")
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# NESTED 11b point 5 — a HOLD THAT ENDED must not still show
+#
+# The gate said yes (card may start) but no worker slot freed, so the last
+# dispatch_gated event is still the newest row and the card LISTED as held.
+# Before listing or alerting, the gate is asked again in its dry-run form:
+#   answer None            -> the row is DROPPED (the hold ended),
+#   answer a reason        -> kept, rechecked True,
+#   gate cannot be asked   -> kept and MARKED not re-checked (never dropped
+#                             on a fault — a silent not-started is banned).
+# ---------------------------------------------------------------------------
+
+class TestRecheck:
+    def _board(self, kb_slug="b1"):
+        kb = _FakeKb({})
+        conn = _mk_board_with_body(kb_slug)
+        kb._conns[kb_slug] = conn
+        _task_body(conn, "t1", "Effort: e\nUses: x (write)")
+        _gate(conn, "t1", "resource 'x' claimed by other card (o/b2)", 300)
+        return kb
+
+    def test_gate_answer_none_drops_the_row(self):
+        out = gh.collect_holds(kanban_db=self._board(), now=NOW,
+                               recheck=lambda *a: None)
+        assert out["holds"] == []
+
+    def test_gate_answer_reason_keeps_row_rechecked(self):
+        out = gh.collect_holds(
+            kanban_db=self._board(), now=NOW,
+            recheck=lambda board, tid, body, status: "still held by o/b2")
+        assert len(out["holds"]) == 1
+        h = out["holds"][0]
+        assert h["rechecked"] is True
+        # The RECORDED reason stays verbatim — the re-ask is a liveness
+        # question, not a licence to restate the hold.
+        assert "claimed by other card" in h["reason"]
+        assert gh.render_holds([h]) == [
+            "b1/t1 — resource 'x' claimed by other card (o/b2) (held 11d13h)"]
+
+    def test_unaskable_gate_keeps_the_row_marked_not_rechecked(self):
+        def dead_gate(*a):
+            raise ImportError("no flightdeck on this host")
+        out = gh.collect_holds(kanban_db=self._board(), now=NOW,
+                               recheck=dead_gate)
+        assert len(out["holds"]) == 1
+        h = out["holds"][0]
+        assert h["rechecked"] is False
+        line = gh.render_holds([h])[0]
+        assert "NOT re-checked" in line            # the surface SAYS so
+
+    def test_gate_error_answer_counts_as_unaskable(self):
+        # gate.hook() never raises — a fault arrives as a 'gate error: ...'
+        # STRING. Listing a row on a fault is honest ONLY if it says it was
+        # not re-checked; treating the fault as a fresh reason would hide it.
+        out = gh.collect_holds(
+            kanban_db=self._board(), now=NOW,
+            recheck=lambda *a: "gate error: RuntimeError: board gone")
+        assert out["holds"][0]["rechecked"] is False
+
+    def test_alerts_ask_the_gate_too(self):
+        kb = self._board()
+        conn = kb._conns["b1"]
+        conn.execute("UPDATE tasks SET created_at = ?", (NOW - 8 * 3600,))
+        conn.execute("UPDATE task_events SET created_at = ?",
+                     (NOW - 8 * 3600,))
+        posts = []
+        gh.hold_alerts(kanban_db=kb, now=NOW, alert_fn=posts.append,
+                       recheck=lambda *a: None)
+        assert posts == []                       # the gate says it can start
+
+    def test_recheck_gets_the_board_and_body(self):
+        seen = []
+        gh.collect_holds(
+            kanban_db=self._board(), now=NOW,
+            recheck=lambda board, tid, body, status: (
+                seen.append((board, tid, body, status)) or "held"))
+        assert seen == [("b1", "t1", "Effort: e\nUses: x (write)", "ready")]
+
+    def test_no_recheck_kwarg_asks_the_real_gate_by_default(self, monkeypatch):
+        """The surfaces (status / kanban blocked / effort status) get the
+        re-ask WITHOUT wiring anything: the default is the gate hook path.
+        When the gate cannot be reached the row survives, marked — the
+        fault is a named state, never a silent drop."""
+        def unavailable():
+            raise ImportError("flightdeck is not installed")
+        monkeypatch.setattr(gh, "_gate_hook", unavailable)
+        out = gh.collect_holds(kanban_db=self._board(), now=NOW)
+        assert len(out["holds"]) == 1
+        assert out["holds"][0]["rechecked"] is False
+
+    def test_default_path_drops_on_a_clean_gate_answer(self, monkeypatch):
+        monkeypatch.setattr(gh, "_gate_hook",
+                            lambda: (lambda *a: None))
+        out = gh.collect_holds(kanban_db=self._board(), now=NOW)
+        assert out["holds"] == []

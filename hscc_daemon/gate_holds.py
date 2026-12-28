@@ -63,20 +63,88 @@ def _fmt_age(s: float) -> str:
     return f"{h // 24}d{h % 24}h"
 
 
+# --------------------------------------------------------------------------- #
+# The re-ask (NESTED 11b point 5)
+#
+# A gate event proves the card was held, not that it STILL is: the gate can
+# say yes and the card then just wait for a worker slot, leaving the
+# dispatch_gated row the newest event. So every row is asked through the
+# gate itself, dry-run, before it is listed or alerted. Three answers:
+#   None                      -> the hold ENDED: the row is dropped.
+#   a reason (str)            -> still held: kept, rechecked True.
+#   unaskable (raises, or a
+#   'gate error: …' answer)   -> kept and marked NOT re-checked. A row is
+#                                never dropped on a fault — a silent
+#                                not-started is the one outcome forbidden.
+# --------------------------------------------------------------------------- #
+
+_ASK = object()           # default: ask the real gate
+_NO_ASK = object()        # explicit opt-out (recheck=False)
+
+_GATE_HOOK = None         # memoised gate hook (built once per process)
+
+
+def _gate_hook():
+    """Build the gate's 0021 hook surface lazily; RAISES when the gate
+    cannot be constructed here — the caller turns that into not-re-checked."""
+    global _GATE_HOOK
+    if _GATE_HOOK is None:
+        from types import SimpleNamespace                       # noqa: PLC0415
+        from flightdeck.core.gate import Gate                   # noqa: PLC0415
+        hook = Gate().hook()
+
+        def ask(board, task_id, body, status):
+            return hook(SimpleNamespace(id=task_id, body=body or ""),
+                        board, dry_run=True)
+        _GATE_HOOK = ask
+    return _GATE_HOOK
+
+
+def _recheck_row(recheck, board, row):
+    """One row's liveness verdict: keep / drop, and the rechecked mark."""
+    if recheck is _NO_ASK:
+        row["rechecked"] = None          # never asked — nothing to claim
+        return True
+    try:
+        ask = _gate_hook() if recheck is _ASK else recheck
+        body = row.pop("body", None)
+        if body is _BODY_UNREADABLE:
+            raise RuntimeError("card body unreadable on this board")
+        answer = ask(board, row["id"], body, row["status"])
+    except Exception:                                             # noqa: BLE001
+        row["rechecked"] = False
+        return True
+    row.pop("body", None)
+    if answer is None:
+        return False                     # the gate says it can start: drop
+    # gate.hook() maps its own faults to 'gate error: …' strings — those are
+    # NOT fresh reasons, they are an unaskable gate wearing one.
+    row["rechecked"] = not str(answer).startswith("gate error:")
+    return True
+
+
 def collect_holds(kanban_db=None, registered_only: bool = False,
-                  now: Optional[float] = None) -> dict:
+                  now: Optional[float] = None, recheck=_ASK) -> dict:
     """Live gate holds across boards: ``{"boards", "holds", "errors"}``.
 
     Each hold: ``board, id, title, status, reason, held_since, first_held,
-    held_s``. ``held_since`` is the CURRENT reason's start (0021 appends a
-    row per reason CHANGE, so its created_at IS that moment);
+    held_s, rechecked``. ``held_since`` is the CURRENT reason's start (0021
+    appends a row per reason CHANGE, so its created_at IS that moment);
     ``first_held`` is the start of the unbroken hold run — the age the 6 h
     alert keys on. Sorted longest-held-first. An unreadable board is a
     NAMED error row, never silently zero.
+
+    ``recheck`` (NESTED 11b point 5): the gate is asked per row, dry-run,
+    before anything is listed — None drops the row, a reason keeps it
+    (rechecked True), a fault keeps it marked rechecked False. Default:
+    the real gate (:func:`_gate_hook`). ``recheck=False`` skips the ask.
     """
     from . import autodown                                     # noqa: PLC0415
     from . import board_pin                                    # noqa: PLC0415
     from . import kanban_blocked                               # noqa: PLC0415
+
+    if recheck is False:
+        recheck = _NO_ASK
 
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc).timestamp()
@@ -127,14 +195,29 @@ def collect_holds(kanban_db=None, registered_only: bool = False,
             if not live:
                 continue                       # claimed/moved on: not held
             ts, payload = live[-1]
-            holds.append({
+            row = {
                 "board": label, "id": tid, "title": run["title"],
                 "status": run["status"], "reason": _reason_of(payload),
                 "held_since": ts, "first_held": live[0][0],
                 "held_s": max(0.0, now - ts),
-            })
+            }
+            # The re-ask needs the card body; a board whose read of it
+            # faults is handled INSIDE _recheck_row as 'not re-checked'
+            # (fakes with no body column included).
+            if recheck is not _NO_ASK:
+                try:
+                    row["body"] = conn.execute(
+                        "SELECT body FROM tasks WHERE id = ?",
+                        (tid,)).fetchone()[0]
+                except Exception:                                 # noqa: BLE001
+                    row["body"] = _BODY_UNREADABLE
+            if _recheck_row(recheck, board, row):
+                holds.append(row)
     holds.sort(key=lambda h: (h["first_held"], h["board"], h["id"]))
     return {"boards": len(boards), "holds": holds, "errors": errors}
+
+
+_BODY_UNREADABLE = object()   # body sentinel: the gate cannot be asked
 
 
 def _reason_of(payload) -> str:
@@ -156,7 +239,8 @@ def _reason_of(payload) -> str:
 def hold_alerts(kanban_db=None, registered_only: bool = False,
                 now: Optional[float] = None,
                 threshold_s: float = HOLD_ALERT_AFTER_S,
-                alert_fn: Optional[Callable[[dict], object]] = None) -> list:
+                alert_fn: Optional[Callable[[dict], object]] = None,
+                recheck=_ASK) -> list:
     """One alert per card held past ``threshold_s`` — keyed, content-stable.
 
     The alert goes through the SAME feed as ``hscc notify``
@@ -168,11 +252,14 @@ def hold_alerts(kanban_db=None, registered_only: bool = False,
     over threshold). Reads never block on alerts: a post that raises is
     logged to stderr and the pass carries on — a dead feed must not swallow
     the listing surfaces.
+
+    ``recheck`` (NESTED 11b point 5): passed to :func:`collect_holds` —
+    a hold the gate now says can start is neither listed NOR alerted.
     """
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc).timestamp()
     holds = collect_holds(kanban_db=kanban_db, registered_only=registered_only,
-                          now=now)["holds"]
+                          now=now, recheck=recheck)["holds"]
     if alert_fn is None:
         alert_fn = _post_via_alerts
     posts = []
@@ -210,9 +297,12 @@ def render_holds(holds, errors=None) -> list:
     """Shared one-line-per-hold text for every surface (status, kanban
     blocked, effort status). Board/id and the reason verbatim — the design's
     "NAMED reason", never a silent not-started. Error rows name the board
-    and the fault: unknown is never zero."""
+    and the fault: unknown is never zero. A row whose re-ask could not be
+    made SAYS so (NESTED 11b point 5) — it may have ended unseen."""
     lines = [f"{h['board']}/{h['id']} — {h['reason']} "
-             f"(held {_fmt_age(h['held_s'])})" for h in holds]
+             f"(held {_fmt_age(h['held_s'])})"
+             + (" — NOT re-checked" if h.get("rechecked") is False else "")
+             for h in holds]
     for err in (errors or []):
         lines.append(f"gate holds: UNKNOWN — {err}")
     return lines
