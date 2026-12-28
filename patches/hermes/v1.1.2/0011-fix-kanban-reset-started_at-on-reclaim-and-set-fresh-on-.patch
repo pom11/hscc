@@ -1,0 +1,48 @@
+From 6ec235f07046bebdfb2e0148ddb0d0fad21cca56 Mon Sep 17 00:00:00 2001
+From: pom11 <60760299+pom11@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 17:24:00 +0200
+Subject: [PATCH] fix(kanban): reset started_at on reclaim and set fresh on
+ each claim
+
+reclaim_task left the original started_at in place, and the shared
+_claim_and_open_run used COALESCE(started_at, now) so a re-claim KEPT the
+old (possibly hours-old) timestamp. Staleness checks keyed on runtime then
+concluded a freshly re-dispatched worker had been running for hours and
+reclaimed healthy cards (observed: task showed 485min when real runtime was
+~20min).
+
+Fix (single shared point covers claim_task AND claim_review_task):
+- _claim_and_open_run now SETs started_at = now on every fresh claim.
+- reclaim_task clears started_at (NULL) so a reclaimed card has no active
+  start time; reassign_task(reclaim_first=True) routes through reclaim_task.
+
+[re-carry 8c82fa75d9 onto v1.0.2 claim path]
+---
+ hermes_cli/kanban_db.py | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/hermes_cli/kanban_db.py b/hermes_cli/kanban_db.py
+index a2d337774b..409420a90d 100644
+--- a/hermes_cli/kanban_db.py
++++ b/hermes_cli/kanban_db.py
+@@ -2100,7 +2100,7 @@ def _claim_and_open_run(
+            SET status        = 'running',
+                claim_lock    = ?,
+                claim_expires = ?,
+-               started_at    = COALESCE(started_at, ?)
++               started_at    = ?
+          WHERE id = ?
+            AND status = '{source_status}'
+            AND claim_lock IS NULL AND (? IS NULL OR assignee = ?)
+@@ -2459,7 +2459,7 @@ def reclaim_task(
+         retry_status = _retry_status_for_run(conn, task_id)
+         cur = conn.execute(
+             "UPDATE tasks SET status = ?, claim_lock = NULL, "
+-            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
++            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, started_at = NULL "
+             "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
+             "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
+         )
+-- 
+2.54.0 (Apple Git-157)
+

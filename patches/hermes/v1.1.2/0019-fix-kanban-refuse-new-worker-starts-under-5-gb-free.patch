@@ -1,0 +1,257 @@
+From e3112c1c5ac86b1264cf384b409ff1bff89c65f7 Mon Sep 17 00:00:00 2001
+From: desac <desac@example.com>
+Date: Fri, 25 Dec 2026 08:14:01 +0200
+Subject: [PATCH] fix(kanban): refuse new worker starts while the data volume
+ is under 5 GB
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Incident 2026-12-25: the data volume bottomed at 178 MiB free and ~7
+workers died mid-run — SQLite writes failing, worktrees dying, ENOSPC
+surfacing as puzzle-shaped worker deaths with no named condition
+anywhere. A doomed spawn costs an attempt; a refused start costs
+nothing: under DISK_REFUSE_FREE_BYTES the dispatch tick returns before
+any claim/lock/run-row, cards stay ready, and a later tick dispatches
+them once space clears. Read-only statvfs, fail-open when unreadable;
+conftest neutralizes the new seam for the rest of the suite exactly as
+it already neutralizes the memory guard.
+---
+ hermes_cli/kanban_db_dispatch.py           |  48 ++++++++
+ tests/conftest.py                          |   7 ++
+ tests/hermes_cli/test_kanban_disk_guard.py | 132 +++++++++++++++++++++
+ 3 files changed, 187 insertions(+)
+ create mode 100644 tests/hermes_cli/test_kanban_disk_guard.py
+
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index e59de672a11..ac0735aee2c 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -117,6 +117,10 @@ class DispatchResult:
+     """Memory pressure that restricted this tick: ``"critical"`` (no new
+     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
+     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
++    disk_free_bytes: Optional[int] = None
++    """Free bytes on the data volume as measured this tick (``None`` when the
++    probe failed). Under ``DISK_REFUSE_FREE_BYTES`` the tick refuses new
++    starts — refused, not dropped: cards stay ready, nothing half-started."""
+ 
+ 
+ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
+@@ -2017,6 +2021,36 @@ def _run_reclaim_phase(
+     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
+ 
+ 
++# Disk-pressure dispatch guard (carrier 0019, incident 2026-12-25): a full
++# data volume silently crashes workers MID-RUN — SQLite writes fail,
++# worktrees die, ENOSPC surfaces as puzzle-shaped worker deaths and the
++# board just re-dispatches them. The asymmetry that decides where this
++# lives: a doomed spawn costs an attempt (failure_limit budget, a doomed
++# run row); a refused START costs nothing — the card stays ready, nothing
++# is claimed, locked, or run. Read-only statvfs; fail-open when unreadable.
++# Mirrors the hscc daemon's REFUSE_FREE_BYTES watermark (hscc pins the
++# equality in its carrier-gate test).
++DISK_REFUSE_FREE_BYTES = 5 * 1024 ** 3
++
++
++def _disk_free_bytes(path=None) -> Optional[int]:
++    """Bytes available to writers on the volume hosting the hermes home;
++    ``None`` when unknown (non-POSIX, unmounted, any read error).
++
++    Module-level indirection is the test seam — the same shape
++    ``_system_memory_sample`` uses: dispatch tests stub the capacity
++    source rather than fill a real disk.
++    """
++    try:
++        if path is None:
++            from hermes_constants import get_hermes_home
++            path = get_hermes_home()
++        st = os.statvfs(path)
++        return st.f_bavail * st.f_frsize
++    except Exception:
++        return None
++
++
+ def _tick_spawn_budget(
+     conn: sqlite3.Connection,
+     result: DispatchResult,
+@@ -2075,6 +2109,20 @@ def _tick_spawn_budget(
+                 "limiting to at most 1 new worker this tick"
+             )
+             spawn_budget = 1
++    # Disk-pressure guard (carrier 0019): under DISK_REFUSE_FREE_BYTES the
++    # tick spawns NOTHING — refused, not dropped: no claim, no lock, no run
++    # row, so the refusal costs the card nothing and a later tick dispatches
++    # it once space clears. Unknown (None) fails open.
++    disk_free = _disk_free_bytes()
++    result.disk_free_bytes = disk_free
++    if disk_free is not None and disk_free < DISK_REFUSE_FREE_BYTES:
++        _kb._log.warning(
++            "kanban dispatch: data volume at %d bytes free "
++            "(<%d DISK_REFUSE_FREE_BYTES); refusing new worker starts this "
++            "tick (deferred, not dropped)",
++            disk_free, DISK_REFUSE_FREE_BYTES,
++        )
++        return False, None
+     return True, spawn_budget
+ 
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 1cae83b1c94..d438c980a1f 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -550,6 +550,13 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
+     except Exception:
+         return
+     monkeypatch.setattr(_kbd_mod, "_system_memory_sample", dict, raising=False)
++    # Carrier 0019 disk guard, same neutralization rationale: dispatch
++    # tests must not hinge on how full the runner's volume happens to be
++    # (a host that has ACTUALLY been at 178 MiB free this week makes that
++    # concrete). None = unknown = no restriction. Guard tests patch the
++    # seam directly.
++    monkeypatch.setattr(_kbd_mod, "_disk_free_bytes",
++                        lambda path=None: None, raising=False)
+ 
+ 
+ @pytest.fixture(autouse=True)
+diff --git a/tests/hermes_cli/test_kanban_disk_guard.py b/tests/hermes_cli/test_kanban_disk_guard.py
+new file mode 100644
+index 00000000000..817c76187c7
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_disk_guard.py
+@@ -0,0 +1,132 @@
++"""Disk-pressure dispatch guard (hscc carrier 0019, incident 2026-12-25).
++
++A full data volume (178 MiB free at worst) silently crashed ~7 workers
++mid-run: SQLite writes failed, worktrees died, and the failure surfaced as
++puzzle-shaped worker deaths with no named condition anywhere.
++
++The asymmetry this guard encodes: a doomed spawn costs an attempt (the
++failure_limit budget burns on a task that can only fail); a refused START
++costs nothing — the card stays ``ready``, nothing is claimed, locked, or
++run. So under ``DISK_REFUSE_FREE_BYTES`` the tick spawns nothing, and
++"deferred, not dropped" holds: when free space clears, the same card
++spawns normally.
++
++Every test stubs the capacity source through the module seam
++(``_disk_free_bytes``), the same shape ``_system_memory_sample`` uses —
++nobody fills a real disk here, and nobody unmounts one either.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_dispatch as kbd
++from hermes_cli import kanban_db_connect as kbc
++
++GB = 1024 ** 3
++
++
++@pytest.fixture
++def kanban_home(tmp_path, monkeypatch):
++    """Isolated HERMES_HOME with an empty kanban DB."""
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    return home
++
++
++def _seed_ready(conn):
++    task = kb.create_task(conn, title="a", assignee="alice")
++    return task
++
++
++def test_threshold_is_a_named_constant():
++    assert kbd.DISK_REFUSE_FREE_BYTES == 5 * GB
++
++
++def test_dispatch_refuses_starts_under_the_watermark(
++    kanban_home, all_assignees_spawnable, monkeypatch,
++):
++    monkeypatch.setattr(kbd, "_disk_free_bytes", lambda path=None: 4 * GB)
++    spawns = []
++
++    def fake_spawn(task, workspace, board=None):
++        spawns.append(task.id)
++        return 42
++
++    with kbc.connect() as conn:
++        task = _seed_ready(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++
++        # The named refusal: the tick reports WHAT IT MEASURED.
++        assert res.disk_free_bytes == 4 * GB
++        # Refused, not half-started: nothing spawned, nothing claimed.
++        assert not spawns and not res.spawned
++        row = kb.get_task(conn, task)
++        assert row.status == "ready"
++        assert getattr(row, "claim_lock", None) is None
++        assert getattr(row, "claim_expires_at", None) is None
++
++
++def test_refusal_defers_not_drops(kanban_home, all_assignees_spawnable,
++                                 monkeypatch):
++    """When free space clears, the SAME card spawns on a later tick."""
++    value = {"free": 4 * GB}
++    monkeypatch.setattr(kbd, "_disk_free_bytes", lambda path=None: value["free"])
++    spawns = []
++
++    def fake_spawn(task, workspace, board=None):
++        spawns.append(task.id)
++        return 42
++
++    with kbc.connect() as conn:
++        task = _seed_ready(conn)
++        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        assert not spawns
++
++        value["free"] = 6 * GB
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++
++    assert spawns == [task]
++    assert res.disk_free_bytes == 6 * GB
++
++
++def test_exactly_at_the_watermark_still_dispatches(
++    kanban_home, all_assignees_spawnable, monkeypatch,
++):
++    """"Under 5 GB" is strict: a reading AT the threshold is not under it."""
++    monkeypatch.setattr(kbd, "_disk_free_bytes", lambda path=None: 5 * GB)
++    spawns = []
++
++    def fake_spawn(task, workspace, board=None):
++        spawns.append(task.id)
++        return 42
++
++    with kbc.connect() as conn:
++        _seed_ready(conn)
++        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++    assert len(spawns) == 1
++
++
++def test_unknown_free_space_imposes_no_restriction(
++    kanban_home, all_assignees_spawnable, monkeypatch,
++):
++    """A failed probe fails OPEN — dispatch stays alive on a host where
++    statvfs is unavailable; 'unknown' is never 'full'."""
++    monkeypatch.setattr(kbd, "_disk_free_bytes", lambda path=None: None)
++    spawns = []
++
++    def fake_spawn(task, workspace, board=None):
++        spawns.append(task.id)
++        return 42
++
++    with kbc.connect() as conn:
++        _seed_ready(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++    assert len(spawns) == 1
++    assert res.disk_free_bytes is None
+-- 
+2.54.0 (Apple Git-157)
+
