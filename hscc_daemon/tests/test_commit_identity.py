@@ -7,9 +7,7 @@ local-account shape, a stranger — and only pom11 + roles survive.
 from hscc_daemon import commit_identity as ci
 
 
-def test_pom11_identity_allowed_both_public_emails():
-    assert ci.is_allowed_identity(
-        "pom11", "parsecoriginalmastercraft@gmail.com")
+def test_pom11_identity_allowed_with_noreply():
     assert ci.is_allowed_identity(
         "pom11", "60760299+pom11@users.noreply.github.com")
 
@@ -37,14 +35,13 @@ def test_stranger_and_local_shapes_blocked():
 
 def test_filter_co_authors_keeps_only_pom11_and_roles():
     mixed = [
-        ("pom11", "parsecoriginalmastercraft@gmail.com"),
         ("pom11", "60760299+pom11@users.noreply.github.com"),
         ("backend-engineer", "backend-engineer@hscc.local"),
         ("someone", "someone@users.noreply.github.com"),
         ("Some Stranger", "stranger@example.com"),
     ]
-    assert ci.filter_co_authors(mixed) == mixed[:3]
-    assert ci.disallowed_identities(mixed) == mixed[3:]
+    assert ci.filter_co_authors(mixed) == mixed[:2]
+    assert ci.disallowed_identities(mixed) == mixed[2:]
 
 
 def test_unknown_roles_dir_answers_empty_never_raises(tmp_path):
