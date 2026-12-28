@@ -108,3 +108,177 @@ def ensure_shared_cache_env() -> Path | None:
         return None
     os.environ[FASTEMBED_CACHE_DIR_ENV] = str(target)
     return target
+
+
+# ── offline start (t_f28a2f97) ──────────────────────────────────────────────
+#
+# Incident, 2026-12-28 09:02–09:36: every worker on this host died ~5 minutes
+# after start (exit 130, zero model calls) with "Session turn lease refresh
+# stayed locked through its lifetime". The database was NOT locked. A process
+# sample showed the block inside memori 3.3.6's ``EngineHandle.__new__``: the
+# embedder asks huggingface.co for ``sentence_bert_config.json`` of
+# ``Qdrant/all-MiniLM-L6-v2-onnx`` — a file that repo does not contain, so it
+# can never be cached and EVERY start asks again. When the hub is
+# unreachable the connect hangs for minutes while the library holds the
+# Python lock, freezing the whole process.
+#
+# The cure is the file itself: with ``sentence_bert_config.json`` present in
+# the snapshot folder the start takes 0.1 s and issues ZERO requests
+# (measured). ``max_seq_length`` must be 512: the stored vectors were
+# produced at 512 (cosine 1.0 on 7 stored rows); at 256 long texts drift to
+# 0.75 and every similarity in the store silently changes meaning.
+#
+# The two rules this section enforces, each before the SDK is ever reached:
+#
+# 1. A snapshot that is otherwise complete but missing THIS file gets it
+#    written — atomically, never overwriting an existing one, failing open
+#    like everything else in this module.
+# 2. A snapshot that is NOT there must never be fetched from the turn path
+#    of a worker. Callers read :func:`model_cache_status` and, when it says
+#    ``ready: False``, keep the SDK untouched (the provider disables memory
+#    for the session; bootstrap's ``warm_model_cache`` is the one place the
+#    download may run, time-limited).
+
+#: The model fastembed loads for memori's default embedder.
+MODEL_REPO_SLUG = "Qdrant/all-MiniLM-L6-v2-onnx"
+
+#: HF-hub layout: ``<cache>/models--<org>--<name>/snapshots/<revision>/``.
+MODEL_CACHE_DIRNAME = "models--Qdrant--all-MiniLM-L6-v2-onnx"
+
+#: Files a finished download contains — as written by fastembed itself
+#  (verified against ``~/.cache/fastembed`` on this host: five symlinks into
+#  ``blobs/``). ``sentence_bert_config.json`` is deliberately NOT one of
+#  them: the remote repo does not have it, which is the whole incident.
+SNAPSHOT_FILES = (
+    "config.json",
+    "model.onnx",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+
+#: The file whose absence makes every start phone home.
+SENTENCE_BERT_FILENAME = "sentence_bert_config.json"
+
+#: Its content — see the 512 measurement in the header. Written verbatim;
+#  a pinned literal so a repair can never "upgrade" the vectors away.
+SENTENCE_BERT_CONFIG_TEXT = '{"max_seq_length": 512, "do_lower_case": false}\n'
+
+
+def model_snapshots_dir(cache_dir: Path) -> Path:
+    return cache_dir / MODEL_CACHE_DIRNAME / "snapshots"
+
+
+def pick_snapshot(cache_dir: Path) -> Path | None:
+    """The snapshot folder a start would load, or ``None`` when there is none.
+
+    ``refs/main`` names the revision the download checked out — the same
+    resolution order fastembed's own cache reader uses; without it, the
+    newest snapshot wins (the one a second download would refresh).
+    """
+    base = model_snapshots_dir(cache_dir)
+    try:
+        revisions = [p for p in base.iterdir() if p.is_dir()]
+    except OSError:
+        return None
+    if not revisions:
+        return None
+    ref = cache_dir / MODEL_CACHE_DIRNAME / "refs" / "main"
+    try:
+        rev = ref.read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        rev = ""
+    if rev:
+        pinned = base / rev
+        if pinned.is_dir():
+            return pinned
+    try:
+        return max(revisions, key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def repair_sentence_bert_config(snapshot: Path) -> bool:
+    """Write the missing config file into *snapshot*. Atomic, never clobbers.
+
+    Returns True when the file exists afterwards and this call created it.
+    Fails open: any fault is a ``False`` plus a ``WARN``, exactly the rule
+    the rest of this module follows — nothing here may raise into a start.
+    """
+    target = snapshot / SENTENCE_BERT_FILENAME
+    if target.exists():
+        return False  # never overwrite — an existing file is someone's truth
+    tmp = snapshot / f".{SENTENCE_BERT_FILENAME}.tmp.{os.getpid()}"
+    try:
+        with tmp.open("x", encoding="utf-8") as handle:
+            handle.write(SENTENCE_BERT_CONFIG_TEXT)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except OSError as exc:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        logger.warning(
+            "could not repair %s in %s: %s: %s — memory stays off until the "
+            "model cache is complete (t_f28a2f97)",
+            SENTENCE_BERT_FILENAME, snapshot, type(exc).__name__, exc,
+        )
+        return False
+    logger.info(
+        "wrote %s (%s) into %s — the SDK would otherwise re-request it from "
+        "huggingface.co on every start (t_f28a2f97)",
+        SENTENCE_BERT_FILENAME, SENTENCE_BERT_CONFIG_TEXT.strip(), snapshot,
+    )
+    return True
+
+
+def model_cache_status(cache_dir: Path | str | None = None) -> dict:
+    """Is the embedding model in the shared cache and safe to load OFFLINE?
+
+    ``{"ready", "cache_dir", "snapshot", "missing", "repaired", "reason"}``.
+    As a side effect this performs rule 1: an otherwise-complete snapshot
+    missing :data:`SENTENCE_BERT_FILENAME` gets the file repaired, and a
+    repaired cache reads ``ready: True``. A snapshot missing anything else —
+    or absent at all — is NOT touched: fetching it is bootstrap's job, never
+    a worker's (see the section header). Never raises.
+    """
+    out: dict = {"ready": False, "cache_dir": None, "snapshot": None,
+                 "missing": [], "repaired": False, "reason": ""}
+    try:
+        root = Path(cache_dir) if cache_dir else shared_cache_dir()
+        root = root.expanduser()
+        out["cache_dir"] = str(root)
+        snapshot = pick_snapshot(root)
+        if snapshot is None:
+            out["missing"] = [*SNAPSHOT_FILES, SENTENCE_BERT_FILENAME]
+            out["reason"] = (
+                f"no snapshot of {MODEL_REPO_SLUG} under "
+                f"{model_snapshots_dir(root)}")
+            return out
+        out["snapshot"] = str(snapshot)
+        missing = [name for name in (*SNAPSHOT_FILES, SENTENCE_BERT_FILENAME)
+                   if not (snapshot / name).exists()]
+        if missing == [SENTENCE_BERT_FILENAME]:
+            # The exact incident posture: a real download, minus the one
+            # file the hub can never supply. This is the only state a
+            # check may write.
+            out["repaired"] = repair_sentence_bert_config(snapshot)
+            # Re-read instead of trusting the return value: two workers that
+            # start together race for this write, and the one that finds the
+            # file already there has a complete cache too.
+            if (snapshot / SENTENCE_BERT_FILENAME).exists():
+                missing = []
+        out["missing"] = missing
+        out["ready"] = not missing
+        if missing:
+            out["reason"] = (
+                f"snapshot {snapshot.name} is missing "
+                + ", ".join(missing))
+    except (OSError, ValueError, RuntimeError) as exc:
+        # Conservative on any read fault: not-ready keeps the SDK
+        # untouched, which is the safe side of a check.
+        out["reason"] = f"model cache check failed: {type(exc).__name__}: {exc}"
+        logger.warning("%s (t_f28a2f97)", out["reason"])
+    return out

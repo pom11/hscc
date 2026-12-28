@@ -681,7 +681,88 @@ def ensure_plugins_tier_for_new_home(home):
     return {"tier": tier, "added": added, "pruned": pruned}
 
 
-def _ensure_kanban_routing(cfg):
+def _caps_env_override() -> dict:
+    """``{cap key: int}`` for the two operator variables EXPLICITLY passed to
+    this run (t_598fae61).
+
+    Before this card the env vars only moved the DEFAULT — a value no
+    existing config asked for — so an operator who passed them against a
+    stricter/lower existing pair believed a move that never happened. An
+    explicit directive now applies, up or down. A garbage value RAISES: a
+    half-read directive is an operator statement we cannot honour, and
+    silently falling back to a default is the fail-open class.
+    """
+    out = {}
+    for key, env in (("max_in_progress", "HSCC_MAX_IN_PROGRESS"),
+                     ("max_in_progress_per_profile",
+                      "HSCC_MAX_IN_PROGRESS_PER_PROFILE")):
+        raw = os.environ.get(env)
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            out[key] = int(str(raw).strip())
+        except ValueError:
+            raise ValueError(
+                f"{env}={raw!r} is not an int — refusing to guess the "
+                "dispatch cap this run was meant to set")
+    return out
+
+
+#: Twin literal of ``cluster_template.CAPS_RECORD_NAME`` (hscc-cluster) and
+#: ``doctor_kanban_caps.RECORD_NAME`` — the bootstrap leg never imports the
+#: cluster leg, and a shared module for one filename invites a drift nobody
+#: can bisect. Written there by ``_apply_caps_declaration`` and, since
+#: t_6d1a393d, HERE by ``_write_caps_record`` whenever this run carried an
+#: explicit cap directive: the doctor row's own fix text says "re-run
+#: bootstrap WITH HSCC_MAX_IN_PROGRESS / HSCC_MAX_IN_PROGRESS_PER_PROFILE
+#: set", and a fix that leaves the record at the OLD pair keeps the row red
+#: forever. That is why the record is a GOVERNED-run record, not an
+#: any-write record: a fill-only run that re-stamped the record from values
+#: it resolved nothing FROM would launder an unsanctioned drift back to
+#: green, so without a passed directive the record is not touched at all.
+CAPS_RECORD_NAME = "caps-last-set.json"
+
+
+def _write_caps_record(directory, resolved):
+    """Record this run's per-key resolution beside the config it resolved.
+
+    Mirrors ``cluster_template._write_caps_record`` (same payload shape —
+    ``{generated_at, resolved: {key: {value, source}}}`` — same
+    same-directory tmp + fsync + ``os.replace``, same swallow-OSError with
+    a loud WARN: the config write this run did is already committed and a
+    bookkeeping failure must not unwind a completed directive; the visible
+    cost is the doctor row reading the OLD pair until the next governed
+    run). Success prints its path — a bookkeeping write nobody can see is
+    how the last-set record became an unsweepable guess.
+    """
+    import json
+    import tempfile
+    from datetime import datetime
+    payload = {"generated_at": datetime.now().astimezone()
+                                     .isoformat(timespec="seconds"),
+               "resolved": {k: resolved[k] for k in sorted(resolved)}}
+    path = os.path.join(directory, CAPS_RECORD_NAME)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".caps-last-set.",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        print(f"[WARN] caps: last-set record NOT written at {path}: {e} — "
+              "doctor cannot compare live caps against last-set values",
+              file=sys.stderr)
+        return
+    print(f"caps: last-set record written at {path}")
+
+
+def _ensure_kanban_routing(cfg, config_dir=None):
     """Route catch-all kanban work to a worker + size concurrency. Returns the
     keys changed.
 
@@ -690,6 +771,21 @@ def _ensure_kanban_routing(cfg):
     ``failure_limit`` in this function: a lower operator value is deliberate
     (STRICTER — limits concurrency or escalates sooner), so we preserve it.
     Only fill when absent or invalid (not an int).
+
+    t_598fae61 adds the two exits the preserve rule never had: an EXPLICITLY
+    passed HSCC_MAX_IN_PROGRESS / HSCC_MAX_IN_PROGRESS_PER_PROFILE now
+    overrides an existing value (it used to only move the fill default), and
+    EVERY cap key reports its resolution with its SOURCE on stdout — kept /
+    explicit env / fresh-install default — because a bootstrap run that
+    silently keeps or moves a live pair is what the release check could not
+    attribute after the fact.
+
+    t_6d1a393d adds the record: when an explicit directive WAS passed and
+    ``config_dir`` names where the config lives, the run's full per-key
+    resolution is written to ``caps-last-set.json`` beside it — the same
+    record a governed template apply writes, so the doctor row the fix text
+    points at actually clears. ``config_dir=None`` (the direct-call suites)
+    writes nothing to a directory nobody named.
     """
     k = cfg.setdefault("kanban", {})
     if not isinstance(k, dict):
@@ -698,6 +794,8 @@ def _ensure_kanban_routing(cfg):
     if not (k.get("default_assignee") or "").strip():
         k["default_assignee"] = DEFAULT_ASSIGNEE
         changed.append("default_assignee")
+    env_over = _caps_env_override()
+    resolved = {}
     for key, want in (("max_in_progress", MAX_IN_PROGRESS),
                       ("max_in_progress_per_profile", MAX_IN_PROGRESS_PER_PROFILE)):
         cur = k.get(key)
@@ -706,9 +804,23 @@ def _ensure_kanban_routing(cfg):
         # number. Accept int-like values (a cap stored as "6" or 6.0 is still
         # an operator-set cap) so we never clobber a deliberate low cap back to
         # the default — the exact concurrency-reversion footgun this guards.
-        if not _is_int_like(cur):
-            k[key] = want
+        if key in env_over:
+            val = env_over[key]
+            src = "explicit env (operator directive for this run)"
+        elif not _is_int_like(cur):
+            val = want
+            src = "fresh-install default (fleet answer)"
+        else:
+            val, src = cur, ("kept existing value in root config "
+                             "(pass HSCC_MAX_IN_PROGRESS / "
+                             "HSCC_MAX_IN_PROGRESS_PER_PROFILE to move it)")
+        resolved[key] = {"value": val, "source": src}
+        if cur != val:
+            k[key] = val
             changed.append(key)
+        print(f"kanban.{key}={val!r} — {src}")
+    if env_over and config_dir is not None:
+        _write_caps_record(config_dir, resolved)
     # WS4: auto_review pairing — only fill when absent (operator override kept).
     # If the key exists but is not a dict, preserve it (operator intent) and warn.
     if "auto_review" not in k:
@@ -1993,7 +2105,8 @@ def enable(config_path, plugins=HSCC_PLUGINS, toolsets=HSCC_TOOLSETS,
     added_plugins, pruned_plugins, _tier = _write_plugins_tier(
         cfg, os.path.dirname(os.path.abspath(config_path)), plugins)
     added_toolsets = _ensure_toolsets(cfg, toolsets)
-    changed_kanban = _ensure_kanban_routing(cfg)
+    changed_kanban = _ensure_kanban_routing(
+        cfg, config_dir=os.path.dirname(os.path.abspath(config_path)))
     changed_worktree = _ensure_worktree_placement(cfg)
     changed_delegation = _ensure_delegation(cfg)
     changed_compaction = _ensure_compaction(cfg)

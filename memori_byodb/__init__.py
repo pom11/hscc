@@ -59,7 +59,7 @@ from typing import Any
 # docs/audits/fastembed-cache-dir-t_317a0f30.md). Pinned by
 # tests/test_cache_env.py, which asserts this call site precedes the `._client`
 # import rather than trusting the comment.
-from ._cache_env import ensure_shared_cache_env  # noqa: E402
+from ._cache_env import ensure_shared_cache_env, model_cache_status  # noqa: E402
 
 ensure_shared_cache_env()
 
@@ -125,6 +125,9 @@ class MemoriBYODBMProvider:
         self._project_id = ""
         self._agent_identity = ""
         self._sync_thread: threading.Thread | None = None
+        #: Non-empty when the offline-start gate declined to build the SDK
+        #  client this session (t_f28a2f97) — names WHY memory is off.
+        self._memory_off_reason = ""
 
     @property
     def name(self) -> str:
@@ -148,12 +151,39 @@ class MemoriBYODBMProvider:
         project_id = config.project_id or self._project_id_from_agent(kwargs)
         self._project_id = project_id
 
-        self._client = self._client or MemoriBYODBClient(
-            entity_id=config.entity_id,
-            process_id=config.process_id,
-            project_id=project_id,
-            db_path=config.db_path,
-        )
+        # Offline-start gate (t_f28a2f97). memori 3.3.6 builds its embedder
+        # inside ``EngineHandle.__new__`` and re-requests a file the hub
+        # never had; with the hub unreachable that connect hangs for
+        # minutes while the library holds the Python lock — 2026-12-28,
+        # every worker on this host died ~5 min after start with the turn
+        # lease refresh frozen. So the SDK is only reachable when the
+        # shared model cache is COMPLETE (an incident-posture cache is
+        # repaired first, see ``_cache_env``). Anything less: memory OFF
+        # for this session, ONE warning, the worker goes on — the first
+        # download belongs to bootstrap's time-limited ``warm_model_cache``
+        # (hscc-bootstrap/ensure_memori_sdk.py), never to a turn path.
+        if self._client is None:
+            status = model_cache_status()
+            if not status["ready"]:
+                self._memory_off_reason = (
+                    f"{status['reason']} (shared fastembed cache "
+                    f"{status['cache_dir']})")
+                logger.warning(
+                    "Memori BYODB is OFF for this session: %s. Building the "
+                    "SDK now would re-request a file huggingface.co does not "
+                    "have and can block the whole process without network "
+                    "(t_f28a2f97). Warm the model once with "
+                    "hscc-bootstrap/ensure_memori_sdk.py --warm-model; this "
+                    "session continues without long-term memory.",
+                    self._memory_off_reason,
+                )
+                return
+            self._client = MemoriBYODBClient(
+                entity_id=config.entity_id,
+                process_id=config.process_id,
+                project_id=project_id,
+                db_path=config.db_path,
+            )
 
     def system_prompt_block(self) -> str:
         return """Memori BYODB is active as this Hermes profile's long-term memory provider.
@@ -332,7 +362,10 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
     ) -> str:
         del kwargs
         if self._client is None:
-            return json.dumps({"error": "Memori BYODB is not initialized"})
+            return json.dumps({
+                "error": "Memori BYODB is not initialized"
+                + (f" — memory is OFF this session: {self._memory_off_reason}"
+                   if self._memory_off_reason else "")})
 
         try:
             if tool_name == "memori_byodb_recall":

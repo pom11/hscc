@@ -3020,17 +3020,25 @@ class TestApplyRecreateFlag:
         from cluster_template_cli import cmd_cluster_template
         import cluster_template as ct
         captured = {}
-        def fake_apply(name, confirm=False, recreate=False):
-            captured.update(name=name, confirm=confirm, recreate=recreate)
+        def fake_apply(name, confirm=False, recreate=False, force_caps=False):
+            captured.update(name=name, confirm=confirm, recreate=recreate,
+                            force_caps=force_caps)
             return {"status": "ok"}
         monkeypatch.setattr(ct, "apply_template", fake_apply)
         monkeypatch.setattr("cluster_template_cli.apply_template", fake_apply)
 
         cmd_cluster_template(["apply", "3node-coding", "--confirm", "--force-recreate"])
-        assert captured == {"name": "3node-coding", "confirm": True, "recreate": True}
+        assert captured == {"name": "3node-coding", "confirm": True,
+                            "recreate": True, "force_caps": False}
 
-        cmd_cluster_template(["apply", "3node-coding", "--confirm", "--recreate-on-change"])
+        cmd_cluster_template(["apply", "3node-coding", "--confirm",
+                              "--recreate-on-change"])
         assert captured["recreate"] is True
+        # t_598fae61: --force-caps rides the same parse surface and reaches
+        # apply_template(force_caps=True).
+        cmd_cluster_template(["apply", "3node-coding", "--confirm",
+                              "--force-caps"])
+        assert captured["force_caps"] is True
 
 
 
