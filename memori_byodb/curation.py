@@ -117,6 +117,29 @@ def _backup_is_intact(backup: Path) -> str:
     return str(row[0]) if row else "<integrity_check returned no row>"
 
 
+MAX_BACKUP_SIBLINGS = 10
+
+
+def _prune_backups(db: Path, keep: int = MAX_BACKUP_SIBLINGS) -> list[str]:
+    """Retention for the timestamped siblings F3 measured unbounded: 6
+    ``.bak-*`` copies ≈146 MB beside a 125 MB live DB, +1 full copy per
+    mutating call, nothing ever pruning.
+
+    Keeps the NEWEST ``keep`` siblings, deletes the rest. The two naming
+    formats that exist (``.bak-YYYYmmddTHHMMSS[.ffffff]`` from
+    ``_make_backup``, ``.bak-YYYYmmdd-HHMMSS`` from the old backfill CLI)
+    both sort lexicographically == chronologically, so one sort covers
+    them. Only siblings of THIS db are ever touched; a deletion error
+    propagates — silent retention failure is how the pile grew. Returns
+    the removed names for the caller's report."""
+    siblings = sorted(db.parent.glob(f"{db.name}.bak-*"), reverse=True)
+    removed: list[str] = []
+    for old in siblings[keep:]:
+        old.unlink()
+        removed.append(old.name)
+    return removed
+
+
 def _make_backup(db_path: str | Path) -> Path:
     """Snapshot the DB to a timestamped sibling and VERIFY the snapshot.
 
@@ -162,6 +185,10 @@ def _make_backup(db_path: str | Path) -> Path:
         raise RuntimeError(
             f"backup verification failed: integrity_check reported {verdict!r}"
         )
+    # Retention runs only AFTER a verified new snapshot exists — a failed
+    # backup never deletes history — and the fresh one is by construction
+    # newest, so it can never be a prune victim.
+    _prune_backups(db)
     return backup
 
 
