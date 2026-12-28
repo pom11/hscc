@@ -17,6 +17,17 @@ from hscc_daemon import daemon_ops, gateway_leak as gl, report_audit as ra
 from hscc_daemon import verify
 
 NOW = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+# fixture-clock: 2026-12-28T12:00Z — the anchor above, the ONE clock the
+# report_audit-side age claims are judged by: every those-cases stamp is
+# written from NOW (`_aged`) and read only through an explicit `now=NOW`.
+# No report_audit case lets the code answer from the wall clock. The
+# verify-side cases are the second honest shape (test_cron_watchers'
+# division): they carry NO literal anchor — `_streams_stamp` writes at
+# the real writer's clock, and `check_daemon_streams` (which takes no
+# now= seam) reads the same runtime clock, so the AGE deltas are the
+# only facts judged and the verdict cannot move with the calendar date
+# pytest happens to run on. Enforced by test_single_clock_rule.py, not
+# by this comment.
 
 
 def _aged(seconds):
