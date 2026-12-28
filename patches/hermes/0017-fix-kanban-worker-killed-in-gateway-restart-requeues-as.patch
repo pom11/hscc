@@ -1,5 +1,5 @@
 From 5911fa7ee79fff8fdb032ac07c20da6704af0d01 Mon Sep 17 00:00:00 2001
-From: pom11 <parsecoriginalmastercraft@gmail.com>
+From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 18:56:25 +0200
 Subject: [PATCH] fix(kanban): a worker killed in a gateway restart returns to
  ready, not gave_up
