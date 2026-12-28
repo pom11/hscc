@@ -84,20 +84,35 @@ Bootstrap copies it both under `<profile-home>/plugins/install/…` and — via
 `<profile-home>/plugins/video_gen/openai_compat/` (see
 `hscc-bootstrap/install_payload.py`).
 
-Enable (after running bootstrap so the payload lands):
-
-```bash
-hermes plugins enable video_gen/openai_compat
-```
+Enable — bootstrap owns it since t_c618b57b (MEDIA 09): running bootstrap
+wires the enable + config **only when a media unit is actually serving**
+(a `kind: video` unit in `~/.hscc/serving.json`, or
+`HSCC_MEDIA_ENABLE=1`). With no media in the fleet the keys are left
+absent on purpose — the proxy would 400 "Invalid model name" and the tool
+surface would advertise a dead capability. Gate on, it writes (fill-empty,
+never over a value you set yourself):
 
 ```yaml
+plugins:
+  enabled: [..., video_gen/openai_compat]
+toolsets: [..., video_gen]
 video_gen:
   provider: openai_compat
-  model: Wan2.2-T2V-A14B            # ruled first-tier video alias (§8 Q1), verbatim
-  openai_compat:
-    base_url: http://10.0.0.x:4000/v1
+  model: ltx-video                   # from hscc-cluster/templates/media/
+  openai_compat:                     # <alias>.yaml — the single source
+    base_url: http://localhost:4000/v1   # the proxy (:4000), never a node
     api_key_env: HSCC_PROXY_API_KEY  # same bearer as image_gen
+    poll_interval_s: 5               # template default
+    models:
+      ltx-video:
+        capabilities: {...}          # PER-MODEL (support-matrix addendum
+                                     # §4): T2V+I2V today; f2v/v2v/FLF2V
+                                     # stay refused
 ```
+
+`HSCC_MEDIA_ENABLE=0` is the kill-switch: a re-run then touches nothing,
+even with a media unit serving. To wire a specific profile rather than the
+root, run bootstrap's enable step with `--home <profile-home>`.
 
 `HSCC_VIDEO_BASE_URL` env overrides `base_url` (env wins over config). The
 `video_gen` toolset must be enabled the same way as `image_gen` (`hermes

@@ -41,3 +41,21 @@ poll_interval_s: 5     # GET /v1/videos/{id} cadence until
 # implementing pipeline upstream), NOT V2V edit. The openai_compat
 # provider keeps refusing those wire fields (pinned by
 # hscc_daemon/tests/test_video_f2v_extend_expected_but_skipped.py).
+#
+# MACHINE READABLE (t_c618b57b — hscc-bootstrap/media_enable.py reads this
+# block and writes it to
+# video_gen.openai_compat.models.<model>.capabilities — the addendum §4
+# per-model law, and the ONLY way the served alias `ltx-video` gets real
+# caps: the plugin's _MODEL_CAPS keys on the family prefix `ltx2.5`, which
+# the alias does not spell). Values are OVERRIDES on top of the plugin's
+# _base_capabilities(); keys left out keep the base spelling (negative
+# prompt/seed true; fl2va/keyframes/reference counts false-and-zero = the
+# refused doors). Nothing here is granted without an addendum §2 row.
+capabilities:
+  modalities: [text, image]      # T2V + I2V/TI2V (image = first frame)
+  supports_audio: true           # LTX-2.5 muxes native audio into the MP4
+  supports_upscale: true         # server `enable_upscaling` (§1 general fields)
+  supports_fl2va: false          # MiniMax-H3-only task (§2) — stays refused
+  max_reference_images: 0        # >1 refs = MEDIA-09c, not wired
+  max_reference_videos: 0        # V2V = MEDIA-09b, refused
+  max_reference_audios: 0        # no server field — refused

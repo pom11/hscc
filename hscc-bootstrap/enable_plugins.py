@@ -2303,6 +2303,32 @@ def main(argv=None):
     # above; drift is overwritten and each overwrite already WARNs to stderr.
     caps_report = ensure_kanban_caps_everywhere(
         home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
+    # Media provider surface (t_c618b57b, MEDIA 09): the ONE place the
+    # video_gen/openai_compat enable stops being a hand-step
+    # (docs/ops/hermes-media.md §2) — but GATED, never blind: it writes
+    # only when serving.json names a kind: image|video unit or
+    # HSCC_MEDIA_ENABLE=1 says so (0 is a kill-switch). No media, no keys —
+    # a provider with no unit behind it 400s "Invalid model name" and
+    # advertises a dead capability (media-4node-shape-t_5cb98093.md §6).
+    # Wired HERE (main(), the installer entry) and NOT inside enable():
+    # enable()'s result shape is frozen by the pinned changed-list contract,
+    # exactly like the memory/tuning/caps sweeps above — all of which read
+    # fleet state at call time, which is why the media gate reads
+    # serving.json HERE and not at import (a template can be applied AFTER
+    # this module is first imported; the compaction-route constants above
+    # pay that import-time freeze, the media gate must not).
+    # Home scope: the home this invocation was pointed at — bootstrap's
+    # default is the root, a `--home` operator gets exactly that profile.
+    # No tree sweep: which profiles actually run media tools is an operator
+    # fact, and fill-empty means a per-profile `--home` run is the honest
+    # way to widen it.
+    try:
+        import media_enable
+    except ImportError:  # pragma: no cover - ships beside this file
+        media_report = {"status": "module-missing"}
+    else:
+        media_report = media_enable.ensure_media_provider_for_home(
+            os.path.dirname(os.path.abspath(path)))
     missing = res.get("config_missing")
     parts = [f"{k}: {', '.join(v)}" for k, v in res.items()
              if v and isinstance(v, (list, tuple))]
@@ -2346,6 +2372,18 @@ def main(argv=None):
                         if not r["changed"] and not r["skipped"])
         parts.append(f"kanban caps: {n_caps_changed} profile(s) capped, "
                      f"{n_caps_ok} already in sync")
+    # The media surface is ONE home's status, never a changed-list, so the
+    # join above cannot carry it. It reports even when nothing was written
+    # — "gate-off (no media unit serving)" is the answer to "why is my
+    # video model not configured", and a silent line here would just move
+    # that question to the operator's evening.
+    if media_report:
+        m_status = media_report.get("status", "?")
+        m_wrote = media_report.get("wrote") or []
+        m_reason = media_report.get("reason") or ""
+        parts.append(f"media: {m_status}"
+                     + (f" ({', '.join(m_wrote)})" if m_wrote else "")
+                     + (f" — {m_reason}" if m_reason else ""))
     # The hook-script install status is a dict, not a "changed" section; report
     # it separately as a status line if it failed so it is never silent.
     hf = res.get("hooks_file") or {}
