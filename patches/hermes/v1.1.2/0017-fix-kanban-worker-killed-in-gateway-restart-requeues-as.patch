@@ -1,4 +1,4 @@
-From 64f6034d35a5bdd1302e6fdb3c696c6246e2f57c Mon Sep 17 00:00:00 2001
+From 4871b2084c0d3f83e697bc10d4865579609a7ea9 Mon Sep 17 00:00:00 2001
 From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 22:37:48 +0200
 Subject: [PATCH] fix(kanban): a worker killed in a gateway restart returns to
@@ -228,7 +228,7 @@ index 4f447720a2..d1a94fef15 100644
                  sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
 diff --git a/tests/hermes_cli/test_kanban_gateway_restart_requeue.py b/tests/hermes_cli/test_kanban_gateway_restart_requeue.py
 new file mode 100644
-index 0000000000..6a8ec60de1
+index 0000000000..72342c8f22
 --- /dev/null
 +++ b/tests/hermes_cli/test_kanban_gateway_restart_requeue.py
 @@ -0,0 +1,210 @@
@@ -430,7 +430,7 @@ index 0000000000..6a8ec60de1
 +    _dead_worker(conn, tid)
 +    _write_restart_marker()
 +
-+    def fake(p, claimer, exit_code=None, *, task_id=None, board=None):
++    def fake(p, claimer, exit_code=None, *, task_id=None, board=None, conn=None):
 +        return kbd._DeadWorker(
 +            "rate_limited", 75, "pid p exited rate-limited (quota wall)",
 +            "rate_limited", {"pid": p, "claimer": claimer}, rate_limited=True,
