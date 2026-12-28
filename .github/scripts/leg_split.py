@@ -121,6 +121,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_orchpad_monitor_cli_t_b702f04f.py",
                 "hscc_daemon/tests/test_orchpad_pad.py",
                 "hscc_daemon/tests/test_planted_hermes_cli_single_source.py",
+                "hscc_daemon/tests/test_plugin_internals_register.py",
                 "hscc_daemon/tests/test_plugin_manifest_drift.py",
                 "hscc_daemon/tests/test_precommit_address_hook.py",
                 "hscc_daemon/tests/test_precommit_identity_hook.py",
