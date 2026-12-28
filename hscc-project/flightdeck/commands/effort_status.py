@@ -24,9 +24,11 @@ would otherwise be most famous for.
   carrier-0021 ``dispatch_gated`` plane) and rendered through
   :func:`hscc_daemon.gate_holds.render_holds` (the single line shape). Only
   the effort's OWN boards are asked about.
-* *decisions* — NESTED 09 owns the store, so the seam here is a reader that
-  answers ``None`` = NOT WIRED. Reporting an empty list would claim a recorded
-  nothing, the exact quiet-zero class this whole lane exists to kill.
+* *decisions* — the store NESTED 09 shipped
+  (:mod:`flightdeck.core.decisions`): an empty list is a CHECKED nothing
+  (no file yet — "none recorded"), and a file that cannot be read carries
+  its own ``UNKNOWN`` line. A ``None`` answer survives only as the
+  defensive render branch for an injected reader that is not wired.
 
 **Deliberately NOT here** (design part 1 lists them; this card does not):
 open pull requests and "what waits for the operator". Both need a source that
@@ -47,10 +49,12 @@ from typing import Callable, Optional
 
 from ..core import registry, tree
 
-#: What the human surface prints when no decisions store is wired. NEVER a
-#: count — "decisions: 0" is a claim that was checked and came back empty.
-NOT_WIRED = ("not wired — the decisions store lands with "
-             "`hscc project decide`")
+#: What the human surface prints when the decisions reader answers ``None``
+#: — a reader that was NOT WIRED, not a checked empty. The default reader
+#: has answered from the store since NESTED 09; this branch stays for an
+#: injected reader only, and is still NEVER a count.
+NOT_WIRED = ("UNKNOWN — the decisions reader answered None; no status of "
+             "the store was obtained")
 
 #: Card states in reporting order; anything unrecognised is appended sorted,
 #: so an unexpected status is still shown rather than dropped.
@@ -95,13 +99,17 @@ def read_holds(boards) -> dict:
             "errors": list(res.get("errors") or [])}
 
 
-def read_decisions(name: str) -> Optional[list]:
-    """The effort's shared decisions — ``None`` = NOT WIRED.
+def read_decisions(name: str, registry_path=None) -> Optional[list]:
+    """The effort's shared decisions — read from the NESTED 09 store.
 
-    NESTED 09 owns that store; when it lands it replaces this reader's answer
-    with the dated list. Until then no number is printed anywhere.
+    The store file is under the tree dir, which hangs off the registry path
+    the CLI was handed (``None`` resolves to the default, like
+    :func:`tree.resolve_tree_path`). A missing file answers ``[]`` — a
+    CHECKED nothing — and an unreadable one answers ``UNKNOWN`` naming the
+    fault; the store never returns a misleading empty.
     """
-    return None
+    from ..core import decisions as decisions_store                # noqa: PLC0415
+    return decisions_store.read_decisions(name, registry_path=registry_path)
 
 
 # --------------------------------------------------------------------------- #
@@ -109,9 +117,10 @@ def read_decisions(name: str) -> Optional[list]:
 # --------------------------------------------------------------------------- #
 
 def collect_effort_status(node, t: "tree.Tree", projects, *,
+                          registry_path=None,
                           cards_for: Callable[[str], dict] = read_lane_cards,
                           holds_for: Callable[[set], dict] = read_holds,
-                          decisions_for: Callable[[str], Optional[list]]
+                          decisions_for: Callable[..., Optional[list]]
                           = read_decisions) -> dict:
     """The effort's whole status as ONE dict — every surface renders this.
 
@@ -171,7 +180,7 @@ def collect_effort_status(node, t: "tree.Tree", projects, *,
         "holds": holds,
         "hold_errors": hold_errors,
         "holds_unknown": holds_unknown,
-        "decisions": decisions_for(node.name),
+        "decisions": decisions_for(node.name, registry_path),
         "errors": errors,
     }
 
@@ -316,6 +325,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     # surface) can replace the module attribute and this command follows —
     # collect's own defaults stay for direct callers.
     doc = collect_effort_status(node, t, projects,
+                                registry_path=args.registry,
                                 cards_for=read_lane_cards,
                                 holds_for=read_holds,
                                 decisions_for=read_decisions)
