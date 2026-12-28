@@ -839,3 +839,69 @@ def test_x_plus_y_vs_y_plus_x_never_deadlock(tmp_path):
                    "shop-app") is not None
     assert g.check(writer_task("t_free", resource="staging"), "shop-app") is None
     assert read_json(lease_path(home, "staging"))["task"] == "t_free"
+
+
+# --------------------------------------------------------------------------- #
+# Law 11 — the tree is re-read when the file changed (NESTED 05b hole 4:
+# a gate that caches tree.forever makes a later-added resource 'unknown' and
+# holds its cards until a gateway restart)
+# --------------------------------------------------------------------------- #
+
+def _path_gate(tmp_path, tree_path, **kw):
+    """A gate that READS the tree from a path — the production shape
+    (build_default_gate uses tree_path=None → the default tree file)."""
+    return gate.Gate(
+        tree_path=str(tree_path),
+        home=tmp_path / "flightdeck",
+        boards=kw.pop("boards", FakeBoards()),
+        worker_alive=kw.pop("alive", lambda pid, fp: True),
+        now=kw.pop("clock", Clock()),
+        **kw)
+
+
+def test_resource_added_to_the_tree_file_becomes_known(tmp_path):
+    """Real order: gateway is up, gate reads the tree once; a project adds a
+    resource to tree.yaml; a card declaring it must start on the NEXT tick,
+    not after a gateway restart. A resource added later is not 'unknown'."""
+    tp = tmp_path / "tree.yaml"
+    doc = json.loads(json.dumps(TREE_DOC))  # deep copy of the module doc
+    for node in doc["nodes"]:
+        if node["name"] == "shop":
+            node["resources"] = [r for r in node["resources"]
+                                 if r["name"] != "db"]
+    tree_mod.save_tree(tree_mod.parse_tree(doc), path=str(tp))
+    g = _path_gate(tmp_path, tp)
+    task = writer_task("t_a", resource="db")   # 'db' just removed from the file
+    reason = g.check(task, "shop-api")
+    assert reason is not None and "unknown resource 'db'" in reason
+    # The file changes under the running gate — re-read, do not restart:
+    tree_mod.save_tree(tree_mod.parse_tree(TREE_DOC), path=str(tp))
+    assert g.check(writer_task("t_b", resource="db"), "shop-api") is None
+    assert lease_path(tmp_path / "flightdeck", "db").exists()
+
+
+def test_tree_file_broken_after_the_change_holds_declaring_cards(tmp_path):
+    """A file that is BROKEN after the change: declaring cards are held with
+    THAT reason (fail-closed, design), and the reason names the tree file.
+    Non-declaring cards keep starting — the fast path never touches the
+    tree, so a broken tree file freezes only what declares over it."""
+    tp = tmp_path / "tree.yaml"
+    tree_mod.save_tree(tree_mod.parse_tree(TREE_DOC), path=str(tp))
+    g = _path_gate(tmp_path, tp)
+    assert g.check(writer_task("t_a"), "shop-api") is None    # clean tree: starts
+    tp.write_text("nodes: [this is : not : valid yaml\n\tnope", encoding="utf-8")
+    reason = g.check(writer_task("t_b", resource="staging"), "shop-api")
+    assert reason is not None and "tree" in reason.lower()
+    # an ordinary card is untouched by the broken file (fast path):
+    assert g.check(Task("t_c", "just a body, no declaration"), "shop-api") is None
+
+
+def test_tree_broken_from_the_start_holds_declaring_cards(tmp_path):
+    """Same law at first read: no cached-good state to fall back to — a
+    broken tree file is a named hold, never a start and never a crash."""
+    tp = tmp_path / "tree.yaml"
+    tp.write_text("\tbad: [", encoding="utf-8")
+    g = _path_gate(tmp_path, tp)
+    reason = g.check(writer_task("t_a"), "shop-api")
+    assert reason is not None and "tree" in reason.lower()
+    assert g.check(Task("t_b", "plain"), "shop-api") is None

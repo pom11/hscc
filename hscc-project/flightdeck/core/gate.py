@@ -336,6 +336,10 @@ class Gate:
                  host_lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
                  tree_path: Optional[str] = None):
         self._tree = tree
+        self._tree_injected = tree is not None
+        self._tree_loaded = False
+        self._tree_stamp: Optional[tuple] = None
+        self._tree_err: Optional[str] = None
         self._tree_path = tree_path
         self.home = Path(home) if home is not None else gate_home()
         self._boards = boards if boards is not None else BoardsAdapter()
@@ -593,10 +597,37 @@ class Gate:
         return None
 
     def _resolve_tree(self) -> Optional[Tree]:
-        if self._tree is not None:
+        """The tree, re-read when the FILE changed (NESTED 05b hole 4).
+
+        An injected tree (tests, embedders) is the caller's object and is
+        returned untouched. A path-resolved tree is cached only as long as
+        the file's (mtime_ns, size) stamp matches — a resource added to
+        tree.yaml is known on the NEXT tick, not after a gateway restart.
+        A file broken after the change holds DECLARING cards with that
+        named reason (fail-closed; the 0021 fast path keeps non-declaring
+        cards free, they never reach here), and retries on the next change.
+        """
+        if self._tree_injected:
             return self._tree
-        from .tree import load_tree                                 # noqa: PLC0415
-        self._tree = load_tree(self._tree_path)   # None when no tree file
+        from .tree import TreeError, load_tree, resolve_tree_path   # noqa: PLC0415
+        path = resolve_tree_path(self._tree_path)
+        try:
+            st = path.stat()
+            stamp: Optional[tuple] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None                    # missing (or unreadable) = no tree
+        if not self._tree_loaded or stamp != self._tree_stamp:
+            self._tree_loaded = True
+            self._tree_stamp = stamp
+            self._tree_err = None
+            self._tree = None
+            if stamp is not None:
+                try:
+                    self._tree = load_tree(path=str(path))
+                except TreeError as exc:
+                    self._tree_err = f"tree file {path} is broken: {exc}"
+        if self._tree_err is not None:
+            raise GateError(self._tree_err)
         return self._tree
 
     def _require_known(self, resource: str) -> None:
