@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+from email.header import decode_header
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +45,29 @@ def list_patches(set_name: str) -> list[Path]:
     return sorted(d.glob("*.patch"))
 
 
+def _decode_header_value(value: str) -> str:
+    """Decode RFC 2047 encoded-words the way ``git am`` decodes them.
+
+    ``git format-patch`` encodes any non-ASCII Subject into
+    ``=?UTF-8?q?...?=`` words (carrier 0020's single em dash was enough)
+    while ``git am`` writes the commit with the DECODED text. Deriving the
+    subject without this decode leaves the raw encoded string, which can
+    never prefix-match the applied history — so a fully-patched tree
+    reported 0020 as "does not apply" while 0001–0019 (pure ASCII, never
+    encoded) said "already" (t_075ed406). Decoding is the shared rule for
+    every patch, applied by both ``patch_subject`` callers (apply and
+    doctor) so the two derivations cannot drift.
+    """
+    if "=?" not in value:
+        return value
+    parts = []
+    for tok, enc in decode_header(value):
+        if isinstance(tok, bytes):
+            tok = tok.decode(enc or "utf-8", errors="replace")
+        parts.append(tok)
+    return "".join(parts)
+
+
 def patch_subject(patch: Path) -> str | None:
     """The ``Subject:`` line of one ``git format-patch`` artifact, prefix stripped.
 
@@ -51,7 +75,8 @@ def patch_subject(patch: Path) -> str | None:
     string is what ``git log --format=%s`` must show once the patch is applied.
     Mail headers fold: a long subject continues on indented lines until the
     first non-indented one, so the continuation lines are joined before the
-    optional ``[PATCH n/N]`` prefix is stripped.
+    optional ``[PATCH n/N]`` prefix is stripped, and the result is decoded of
+    any RFC 2047 encoding (:func:`_decode_header_value`).
     """
     lines = patch.read_text(errors="replace").splitlines()
     try:
@@ -66,7 +91,8 @@ def patch_subject(patch: Path) -> str | None:
     subject = " ".join(p for p in parts if p)
     # strip() FIRST: the \s* of the prefix pattern has to eat the space
     # after "Subject:" before the optional [PATCH…] group can match.
-    return re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip()
+    subject = re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip()
+    return _decode_header_value(subject)
 
 
 def patch_subjects(patches_dir: Path) -> list[str]:

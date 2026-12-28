@@ -146,7 +146,17 @@ def test_derived_subjects_match_the_real_carrier_series():
         if not cont:
             continue
         folded += 1
-        assert cont[-1] in s, (f.name, s)
+        frag = cont[-1]
+        if "=?" in frag:
+            # RFC 2047 header: git am commits the DECODED subject
+            # (carrier 0020's em dash forced the encoding — t_075ed406),
+            # so the verbatim check compares decoded text.
+            from email.header import decode_header
+            frag = "".join(
+                tok.decode(enc or "utf-8", errors="replace")
+                if isinstance(tok, bytes) else tok
+                for tok, enc in decode_header(frag))
+        assert frag.lstrip() in s, (f.name, s)
     assert folded, "no folded Subject headers in patches/hermes/ — the fold " \
         "regression this test exists for can no longer be exercised here"
 
