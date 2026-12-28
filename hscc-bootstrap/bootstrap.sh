@@ -266,29 +266,31 @@ fi
 SUGGEST=$("$PYBIN" -c "import sys;sys.path.insert(0,'$BOOT_DIR');import suggest_template as s;print(s.pick_template(${#HOST_ARR[@]}) or '')" 2>/dev/null)
 [ -n "$SUGGEST" ] && say "template: $SUGGEST (apply: hscc template apply $SUGGEST --confirm)"
 
-# ── Stage 3b: upgrading? (NESTED 13b, t_cc341c35 — REPORT-ONLY, first) ─────
+# ── Stage 3b: upgrading? (NESTED 13b t_cc341c35 + 13c t_076869d2 — REPORT-ONLY)
 # Design docs/design/2026-12-24-nested-projects.md (Upgrading): an upgrade is
 # `brew upgrade hscc` (or `git pull`) + `hscc bootstrap --yes`, and bootstrap
 # "states the version it needs and the version it found" and "does not move a
-# Hermes checkout that has local commits or edits; it stops with
-# instructions". This stage says the whole truth about the machine BEFORE the
-# first Stage-4 write: fresh vs upgrade (registry presence), pinned Hermes vs
-# the runtime checkout, the config keys Stage 4 may set, the opt-in +
-# rollback lines. A STOP (exit 2 from the module — the one number, pinned by
-# test_bootstrap_upgrade_stage.py) ENDS the run at exit 0: nothing has been
-# written, so it is a stop, not a death. The report is upgrade_report.py's
-# alone — bootstrap keeps zero git logic.
+# Hermes checkout that has local commits or edits". This stage says the whole
+# truth about the machine BEFORE the first Stage-4 write: fresh vs upgrade
+# (registry presence), the pinned Hermes version vs the runtime checkout, the
+# config keys Stage 4 may set, the opt-in + rollback lines.
+# 13c ruling: this stage NEVER ends the run. Every finding — a different
+# version, local commits, edits, a missing pin, a non-git checkout — is one
+# WARN line with its fix, printed by the module, and the run continues
+# exactly as it did before this stage existed: bootstrap does not move the
+# checkout at all, and the stages that write carry their own refusals. A
+# fault INSIDE the report is a WARN here too — an install that works today
+# must not die on a report. There is no branch out of here that skips
+# Stage 4; a run that installs nothing must never be green (pinned by
+# test_bootstrap_upgrade_stage.py). The report itself is
+# upgrade_report.py's alone — bootstrap keeps zero git logic.
 hdr "Upgrading (report only — nothing written yet)"
 if $DRY_RUN; then
   plan "upgrade report: $BOOT_DIR/upgrade_report.py — state, Hermes pin vs checkout, config keys, opt-in + rollback lines (a real run READS git only and writes NOTHING)"
 else
   "$PYBIN" "$BOOT_DIR/upgrade_report.py"
   UP_RC=$?
-  if [ "$UP_RC" -eq 2 ]; then
-    say "bootstrap stopped before any write — nothing was modified."
-    exit 0
-  fi
-  [ "$UP_RC" -eq 0 ] || die "upgrade report failed (rc=$UP_RC) — re-run \`$PYBIN $BOOT_DIR/upgrade_report.py\` for the traceback"
+  [ "$UP_RC" -eq 0 ] || say "WARN — upgrade report failed (rc=$UP_RC) — the run continues; re-run \`$PYBIN $BOOT_DIR/upgrade_report.py\` for the traceback"
 fi
 
 # ── Stage 4: install ───────────────────────────────────────────────────────
