@@ -257,6 +257,14 @@ def _config_model_overlay(model_id: str) -> Dict[str, Any]:
 # the gate is omitted with a debug log — an ambient fleet default must not
 # fail every generation on a model that does not upscale.
 _TUNABLE_GENERAL = ("fps", "num_frames", "x264_preset", "output_quality")
+# Tool-side key -> WIRE name: the support-matrix §1 spells the family
+# "enable_upscaling(_model_path/_scale)", but the pin's request model declares
+# the switch as ``enable_upscaling`` and the companions WITHOUT the
+# ``enable_`` prefix (protocol.py VideoGenerationsRequest; pinned by
+# _video_plugin_harness._SERVER_JSON_FIELDS — a field the pin does not read
+# may never be sent). The card's arg names are the tool/config keys.
+_WIRE_NAME = {"enable_upscaling_model_path": "upscaling_model_path",
+              "enable_upscaling_scale": "upscaling_scale"}
 _TUNABLE_UPSCALE = ("enable_upscaling_model_path", "enable_upscaling_scale")
 _UPSCALE_WIRE_FIELDS = ("enable_upscaling",) + _TUNABLE_UPSCALE
 _ALL_TUNABLES = _TUNABLE_GENERAL + _UPSCALE_WIRE_FIELDS
@@ -351,7 +359,7 @@ def _wired_tunables(tool_options: Any, upscale: Optional[bool],
                     "openai_compat: tunables.%s left out — the resolved model does not "
                     "declare supports_upscale", key)
             continue
-        wired[key] = source_value
+        wired[_WIRE_NAME.get(key, key)] = source_value
     if ungated:
         return wired, (
             f"{', '.join(ungated)} needs a model whose capabilities declare supports_upscale; "

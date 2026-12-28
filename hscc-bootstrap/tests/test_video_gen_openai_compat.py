@@ -1164,3 +1164,188 @@ def test_references_plus_clip_is_one_v2v_request(plugin, fake_server):
     assert body["task_type"] == "V2V"
     assert body["video_url"] == "https://example.org/clip.mp4"
     assert body["reference_url"] == "https://example.org/style.png"
+
+
+# ── server tunables passthrough (t_5eac6299, MEDIA-09d) ─────────────────────
+# Opt-in GENERAL /v1/videos fields (support-matrix §1): fps, num_frames,
+# x264_preset, output_quality, enable_upscaling(+_model_path/_scale). Tool
+# args ride model_options (plus core's named upscale bool), config defaults
+# ride video_gen.openai_compat.tunables; an absent field ships NO key and no
+# value is ever clamped (ruling Q5 — the server owns validation).
+
+
+def _tun(p, fake_server):
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    return p
+
+
+def test_model_options_advertised_general_always_upscale_per_gate(plugin):
+    """Schema-side half of the gate: the four GENERAL tunables are advertised
+    for every model of this server family; the two upscale companions appear
+    only where capabilities() grants supports_upscale. Configured model here
+    is Wan2.2 — a §2 shortlist family, so the companions ride."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    surface = p.capabilities()["model_options"]
+    assert {"fps", "num_frames", "x264_preset", "output_quality"} <= set(surface)
+    assert {"enable_upscaling_model_path", "enable_upscaling_scale"} <= set(surface)
+
+
+def test_model_options_upscale_companions_absent_without_gate(plugin):
+    """An unknown family (base surface, supports_upscale False) advertises the
+    GENERAL tunables only — core's name check then refuses the upscale
+    companions per model, no second table anywhere."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._resolved_model = lambda: "Mystery-V1"
+    surface = p.capabilities()["model_options"]
+    assert {"fps", "num_frames", "x264_preset", "output_quality"} <= set(surface)
+    assert "enable_upscaling_model_path" not in surface
+    assert "enable_upscaling_scale" not in surface
+
+
+def test_model_options_descriptions_mark_advanced_optionals(plugin):
+    """AC: the tool schema shows these as optional advanced params, not
+    required knobs and not with client-side ranges."""
+    p = plugin.OpenAICompatVideoGenProvider()
+    for key, param in p.capabilities()["model_options"].items():
+        assert "Advanced" in param["description"], key
+        assert "minimum" not in param and "maximum" not in param and "enum" not in param, key
+
+
+def test_tunables_model_options_flow_verbatim(plugin, fake_server):
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B",
+                     model_options={"fps": 30.5, "num_frames": 121,
+                                    "x264_preset": "slow", "output_quality": 21})
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["fps"] == 30.5 and body["num_frames"] == 121
+    assert body["x264_preset"] == "slow" and body["output_quality"] == 21
+
+
+def test_tunables_absent_fields_ship_no_key(plugin, fake_server):
+    """AC opt-in law: a request with NO tunables carries none of the seven
+    fields — the server default stays authoritative (ruling Q5)."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B",
+                     model_options={"fps": 30})
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["fps"] == 30
+    for field in ("num_frames", "x264_preset", "output_quality", "enable_upscaling",
+                  "upscaling_model_path", "upscaling_scale"):
+        assert field not in body, field
+
+
+def test_upscale_arg_maps_to_enable_upscaling(plugin, fake_server):
+    """The tool-side name is core's (upscale, advertised via
+    _CAPABILITY_PARAMS/supports_upscale); the wire name is the server's."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="LTX-2.5", upscale=True)
+    assert res["success"] is True, res.get("error")
+    assert fake_server.create_calls[-1]["enable_upscaling"] is True
+
+
+def test_upscale_false_is_still_explicit(plugin, fake_server):
+    """False is a VALUE, not an absence: a caller that says don't-upscale
+    says so on the wire (an omitted key would leave the server default
+    in charge, which is a different request)."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B", upscale=False)
+    assert res["success"] is True, res.get("error")
+    assert fake_server.create_calls[-1]["enable_upscaling"] is False
+
+
+def test_config_tunables_fill_absent_and_model_options_wins_per_field(plugin, fake_server):
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"tunables": {"fps": 24, "x264_preset": "medium",
+                                        "output_quality": 18}})
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B",
+                     model_options={"fps": 30})
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["fps"] == 30          # tool arg beats config, this field
+    assert body["x264_preset"] == "medium" and body["output_quality"] == 18  # config fills the rest
+
+
+def test_no_client_caps_absurd_values_pass_verbatim(plugin, fake_server):
+    """AC: NO client-side validation caps. Out-of-any-imaginable-range fps, a
+    zero frame count, a nonsense preset — none are clamped or refused here;
+    the server's 400 is the only verdict (ruling Q5, ops doc
+    'The server owns validation')."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B",
+                     model_options={"fps": 999999.9, "num_frames": 0,
+                                    "x264_preset": "banana"})
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["fps"] == 999999.9 and body["num_frames"] == 0
+    assert body["x264_preset"] == "banana"
+
+
+def test_upscale_companions_flow_with_gate(plugin, fake_server):
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="LTX-2.5",
+                     model_options={"enable_upscaling_scale": 2,
+                                    "enable_upscaling_model_path": "/srv/real-esrgan.pth"})
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    # tool-side key -> WIRE name (the pin spells the companions WITHOUT the
+    # enable_ prefix — _SERVER_JSON_FIELDS refuses any other spelling)
+    assert body["upscaling_scale"] == 2
+    assert body["upscaling_model_path"] == "/srv/real-esrgan.pth"
+
+
+def test_tool_requested_upscale_on_ungated_model_refuses(plugin, fake_server):
+    """Never silently drop an explicit caller input: an upscale-group field
+    handed by the tool to a model without supports_upscale is REFUSED before
+    submission, naming the capability and the operator lever."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Mystery-V1", upscale=True)
+    assert res["success"] is False and res["error_type"] == "invalid_request", res
+    assert "supports_upscale" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_config_upscale_on_ungated_model_is_omitted_not_fatal(plugin, fake_server):
+    """An ambient fleet default must not fail every generation on a model
+    that does not upscale: config-only, no gate => the key is left out
+    (debug-logged), the job still ships."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"tunables": {"enable_upscaling": True, "fps": 24}})
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Mystery-V1")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert "enable_upscaling" not in body
+    assert body["fps"] == 24
+
+
+def test_config_upscale_on_gated_model_ships(plugin, fake_server):
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"tunables": {"enable_upscaling": True}})
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="MiniMax-H3")
+    assert res["success"] is True, res.get("error")
+    assert fake_server.create_calls[-1]["enable_upscaling"] is True
+
+
+def test_config_operator_grant_moves_the_request_gate(plugin, fake_server):
+    """One table law: the request-side gate reads the SAME
+    models.<id>.capabilities surface as the schema — a denied LTX alias
+    refuses the tool's upscale arg at request time too."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={
+        "models": {"ltx2.5-edge": {"capabilities": {"supports_upscale": False}}}})
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="ltx2.5-edge", upscale=True)
+    assert res["success"] is False and res["error_type"] == "invalid_request", res
+    assert not fake_server.create_calls
