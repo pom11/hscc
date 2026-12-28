@@ -50,9 +50,10 @@ The law this module owns:
   0021 hook is actually registered — "the lock says whether it is real",
   never implied.
 
-Layout — everything under one injected home (``gate_home()``:
-``HERMES_HOME`` or ``~/.flightdeck``, the daemon-home seam), so tests seal a
-temp home and no default-constructed read/write can graze a real one::
+Layout — everything under one fixed home per host (``gate_home()`` =
+``~/.flightdeck``, never ``HERMES_HOME`` — see its docstring; tests inject
+``home=`` or seal ``HOME``), so no default-constructed read/write can graze
+a real one::
 
     <home>/locks/dispatch.lock      host-wide critical section (pid-stamped)
     <home>/locks/leases/<res>.json  the one lease per resource
@@ -103,15 +104,27 @@ OPERATOR = "operator"
 
 _UNKNOWN_RESOURCE_RE = re.compile(r"unknown resource '([^']+)'")
 
-_HOME_ENV = "HERMES_HOME"
+_HOME_ENV = "HERMES_HOME"   # read by nothing here — named only so greps find the law
 _DEFAULT_HOME = "~/.flightdeck"
 
 
 def gate_home() -> Path:
-    """The gate's state home: ``HERMES_HOME`` or ``~/.flightdeck`` (the same
-    seam daemon.py uses). Tests point ``HERMES_HOME`` at a temp dir."""
-    root = os.environ.get(_HOME_ENV) or _DEFAULT_HOME
-    return Path(os.path.expanduser(root))
+    """One fixed place per host for locks and leases: ``~/.flightdeck``.
+
+    Deliberately NOT ``HERMES_HOME`` (NESTED 05b hole 3, PR 1149 review):
+    three runner shapes exist — the dispatcher (root home exported), an
+    orch (``<root>/profiles/<name>`` exported), a person in a shell
+    (unset). A home that followed HERMES_HOME would split the lease plane
+    across three directories, and a hold written where the dispatcher
+    never looks is not a gate. ``~`` is the one anchor all three share
+    (same OS user), and ``~/.flightdeck`` is where config/registry/tree
+    already live. The daemon's profile→root ladder
+    (``project_lifecycle._hermes_root_home``) walks *under* ``profiles/``
+    for a different job — writing profile-scoped config; a host-wide lock
+    plane simply does not belong to any profile. Tests seal a fake ``HOME``
+    or inject ``home=`` explicitly.
+    """
+    return Path(os.path.expanduser(_DEFAULT_HOME))
 
 
 class GateError(Exception):

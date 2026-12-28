@@ -639,12 +639,63 @@ def test_all_state_lives_under_the_injected_home(tmp_path):
     assert files == ["locks/leases/staging.json"]
 
 
-def test_default_paths_honour_the_home_seam(tmp_path, monkeypatch):
-    """The default home follows daemon_home() (HERMES_HOME or ~/.flightdeck)
-    — pointing it at a tmp dir is what makes an un-sealed read impossible."""
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
-    home = gate.gate_home()
-    assert home == tmp_path / "home"
+def test_gate_home_is_one_fixed_place_per_host(tmp_path, monkeypatch):
+    """NESTED 05b hole 3 (PR 1149 review): the gate's home may NOT follow
+    HERMES_HOME. Three runners exist — the dispatcher (root home), an orch
+    (profile home), a person in a shell (unset) — and a lease plane split
+    across three dirs is a gate that only some writers pass through. ONE
+    fixed place per host: ``~/.flightdeck``, the same dir config/registry/
+    tree already use; HERMES_HOME never moves it. (The daemon's profile→root
+    ladder, project_lifecycle._hermes_root_home, walks UNDER profiles/ —
+    not needed once the state plane hangs off ~ instead.)"""
+    fake_user = tmp_path / "user"
+    monkeypatch.setenv("HOME", str(fake_user))
+    root = fake_user / ".hermes"
+    # shell, no HERMES_HOME:
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    a = gate.gate_home()
+    # dispatcher shape (root home exported):
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    b = gate.gate_home()
+    # orch shape (profile home exported — the ladder's trigger):
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "backend-engineer"))
+    c = gate.gate_home()
+    # an unrelated HERMES_HOME cannot steer it either:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "elsewhere"))
+    d = gate.gate_home()
+    assert a == b == c == d == fake_user / ".flightdeck"
+
+
+def test_hold_is_visible_under_all_three_runner_shapes(tmp_path, monkeypatch):
+    """The functional face of hole 3: a person holds with a PROFILE
+    HERMES_HOME; the gate seen by the dispatcher (root home) and by a plain
+    shell (unset) is the SAME lease, and every shape sees the hold."""
+    fake_user = tmp_path / "user"
+    monkeypatch.setenv("HOME", str(fake_user))
+    root = fake_user / ".hermes"
+    fd = fake_user / ".flightdeck"
+    fd.mkdir(parents=True)
+    tree_mod.save_tree(make_tree(tmp_path), path=str(fd / "tree.yaml"))
+
+    def default_gate():
+        # Default construction — NO injected home: this IS the hole.
+        return gate.Gate(boards=FakeBoards(), now=Clock())
+
+    # 1) person at a shell with a profile home exports it:
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "backend-engineer"))
+    ok, why = default_gate().hold("staging", "manual weld")
+    assert ok, why
+    # 2) the lease file is in the ONE fixed place, not under the profile:
+    assert lease_path(fd, "staging").exists()
+    assert not (root / "profiles" / "backend-engineer" / "locks").exists()
+    # 3) a dispatcher tick (root-home HERMES_HOME) sees the operator hold:
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    reason = default_gate().check(writer_task("t_b"), "shop-api")
+    assert reason is not None and "operator" in reason and "manual weld" in reason
+    # 4) and so does a plain shell with the variable unset:
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    reason = default_gate().check(writer_task("t_c"), "shop-api")
+    assert reason is not None and "operator" in reason
 
 
 def test_gate_task_body_is_read_defensively(tmp_path):
