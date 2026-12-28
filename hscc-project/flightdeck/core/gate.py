@@ -19,6 +19,11 @@ The law this module owns:
   — never raises; a malformed declaration is itself a hold reason), then
   every ``Uses: X (write)`` must pass the one-writer test. A ``read`` never
   holds. An ``operator-only`` resource is never claimable by a card at all.
+* **Waits across boards** (NESTED 06, design part 3): every
+  ``Waits for: <board>/<task>`` ref is resolved through the injected
+  boards surface; only a ``done`` target releases the wait. Missing,
+  archived, or any other live status holds NAMING it; an unreadable
+  target is a named fail-closed reason, never a silent pass.
 * **One host-wide lock.** Check-and-claim of a resource is ONE critical
   section under ``<home>/locks/dispatch.lock`` — two boards ticking at the
   same time cannot both see a resource free. ``os.link`` of a fresh temp
@@ -488,12 +493,14 @@ class Gate:
                     return (f"no 'Effort:' line, but board '{board}' belongs "
                             f"to {len(efforts)} efforts "
                             f"({', '.join(efforts)}); name one with 'Effort:'")
-            # NESTED 03's lint, verbatim as the reason. No resolver is wired
-            # here — Waits-for law is NESTED 06's lane; lint's fail-closed
-            # answer for an unverifiable wait is a hold reason, correct for
-            # both lanes.
-            reasons = _cl.lint_card_lines_text(body, tree=tree,
-                                               default_effort=default_effort)
+            # NESTED 03's lint, verbatim as the reason. NESTED 06 wires the
+            # 'Waits for:' resolver: every ref is read through the SAME
+            # injected read-only boards surface the lease law uses — the
+            # gate's single board seam. lint turns a raising read into a
+            # per-ref fail-closed reason; nothing here catches twice.
+            reasons = _cl.lint_card_lines_text(
+                body, tree=tree, default_effort=default_effort,
+                resolve=self._resolve_wait)
             if reasons:
                 return "; ".join(reasons)
             declared = [u for u in (parsed.uses if parsed is not None
@@ -554,6 +561,19 @@ class Gate:
             return f"gate error: {exc}"
         except Exception as exc:                                    # noqa: BLE001
             return f"gate error: {type(exc).__name__}: {exc}"
+
+    def _resolve_wait(self, w):
+        """The lint resolver for one ``Waits for:`` ref: the target's raw
+        status, read from the TARGET's own board through the injected
+        read-only boards surface — the gate's single board seam, the same
+        one the lease law validates against. A missing row is None
+        (lint's 'missing' reason). A raising read is deliberately NOT
+        caught here: lint's per-ref guard names it fail-closed, and a
+        second catch here would split the fail direction."""
+        rec = self._boards.get_running(w.board, w.task)
+        if rec is None:
+            return None
+        return str(rec["status"])
 
     # -- operator surface: hold / release ------------------------------------ #
 

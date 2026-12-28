@@ -56,6 +56,12 @@ _WAITS_VALUE_RE = re.compile(r"^(?P<board>[^\s/]+)/(?P<task>[^\s/]+)$")
 
 _USES_MODE_HINT = "expected '<resource> (write)' or '<resource> (read)'"
 
+#: The ONLY status of a wait target that releases the wait (design part 3:
+#: "`Waits for:` holds a ready card until the named card is done").
+#: NESTED 06 (t_c097bd82) — every other answer, including a target that
+#: merely EXISTS, holds the waiting card.
+WAIT_DONE = "done"
+
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -207,8 +213,13 @@ def lint_card_lines(
       belongs to exactly one effort"). The CALLER decides which effort that
       is; this function only applies it.
     * ``resolve`` — ``card_status(wait_ref) -> str | None`` for each wait
-      target: any live state (``"ready"``, ``"running"``…) passes;
-      ``"archived"`` / ``None`` (missing) hold with that reason. With NO
+      target. Only ``"done"`` releases the wait (design part 3: it
+      "holds a ready card until the named card is done"); every other
+      live status holds NAMING that status, ``None`` (missing) holds as
+      missing. A resolver that RAISES — unreadable board, unregistered
+      ref — yields a per-ref "cannot be verified" reason naming the ref
+      and the fault: an unresolvable wait is a named fail-closed hold,
+      never a pass, and never an exception out of lint. With NO
       resolver wired, a declared wait CANNOT be verified — fail-closed.
 
     Never raises: a malformed body is reported as a reason.
@@ -247,15 +258,28 @@ def lint_card_lines(
                 f"line {w.line}: Waits for: {w.qualified} — "
                 "card status cannot be verified (no resolver wired)")
             continue
-        status = resolve(w)
+        try:
+            status = resolve(w)
+        except Exception as exc:                                # noqa: BLE001
+            # Unresolvable ref = named fail-closed hold (NESTED 06): the
+            # resolver reads live boards; a fault is an ANSWER ("not
+            # knowable"), never something lint may leak or pass over.
+            reasons.append(
+                f"line {w.line}: Waits for: {w.qualified} — "
+                f"card {w.qualified} cannot be verified "
+                f"({type(exc).__name__}: {exc})")
+            continue
         if status is None:
             reasons.append(
                 f"line {w.line}: Waits for: {w.qualified} — "
                 f"card {w.qualified} is missing")
-        elif status == "archived":
+        elif status != WAIT_DONE:
+            # "holds a ready card until the named card is done" — the
+            # wait's own status names the hold ('archived' included:
+            # an archived card is a card that will never be done).
             reasons.append(
                 f"line {w.line}: Waits for: {w.qualified} — "
-                f"card {w.qualified} is archived")
+                f"card {w.qualified} is not done (status '{status}')")
 
     return reasons
 
