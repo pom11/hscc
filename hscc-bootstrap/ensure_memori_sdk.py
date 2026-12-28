@@ -254,6 +254,140 @@ def smoke_byodb(python: Path, run: Runner = _run,
         shutil.rmtree(base, ignore_errors=True)
 
 
+# ── model-cache warm (t_f28a2f97) ──────────────────────────────────────────
+#
+# A worker's FIRST start on a new machine has no embedding model. The memori
+# SDK would download it lazily inside ``EngineHandle.__new__`` — in the
+# worker's own process, holding the Python lock across hub connects that
+# never time out (2026-12-28: without network, every worker froze at start
+# and died at 5 min, exit 130). So the provider refuses to build the SDK on
+# an incomplete cache (memori_byodb provider gate) and the FIRST fetch is
+# THIS function's job: one subprocess with the live env's own interpreter,
+# a hard wall-clock limit, a clear warning when it cannot finish.
+#
+# The child embeds ONE sentence — the smallest action that forces the whole
+# model into the shared fastembed cache via fastembed's own downloader, so
+# the cache layout is exactly what a worker start expects. Afterwards the
+# parent writes the one file the hub can never supply (see the mirror note
+# on :data:`SENTENCE_BERT_TEXT`).
+
+MODEL_CACHE_DIRNAME = "models--Qdrant--all-MiniLM-L6-v2-onnx"
+
+#: Mirrors ``memori_byodb/_cache_env.SENTENCE_BERT_CONFIG_TEXT`` — bootstrap
+#  cannot import the plugin, so the value is copied and a drift pin in
+#  tests/test_warm_model_cache.py greps BOTH sources and fails on drift
+#  (the same mirror+pin idiom ``doctor_memori.py`` uses for log strings).
+SENTENCE_BERT_TEXT = '{"max_seq_length": 512, "do_lower_case": false}\n'
+SENTENCE_BERT_NAME = "sentence_bert_config.json"
+
+#: Wall-clock limit for the whole fetch (≈90 MB over a good line, minutes on
+#  a bad one). Past it the child is killed: a half-downloaded snapshot is
+#  left as-is — the provider gate reads it as NOT ready, so a worker still
+#  starts clean and the next bootstrap retries.
+MODEL_WARM_TIMEOUT_SECS = 600
+
+#: Run as ``python -I -c WARM_SOURCE <cache-dir>`` under the live env's own
+#  interpreter. cwd is a temp dir (``-c`` puts it on sys.path; nothing here
+#  must be importable from it). Exits non-zero on any embed failure.
+WARM_SOURCE = """\
+import os
+import sys
+
+os.environ['FASTEMBED_CACHE_DIR'] = sys.argv[1]
+from memori.embeddings import embed_texts
+embed_texts(['memori bootstrap model warm'],
+            model=os.environ.get('MEMORI_EMBEDDINGS_MODEL', 'all-MiniLM-L6-v2'))
+"""
+
+
+def _run_capped(argv: list[str],
+                timeout: float = MODEL_WARM_TIMEOUT_SECS,
+                ) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True,
+                          timeout=timeout)  # noqa: S603
+
+
+def repair_sentence_bert(cache_dir: Path) -> bool:
+    """Mirror of the provider's repair for a just-warmed snapshot.
+
+    Returns True when this call created the file; an existing file is never
+    touched, a fault is a warning and False. This is the ONLY state a warm
+    may write — the snapshot selection rule (refs/main, else newest) is the
+    same as ``_cache_env.pick_snapshot``.
+    """
+    base = cache_dir / MODEL_CACHE_DIRNAME / "snapshots"
+    try:
+        revisions = [p for p in base.iterdir() if p.is_dir()]
+        if not revisions:
+            return False
+        snap = None
+        try:
+            rev = (cache_dir / MODEL_CACHE_DIRNAME / "refs"
+                   / "main").read_text(encoding="utf-8").strip()
+        except OSError:
+            rev = ""
+        if rev and (base / rev).is_dir():
+            snap = base / rev
+        if snap is None:
+            snap = max(revisions, key=lambda p: p.stat().st_mtime)
+        target = snap / SENTENCE_BERT_NAME
+        if target.exists():
+            return False
+        tmp = target.with_name(f".{SENTENCE_BERT_NAME}.tmp.{os.getpid()}")
+        with tmp.open("x", encoding="utf-8") as handle:
+            handle.write(SENTENCE_BERT_TEXT)
+        os.replace(tmp, target)
+        return True
+    except OSError as exc:
+        print(f"WARN could not write {SENTENCE_BERT_NAME}: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+
+
+def default_fastembed_cache_dir() -> Path:
+    """The provider's rule, mirrored: explicit env wins, else
+    ``~/.cache/fastembed`` (``memori_byodb/_cache_env.shared_cache_dir``)."""
+    explicit = (os.environ.get("FASTEMBED_CACHE_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".cache" / "fastembed"
+
+
+def warm_model_cache(python: Path, run: Callable = _run_capped,
+                     cache_dir: Path | None = None,
+                     timeout: float = MODEL_WARM_TIMEOUT_SECS) -> dict:
+    """Fetch the embedding model ONCE, outside any worker. Never raises.
+
+    ``{"status": "warm" | "timeout" | "failed" | "skipped", ...}``. A
+    non-``warm`` status carries a ``warning`` — the one clear message the
+    operator sees; memory stays off for workers until a warm succeeds,
+    which is a DEGRADED state, not a broken one.
+    """
+    cache_dir = Path(cache_dir) if cache_dir else default_fastembed_cache_dir()
+    out: dict = {"status": "failed", "cache_dir": str(cache_dir)}
+    try:
+        res = run([str(python), "-I", "-c", WARM_SOURCE, str(cache_dir)],
+                  timeout=timeout)
+    except subprocess.TimeoutExpired:
+        out["status"] = "timeout"
+        out["warning"] = (
+            f"memori model warm killed after {timeout:g}s into "
+            f"{cache_dir} — no worker will block on the download; its memory "
+            "stays OFF until a warm finishes (retry when the line is good)")
+        return out
+    except OSError as exc:
+        out["warning"] = f"memori model warm could not start: {exc}"
+        return out
+    if getattr(res, "returncode", 1) != 0:
+        out["warning"] = (
+            "memori model warm failed (the worker path stays memory-off): "
+            + ((res.stderr or res.stdout or "").strip()[-300:]))
+        return out
+    out["status"] = "warm"
+    out["repaired"] = repair_sentence_bert(cache_dir)
+    return out
+
+
 def install(python: Path, run: Runner = _run, uv: str | None = None,
             pins: tuple[str, ...] = PINS) -> subprocess.CompletedProcess:
     uv = uv if uv is not None else shutil.which("uv")
@@ -328,9 +462,28 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--apply", action="store_true", help="install where missing (default: report only)")
+    ap.add_argument("--warm-model", action="store_true",
+                    help="fetch the embedding model ONCE into the shared "
+                         "fastembed cache and write its "
+                         "sentence_bert_config.json (t_f28a2f97); workers "
+                         "never download — memory stays OFF until this runs")
     ap.add_argument("--hermes-home", default=os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
     args = ap.parse_args(argv)
-    report = ensure(Path(args.hermes_home).expanduser(), apply=args.apply, smoke=True)
+    home = Path(args.hermes_home).expanduser()
+    if args.warm_model:
+        envs = environments(home)
+        if not envs:
+            print("WARN no live launcher environment found — nothing to "
+                  "warm the model from", file=sys.stderr)
+            print(json.dumps({"status": "skipped",
+                              "warning": "no live launcher environment"}))
+            return 1
+        result = warm_model_cache(envs[0])
+        if "warning" in result:
+            print(f"WARN {result['warning']}", file=sys.stderr)
+        print(json.dumps(result))
+        return 0 if result["status"] == "warm" else 1
+    report = ensure(home, apply=args.apply, smoke=True)
     for warning in report.get("warnings", []):
         print(f"WARN {warning}", file=sys.stderr)
     print(json.dumps(report))
