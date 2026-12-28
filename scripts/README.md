@@ -11,7 +11,7 @@ Pure shell scripts (no LLM) that monitor the HSCC cluster + Mac dispatcher host.
 | `hscc_cluster_digest.sh` | Periodic summary: container count per host, endpoint health, proxy state, per-job uptime. Output is saved to the job's run history (`hermes cron list`); set `--deliver` to a real gateway target to push it to a channel. |
 | `hscc_nas_watchdog.sh` | NAS health: ping the QNAP NAS (`100.64.0.x`), check Mac `/Volumes/NAS` mount listability. Falls back to project docs for remediation. |
 | `probe_test_residue.py` | Read-only test-residue census (exit 1 = findings): board dirs under the live kanban root that no hscc registry entry binds, + aged dead/stale `hscc-test-*` tmux sockets. Deliberately not a verify check/CI leg — run by hand or cron. t_2dd37b18 (`myproj` class). |
-| `release_check.py` | The 12-row release check (design 2026-12-24) as ONE runnable script: throwaway homes from fixtures, RELEASED artifacts, per-row printed evidence. Rows 2,3,4,5,6,9,11 gate 2.23.0 — a gate row that cannot run exits non-zero, never retires silently. See *Release check* below. |
+| `release_check.py` | The 12-row release check (design 2026-12-24) as ONE runnable script: throwaway homes from fixtures, RELEASED artifacts, per-row printed evidence. All 12 rows gate 2.24.0 — a gate row that cannot run exits non-zero, never retires silently. See *Release check* below. |
 
 ## Release check (`release_check.py`) — the release-window runbook
 
@@ -19,8 +19,8 @@ The design's "Full check (release blocker)" table
 (`docs/design/2026-12-24-nested-projects.md`) is one command:
 
 ```
-python3 scripts/release_check.py --current-tag v2.23.0     # the 2.23.0 gate rows
-python3 scripts/release_check.py --all                     # full 12-row table
+python3 scripts/release_check.py --current-tag v2.24.0     # all 12 gate rows
+python3 scripts/release_check.py --rows 1,4,9              # triage one row
 ```
 
 **Before cutting the release tag** (the release card, once per window):

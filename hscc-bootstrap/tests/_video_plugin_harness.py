@@ -45,6 +45,11 @@ _SERVER_JSON_FIELDS = frozenset({
     "diffusers_kwargs", "perf_dump_path", "profile",
     "num_profiled_timesteps", "profile_all_stages",
     "last_frame_url",  # gated: only legal beside task_type=fl2va (see above)
+    # Gated as a PAIR, never as orphans: the MiniMax-H3 request fields the
+    # conditions route ships (t_69b3aa69). _unknown_conditions() below is
+    # their gate — same discipline as last_frame_url: a name the strict face
+    # allows only in the exact shape the serving pipeline declares.
+    "task", "conditions",
 })
 # create_video multipart signature, video_api.py:474-508:
 _MULTIPART_FORM_FIELDS = frozenset({
@@ -81,6 +86,67 @@ def _unknown_task(text: str):
                     f"{sorted(_SERVER_TASKS)}")
     if "last_frame_url" in text and task != "fl2va":
         return "last_frame_url is not a request field of the pinned server"
+    return None
+
+
+# MiniMax-H3 request vocabulary (t_69b3aa69), docs.sglang.io
+# cookbook/diffusion/MiniMax/MiniMax-H3.md §2 + §4: the strict face admits
+# `task`/`conditions` ONLY as the pipeline-shaped pair — the generic
+# v0.5.22 request has no such fields, so this gate is what keeps an orphan
+# or a malformed condition from ever reading green.
+_MINIMAX_TASKS = {"t2va", "fl2va", "ref2va"}
+_CON_TYPES = {"image", "video", "audio", "video_audio"}
+_CON_ROLES = {"reference", "keyframe"}
+
+
+def _unknown_conditions(body):
+    """400 detail when the JSON body's task/conditions pair is not the
+    shape the H3 pipeline declares. Mirrors the docs' task table:
+    task ∈ {t2va, fl2va, ref2va}; conditions is a list; ref2va needs >=1
+    reference condition (a hybrid may add keyframes); a keyframe names
+    frame_index from {0, -1}; a reference never does. task (MiniMax) and
+    task_type (generic) never share a body — one request, one task plane."""
+    if "task" not in body and "conditions" not in body:
+        return None
+    task = body.get("task")
+    if task not in _MINIMAX_TASKS:
+        return f"unknown task {task!r}; MiniMax-H3 reads {sorted(_MINIMAX_TASKS)}"
+    if "conditions" not in body:
+        return f"task={task!r} must ship conditions (the docs pair them)"
+    if "task_type" in body:
+        return "task (MiniMax) and task_type (generic) cannot share one request body"
+    conds = body["conditions"]
+    if not isinstance(conds, list):
+        return "conditions must be a list of condition objects"
+    refs = 0
+    frames = set()
+    for c in conds:
+        if not isinstance(c, dict):
+            return f"condition {c!r} is not an object"
+        if c.get("type") not in _CON_TYPES:
+            return f"condition type {c.get('type')!r} not in {sorted(_CON_TYPES)}"
+        role = c.get("role")
+        if role not in _CON_ROLES:
+            return f"condition role {role!r} not in {sorted(_CON_ROLES)}"
+        uri = c.get("uri")
+        if not (isinstance(uri, str) and uri):
+            return "condition uri must be a non-empty string"
+        if role == "keyframe":
+            if c.get("frame_index") not in (0, -1):
+                return "keyframe condition needs frame_index 0 or -1"
+            frames.add(c["frame_index"])
+        else:
+            refs += 1
+            if "frame_index" in c:
+                return "reference conditions carry no frame_index"
+    if len(frames) == 2 and frames != {0, -1}:
+        return "keyframe frame_index sets are [0], [-1], [0, -1]"
+    if task == "ref2va" and refs < 1:
+        return "ref2va needs at least one reference condition (keyframes alone are fl2va)"
+    if task == "fl2va" and refs:
+        return "fl2va takes keyframe conditions only"
+    if task == "t2va" and conds:
+        return "t2va ships conditions: []"
     return None
 
 _PLUGIN_PATH = (Path(__file__).resolve().parents[2]
@@ -180,6 +246,19 @@ def _to_obj(d):
     if isinstance(d, list):
         return [_to_obj(v) for v in d]
     return d
+
+
+class _ForceMultipartDict(dict):
+    """Mirror of openai._base_client.ForceMultipartDict (measured 2.54.0):
+    an EMPTY dict that is truthy. httpx chooses multipart off the
+    truthiness of ``files``, and the real ``_build_request`` swaps in this
+    when a caller forced multipart/form-data with no file — which is why
+    ``videos.create()`` is ALWAYS multipart, file or no file (t_11753ae4).
+    Anything that wants the form transport without a file part passes this.
+    """
+
+    def __bool__(self):
+        return True
 
 
 # ── the fake server (SGLang-Diffusion-shaped /v1/videos) ────────────────────
@@ -292,6 +371,9 @@ def make_handler(fake: FakeSGLang):
                     bad = _unknown_task(json.dumps(body, sort_keys=True))
                     if bad:
                         return self._create400(bad)
+                    bad = _unknown_conditions(body)
+                    if bad:
+                        return self._create400(bad)
                     fake.create_calls.append(body)
                     model = body.get("model")
                 return self._json(200, {"id": "job1", "object": "video", "status": "queued",
@@ -382,8 +464,24 @@ def _make_openai_stub():
             if not isinstance(cast_to, type):
                 raise AssertionError("fake OpenAI.post expects a cast_to type")
             headers = {"Authorization": f"Bearer {self.api_key}"}
-            r = self._client.post(self.base_url + path, headers=headers,
-                                  data=body or {}, files=files)
+            # Transport mirrors the real _build_request's two branches
+            # (measured 2.54.0, t_66a388b7): a forced multipart Content-Type
+            # (or any file) turns body into form fields with httpx
+            # regenerating the header WITH the boundary; with neither, body
+            # goes out as application/json verbatim — the branch
+            # _create_json rides. The real client also swaps a falsy files
+            # for a truthy ForceMultipartDict under the forced header;
+            # mirror that so a forced-header post with no file is still
+            # multipart here, never the urlencoded shape the real client
+            # can never send.
+            forced = options == {"headers": {"Content-Type": "multipart/form-data"}}
+            if forced or files:
+                r = self._client.post(self.base_url + path, headers=headers,
+                                      data=body or {},
+                                      files=files or _ForceMultipartDict())
+            else:
+                r = self._client.post(self.base_url + path, headers=headers,
+                                      json=body or {})
             if r.status_code >= 400:
                 raise _HttpError(r.status_code, r.text[:200])
             r.raise_for_status()
@@ -417,17 +515,24 @@ def _make_openai_stub():
                 data["size"] = size
             if extra_body:
                 data.update(extra_body)
+            # t_66a388b7: the REAL create() is ALWAYS multipart, file part or
+            # not (openai/resources/videos.py forces the Content-Type header
+            # and _build_request swaps falsy files for a truthy
+            # ForceMultipartDict). The old `json=data` branch when
+            # input_reference was None was a transport the real client can
+            # never send — the exact gap that let the ref2va conditions
+            # route ship green without ever touching a real wire. No
+            # list-of-objects may ride form fields either: the real
+            # encoder explodes them into `name[][key]` fields, and httpx
+            # (faithfully enough for a gate) refuses non-primitive data
+            # outright — a shape that fails HERE rather than on a real
+            # server is the point of the stub.
             if input_reference is not None:
-                # multipart: prompt etc. as fields, the bytes as a file part —
-                # the wire shape POST /v1/videos multipart expects. This is the
-                # IMAGE row (input_reference); a clip upload has no create
-                # parameter on 2.54.0 and ships through OpenAI.post instead.
                 files = {"input_reference": ("reference.png", bytes(input_reference))}
-                r = self.owner._client.post(self.owner.base_url + "/videos",
-                                            headers=self._headers(), data=data, files=files)
             else:
-                r = self.owner._client.post(self.owner.base_url + "/videos",
-                                            headers=self._headers(), json=data)
+                files = _ForceMultipartDict()
+            r = self.owner._client.post(self.owner.base_url + "/videos",
+                                        headers=self._headers(), data=data, files=files)
             if r.status_code >= 400:
                 raise _HttpError(r.status_code, r.text[:200])
             r.raise_for_status()
@@ -496,12 +601,23 @@ def _make_openai_stub():
 # ── plugin import fixture (stubbed seams, restored after) ───────────────────
 
 @pytest.fixture()
-def plugin(tmp_path):
-    """Import the plugin file with hermes-core seams stubbed. Yields the module."""
+def plugin(tmp_path, monkeypatch):
+    """Import the plugin file with hermes-core seams stubbed. Yields the module.
+
+    HOME points at a tmp fake home for every plugin test (t_56a587d0): the
+    fl2va proof gate reads ``~/.hscc/video_gen_fl2va_smoke.json`` at request
+    time, and a suite that forgot the seam would read — and grade itself
+    against — the OPERATOR's real smoke records. Tests that want a record
+    plant one via :func:`fl2va_smoke_record` into the same tmp home.
+    """
     _ProviderMedia.calls = []
     _ProviderMedia.tmp = str(tmp_path)
     _FAKE_SECRETS.clear()
     _CFG.clear()
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".hscc").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("USERPROFILE", raising=False)  # expanduser on Windows
 
     spec = importlib.util.spec_from_file_location("hscc_openai_compat_video_plugin", _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None, f"plugin file missing: {_PLUGIN_PATH}"
@@ -570,3 +686,55 @@ def set_cfg(**video_gen):
     """Populate the video_gen config stand-in for one test."""
     _CFG.clear()
     _CFG.update(video_gen)
+
+
+def fl2va_smoke_record(tmp_path, model, status="pass"):
+    """Append a smoke record to the plugin fixture's fake-home
+    ``~/.hscc/video_gen_fl2va_smoke.json``; returns its path. The shape is
+    pinned byte-for-pose against ``hscc-bootstrap/fl2va_smoke.py``'s writer
+    by test_fl2va_smoke.py — this helper only plants, never vouches."""
+    import json as _json
+    root = tmp_path / "fake-home" / ".hscc"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "video_gen_fl2va_smoke.json"
+    doc = {"version": 1, "smokes": []}
+    if path.exists():
+        doc = _json.loads(path.read_text(encoding="utf-8"))
+    doc.setdefault("smokes", []).append(
+        {"model": model, "status": status, "task_type": "fl2va",
+         "gb10_node": "fixture-node", "recorded_at": "2026-12-28T00:00:00Z"})
+    path.write_text(_json.dumps(doc), encoding="utf-8")
+    return path
+
+def form_body(raw: bytes):
+    """The plain-text form fields of a multipart create, as the
+    create_video endpoint holds them: every value a STRING (declared
+    Form types coerce server-side; seed arrives as "42", not 42 —
+    read assertions that way). A STRICT view: raises on a file part or
+    an exploded ``name[key]`` part — both are bugs on a form transport
+    (file parts belong to the upload checks, an exploded list is the
+    t_11753ae4 artifact and must never read as a shape to assert on).
+    """
+    parts = re.findall(
+        rb'name="([^"]+)"(; filename="[^"]*")?\r\n\r\n(.*?)\r\n?--', raw, re.S)
+    body = {}
+    for name, filename, value in parts:
+        n = name.decode()
+        if filename:
+            raise AssertionError(f"file part {n!r} is not a text form field")
+        if "[" in n:
+            raise AssertionError(
+                f"exploded form field {n!r}: a list never ships whole over "
+                "multipart — that is the t_11753ae4 defect shape")
+        body[n] = value.decode("utf-8", "strict")
+    return body
+
+
+def last_form_body(fake):
+    """Parsed text fields of the LAST multipart create seen by the fake
+    server. Any submitted create lands here — a faithful stub's
+    ``videos.create`` is always multipart, exactly like the real 2.54.0
+    client (t_66a388b7)."""
+    if not fake.create_multipart:
+        raise AssertionError("no multipart create reached the server")
+    return form_body(fake.create_multipart[-1][1])

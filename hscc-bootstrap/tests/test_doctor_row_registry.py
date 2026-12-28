@@ -51,6 +51,7 @@ CHECK_NAMES = [
     "memori (capture, augmentation, prefetch, last 24h)",
     "kanban dispatch caps synced to every profile",
     "project playbooks (PLAYBOOK.md)",
+    "fl2va smokes (proven last-frame models)",
 ]
 
 FAKE_CLUSTER = json.dumps([{"name": "hscc", "hosts": ["192.0.2.1"]}])
@@ -101,7 +102,9 @@ def test_registry_exists_and_covers_the_feature_rows():
                     "hermes_runtime_pin", "memori_envs",
                     "gateway_plist_env", "gateway_service_identity",
                     "memori", "memori_model_cache", "kanban_caps",
-                    "project_playbooks"], \
+                    "project_playbooks", "fl2va_smoke",
+                    "nested_tree_health",
+                    "nested_lock_state", "nested_sync_drift"], \
         "registry order is row order"
 
 
@@ -152,7 +155,11 @@ def test_registry_seam_names_match_the_run_doctor_signature():
                                      "_gateway_service_identity_check",
                                      "_memori_check",
                                      "_memori_model_cache_check",
-                                     "_playbooks_check"}
+                                     "_playbooks_check",
+                                     "_fl2va_smoke_check",
+                                     "_nested_tree_check",
+                                     "_nested_lock_check",
+                                     "_nested_sync_check"}
     assert "_main_board_check" not in declared, \
         "a new row must not add a keyword to run_doctor()'s signature"
 
@@ -472,7 +479,8 @@ def test_the_daemon_state_rows_declare_no_root_context():
                 # t_f28a2f97: its subject is ~/.cache/fastembed (or
                 # FASTEMBED_CACHE_DIR) — resolved from HOME by the provider
                 # itself; a handed root is a directory no writer reaches.
-                "memori_model_cache", "project_playbooks"):
+                "memori_model_cache", "project_playbooks",
+                "fl2va_smoke"):
         assert by_key[key].row_kwargs == (), (
             f"the {key} row must declare no per-row context: a handed root "
             "splits the reader from writers that resolve from HOME (t_be690204)")
