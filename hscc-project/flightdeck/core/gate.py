@@ -393,9 +393,9 @@ class Gate:
         internal fault becomes a reason (fail-CLOSED for declaring cards —
         matching the 0021 boundary, where a raise WOULD also hold, but a
         named reason beats an anonymous error for NESTED 07's readout)."""
-        def gate_hook(task, board):
+        def gate_hook(task, board, dry_run=False):
             try:
-                return self.check(task, board)
+                return self.check(task, board, dry_run=dry_run)
             except Exception as exc:                                # noqa: BLE001
                 return f"gate error: {type(exc).__name__}: {exc}"
         return gate_hook
@@ -444,8 +444,15 @@ class Gate:
 
     # -- the dispatch gate --------------------------------------------------- #
 
-    def check(self, task, board: Optional[str]) -> Optional[str]:
-        """The veto. Returns a hold reason, or None when the card may start."""
+    def check(self, task, board: Optional[str],
+              dry_run: bool = False) -> Optional[str]:
+        """The veto. Returns a hold reason, or None when the card may start.
+
+        ``dry_run=True`` (0021-extended hook: a ``--dry-run`` dispatch):
+        every answer is the one a real tick WOULD give, but NOTHING is
+        written — no lease, no reclaim, not even the host lock file. A
+        rehearsal must not hold real cards for a worker that never spawns.
+        """
         body = getattr(task, "body", None) or ""
         # FAST PATH — before anything else (0021 fail-closed law depends on
         # it): a non-declaring card does NO work at all. The predicate is
@@ -503,6 +510,20 @@ class Gate:
                     return scan_hold              # a running writer, lease or not
                 writes.append(u)
             if not writes:
+                return None
+            if dry_run:
+                # Dry run (0021 extension): decide, write nothing. No host
+                # lock even — acquiring ONE IS a filesystem write; a
+                # rehearsal has no critical section to protect, and
+                # _evaluate(reclaim=False) answers "would take" without
+                # deleting anyone's stale lease.
+                for u in writes:
+                    verdict = self._evaluate(u.resource, task_id, board,
+                                             reclaim=False)
+                    if isinstance(verdict, dict):
+                        continue                # OWN live lease: keeps it
+                    if verdict is not None:
+                        return verdict          # the hold a real tick gives
                 return None
             # ONE critical section for the WHOLE card (NESTED 05b-2): every
             # resource is evaluated under the same lock, and leases are
@@ -745,10 +766,15 @@ class Gate:
                               "fingerprinted process"}
         return None
 
-    def _evaluate(self, resource: str, task_id: str, board: str):
+    def _evaluate(self, resource: str, task_id: str, board: str, *,
+                  reclaim: bool = True):
         """Under the host lock: the hold reason for THIS card, or None when
         it may take (or keep) the resource. A stale lease of ANY owner is
-        reclaimed here — the reclaim IS the release of a dead worker."""
+        reclaimed here — the reclaim IS the release of a dead worker.
+
+        ``reclaim=False`` (dry run): a stale lease answers None ("would
+        take") but is LEFT on disk — a rehearsal deletes nothing.
+        """
         lease = self._read_lease(resource)
         if lease is None:
             return None                              # free
@@ -757,6 +783,8 @@ class Gate:
                     f"(since {_fmt(lease.claimed_at)}): {lease.reason}")
         verdict = self._owner_verdict(resource, lease, task=task_id)
         if verdict is not None and not verdict.get("no_reclaim"):
+            if not reclaim:
+                return None                          # would take; write nothing
             self._reclaim(resource, lease, verdict["reason"])
             return None                              # stale: retake it here
         if verdict is not None:

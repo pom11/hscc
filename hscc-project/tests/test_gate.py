@@ -611,15 +611,18 @@ def test_internal_fault_fails_closed_for_declaring_cards(tmp_path):
 
 
 def test_hook_surface_shape(tmp_path):
-    """The 0021 contract: hook is (task, board) -> reason|None; expose a
-    module-level callable with exactly that signature, built from a gate."""
+    """The 0021-extended contract: hook is (task, board, dry_run=False) ->
+    reason|None — 0021 itself calls the two-arg shape, and passes
+    dry_run=True from a `--dry-run` dispatch (patch 0021's extension,
+    NESTED 05b hole 6). A two-positional-arg call must keep working."""
     g, home = make_gate(tmp_path)
     hook = g.hook()
     assert hook(writer_task("t_a"), "shop-api") is None
     assert lease_path(home, "staging").exists()
     import inspect
     sig = inspect.signature(hook)
-    assert list(sig.parameters) == ["task", "board"]
+    assert list(sig.parameters) == ["task", "board", "dry_run"]
+    assert sig.parameters["dry_run"].default is False
 
 
 # --------------------------------------------------------------------------- #
@@ -968,3 +971,61 @@ def test_ambiguous_board_without_effort_line_holds_naming_efforts(tmp_path):
     # a board no effort declares: nothing is knowable — held, unchanged:
     reason2 = g.check(Task("t_c", "Uses: staging (write)"), "lonely-board")
     assert reason2 is not None and "unknown resource" in reason2
+
+
+# --------------------------------------------------------------------------- #
+# Law 13 — a dry run decides, but writes NOTHING (NESTED 05b hole 6:
+# `hermes kanban dispatch --dry-run` walks the same 0021 hook; a gate that
+# cannot see the dry run would LEASE the resource for a card that never
+# spawns — holding real cards for a rehearsal)
+# --------------------------------------------------------------------------- #
+
+def test_dry_run_starts_nothing_and_writes_nothing(tmp_path):
+    """A free resource + dry run: the answer is None (the card WOULD start),
+    and the home stays byte-empty — no lease, no host lock, no reclaim log."""
+    g, home = make_gate(tmp_path)
+    assert g.check(writer_task("t_a"), "shop-api", dry_run=True) is None
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == []
+
+
+def test_dry_run_over_a_live_lease_holds_and_leaves_it_untouched(tmp_path):
+    """The conflict a dry run must still SEE: a live worker holds 'staging';
+    the dry-run answer is the hold reason, and the live lease is unchanged."""
+    boards = FakeBoards({("bA", "t_a"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "f"}})
+    g, home = make_gate(tmp_path, boards=boards,
+                        alive=lambda pid, fp: pid == 111)
+    assert g.check(writer_task("t_a"), "bA") is None
+    reason = g.check(writer_task("t_b"), "bB", dry_run=True)
+    assert reason is not None and "t_a" in reason
+    rec = read_json(lease_path(home, "staging"))
+    assert rec["task"] == "t_a"
+
+
+def test_dry_run_never_reclaims_a_stale_lease(tmp_path):
+    """A STALE lease would be reclaimed by a real check; a dry run answers
+    'would take' (None) and leaves the stale lease and the audit log exactly
+    as found — then a real tick reclaims for real."""
+    boards = FakeBoards({("bA", "t_a"): {
+        "status": "done", "worker_pid": None, "fingerprint": None}})
+    g, home = make_gate(tmp_path, boards=boards)
+    assert g.check(writer_task("t_a"), "bA") is None          # claim
+    assert g.check(writer_task("t_b"), "bB", dry_run=True) is None   # would take
+    assert lease_path(home, "staging").exists()               # not reclaimed
+    assert not (home / "locks" / "reclaim.log").exists()      # no audit lie
+    assert g.check(writer_task("t_c"), "bC") is None          # real re-take
+    assert read_json(lease_path(home, "staging"))["task"] == "t_c"
+
+
+def test_dry_run_flows_through_the_hook(tmp_path):
+    """The 0021 side hands the hook (task, board, dry_run=True): the gate's
+    whole no-write law must hold on that path too."""
+    g, home = make_gate(tmp_path)
+    hook = g.hook()
+    assert hook(writer_task("t_a"), "shop-api", dry_run=True) is None
+    assert hook(Task("t_plain", "ordinary body"), "shop-api", dry_run=True) is None
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == []
