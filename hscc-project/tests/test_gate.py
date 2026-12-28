@@ -93,7 +93,6 @@ def make_gate(tmp_path, *, boards=None, alive=None, clock=None, **kw):
         now=clock if clock is not None else Clock(),
         **kw), tmp_path / "flightdeck"
 
-
 class Task:
     """Duck-type of the Hermes Task row the dispatcher hands the hook."""
 
@@ -189,6 +188,7 @@ def test_second_writer_holds_while_first_runs(tmp_path):
     boards = FakeBoards({("shop-api", "t_a"): {
         "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
     g, _home = make_gate(tmp_path, boards=boards)
+    assert g.check(writer_task("t_a"), "shop-api") is None    # t_a claims
     reason = g.check(writer_task("t_b"), "shop-app")
     assert reason is not None
     assert "staging" in reason and "shop-api/t_a" in reason
@@ -237,6 +237,62 @@ def test_two_gates_one_host_lock_second_is_refused(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# Law 3b — the backstop scan: no lease does not mean no writer
+# --------------------------------------------------------------------------- #
+
+class FakeScan:
+    """Injected second-leg source: the gate may ALSO ask, per declared
+    resource, which running cards declare it and how."""
+
+    def __init__(self, rows=None):
+        self.rows = list(rows or [])
+        self.seen = []
+
+    def running_writers(self, resource):
+        self.seen.append(resource)
+        return [r for r in self.rows if r[0] == resource]
+
+
+def test_running_writer_without_a_lease_still_holds(tmp_path):
+    """The lease is the fast path, not the whole law: a running card that
+    declares the same resource (predating the gate, or written by an older
+    hscc) holds — the gate scans, not just leases."""
+    scan = FakeScan([("staging", "shop-api", "t_old", 2, "write")])
+    g, home = make_gate(tmp_path)
+    g.set_writer_scan(scan)
+    reason = g.check(writer_task("t_new"), "shop-app")
+    assert reason is not None and "shop-api/t_old" in reason
+    assert not lease_path(home, "staging").exists()   # refused: nothing taken
+
+
+def test_scan_row_declaring_only_read_does_not_hold(tmp_path):
+    scan = FakeScan([("staging", "shop-api", "t_reader", 2, "read")])
+    g, _home = make_gate(tmp_path)
+    g.set_writer_scan(scan)
+    assert g.check(writer_task("t_new"), "shop-app") is None
+
+
+def test_scan_row_naming_the_requesting_card_does_not_hold(tmp_path):
+    """The scan must never veto the requester itself (its own card row is
+    running the moment it is claimed on a retry tick)."""
+    scan = FakeScan([("staging", "shop-app", "t_new", 2, "write")])
+    g, _home = make_gate(tmp_path)
+    g.set_writer_scan(scan)
+    assert g.check(writer_task("t_new"), "shop-app") is None
+
+
+def test_scan_fault_holds_declaring_card(tmp_path):
+    class Boom:
+        def running_writers(self, resource):
+            raise RuntimeError("scan down")
+
+    g, _home = make_gate(tmp_path)
+    g.set_writer_scan(Boom())
+    reason = g.check(writer_task("t_new"), "shop-app")
+    assert reason is not None and "scan down" in reason
+
+
+# --------------------------------------------------------------------------- #
 # Law 4 — a crashed worker must never strand a lease
 # --------------------------------------------------------------------------- #
 
@@ -249,6 +305,9 @@ def test_dead_worker_lease_is_stale_and_reclaimed(tmp_path):
     clock = Clock()
     g, home = make_gate(tmp_path, boards=boards, clock=clock,
                         alive=lambda pid, fp: False)
+    # seed the dead worker's own claim at t0 (the lease EXISTS now)
+    assert g.check(writer_task("t_dead"), "shop-api") is None
+    clock.advance(300)                               # t_dead's worker died
     assert g.check(writer_task("t_next"), "shop-app") is None
     lease = read_json(lease_path(home, "staging"))
     assert lease["task"] == "t_next"          # reclaimed and re-claimed
@@ -460,30 +519,41 @@ class FakeGateModule:
     def __init__(self, registered):
         self.registered = registered
 
+    def dispatch_gate_registered(self):
+        return self.registered
+
 
 def test_backend_status_tracks_the_registered_hook(tmp_path):
     """Design, Upgrading: "the lock says whether it is real" — the backend
     status is the hook-registration truth, so ``claim_resource_lock`` refuses
     (ResourceLockError) while the patched Hermes has nothing registered."""
-    g, home = make_gate(tmp_path)
+    g, home = make_gate(tmp_path, clock=Clock())
     g.set_gate_module(FakeGateModule(registered=False))
     with pytest.raises(tree_mod.ResourceLockError) as err:
         tree_mod.claim_resource_lock(g.tree, "staging", "t_x", backend=g)
     assert "NOT active" in str(err.value)
     g.set_gate_module(FakeGateModule(registered=True))
-    assert tree_mod.claim_resource_lock(g.tree, "staging", "t_x", backend=g)
-    assert read_json(lease_path(home, "staging"))["task"] == "t_x"
+    assert tree_mod.claim_resource_lock(
+        g.tree, "staging", "shop-api/t_x", backend=g)
+    lease = read_json(lease_path(home, "staging"))
+    assert lease["task"] == "t_x" and lease["board"] == "shop-api"
 
 
 def test_backend_claim_refuses_a_held_resource(tmp_path):
     boards = FakeBoards({("shop-api", "t_a"): {
         "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
-    g, home = make_gate(tmp_path, boards=boards)
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock)
     g.set_gate_module(FakeGateModule(registered=True))
-    assert g.check(writer_task("t_a"), "shop-api") is None
+    # an out-of-band claim (board/task qualified) records the owner board...
+    assert tree_mod.claim_resource_lock(
+        g.tree, "staging", "shop-api/t_a", backend=g)
+    # ...and the gate now refuses a second writer, naming the first
     with pytest.raises(tree_mod.ResourceLockError) as err:
-        tree_mod.claim_resource_lock(g.tree, "staging", "t_b", backend=g)
+        tree_mod.claim_resource_lock(g.tree, "staging", "shop-app/t_b",
+                                     backend=g)
     assert "t_a" in str(err.value)
+    assert read_json(lease_path(home, "staging"))["task"] == "t_a"
 
 
 # --------------------------------------------------------------------------- #

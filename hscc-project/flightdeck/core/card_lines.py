@@ -192,6 +192,21 @@ def declares(card: CardLines) -> bool:
     return bool(card.effort or card.uses or card.waits)
 
 
+def declares_or_misdeclares(body: str) -> bool:
+    """The GATE fast-path predicate: valid declarations, broken ones,
+    either — True means this card participates in the nested law.
+
+    :func:`declares_text` answers only the BROKEN half (a malformed
+    declaration). A gate that trusted it alone would wave a VALID
+    ``Uses: x (write)`` past the one-writer test — the exact collision the
+    design exists to prevent. Parse to completion first; a malformed line
+    DECLARES regardless of its value."""
+    try:
+        return declares(parse_card_lines(body))
+    except MalformedCardLineError:
+        return True
+
+
 # --------------------------------------------------------------------------- #
 # Lint
 # --------------------------------------------------------------------------- #
