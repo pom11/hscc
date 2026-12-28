@@ -565,8 +565,10 @@ class TestOccupiedFleetPlacementError:
         (templates/3node/flux2-media.yaml): the declaration is placeable —
         on 2 free workers image+video land one per node — and against a
         mirrored live 3node-balanced fleet it fails ONLY with the
-        blocker-named error. The 0.25+0.70 fractions are NOT involved:
-        resolve never forms a per-node fraction sum across families."""
+        blocker-named error. The 0.25+0.70 fractions land on SEPARATE
+        nodes and stay legal; the per-node fraction-sum cap
+        (template_intent.check_node_fraction_sums, t_e44b9e68) only binds
+        when a node's declared sum exceeds 0.8."""
         import yaml
         path = os.path.join(os.path.dirname(__file__), os.pardir,
                             "templates", "3node", "flux2-media.yaml")
