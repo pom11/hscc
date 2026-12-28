@@ -28,12 +28,16 @@ CHECK_NAME = "kanban dispatch caps synced to every profile"
 
 #: Twin literal of ``cluster_template.CAPS_RECORD_NAME`` (hscc-cluster): the
 #: bootstrap leg never imports the cluster leg, and a shared module for one
-#: filename invites a drift nobody can bisect. Written there by
-#: ``_apply_caps_declaration`` beside the config it resolves; a governed
-#: bootstrap fill (enable_plugins) records nothing — only template apply
-#: owns this record, which is the comparison WANTED 3 asked for: LIVE root
-#: caps vs the last values a governed run resolved, NEVER vs the template
-#: (a fresh-install start pair; template-vs-live 6/2-vs-10/3 is not drift).
+#: filename invites a drift nobody can bisect. Written by
+#: ``_apply_caps_declaration`` beside the config it resolves AND (since
+#: t_6d1a393d) by a bootstrap run that carried an explicit cap directive
+#: (``enable_plugins._write_caps_record``) — the row's own fix text points
+#: at exactly that bootstrap run, so it had to be a writer too or the fix
+#: could never clear this comparison. A fill-only bootstrap run still
+#: records nothing: it resolved nothing FROM. Either way this is the
+#: comparison WANTED 3 asked for: LIVE root caps vs the last values a
+#: governed run resolved, NEVER vs the template (a fresh-install start
+#: pair; template-vs-live 6/2-vs-10/3 is not drift).
 RECORD_NAME = "caps-last-set.json"
 
 
