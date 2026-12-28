@@ -18,11 +18,18 @@ tests/test_tree_commands.py::test_session_link_surface_untouched.
 
 Commands:
     tree                    print the tree (read-only, --json supported)
+    tree add NAME --kind K  create a node — the command that creates the
+        [--parent P]          FIRST tree file, so a fresh install no longer
+        [--uses a,b]          needs a hand-written tree.yaml
+        [--brief PATH]
     tree link CHILD PARENT  CHILD is a registry entry (parents map) or an
                             existing node (parent field); PARENT must be an
                             existing node — an umbrella for the node case
     tree unlink CHILD [PARENT]   the inverse; naming PARENT must match the
                             current link
+    tree remove NAME        drop a node; refused while children, parents
+                            rows or anything else still point at it,
+                            naming what points
 
 Law inherited from core/tree.py and honoured here:
 * both endpoints are validated BEFORE anything is written — an unknown
@@ -283,25 +290,142 @@ def cmd_tree_unlink(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# tree add — the node creator (NESTED 02b)
+# --------------------------------------------------------------------------- #
+
+def cmd_tree_add(args: argparse.Namespace) -> int:
+    """Create a node. Same law as link: the WHOLE pending document
+    re-passes ``parse_tree`` before ``save_tree`` is touched, so a fresh
+    install gets its first tree file only from a VALID first node, and a
+    broken/newer existing file keeps its bytes."""
+    try:
+        t, names = _load(args, allow_missing=True)
+    except _LoadError as exc:
+        return _fail(str(exc))
+    if t is None:
+        t = tree.Tree()  # `add` is the command that creates the file
+    name, kind = args.name, args.kind
+
+    uses = None
+    if args.uses is not None:
+        uses = [u.strip() for u in args.uses.split(",") if u.strip()]
+        if kind != "effort":
+            return _fail(f"add {name!r}: --uses is only valid for an effort")
+        if not uses:
+            return _fail(f"add {name!r}: --uses names nothing — "
+                         "pass a comma-separated list of registry entries")
+    if kind == "effort" and uses is None:
+        return _fail(f"add {name!r}: an effort needs --uses "
+                     "(comma-separated registry entries)")
+
+    if t.node(name) is not None:
+        return _fail(f"add {name!r}: a node {name!r} already exists")
+    if name in names:
+        return _fail(f"add {name!r}: {name!r} is already used by a "
+                     "registry entry — node names must be new")
+    if args.parent is not None and args.parent == name:
+        return _fail(f"add {name!r}: a name cannot be its own parent")
+
+    t.nodes.append(tree.Node(name=name, kind=kind, parent=args.parent,
+                             uses=uses, brief=args.brief))
+    rc = _validate_and_save(t, names, args)
+    if rc != 0:
+        return rc
+    print(f"added node {name} [{kind}]")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# tree remove — refuses while anything points at the node (NESTED 02b)
+# --------------------------------------------------------------------------- #
+
+def cmd_tree_remove(args: argparse.Namespace) -> int:
+    """Remove a node, refusing while other parts of the document still
+    point at it and NAMING every pointer. A registry entry is not a node —
+    that is `tree unlink`'s job (and `project remove`'s own tree guard)."""
+    try:
+        t, names = _load(args, allow_missing=False)
+    except _LoadError as exc:
+        return _fail(str(exc))
+    name = args.name
+
+    if t.node(name) is None:
+        if name in names:
+            return _fail(
+                f"remove {name!r}: {name!r} is a registry entry, not a node "
+                "— drop its link with `hscc project tree unlink`, and "
+                "`hscc project remove` retires the entry itself"
+            )
+        return _fail(f"remove {name!r}: no such node")
+
+    kids = [n.name for n in t.nodes if n.parent == name]
+    linked = sorted(k for k, v in t.parents.items() if v == name)
+    if kids or linked:
+        parts = []
+        if kids:
+            parts.append("nodes with it as parent: " + ", ".join(kids))
+        if linked:
+            parts.append("registry entries linked to it: " + ", ".join(linked))
+        return _fail(
+            f"remove {name!r}: refused — " + "; ".join(parts)
+            + " — nothing removed"
+        )
+
+    t.nodes = [n for n in t.nodes if n.name != name]
+    rc = _validate_and_save(t, names, args)
+    if rc != 0:
+        return rc
+    print(f"removed node {name}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # argparse
 # --------------------------------------------------------------------------- #
 
 def build_subparser(sub: argparse._SubParsersAction) -> None:
     sp = sub.add_parser(
         "tree",
-        help="show the nested-project tree; tree link/unlink edit it",
+        help="show the nested-project tree; tree add/link/unlink/remove edit it",
         epilog=(
             "examples:\n"
             "  hscc project tree\n"
+            "  hscc project tree add shop --kind umbrella\n"
+            "  hscc project tree add checkout --kind effort --parent shop "
+            "--uses shop-api,shop-app --brief ~/briefs/checkout.md\n"
             "  hscc project tree link shop-api shop\n"
             "  hscc project tree link checkout shop\n"
             "  hscc project tree unlink shop-api shop\n"
+            "  hscc project tree remove checkout\n"
             "Note: `hscc project link <project> <session-id>` is the "
             "RELEASED session binder and is unchanged by this command."
         ),
     )
     sp.set_defaults(func=cmd_tree)
     tsub = sp.add_subparsers(dest="tree_action", metavar="ACTION")
+
+    ap = tsub.add_parser(
+        "add",
+        help="create a node — the command that writes the first tree.yaml",
+        epilog=(
+            "examples:\n"
+            "  hscc project tree add shop --kind umbrella\n"
+            "  hscc project tree add checkout --kind effort --parent shop "
+            "--uses shop-api,shop-app --brief ~/briefs/checkout.md\n"
+            "Law: the whole document is re-validated before anything is "
+            "saved; a name the registry already uses is refused."
+        ),
+    )
+    ap.add_argument("name", help="node name (must not collide with a registry entry)")
+    ap.add_argument("--kind", required=True, choices=list(tree.KINDS),
+                    help="umbrella | effort | repo")
+    ap.add_argument("--parent", default=None,
+                    help="existing umbrella to nest the node under")
+    ap.add_argument("--uses", default=None,
+                    help="comma-separated registry entries (effort only)")
+    ap.add_argument("--brief", default=None,
+                    help="path to the effort's brief file")
+    ap.set_defaults(func=cmd_tree_add, tree_action="add")
 
     lp = tsub.add_parser(
         "link",
@@ -325,6 +449,18 @@ def build_subparser(sub: argparse._SubParsersAction) -> None:
     up.add_argument("parent", nargs="?", default=None,
                     help="the parent it is currently linked under")
     up.set_defaults(func=cmd_tree_unlink, tree_action="unlink")
+
+    rp = tsub.add_parser(
+        "remove",
+        help="remove a node (refused while anything still points at it)",
+        epilog=(
+            "example: hscc project tree remove checkout\n"
+            "A node with children or linked registry entries is refused by "
+            "name — unlink them first."
+        ),
+    )
+    rp.add_argument("name", help="existing node to remove")
+    rp.set_defaults(func=cmd_tree_remove, tree_action="remove")
 
 
 def run(args: argparse.Namespace, registry_path: str) -> int:
