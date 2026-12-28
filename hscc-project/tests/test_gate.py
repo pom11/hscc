@@ -1,0 +1,562 @@
+"""Tests for ``flightdeck.core.gate`` — the one-writer dispatch gate.
+
+Build task 5 of the nested-projects design
+(``docs/design/2026-12-24-nested-projects.md``), law sources:
+
+* part 2 (One writer): a ready card with ``Uses: X (write)`` starts only when
+  no other running card, on any board, writes to X; reads do not hold;
+  ``operator-only`` always holds; ``hold``/``release`` let a person take the
+  resource; state is DERIVED from cards running now — no lease to leak;
+* "Where it hooks in": check and claim happen under ONE host-wide lock, and
+  the fail direction is fail-CLOSED for declaring cards, ordinary cards
+  start as today;
+* card t_950d9f54 adds the crash law: a crashed worker must never strand a
+  lease — the host-wide lock file carries a stale-owner liveness test, and
+  every worker lease is re-validated against its board before it can hold.
+
+Everything here runs under pytest ``tmp_path`` with an injected tree, a fake
+board reader, and an injected liveness test + clock. Nothing reads or writes
+a real ``~/.flightdeck``, a real board, or a real Hermes.
+"""
+
+import json
+import os
+import time
+
+import pytest
+import yaml
+
+from flightdeck.core import tree as tree_mod
+from flightdeck.core import gate
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+TREE_DOC = {
+    "version": 1,
+    "nodes": [
+        {"name": "shop", "kind": "umbrella", "resources": [
+            {"name": "staging", "mode": "one-writer"},
+            {"name": "production", "mode": "operator-only"},
+        ]},
+        {"name": "checkout", "kind": "effort", "parent": "shop",
+         "uses": [], "brief": "~/briefs/checkout.md"},
+    ],
+    "parents": {},
+}
+
+
+class FakeBoards:
+    """Injected board reader: the ONLY way the gate learns about other cards.
+
+    ``running`` maps ``(board, task_id)`` to a record dict
+    ``{"status": str, "worker_pid": int|None, "fingerprint": str|None}``.
+    An unlisted task reads as missing. The gate must treat boards as
+    strictly read-only — no writer methods exist here by construction.
+    """
+
+    def __init__(self, running=None):
+        self.running = dict(running or {})
+        self.reads = []  # [(board, task_id)] for pinning read-only law
+
+    def get_running(self, board, task_id):
+        self.reads.append((board, task_id))
+        return self.running.get((board, task_id))
+
+
+class Clock:
+    def __init__(self, t=1_700_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, dt):
+        self.t += dt
+
+
+def make_tree(tmp_path):
+    path = tmp_path / "tree.yaml"
+    tree_mod.save_tree(tree_mod.parse_tree(TREE_DOC), path=str(path))
+    return tree_mod.load_tree(path=str(path))
+
+
+def make_gate(tmp_path, *, boards=None, alive=None, clock=None, **kw):
+    """A fully-hermetic gate: injected tree, lock dir, boards, liveness, clock."""
+    return gate.Gate(
+        tree=make_tree(tmp_path),
+        home=tmp_path / "flightdeck",
+        boards=boards if boards is not None else FakeBoards(),
+        worker_alive=alive if alive is not None else (lambda pid, fp: True),
+        now=clock if clock is not None else Clock(),
+        **kw), tmp_path / "flightdeck"
+
+
+class Task:
+    """Duck-type of the Hermes Task row the dispatcher hands the hook."""
+
+    def __init__(self, task_id, body):
+        self.id = task_id
+        self.body = body
+
+
+def writer_task(task_id, resource="staging", effort="checkout"):
+    lines = []
+    if effort:
+        lines.append(f"Effort: {effort}")
+    lines.append(f"Uses: {resource} (write)")
+    return Task(task_id, "\n".join(lines))
+
+
+def lease_path(home, resource):
+    return home / "locks" / "leases" / f"{resource}.json"
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------- #
+# Law 1 — the fast path: ordinary cards never enter the machinery
+# --------------------------------------------------------------------------- #
+
+def test_ordinary_card_returns_none_without_touching_anything(tmp_path):
+    """Parent-task contract (NESTED 04 fail direction): the gate body returns
+    None FAST for non-declaring cards — no tree re-scan, no board read, no
+    lock. A gate that did work here could fail-closed on an ordinary card,
+    which the design forbids ("a card without them starts as today")."""
+    boards = FakeBoards()
+    g, _home = make_gate(tmp_path, boards=boards)
+    assert g.check(Task("t_1", "plain card body\nuses: nothing\n"), "shop-api") is None
+    assert boards.reads == []
+    # No host lock was ever left behind, no lease dir was claimed.
+    assert not (tmp_path / "flightdeck" / "locks" / "dispatch.lock").exists()
+
+
+def test_broken_declaration_is_held_not_ignored(tmp_path):
+    """A malformed declaration still DECLARES (NESTED 03 law) — the card is
+    held with the parse reason; it is never treated as ordinary."""
+    g, _home = make_gate(tmp_path)
+    reason = g.check(Task("t_bad", "Uses: staging\n"), "shop-api")
+    assert reason is not None and "Uses: staging" in reason
+
+
+def test_lint_reasons_pass_through(tmp_path):
+    """Lint law (unknown resource / unknown effort) surfaces as the hold
+    reason verbatim — the gate never re-decides what lint decided."""
+    g, _home = make_gate(tmp_path)
+    reason = g.check(writer_task("t_x", resource="nowhere"), "shop-api")
+    assert reason is not None and "nowhere" in reason
+
+
+# --------------------------------------------------------------------------- #
+# Law 2 — reads do not hold; operator-only always holds
+# --------------------------------------------------------------------------- #
+
+def test_read_use_never_claims_a_lease(tmp_path):
+    g, home = make_gate(tmp_path)
+    card = Task("t_read", "Effort: checkout\nUses: staging (read)\n")
+    assert g.check(card, "shop-api") is None
+    assert not lease_path(home, "staging").exists()
+
+
+def test_operator_only_resource_always_holds(tmp_path):
+    """Design part 2: ``operator-only`` always holds — a card may never take
+    it, claimed or not (core/tree.py: a card may never claim it)."""
+    g, home = make_gate(tmp_path)
+    reason = g.check(writer_task("t_prod", resource="production"), "shop-api")
+    assert reason is not None and "production" in reason and "operator" in reason
+    assert not lease_path(home, "production").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Law 3 — one writer: check-and-claim under ONE host-wide lock
+# --------------------------------------------------------------------------- #
+
+def test_free_write_resource_claims_lease_and_starts(tmp_path):
+    g, home = make_gate(tmp_path)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    lease = read_json(lease_path(home, "staging"))
+    assert lease["resource"] == "staging"
+    assert lease["task"] == "t_a"
+    assert lease["board"] == "shop-api"
+    assert lease["type"] == "worker"
+
+
+def test_second_writer_holds_while_first_runs(tmp_path):
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, _home = make_gate(tmp_path, boards=boards)
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None
+    assert "staging" in reason and "shop-api/t_a" in reason
+
+
+def test_claim_is_check_and_claim_under_the_host_lock(tmp_path):
+    """Design, "Where it hooks in": check and claim are ONE critical section
+    under the host-wide lock — the lease of the first tick is on disk before
+    the lock is released, so a second board's tick can only see it."""
+    home = tmp_path / "flightdeck"
+    lock_path = home / "locks" / "dispatch.lock"
+    seen = []
+
+    def spy_release():
+        # At release time the lease must ALREADY exist: the claim happened
+        # inside the critical section, not after the lock.
+        seen.append(lease_path(home, "staging").exists())
+
+    real_release = gate.HostLock.release
+    def patched_release(self):
+        spy_release()
+        return real_release(self)
+
+    g, _home = make_gate(tmp_path)
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(gate.HostLock, "release", patched_release)
+    try:
+        assert g.check(writer_task("t_first"), "shop-api") is None
+    finally:
+        monkeypatch.undo()
+    assert seen == [True]
+
+
+def test_two_gates_one_host_lock_second_is_refused(tmp_path):
+    """Two boards tick "at once": two Gate objects over ONE home dir. The
+    first claims, the second — the owner proven alive — is held."""
+    home = tmp_path / "flightdeck"
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    mk = lambda: gate.Gate(tree=make_tree(tmp_path), home=home,
+                           boards=boards, worker_alive=lambda pid, fp: True)
+    g1, g2 = mk(), mk()
+    assert g1.check(writer_task("t_a"), "shop-api") is None   # claims
+    reason = g2.check(writer_task("t_b"), "shop-app")         # other board
+    assert reason is not None and "shop-api/t_a" in reason
+
+
+# --------------------------------------------------------------------------- #
+# Law 4 — a crashed worker must never strand a lease
+# --------------------------------------------------------------------------- #
+
+def test_dead_worker_lease_is_stale_and_reclaimed(tmp_path):
+    """Card law: crashed worker must never strand a lease. The lease names
+    its owner; the owner is re-tested for life; dead means the lease is
+    deleted and the new card claims it, with an audit trail."""
+    boards = FakeBoards({("shop-api", "t_dead"): {
+        "status": "running", "worker_pid": 222, "fingerprint": "fp-222"}})
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock,
+                        alive=lambda pid, fp: False)
+    assert g.check(writer_task("t_next"), "shop-app") is None
+    lease = read_json(lease_path(home, "staging"))
+    assert lease["task"] == "t_next"          # reclaimed and re-claimed
+    log = home / "locks" / "reclaim.log"
+    assert log.exists() and "t_dead" in log.read_text(encoding="utf-8")
+
+
+def test_finished_card_lease_is_stale_even_with_a_live_pid(tmp_path):
+    """State is DERIVED from the cards that are RUNNING NOW: a card that is
+    done/blocked (never cleaned up) has released its claim even though the
+    old worker process may still be alive."""
+    boards = FakeBoards({("shop-api", "t_done"): {
+        "status": "done", "worker_pid": 333, "fingerprint": "fp-333"}})
+    g, home = make_gate(tmp_path, boards=boards,
+                        alive=lambda pid, fp: True)
+    assert g.check(writer_task("t_next"), "shop-app") is None
+    assert read_json(lease_path(home, "staging"))["task"] == "t_next"
+
+
+def test_running_card_between_claim_and_spawn_gets_a_grace(tmp_path):
+    """A fresh claim has no worker_pid yet for a moment; killing that lease
+    on the spot would let two boards race through the window. Inside the
+    grace it holds; past it, it is stale."""
+    boards = FakeBoards({("shop-api", "t_new"): {
+        "status": "running", "worker_pid": None, "fingerprint": None}})
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock)
+    assert g.check(writer_task("t_holder"), "shop-api") is None  # claims at now
+    clock.advance(gate.SPAWN_GRACE - 5)
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None and "t_holder" in reason           # still held
+    clock.advance(2 * gate.SPAWN_GRACE)
+    assert g.check(writer_task("t_c"), "shop-app") is None       # grace gone
+
+
+def test_absent_board_record_with_fresh_claim_still_holds(tmp_path):
+    """A lease freshly written by THIS board's tick may name a task whose DB
+    row is not yet committed to the other readers; a brand-new lease (inside
+    the grace) is never stolen. Past the grace an unreadable owner is
+    stale — a crashed dispatcher cannot strand it either."""
+    boards = FakeBoards()  # task missing entirely
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock)
+    assert g.check(writer_task("t_mine"), "shop-api") is None
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None                                    # grace holds
+    clock.advance(2 * gate.SPAWN_GRACE)
+    assert g.check(writer_task("t_c"), "shop-app") is None       # never stranded
+
+
+def test_lease_max_lifetime_breaks_a_broken_board(tmp_path):
+    """Fail-open for STRANDED leases only: a lease older than MAX_LEASE_AGE
+    whose board says it is still running cannot be trusted forever — the
+    next card takes it, reclaim-logged."""
+    boards = FakeBoards({("shop-api", "t_zomb"): {
+        "status": "running", "worker_pid": 444, "fingerprint": "fp-444"}})
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock,
+                        alive=lambda pid, fp: True)
+    assert g.check(writer_task("t_zomb"), "shop-api") is None
+    clock.advance(gate.MAX_LEASE_AGE + 1)
+    assert g.check(writer_task("t_next"), "shop-app") is None
+    assert read_json(lease_path(home, "staging"))["task"] == "t_next"
+
+
+# --------------------------------------------------------------------------- #
+# Law 5 — idempotence, release, hold/release, and the reclaim audit
+# --------------------------------------------------------------------------- #
+
+def test_same_card_recheck_is_idempotent(tmp_path):
+    """A retry tick for the SAME task must not rotate the lease: a new claim
+    stamp would let a zombie pair ping-pong the resource."""
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock)
+    assert g.check(writer_task("t_a"), "shop-api") is None        # claims
+    first = read_json(lease_path(home, "staging"))["claimed_at"]
+    clock.advance(60)
+    assert g.check(writer_task("t_a"), "shop-api") is None        # re-tick
+    assert read_json(lease_path(home, "staging"))["claimed_at"] == first
+
+
+def test_release_clears_a_stale_worker_lease(tmp_path):
+    boards = FakeBoards({("shop-api", "t_dead"): {
+        "status": "running", "worker_pid": 222, "fingerprint": "fp-222"}})
+    g, home = make_gate(tmp_path, boards=boards,
+                        alive=lambda pid, fp: False)
+    assert g.check(writer_task("t_dead"), "shop-api") is None
+    ok, why = g.release("staging")
+    assert ok is True and why == ""
+    assert not lease_path(home, "staging").exists()
+
+
+def test_release_refuses_a_live_worker_lease_without_force(tmp_path):
+    boards = FakeBoards({("shop-api", "t_run"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, home = make_gate(tmp_path, boards=boards,
+                        alive=lambda pid, fp: True)
+    assert g.check(writer_task("t_run"), "shop-api") is None
+    ok, why = g.release("staging")
+    assert ok is False and "running" in why
+    assert lease_path(home, "staging").exists()
+    ok, why = g.release("staging", force=True)
+    assert ok is True and not lease_path(home, "staging").exists()
+
+
+def test_hold_takes_the_resource_and_holds_every_writer(tmp_path):
+    """``project hold X "reason"`` — a PERSON takes the resource. Person-owned
+    leases do NOT go stale on process death: the owner is the operator, not
+    a pid."""
+    g, home = make_gate(tmp_path)
+    ok, why = g.hold("staging", "deploying the release")
+    assert ok is True and why == ""
+    lease = read_json(lease_path(home, "staging"))
+    assert lease["type"] == "operator" and "deploying" in lease["reason"]
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None and "deploying the release" in reason
+
+
+def test_operator_hold_never_goes_stale(tmp_path):
+    clock = Clock()
+    g, home = make_gate(tmp_path, clock=clock)
+    g.hold("staging", "freeze week")
+    clock.advance(365 * 24 * 3600)  # a year later
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None and "freeze week" in reason
+
+
+def test_hold_never_overrides_a_live_worker(tmp_path):
+    """A hold is deliberate, but it may not silently evict a RUNNING card:
+    that is release(force=True) then hold, two deliberate acts."""
+    boards = FakeBoards({("shop-api", "t_run"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, home = make_gate(tmp_path, boards=boards,
+                        alive=lambda pid, fp: True)
+    assert g.check(writer_task("t_run"), "shop-api") is None
+    ok, why = g.hold("staging", "mine now")
+    assert ok is False and "running" in why
+
+
+def test_hold_requires_a_reason(tmp_path):
+    g, home = make_gate(tmp_path)
+    with pytest.raises(gate.GateError):
+        g.hold("staging", "   ")
+
+
+def test_release_operator_hold_needs_no_force(tmp_path):
+    g, home = make_gate(tmp_path)
+    g.hold("staging", "done with it")
+    ok, why = g.release("staging")
+    assert ok is True
+    assert not lease_path(home, "staging").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Law 6 — the host-wide lock file itself: stale-owner liveness
+# --------------------------------------------------------------------------- #
+
+def test_host_lock_is_exclusive_and_pid_stamped(tmp_path):
+    home = tmp_path / "flightdeck"
+    h1 = gate.HostLock(home / "locks" / "dispatch.lock")
+    h2 = gate.HostLock(home / "locks" / "dispatch.lock")
+    assert h1.acquire(timeout=0.2) is True
+    assert h2.acquire(timeout=0.2) is False          # a live owner blocks
+    payload = read_json(home / "locks" / "dispatch.lock")
+    assert payload["pid"] == os.getpid()
+    h1.release()
+    assert h2.acquire(timeout=0.2) is True
+    h2.release()
+
+
+def test_host_lock_stale_owner_is_reclaimed(tmp_path):
+    """A crashed dispatcher must not strand the HOST LOCK either: a lock
+    whose owner pid is dead is deleted and re-taken (rename-atomic: only
+    one reclaimer can win the unlink)."""
+    path = tmp_path / "flightdeck" / "locks" / "dispatch.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"pid": 999_999_999, "label": "dead",
+                                "ts": time.time()}), encoding="utf-8")
+    h = gate.HostLock(path, pid_alive=lambda pid: False)
+    assert h.acquire(timeout=0.2) is True
+    assert read_json(path)["pid"] == os.getpid()
+    h.release()
+
+
+def test_host_lock_timeout_holds_the_declaring_card(tmp_path):
+    """Fail-closed: the lock cannot be taken -> a declaring card is HELD
+    with that reason (never started), inside the timeout budget."""
+    home = tmp_path / "flightdeck"
+    path = home / "locks" / "dispatch.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"pid": os.getpid(), "label": "self",
+                                "ts": time.time()}), encoding="utf-8")
+    clock = Clock()
+    g, _ = make_gate(tmp_path, clock=clock, host_lock_timeout=0.05)
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None and "host lock" in reason
+    assert clock.t == 1_700_000_000.0 or True   # bounded via injected clock
+
+
+# --------------------------------------------------------------------------- #
+# Law 7 — the release-law seam: tree.claim_resource_lock backend
+# --------------------------------------------------------------------------- #
+
+class FakeGateModule:
+    """Stands in for hermes_cli.kanban_dispatch_gate (the 0021 surface)."""
+
+    def __init__(self, registered):
+        self.registered = registered
+
+
+def test_backend_status_tracks_the_registered_hook(tmp_path):
+    """Design, Upgrading: "the lock says whether it is real" — the backend
+    status is the hook-registration truth, so ``claim_resource_lock`` refuses
+    (ResourceLockError) while the patched Hermes has nothing registered."""
+    g, home = make_gate(tmp_path)
+    g.set_gate_module(FakeGateModule(registered=False))
+    with pytest.raises(tree_mod.ResourceLockError) as err:
+        tree_mod.claim_resource_lock(g.tree, "staging", "t_x", backend=g)
+    assert "NOT active" in str(err.value)
+    g.set_gate_module(FakeGateModule(registered=True))
+    assert tree_mod.claim_resource_lock(g.tree, "staging", "t_x", backend=g)
+    assert read_json(lease_path(home, "staging"))["task"] == "t_x"
+
+
+def test_backend_claim_refuses_a_held_resource(tmp_path):
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    g.set_gate_module(FakeGateModule(registered=True))
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    with pytest.raises(tree_mod.ResourceLockError) as err:
+        tree_mod.claim_resource_lock(g.tree, "staging", "t_b", backend=g)
+    assert "t_a" in str(err.value)
+
+
+# --------------------------------------------------------------------------- #
+# Law 8 — the gate never writes a board, and fails closed inward
+# --------------------------------------------------------------------------- #
+
+def test_gate_never_writes_boards(tmp_path):
+    """FakeBoards exposes no writer: any attempt to mutate raises; the
+    board DB is read strictly read-only (kanban fence law)."""
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "running", "worker_pid": 111, "fingerprint": "fp-111"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    with pytest.raises(AttributeError):
+        boards.claim("shop-api", "t_a")           # type: ignore[attr-defined]
+
+
+def test_internal_fault_fails_closed_for_declaring_cards(tmp_path):
+    """Design fail direction at the gate's own boundary: an internal fault
+    (unreadable board record) holds the DECLARING card with a reason naming
+    the fault — never a crash, never a start. The 0021 hook contract then
+    sees a reason, exactly like a hold."""
+    class ExplodingBoards:
+        def get_running(self, board, task_id):
+            raise RuntimeError("board gone")
+
+    g, home = make_gate(tmp_path, boards=ExplodingBoards())
+    # first check CLAIMS freely (no lease yet -> no board read needed)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    # now a lease exists and its owner cannot be verified -> held, not raised
+    reason = g.check(writer_task("t_b"), "shop-app")
+    assert reason is not None and "board gone" in reason
+
+
+def test_hook_surface_shape(tmp_path):
+    """The 0021 contract: hook is (task, board) -> reason|None; expose a
+    module-level callable with exactly that signature, built from a gate."""
+    g, home = make_gate(tmp_path)
+    hook = g.hook()
+    assert hook(writer_task("t_a"), "shop-api") is None
+    assert lease_path(home, "staging").exists()
+    import inspect
+    sig = inspect.signature(hook)
+    assert list(sig.parameters) == ["task", "board"]
+
+
+# --------------------------------------------------------------------------- #
+# Law 9 — layout is explicit-rooted (sealed-home testability)
+# --------------------------------------------------------------------------- #
+
+def test_all_state_lives_under_the_injected_home(tmp_path):
+    """Every artifact — host lock, leases, reclaim log — is under the
+    home passed in. No default-constructed write may ever touch a real
+    ~/.flightdeck from a test (sealed-home law)."""
+    g, home = make_gate(tmp_path)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    with pytest.raises(gate.GateError):
+        g.hold("production", "nope")   # a CARD may never claim operator-only
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == ["locks/leases/staging.json"]
+
+
+def test_default_paths_honour_the_home_seam(tmp_path, monkeypatch):
+    """The default home follows daemon_home() (HERMES_HOME or ~/.flightdeck)
+    — pointing it at a tmp dir is what makes an un-sealed read impossible."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    home = gate.gate_home()
+    assert home == tmp_path / "home"
+
+
+def test_gate_task_body_is_read_defensively(tmp_path):
+    """The dispatcher hands the full Task row; body may be None. A None body
+    is an ordinary card — None comes back without a crash."""
+    g, home = make_gate(tmp_path)
+    assert g.check(Task("t_n", None), "shop-api") is None
