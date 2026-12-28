@@ -48,8 +48,8 @@ free → media unit lands there, ports 8000–8003 distinct) in
 ## Which running cards suffer, and the caps
 
 Taking one node out of the text pool leaves 3 text workers: ~25% less decode
-capacity. The cards that suffer are the ones that saturate the pool — with the
-live 6/2 caps (6 total, 2 per node) and 6 cards running on 3 nodes,
+capacity. The cards that suffer are the ones that saturate the pool — with
+the live 6/2 caps (6 total, 2 per node) and 6 cards running on 3 nodes,
 per-node sequences push toward the 128k-context KV-pool cliff the hibrid48
 recipe header documents (5 × 128k per node is the fit; a 6th sequence on a
 node can evict or queue). That is exactly why both templates DECLARE
@@ -59,10 +59,24 @@ applying the template lowers the live caps to match (apply writes
 `hscc-cluster/tests/test_template_declarations.py` GAP-E-3 for why the
 template owns caps rather than hand-edits).
 
-- Lower: `caps 6/2 → 4/2` — happens automatically on apply of either
-  4node-media-* template.
-- Restore: re-applying `4node-flash-next-hibrid48` writes its own
-  `kanban.*` block back (6/2). No hand-edit in either direction.
+> **Corrected by the CAPS LAW (t_598fae61, shipped after this section;
+> pinned by `hscc-cluster/tests/test_caps_never_lower.py`; re-verified by
+> MEDIA 09 / t_5cb98093):** the sentence above is FALSE on a live fleet.
+> An apply never lowers a caps pair the root config already names. The
+> lowered 4/2 reaches a live fleet only via `hscc template apply
+> <media-template> --confirm --force-caps`, and the restore is the
+> pre-switch pair passed as `HSCC_MAX_IN_PROGRESS` /
+> `HSCC_MAX_IN_PROGRESS_PER_PROFILE` on the re-apply — NOT a bare re-apply
+> (which keeps whatever pair is live). The live SOT pair itself may since
+> differ from 6/2 (the caps law finding recorded a live 10/3); the
+> authoritative live pair is `caps-last-set.json` / the doctor caps row,
+> never this doc. Full protocol:
+> `docs/design/media-4node-shape-t_5cb98093.md` §3.
+
+- Lower: `caps <live> → 4/2` — requires `--force-caps` on the apply of
+  either 4node-media-* template (without it the live pair is kept).
+- Restore: re-apply `4node-flash-next-hibrid48` with the pre-switch pair as
+  the two operator envs (law rule 1). No hand-edit in either direction.
 
 ## The way there and back (operator procedure — NOT executed)
 
@@ -74,16 +88,19 @@ There (`4node-flash-next-hibrid48` → `4node-media-video|image`):
    `TestResolveOccupied4thNode`; `TestResolveOccupied4thNode.
    test_free_4th_worker_resolves_after_teardown` shows resolve succeeding
    once the reserved entry is gone).
-2. `hscc template apply 4node-media-video` (or `-image`). Apply writes the
-   lowered 4/2 caps and starts text units on the 3 remaining nodes + the
-   media unit on the 4th. Media model weights must already be staged — this
-   card does not cover downloads (operator ruling: no live media tests).
+2. `hscc template apply 4node-media-video` (or `-image`) `--force-caps` —
+   the lowered 4/2 writes only with the flag (caps law, note above). Apply
+   starts text units on the 3 remaining nodes + the media unit on the 4th.
+   Media model weights must already be staged — this card does not cover
+   downloads (operator ruling: no live media tests).
 
 Back:
 
-1. Stop the media unit on the 4th node.
-2. Re-apply `4node-flash-next-hibrid48` — the 4th node rejoins the text pool
-   and caps restore to 6/2 from the template's own declarations.
+1. Stop the media unit on the 4th node (job-store check first — a running
+   video job dies with the unit, media-serving.md §2; MEDIA 09 design §2).
+2. Re-apply `4node-flash-next-hibrid48` — the 4th node rejoins the text
+   pool. Caps: pass the pre-switch pair as the two operator envs; a bare
+   re-apply keeps the live pair (caps law), it does not write 6/2.
 
 ## How the proxy lists the media name without breaking the 3 text names
 

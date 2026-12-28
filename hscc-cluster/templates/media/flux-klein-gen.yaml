@@ -1,0 +1,34 @@
+# Client-facing defaults — media alias `flux-klein-gen` (MEDIA 09 / t_5cb98093,
+# M6 surface per docs/design/media-serving.md §4).
+#
+# NOT an apply input. No IPs/ports (topology-free, like every template).
+# Drift-compare never reads this file; its hash is NOT unit identity —
+# defaults here are client policy, not fleet state (§4, deliberate).
+#
+# Consumers: the hermes image-tool config (when the images surface ships),
+# the operator's Mac-side ComfyUI node pack (M5), humans.
+#
+# Served by: 4node/media-image.yaml's media unit (SGLang Diffusion,
+# FLUX.2-klein-9b NVFP4 + BF16 TE/VAE), served-model-name `flux-klein-gen`.
+# One backend per media alias (media-serving.md §3) — this alias resolves to
+# exactly the one unit, when it is up (absent ⇒ 400 Invalid model name at
+# :4000 — the failover semantics of media-4node-shape-t_5cb98093.md §4).
+
+kind: image
+
+# The request `model` id to send to the :4000 proxy:
+model: flux-klein-gen
+
+# Request defaults (client-side courtesy values, NOT server caps —
+# §8 Q5 ruling: no client-side deadlines or size ceilings):
+size: 1024x1024        # the FLUX square tier; other ratios are legal requests
+n_max: 2               # §2's client courtesy default, not an enforced cap
+steps: null            # server default
+seed: null             # null = random per request
+response_format: b64_json   # clients MUST also accept the relative
+                            # /v1/images/<id>/content url form (§2)
+
+# Sync-request pacing (image is synchronous, unlike video):
+client_read_timeout_s: 300   # = the §2 proxy per-deployment timeout value;
+                             # native measured ~35-45 s (matrix), the margin
+                             # covers cold path + queue

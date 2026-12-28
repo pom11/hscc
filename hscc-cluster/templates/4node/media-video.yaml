@@ -22,17 +22,22 @@
 # flash-next fleet therefore requires freeing the 4th worker FIRST — see
 # docs/design/media-4node-layouts.md §"the way there and back".
 #
-# ── KANBAN CAPS ARE DELIBERATELY LOWER THAN THE OPERATOR SOT (6/2) ─────────
+# ── KANBAN CAPS DECLARE 4/2 — WRITING THEM IS GOVERNED BY THE CAPS LAW ────
 # 3node text pool = 25% less decode capacity; 6 cards over 3 nodes pushes
 # per-node sequences toward the 128k cliff the hibrid48 header documents
-# (5 x 128k per node is the KV-pool fit). So this template DECLARES 4/2:
-# applying it lowers the live caps, and re-applying
-# 4node-flash-next-hibrid48 restores 6/2 (apply writes kanban.* from the
-# template — 4node-flash-next-hibrid48's header for that mechanism, and
-# hscc-cluster/tests/test_template_declarations.py GAP-E-3 for why caps must
-# be owned by the template rather than hand-edited). Deviating from
-# OPERATOR_CAPS_SOT here is the documented lowering itself, intentional and
-# restored by the way back.
+# (5 x 128k per node is the KV-pool fit). So this template DECLARES 4/2 —
+# 4 cards at ≤2/node stay under the 5-seq/node headroom.
+# CAPS LAW (t_598fae61, shipped after this header's first draft; pinned by
+# hscc-cluster/tests/test_caps_never_lower.py): a plain apply does NOT lower
+# a caps pair the live root config already names. The declared 4/2 reaches a
+# live fleet ONLY via `--force-caps` on this apply (per-key source reported,
+# recorded in caps-last-set.json, compared by the doctor caps row) or by the
+# operator envs HSCC_MAX_IN_PROGRESS/_PER_PROFILE. On the way BACK, a plain
+# re-apply of 4node-flash-next-hibrid48 keeps whatever pair is live (it does
+# NOT "restore 6/2"); --force-caps there would write the template's START
+# pair instead of the pre-switch pair. Correct protocol: pass the pre-switch
+# pair as the two envs. Full switch protocol:
+# docs/design/media-4node-shape-t_5cb98093.md §3.
 name: 4node-media-video
 version: 4
 
