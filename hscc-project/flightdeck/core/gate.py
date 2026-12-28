@@ -460,14 +460,37 @@ class Gate:
         board = str(board or "")
         try:
             tree = self._resolve_tree()
+            # Board default effort (NESTED 05b hole 5): design allows
+            # omitting 'Effort:' when the board belongs to exactly ONE
+            # effort. Resolve it here and hand it to lint — 'belongs to'
+            # means the board (a registry entry) appears in the effort's
+            # `uses`. Two or more efforts: the omission is ambiguous and
+            # the reason SAYS SO; naming one Effort: frees the card. Zero:
+            # nothing is knowable — lint's 'unknown resource' hold stands.
+            default_effort: Optional[str] = None
+            parsed = None
+            try:
+                parsed = _cl.parse_card_lines(body)
+            except _cl.MalformedCardLineError:
+                pass                       # lint answers malformed lines
+            if parsed is not None and parsed.effort is None:
+                efforts = self._board_efforts(board)
+                if len(efforts) == 1:
+                    default_effort = efforts[0]
+                elif len(efforts) > 1:
+                    return (f"no 'Effort:' line, but board '{board}' belongs "
+                            f"to {len(efforts)} efforts "
+                            f"({', '.join(efforts)}); name one with 'Effort:'")
             # NESTED 03's lint, verbatim as the reason. No resolver is wired
             # here — Waits-for law is NESTED 06's lane; lint's fail-closed
             # answer for an unverifiable wait is a hold reason, correct for
             # both lanes.
-            reasons = _cl.lint_card_lines_text(body, tree=tree)
+            reasons = _cl.lint_card_lines_text(body, tree=tree,
+                                               default_effort=default_effort)
             if reasons:
                 return "; ".join(reasons)
-            declared = [u for u in _cl.parse_card_lines(body).uses]
+            declared = [u for u in (parsed.uses if parsed is not None
+                                    else _cl.parse_card_lines(body).uses)]
             writes = []
             for u in declared:
                 if u.mode != "write":
@@ -575,6 +598,18 @@ class Gate:
             lock.release()
 
     # -- internals ----------------------------------------------------------- #
+
+    def _board_efforts(self, board: str) -> list[str]:
+        """Efforts the board belongs to: effort nodes whose ``uses`` name it.
+
+        Design law: a card may omit ``Effort:`` when this list has exactly
+        one entry (the caller applies it as lint's ``default_effort``).
+        """
+        tree = self._resolve_tree()
+        if tree is None or not board:
+            return []
+        return [n.name for n in tree.nodes
+                if n.kind == "effort" and board in (n.uses or [])]
 
     def _scan_hold(self, resource: str, task_id: str) -> Optional[str]:
         """Backstop leg: a RUNNING card declaring this resource for write

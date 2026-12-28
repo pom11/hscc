@@ -905,3 +905,66 @@ def test_tree_broken_from_the_start_holds_declaring_cards(tmp_path):
     reason = g.check(writer_task("t_a"), "shop-api")
     assert reason is not None and "tree" in reason.lower()
     assert g.check(Task("t_b", "plain"), "shop-api") is None
+
+
+# --------------------------------------------------------------------------- #
+# Law 12 — the board's one effort is the default (NESTED 05b hole 5: design
+# says 'Effort:' "may be left out when the board belongs to exactly one
+# effort"; a gate that never passes a default_effort makes every resource of
+# such a card 'unknown' and holds a card the design says starts)
+# --------------------------------------------------------------------------- #
+
+# The module TREE_DOC's effort declares an EMPTY `uses` list, so board
+# membership is not expressed there — these laws carry their own doc.
+_BOARD_DOC = {
+    "version": 1,
+    "nodes": [
+        {"name": "shop", "kind": "umbrella", "resources": [
+            {"name": "staging", "mode": "one-writer"},
+        ]},
+        {"name": "checkout", "kind": "effort", "parent": "shop",
+         "uses": ["shop-api", "shop-app"], "brief": "~/briefs/checkout.md"},
+    ],
+    "parents": {},
+}
+
+
+def _board_tree(tmp_path, doc):
+    tp = tmp_path / "tree-boards.yaml"
+    tree_mod.save_tree(tree_mod.parse_tree(doc), path=str(tp))
+    return tree_mod.load_tree(path=str(tp))
+
+
+def test_no_effort_line_on_single_effort_board_STARTS(tmp_path):
+    """Board 'shop-api' belongs to exactly one effort (checkout): a card
+    with `Uses: staging (write)` and NO Effort line passes the gate —
+    the resource resolves against the board's effort."""
+    tree = _board_tree(tmp_path, _BOARD_DOC)
+    g = gate.Gate(tree=tree, home=tmp_path / "fd", boards=FakeBoards(),
+                  worker_alive=lambda pid, fp: True, now=Clock())
+    task = Task("t_a", "Uses: staging (write)")
+    assert g.check(task, "shop-api") is None
+    assert read_json(lease_path(tmp_path / "fd", "staging"))["task"] == "t_a"
+
+
+def test_ambiguous_board_without_effort_line_holds_naming_efforts(tmp_path):
+    """Two efforts use this board: an Effort-less card is held with a reason
+    that SAYS SO (and names the board); adding the Effort line frees it, and
+    a card on a board with NO effort keeps today's 'unknown resource' hold."""
+    doc = json.loads(json.dumps(_BOARD_DOC))
+    doc["nodes"].append({"name": "delivery", "kind": "effort", "parent": "shop",
+                         "uses": ["shop-api"], "brief": "~/briefs/delivery.md"})
+    tree = _board_tree(tmp_path, doc)
+    g = gate.Gate(tree=tree, home=tmp_path / "fd", boards=FakeBoards(),
+                  worker_alive=lambda pid, fp: True, now=Clock())
+    reason = g.check(Task("t_a", "Uses: staging (write)"), "shop-api")
+    assert reason is not None
+    assert "shop-api" in reason and "checkout" in reason and "delivery" in reason
+    # nothing was claimed by the held card:
+    assert not lease_path(tmp_path / "fd", "staging").exists()
+    # naming the effort frees the very same card:
+    assert g.check(Task("t_b", "Effort: checkout\nUses: staging (write)"),
+                   "shop-api") is None
+    # a board no effort declares: nothing is knowable — held, unchanged:
+    reason2 = g.check(Task("t_c", "Uses: staging (write)"), "lonely-board")
+    assert reason2 is not None and "unknown resource" in reason2
