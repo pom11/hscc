@@ -161,21 +161,12 @@ def parse_card_lines(body: str) -> CardLines:
 
 
 def _is_declaration(raw: str) -> bool:
-    """True when this line is a declaration line — even a broken one.
+    """True when this line starts with an exact label, valid or broken.
 
-    "Malformed" is decided by the grammar, not by parsing to completion:
-    ``Uses: staging`` is a broken DECLARATION, while a mid-sentence
-    ``uses:`` stays prose.
+    ``Uses: staging`` is a broken DECLARATION, ``Uses: staging (write)`` a
+    good one; a mid-sentence ``uses:`` stays prose.
     """
-    m = _LABEL_RE.match(raw)
-    if m is None:
-        return False
-    value = raw[m.end():].strip()
-    if m.group(1) == "Uses":
-        return _USES_VALUE_RE.match(value) is None
-    if m.group(1) == "Waits for":
-        return _WAITS_VALUE_RE.match(value) is None
-    return not value  # Effort: declaration unless the value is empty
+    return _LABEL_RE.match(raw) is not None
 
 
 def declares_text(body: str) -> bool:

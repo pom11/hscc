@@ -440,6 +440,9 @@ def test_gate_parse_error_is_not_treated_as_ordinary():
     # cannot silently start.
     assert card_lines.declares_text("Uses: staging\n") is True
     assert card_lines.declares_text("Uses:\n") is True
+    assert card_lines.declares_text("Uses: staging (write)\n") is True
+    assert card_lines.declares_text("Effort: checkout\n") is True
+    assert card_lines.declares_text("Waits for: shop-api/t_1234abcd\n") is True
     assert card_lines.declares_text("nothing here\n") is False
 
 
