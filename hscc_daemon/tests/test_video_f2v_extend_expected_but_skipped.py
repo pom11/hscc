@@ -32,7 +32,7 @@ if str(_HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(_HARNESS_DIR))
 
 from _video_plugin_harness import (  # noqa: E402,F401  — fixtures + helpers
-    fake_server, plugin, set_key)
+    fake_server, last_form_body, plugin, set_key)
 
 KEY = "sk-fak...-key"
 
@@ -60,8 +60,13 @@ def test_f2v_task_type_never_reaches_the_wire(plugin, fake_server):
     p._poll_interval = lambda: 0.05
     res = p.generate("continue this clip", model="Wan2.2-T2V-A14B")
     assert res["success"] is True, res
-    assert len(fake_server.create_calls) == 1
-    assert "task_type" not in fake_server.create_calls[0]
+    # t_66a388b7 (this PR): a faithful stub's videos.create is ALWAYS
+    # multipart, exactly like the real 2.54.0 client — a plain create lands
+    # in create_multipart, never in the JSON create_calls. Migrated with the
+    # rest of the harness consumers.
+    assert not fake_server.create_calls  # a faithful create() never posts JSON
+    body = last_form_body(fake_server)
+    assert "task_type" not in body
 
 
 def test_f2v_extend_inputs_are_dropped_not_forwarded(plugin, fake_server):
