@@ -307,12 +307,12 @@ class BoardsAdapter:
             connect = _kb.connect                                  # compat shim
         with connect(_kb.kanban_db_path(board)) as conn:
             row = conn.execute(
-                "SELECT status, worker_pid, worker_started_at FROM tasks "
-                "WHERE id = ?", (task_id,)).fetchone()
+                "SELECT status, worker_pid, worker_started_at, completed_at "
+                "FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             return None
         return {"status": str(row[0]), "worker_pid": row[1],
-                "fingerprint": row[2]}
+                "fingerprint": row[2], "completed_at": row[3]}
 
 
 def default_worker_alive(pid, started_at) -> bool:
@@ -564,17 +564,18 @@ class Gate:
             return f"gate error: {type(exc).__name__}: {exc}"
 
     def _resolve_wait(self, w):
-        """The lint resolver for one ``Waits for:`` ref: the target's raw
-        status, read from the TARGET's own board through the injected
+        """The lint resolver for one ``Waits for:`` ref: the target's
+        RECORD, read from the TARGET's own board through the injected
         read-only boards surface — the gate's single board seam, the same
-        one the lease law validates against. A missing row is None
+        one the lease law validates against. lint decides on the record
+        (status + completed_at, NESTED 11b point 1). A missing row is None
         (lint's 'missing' reason). A raising read is deliberately NOT
         caught here: lint's per-ref guard names it fail-closed, and a
         second catch here would split the fail direction."""
         rec = self._boards.get_running(w.board, w.task)
         if rec is None:
             return None
-        return str(rec["status"])
+        return rec
 
     # -- operator surface: hold / release ------------------------------------ #
 

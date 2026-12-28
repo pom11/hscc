@@ -526,3 +526,57 @@ def test_parse_never_rewrites_the_input():
     body = "Effort: checkout\nUses: staging (write)\n"
     card_lines.parse_card_lines(body)
     assert body == "Effort: checkout\nUses: staging (write)\n"
+
+
+# --------------------------------------------------------------------------- #
+# NESTED 11b point 1 — archived FINISHED releases; archived UNFINISHED holds
+#
+# Finished cards get archived all the time (~290 archived cards on the fleet
+# boards carry completed_at). A resolver that answers the TARGET RECORD
+# ({"status", "completed_at", ...} — what gate.get_running actually reads)
+# releases the wait on status "done" OR on "archived" with completed_at set;
+# an archived target WITHOUT completed_at holds with a text saying it was
+# archived unfinished. A bare status string keeps its old meaning (the
+# NESTED 06 law) — a record merely adds the completed_at signal.
+# --------------------------------------------------------------------------- #
+
+def _rec(status, completed_at=None):
+    return lambda ref: {"status": status, "completed_at": completed_at,
+                        "worker_pid": None, "fingerprint": None}
+
+
+def test_waits_archived_finished_record_releases():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("archived", 1798000000))
+    assert reasons == []
+
+
+def test_waits_archived_unfinished_record_holds_naming_unfinished():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("archived", None))
+    assert len(reasons) == 1
+    assert "archived" in reasons[0] and "unfinished" in reasons[0]
+    assert "shop-api/t_1234abcd" in reasons[0]
+
+
+def test_waits_done_record_releases_and_other_statuses_still_hold():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    assert card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("done")) == []
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=_rec("running", 1798000000))
+    assert len(reasons) == 1
+    assert "not done" in reasons[0] and "'running'" in reasons[0]
+
+
+def test_waits_record_missing_target_holds_missing():
+    d = card_lines.parse_card_lines(
+        "Effort: checkout\nWaits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(
+        d, tree=_tree(), resolve=lambda ref: None)
+    assert len(reasons) == 1 and "missing" in reasons[0]

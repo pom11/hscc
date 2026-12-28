@@ -1100,6 +1100,28 @@ def test_waits_card_archived_target_holds_archived(tmp_path):
     assert reason is not None and "archived" in reason
 
 
+def test_waits_card_archived_finished_target_starts(tmp_path):
+    """NESTED 11b point 1: finished cards get archived routinely — an
+    archived target WITH completed_at is a FINISHED target: it releases."""
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "archived", "worker_pid": None, "fingerprint": None,
+        "completed_at": 1798000000}})
+    g, home = make_gate(tmp_path, boards=boards)
+    assert g.check(waits_task("t_new", "shop-api/t_dep"), "shop-app") is None
+
+
+def test_waits_card_archived_unfinished_target_holds_naming_unfinished(tmp_path):
+    """NESTED 11b point 1: archived WITHOUT completed_at was never finished —
+    it holds, and the text SAYS archived unfinished (not a bare 'archived').
+    """
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "archived", "worker_pid": None, "fingerprint": None}})
+    g, _ = make_gate(tmp_path, boards=boards)
+    reason = g.check(waits_task("t_new", "shop-api/t_dep"), "shop-app")
+    assert reason is not None
+    assert "archived" in reason and "unfinished" in reason
+
+
 def test_waits_card_unreadable_target_board_holds_named_fail_closed(tmp_path):
     """The card's headline law: an UNRESOLVABLE ref holds the waiting card
     with a reason NAMING the ref and the fault — a board that cannot be
