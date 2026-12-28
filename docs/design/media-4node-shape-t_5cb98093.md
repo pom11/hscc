@@ -136,7 +136,11 @@ Caps ride the CAPS law, explicitly (no silent lowering, either direction):
   silently lose any newer live pair such as 10/3).
 - The `--take-node` media→text direction also enforces the §2 job-store
   check on the media unit it stops.
-- Until `--take-node` ships, the honest statement is: **one-command is NOT
+- **SHIPPED by t_eaba8f04** (`hscc-cluster/take_node.py`,
+  `tests/test_take_node_reclaim.py`): the two commands above are the real CLI,
+  guards and all. An apply whose node is NOT named by `--take-node` still
+  refuses placement exactly as before — the flag never implies a reclaim.
+- Before it shipped the honest statement was: **one-command was NOT
   available; run the M8 two-command procedure** (unit stop + apply), with
   the same quiesce rules §2 states as operator discipline. No flag is
   documented as existing before it is pinned by tests.
