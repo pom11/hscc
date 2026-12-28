@@ -261,3 +261,50 @@ not pre-empt it.
 | no min/max duration (ruling Q5), job-store/poll facts | `docs/design/media-serving.md` §2/§8; plugin `capabilities()`/`generate()` docstrings on `origin/main` |
 | registry shapes (family-dict vs `ModelCapabilities` dataclass), config override path | PR #1127 (`feat/t_cad5684e-per-model-caps`), PR #1128 (`wt/t_192df7a6`) of this repo |
 | MiniMax-H3 V2V/`ref2va` row, territory block, LongCat/Helios notes, F2V absence | `docs/design/media-serving-support-matrix.md`, MEDIA 09 addendum §1/§2/§4/§5 |
+
+## 7. Full request-field map at the PINNED server image (media-combine)
+
+§3 mapped the clip fields only, from `sgl` main. This section is the complete
+map for EVERY field the `openai_compat` plugin can put on the wire, read
+first-hand at the image the media recipes pin — all five
+`hscc-cluster/recipes/media/*.yaml` carry
+`container: lmsysorg/sglang@sha256:e3a4f060…4a1ae`
+(tag spelling `lmsysorg/sglang:v0.5.22-cu130`). File:line below are that tag:
+
+- request fields: `python/sglang/multimodal_gen/runtime/entrypoints/openai/protocol.py:120-169`
+  (`VideoGenerationsRequest`, `extra="allow"` — unknown keys are ACCEPTED SILENTLY)
+- multipart signature + folds: `python/sglang/multimodal_gen/runtime/entrypoints/openai/video_api.py:474-508`
+  (`create_video` Form params), `:591-599` (`form_value` extra fold),
+  `:690-704` (JSON `extra_json` flatten; `video_url`→`video_path` copy)
+- task enum/parse: `python/sglang/multimodal_gen/configs/task_type.py:23-36`
+  (members), `:40-48` (`parse`, 400 text via video_api.py:751-757)
+
+| plugin sends (transport) | server reads at v0.5.22 | file:line | verdict |
+|---|---|---|---|
+| `prompt` (JSON + multipart) | required str field | protocol.py:123; video_api.py:475 | supported |
+| `model` (JSON + multipart) | Optional[str] field | protocol.py:134; video_api.py:476 | supported |
+| `seconds` (JSON + multipart; plugin stringifies `duration`) | Optional[int]=4 | protocol.py:137; video_api.py:487 | supported |
+| `size` `WxH` (JSON + multipart) | Optional[str]="" | protocol.py:138; video_api.py:488 | supported |
+| `negative_prompt` (extra_body→top-level JSON; multipart form field) | Optional[str] | protocol.py:150; video_api.py:500 | supported |
+| `seed` (extra_body / form) | Optional[int\|List[int]] | protocol.py:140; video_api.py:493 | supported |
+| `reference_url` (JSON extra_body / multipart Form — first frame URL) | Optional[str] | protocol.py:126; video_api.py:480 | supported |
+| `input_reference` (multipart file part — first frame bytes) | UploadFile File(None) | video_api.py:479 | supported |
+| `video_url` (JSON extra_body / multipart Form — clip URL) | Optional[str]; JSON branch copies to `video_path` when absent | protocol.py:128; video_api.py:482, :699-700 | supported |
+| `video_reference` (multipart file part — clip bytes) | UploadFile File(None), checked FIRST in the multipart branch | video_api.py:481, :559-566 | supported |
+| `task_type` (extra_body / form; only `V2V`, or a single-valued config entry `F2V`) | parsed `strip().upper()` by ENUM NAME; unknown → 400 | task_type.py:40-48; video_api.py:751-757 | supported (enum members only) |
+| `task_type="fl2va"` + `last_frame_url` (A-lane keyframe pair) | **NOT a member / NOT a field at this image** — `ModelTaskType.parse("fl2va")` raises → the server's own 400 `Unknown task_type 'fl2va'` at submit; `last_frame_url` would land in extra="allow" and be ignored | task_type.py:23-36 (absence); protocol.py:120-169 (absence) | **NOT SUPPORTED at the pin** — emitted only as the pair, never orphaned; the 400 is immediate, never a silent drop. The task + field exist upstream of this tag; re-check on the next recipe bump |
+| `audio` (tool param) | no `audio` field exists | protocol.py:120-169 (absence) | never sent; `supports_audio` is a capability declaration only (no client route yet) |
+| upscale flags | server HAS `enable_upscaling`/`upscaling_model_path`/`upscaling_scale` | protocol.py:157-159 | server-supported, client does not send (MEDIA-09d will wire `supports_upscale` to these fields) |
+| `source_request_id` (tool input) | no such field | protocol.py:120-169 (absence) | consumed at the tool boundary, never sent (§3) |
+
+Law (card): a field the server does not read is removed or marked not
+supported — never sent silently. Two enforcement points:
+1. `last_frame_url` is emitted ONLY together with `task_type="fl2va"` — a
+   request that would carry an orphan `last_frame_url` cannot be built
+   (`_task_type_for` is the single emitter; fl2va is the only path that
+   sets it).
+2. The test fake (`hscc-bootstrap/tests/_video_plugin_harness.py`) embeds
+   this exact field/enum map and 400s any JSON key, form field, or task
+   outside it — stricter than the real server on purpose, so a test that
+   invents a wire field dies in CI instead of shipping a silently-ignored
+   input onto a unit.
