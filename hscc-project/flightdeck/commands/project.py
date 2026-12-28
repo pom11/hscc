@@ -1261,6 +1261,15 @@ def cmd_playbook(args: argparse.Namespace) -> int:
     is 0 for every readable outcome — a stale playbook is a report, and the
     doctor row is the alerting surface.
     """
+    # t_5ccf3607: re-assert the roles seam at CALL time, never ride the
+    # header's import-time insert — this leg's path-hygienic tests
+    # (test_project_lifecycle_orch_provision's _import_flat) strip
+    # hscc-roles back off sys.path between cases, and a playbook case
+    # after one then died ModuleNotFoundError in the merge-queue gate.
+    # Same guard as the header above, same posture as the doctor-side
+    # loader in hscc-bootstrap/doctor.py::_load_playbook_status.
+    if str(_ROLES_DIR) not in sys.path:
+        sys.path.insert(0, str(_ROLES_DIR))
     import playbook_status
     try:
         ident = resolve_orchestrator(args.name, path=args.registry)
