@@ -1,5 +1,5 @@
 From 789a0fcbbc612dc60a4a520753fc2a21c382ca8b Mon Sep 17 00:00:00 2001
-From: pom11 <parsecoriginalmastercraft@gmail.com>
+From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Mon, 14 Sep 2026 01:57:39 +0300
 Subject: [PATCH] fix(kanban): rewrite unknown create-assignee to
  default_assignee

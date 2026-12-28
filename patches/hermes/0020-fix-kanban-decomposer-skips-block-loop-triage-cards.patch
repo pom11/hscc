@@ -1,5 +1,5 @@
 From 99d3727e9b9ae10860c5d7636337cd899c8f6823 Mon Sep 17 00:00:00 2001
-From: pom11 <parsecoriginalmastercraft@gmail.com>
+From: pom11 <60760299+pom11@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 22:18:38 +0200
 Subject: [PATCH] =?UTF-8?q?fix(kanban):=20the=20decomposer=20skips=20block?=
  =?UTF-8?q?-loop=20triage=20cards=20=E2=80=94=20no=20invented=20children,?=
