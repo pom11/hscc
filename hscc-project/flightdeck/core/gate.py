@@ -83,10 +83,11 @@ from .tree import Tree
 #: ticking in between sees exactly ``ready``/``claimed`` + fresh lease.
 SPAWN_GRACE = 120.0
 
-#: Statuses a card sits in between the gate's pass and ``running``. A fresh
+#: Statuses a card sits in between the gate's pass and ``running`` (``review``:
+#: the dispatcher starts reviewer runs from there, same hook). A fresh
 #: lease whose owner row reports one of these is LIVE (in the grace), never
 #: stale — this is the two-boards-same-second case (PR 1149 review).
-_NOT_YET_RUNNING = ("ready", "claimed")
+_NOT_YET_RUNNING = ("ready", "claimed", "review")
 
 #: Absolute backstop: a lease this old whose owner STILL claims to be
 #: running cannot be trusted forever — a wedged board may not strand a
