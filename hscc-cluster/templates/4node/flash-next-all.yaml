@@ -117,12 +117,14 @@ routing:
   delegation: family-coding
   compaction: family-coding
   auxiliaries: family-coding
-# Kanban concurrency, owned by the template (apply writes kanban.* in hermes
-# config). The operator's live value is 6 cards fleet-wide, 2 per profile
-# (lowered from 12/3 after measuring that the GB10 workers saturate around six
-# concurrent cards). Pinned against drift by
-# hscc-cluster/tests/test_template_declarations.py::TestShippedTemplateCapsMatchSOT:
-# if the operator SOT moves again, move BOTH this block and the pin together.
+# Kanban concurrency — FRESH-INSTALL START VALUES ONLY (card t_598fae61):
+# these are safe numbers for a small cluster coming up with no prior pair,
+# NOT the operator's live values. A template apply KEEPS a cap pair the root
+# config already names; moving an existing pair takes --force-caps or an
+# explicit HSCC_MAX_IN_PROGRESS / HSCC_MAX_IN_PROGRESS_PER_PROFILE (the live
+# fleet has run 10/3 since 2026-12-03). Pin below keeps this pair as a
+# conscious decision: hscc-cluster/tests/test_template_declarations.py
+# ::TestShippedTemplateCapsMatchSOT.
 caps:
   max_in_progress: 6
   max_in_progress_per_profile: 2

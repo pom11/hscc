@@ -7650,7 +7650,7 @@ def test_merge_withheld_when_pr_carries_a_non_fleet_author(tmp_path):
     registry = _registry(tmp_path, pair["repo"], gates=["true"])
     gh = FakeGh({7: {"headRefName": pair["branch"], "headRefOid": pair["head"]}},
                 commit_authors={7: [
-                    ("pom11", "parsecoriginalmastercraft@gmail.com"),
+                    ("pom11", "60760299+pom11@users.noreply.github.com"),
                     ("worker", "worker@hscc.local"),
                     ("someone", "someone@users.noreply.github.com")]})
     mq.add_to_queue("alpha", 7, card="t_card", assignee="worker",

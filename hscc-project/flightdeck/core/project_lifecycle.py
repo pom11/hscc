@@ -32,6 +32,7 @@ import os
 import shutil
 import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -754,7 +755,8 @@ def _fan_plugin_payload(profile: str, _run=None) -> str:
 
 def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
                    orchpad_report=None, template_report=None,
-                   skills_report=None, plugins_report=None) -> str:
+                   skills_report=None, plugins_report=None,
+                   playbook_report=None) -> str:
     """Step 6a — ensure the ``<name>-orch`` orchestrator profile exists.
 
     The chat transport is ``hermes -p <name>-orch ...``. Before this step,
@@ -812,7 +814,8 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
     if exists:
         _provision_orch_extras(name, profile, registry_path, _run,
                                tier_report, orchpad_report, template_report,
-                               skills_report, plugins_report, exists=True)
+                               skills_report, plugins_report, exists=True,
+                               playbook_report=playbook_report)
         return "skipped"
     created = _run_cmd(["hermes", "profile", "create", profile], os.getcwd(), _run)
     if created.returncode != 0:
@@ -822,14 +825,114 @@ def ensure_profile(name: str, registry_path=None, _run=None, tier_report=None,
         )
     _provision_orch_extras(name, profile, registry_path, _run,
                            tier_report, orchpad_report, template_report,
-                           skills_report, plugins_report)
+                           skills_report, plugins_report,
+                           playbook_report=playbook_report)
     return "created"
+
+
+# --------------------------------------------------------------------------- #
+# Orchestrator PLAYBOOK.md (t_35bb94b4)
+# --------------------------------------------------------------------------- #
+# The operator's rule: "each orchestrator should have a playbook and hscc
+# should create it at profile gen. and orchs should be able to update it".
+# Two halves make that true, and the second is the load-bearing one:
+# CREATE-ONCE. The playbook is the orchestrator's own working document, so
+# any later lifecycle run that re-rendered the template would silently delete
+# the operator's instructions to their own orchestrator. This writer therefore
+# ONLY creates: an existing PLAYBOOK.md is answered ``kept``, byte-for-byte,
+# whatever it contains. There is deliberately no "refresh" or "merge" mode.
+#
+# The file lives in the orchestrator's PROFILE HOME (<root>/profiles/<p>/
+# PLAYBOOK.md), never in the project repo — a playbook committed to the repo
+# would be a second copy with a second owner, and they would drift.
+
+_PLAYBOOK_TEMPLATE = os.path.join("hscc-roles", "playbook-template.md")
+_PLAYBOOK_NAME = "PLAYBOOK.md"
+_PLAYBOOK_FILL = "fill in"
+
+#: Heading tokens every seeded playbook must carry (the template's contract,
+#: pinned by tests — a template edit that drops a heading reddens them).
+PLAYBOOK_HEADINGS = (
+    "What it is",
+    "State",
+    "How we prove work",
+    "Release",
+    "Never",
+    "Operator rules",
+    "Traps",
+    "What every card must say",
+    "Cluster",
+    "Hermes features",
+    "Changes to this file",
+)
+
+
+def _playbook_fields(name: str, registry_path) -> dict:
+    """Header values for the template: repo + board from the registry.
+
+    ``branch`` has no registry field today (``registry.Project`` carries no
+    branch), so it stays "fill in" until the registry grows one — the writer
+    never guesses a branch. A registry that cannot be read yields all-fill-in
+    defaults: the playbook's value is the STRUCTURE (headings + ownership
+    rules), and an empty field costs one orchestrator edit, not the file.
+    """
+    fields = {"project": name, "repo": _PLAYBOOK_FILL,
+              "board": _PLAYBOOK_FILL, "branch": _PLAYBOOK_FILL}
+    try:
+        for project in registry.load_registry(registry_path):
+            if project.name == name:
+                if project.repo:
+                    fields["repo"] = str(project.repo)
+                if project.board:
+                    fields["board"] = str(project.board)
+                break
+    except Exception:                            # noqa: BLE001 - never fatal
+        pass
+    return fields
+
+
+def _ensure_orch_playbook(name: str, profile: str, registry_path=None) -> str:
+    """Create ``<profile home>/PLAYBOOK.md`` ONLY when it is missing.
+
+    Returns the report token: ``created`` | ``kept`` | ``failed:<why>``.
+    Never raises — the playbook is provisioning polish, and a home that
+    cannot take it is reported, not fatal (the project still gets created).
+    The template is located like every bootstrap writer
+    (:func:`_bootstrap_script`): ``HSCC_BOOTSTRAP_DIR`` override, installed
+    plugin payload, repo sibling — so the same code answers in a keg, an
+    installed tree and a checkout.
+    """
+    path = os.path.join(_orch_profile_home(profile), _PLAYBOOK_NAME)
+    try:
+        if os.path.exists(path):
+            return "kept"
+        template_path = _bootstrap_script(_PLAYBOOK_TEMPLATE)
+        if template_path is None:
+            return "failed:no-template"
+        with open(template_path, encoding="utf-8") as fh:
+            text = fh.read()
+        fields = _playbook_fields(name, registry_path)
+        fields["seeded"] = date.today().isoformat()
+        for key, value in fields.items():
+            text = text.replace("{{%s}}" % key, value)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # create-once, and race-honest: flag-only create means a concurrent
+        # second writer cannot truncate the first one's playbook.
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(text)
+        return "created"
+    except FileExistsError:
+        return "kept"
+    except OSError as exc:
+        return "failed:" + (exc.strerror or type(exc).__name__)
+    except Exception as exc:                     # noqa: BLE001 - never fatal
+        return f"failed:{type(exc).__name__}"
 
 
 def _provision_orch_extras(name, profile, registry_path, _run,
                            tier_report, orchpad_report, template_report,
                            skills_report, plugins_report,
-                           exists=False) -> None:
+                           exists=False, playbook_report=None) -> None:
     """Every post-create provisioning pass. Each pass is never-fatal and
     reports a token (the repair posture R5 established for the tier: a
     re-run after a failed first attempt must be able to finish a
@@ -866,6 +969,11 @@ def _provision_orch_extras(name, profile, registry_path, _run,
     if skills_report is not None:
         _report_field(skills_report, "status",
                       _sync_orch_skills(profile, _run))
+    # t_35bb94b4: the playbook runs on BOTH paths like the tier/orchpad
+    # repair passes (a re-run finishes a half-provisioned home), but it is
+    # CREATE-ONCE inside — an existing PLAYBOOK.md is `kept`, untouched.
+    _report_field(playbook_report, "status",
+                  _ensure_orch_playbook(name, profile, registry_path))
 
 
 def _report_field(report, key, value) -> None:
@@ -2228,12 +2336,14 @@ def create_project(
     template: dict = {}
     skills: dict = {}
     plugins: dict = {}
+    playbook: dict = {}
     try:
         prof = ensure_profile(name, registry_path=registry_path, _run=_run,
                               tier_report=tier, orchpad_report=orchpad,
                               template_report=template,
                               skills_report=skills,
-                              plugins_report=plugins)
+                              plugins_report=plugins,
+                              playbook_report=playbook)
         detail = f"profile {name}-orch {prof}"
         profile_created = prof == "created"
         # R5: an unseeded home is not silent. The tier write is best-effort, so its
@@ -2253,6 +2363,12 @@ def create_project(
         # the step detail, never a reason to fail project creation.
         if orchpad.get("status"):
             detail += f", orchpad: {orchpad['status']}"
+        # t_35bb94b4: the playbook is best-effort like the tier/pad tokens —
+        # a home that could not take it is a detail token, never a failed
+        # step (the file is the orchestrator's own document; its absence is
+        # re-runnable, its presence is never overwritten).
+        if playbook.get("status"):
+            detail += f", playbook {playbook['status']}"
         # W2-1 (t_6232f75a): a FAILED template is a failed step. The other
         # sub-tokens above are best-effort by design (R5 repair posture: a
         # re-run finishes a half-provisioned home); the template is not — a

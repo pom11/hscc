@@ -75,9 +75,10 @@ routing:
   auxiliaries: family-coding
 
 # Kanban concurrency, owned by the template (apply writes kanban.* in hermes
-# config). This is the operator's live value: 6 cards fleet-wide, 2 per
-# profile. Six cards plus the orchestrators keep every node at or under the
-# 5-sequence cap above. Pinned by
+# config). FRESH-INSTALL START VALUES ONLY (card t_598fae61): a plain apply
+# keeps a pair the root config already names (live fleet: 10/3 since
+# 2026-12-03); moving an existing pair takes --force-caps or the two
+# HSCC_MAX_IN_PROGRESS variables. Pinned by
 # hscc-cluster/tests/test_template_declarations.py::TestShippedTemplateCapsMatchSOT.
 caps:
   max_in_progress: 6

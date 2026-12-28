@@ -1465,9 +1465,17 @@ _LAUNCH_STEPS = frozenset({"provision", "gateway-restart"})
 
 
 def apply_template(template_name: str, confirm: bool = False,
-                   recreate: bool = False, *, _http_get=None) -> dict:
+                   recreate: bool = False, force_caps: bool = False,
+                   *, _http_get=None) -> dict:
     """Apply a cluster template (v2 intent). Resolves it against the live cluster,
     then writes configs, provisions models, sets up proxies — transactionally.
+
+    ``force_caps=True`` (CLI ``--force-caps``) is the ONLY way this command may
+    move a dispatch cap an existing root config already names (t_598fae61: the
+    templates ship 6/2 as FRESH-INSTALL start values; without the flag a plain
+    apply used to rewrite a live 10/3 fleet back to them silently). The two
+    operator variables override independently of this flag —
+    see ``_apply_caps_declaration``.
 
     ``_http_get`` is injectable for tests and threaded down to every
     probe-before-write gate on the apply path (``_update_hermes_config``,
@@ -1718,10 +1726,11 @@ def apply_template(template_name: str, confirm: bool = False,
         if isinstance(getattr(tpl, "endpoints", None), dict):
             result["steps"].append(ep_step)
 
-        # Step 5d: Write DECLARED kanban caps (§3). Explicit values only — the
-        # §3.1 derivation is derive-and-REPORT (advisory; its input is INERT),
-        # so a derived cap is printed, never written.
-        cp = _apply_caps_declaration(tpl)
+        # Step 5d: Resolve kanban caps (§3 + the t_598fae61 never-lower law).
+        # Explicit values only — the §3.1 derivation stays derive-and-REPORT
+        # (advisory; its input is INERT), and a key the ROOT already names is
+        # KEPT unless this run carries the two env directives or force_caps.
+        cp = _apply_caps_declaration(tpl, force=force_caps)
         caps_step = {
             "step": "caps",
             "status": "ok",
@@ -1730,6 +1739,7 @@ def apply_template(template_name: str, confirm: bool = False,
             "keys": cp["keys"],
             "declared": cp["declared"],
             "derived": cp["derived"],
+            "resolved": cp["resolved"],
             "note": cp["note"],
         }
         if isinstance(getattr(tpl, "caps", None), dict):
@@ -4466,71 +4476,213 @@ def _apply_reasoning_declaration(tpl: Any, *, config_yaml: Optional[Path] = None
     return result
 
 
+#: The two operator variables, keyed by the config key they govern. Read at
+#: CALL time (the bootstrap twin is enable_plugins, whose import-time
+#: constants are a different, fill-if-absent contract): a directive passed to
+#: THIS run is a statement about THIS run.
+CAPS_ENV_KEYS = {"max_in_progress": "HSCC_MAX_IN_PROGRESS",
+                 "max_in_progress_per_profile": "HSCC_MAX_IN_PROGRESS_PER_PROFILE"}
+
+#: Last-set record, written beside the config a caps resolution ran against.
+#: The doctor row (hscc-bootstrap/doctor_kanban_caps.py, twin literal
+#: ``RECORD_NAME``) compares the LIVE root caps against THIS record — never
+#: against the shipped template, which is a fresh-install start value and the
+#: comparison that produced the release-check false alarm (card t_598fae61).
+CAPS_RECORD_NAME = "caps-last-set.json"
+
+
+def _caps_directives_from_env() -> dict:
+    """``{cap key: int}`` for the operator variables EXPLICITLY passed.
+
+    An unparseable value RAISES: a garbage directive is an operator statement
+    we cannot honour, and falling back to the template's start value on a
+    half-read directive is exactly how 10/3 quietly became 6/2.
+    """
+    out = {}
+    for key, env in CAPS_ENV_KEYS.items():
+        raw = os.environ.get(env)
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            out[key] = int(str(raw).strip())
+        except ValueError:
+            raise ValueError(
+                f"{env}={raw!r} is not an int — refusing to guess the "
+                "dispatch cap this run was meant to set")
+    return out
+
+
+def _caps_int_like(v: Any) -> bool:
+    """Acceptance mirrors bootstrap's ``enable_plugins._is_int_like``: a cap
+    stored as ``\"10\"`` or ``10.0`` IS an operator statement — kept verbatim,
+    never re-declared. (Deliberately a second reader, not an import: the
+    bootstrap dir is not on this plugin's path and a shared acceptance module
+    for two ints is not worth a new seam.)"""
+    if isinstance(v, bool) or v is None:
+        return False
+    if isinstance(v, int):
+        return True
+    if isinstance(v, float):
+        return v.is_integer()
+    if isinstance(v, str):
+        try:
+            float(v)
+            return True
+        except ValueError:
+            return False
+    return False
+
+
+def _write_caps_record(directory: Path, resolved: dict) -> None:
+    """Record this run's per-key resolution beside the config it resolved.
+
+    Swallow-OSError with a loud WARN, deliberately: the config write this
+    run did is already committed, and a bookkeeping failure must not unwind a
+    completed directive; the visible cost is the doctor row reading
+    "no caps-last-set record yet" until the next governed run. The tmp file
+    lives in the SAME directory (cross-device os.replace degrades to a
+    non-atomic copy) and is unlinked on the failure path.
+    """
+    payload = {"generated_at": datetime.now().astimezone()
+                                     .isoformat(timespec="seconds"),
+               "resolved": {k: resolved[k] for k in sorted(resolved)}}
+    import tempfile
+    path = Path(directory) / CAPS_RECORD_NAME
+    fd, tmp = tempfile.mkstemp(dir=str(directory), prefix=".caps-last-set.",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        print(f"[WARN] caps: last-set record NOT written at {path}: {e} — "
+              "doctor cannot compare live caps against last-set values",
+              file=sys.stderr)
+
+
 def _apply_caps_declaration(tpl: Any, *, config_yaml: Optional[Path] = None,
+                            force: bool = False,
                             _report_only: bool = True) -> dict:
-    """Write declared kanban caps into hermes config.yaml (§3).
+    """Resolve kanban caps for hermes config.yaml under the NEVER-LOWER law
+    (card t_598fae61) — per cap key, the first rule that applies wins:
 
-    Precedence (§3.1): explicit ``caps.*`` wins over derived, and the
-    DERIVATION IS ADVISORY — §8 marks its only input (``max_parallel_requests``)
-    INERT, so ``derived_max_in_progress`` is a plan value, not a physical
-    ceiling. Per §3.1's own instruction, the first implementation card DERIVES
-    AND REPORTS and never derives-and-writes, so only an EXPLICIT value is
-    written here.
+    1. an EXPLICITLY-passed ``HSCC_MAX_IN_PROGRESS`` /
+       ``HSCC_MAX_IN_PROGRESS_PER_PROFILE`` — the operator is speaking THIS
+       run; it moves an existing value UP or DOWN;
+    2. ``force=True`` (``--force-caps``) — the DECLARED template value wins
+       over an existing value; this is the written statement for "I meant to
+       re-point the fleet at the template's pair";
+    3. an EXISTING int-like value in the root config — KEPT verbatim, whatever
+       the template declares. THE finding this law retires: the shipped
+       4node templates declare 6/2 (start values), the live fleet has run 10/3
+       since 2026-12-03, and a plain ``hscc template apply`` — the command
+       bootstrap.sh itself suggests — silently rewrote the live pair to the
+       start values;
+    4. fresh install (the key names nothing) — the DECLARED value is written
+       as the start value, which is the template's ONLY remaining authority
+       over an existing config's sibling: none.
 
-    When nothing is declared and no ``proxy:`` block exists, this writes
-    NOTHING: the migration default is "30/10 fill-if-absent, exactly
-    ``enable_plugins.py`` today" (§3.1/§7), and that fill-if-absent belongs to
-    bootstrap, not to apply — writing the same numbers from here would give two
-    owners of one key.
+    Precedence within a declared block is unchanged (§3.1): explicit ``caps.*``
+    beats the DERIVATION, and the derivation stays ADVISORY (its only input is
+    INERT, §8) — derived values are reported, never written.
 
-    Idempotent (the update fn only assigns when the value differs) and
-    probe-free.
+    Every resolved key is reported per-key (``resolved[key] = {value,
+    source}``), printed nothing here but surfaced through the apply step, and
+    the run's resolutions are recorded in ``caps-last-set.json`` beside the
+    config (see ``_write_caps_record``) — the doctor row's comparison target.
+
+    Fails closed on a config that exists but cannot be parsed: guessing
+    "no existing caps" from a read that only LOOKED empty is how caps get
+    lowered on the way to being "fixed".
     """
     caps = tpl.caps if isinstance(tpl.caps, dict) else {}
     result: dict = {"written": False, "changed": False, "keys": [],
-                    "declared": {}, "derived": None, "note": ""}
+                    "declared": {}, "derived": None, "note": "",
+                    "resolved": {}}
 
-    writes = {}
+    declared = {}
     for key in ("max_in_progress", "max_in_progress_per_profile"):
         val = caps.get(key)
         if isinstance(val, int) and not isinstance(val, bool):
+            declared[key] = val
+    result["declared"] = dict(declared)
+    env = _caps_directives_from_env()
+
+    conf = Path(config_yaml or CONFIG_YAML)
+    existing: dict = {}
+    if conf.is_file():
+        try:
+            import yaml
+            doc = yaml.safe_load(conf.read_text()) or {}
+        except Exception as e:
+            raise RuntimeError(
+                f"{conf}: cannot read the config whose caps this run must "
+                f"not lower ({e}) — fix the file before applying")
+        kanban = doc.get("kanban") if isinstance(doc, dict) else None
+        existing = kanban if isinstance(kanban, dict) else {}
+
+    writes: dict = {}
+    for key in ("max_in_progress", "max_in_progress_per_profile"):
+        cur = existing.get(key)
+        if key in env:
+            val, src = env[key], f"explicit env {CAPS_ENV_KEYS[key]}"
+        elif force and key in declared:
+            val, src = declared[key], "template declared, forced (--force-caps)"
+        elif _caps_int_like(cur):
+            val, src = cur, "kept existing value in root config"
+        elif key in declared:
+            val, src = declared[key], "template start value (fresh install)"
+        else:
+            continue
+        result["resolved"][key] = {"value": val, "source": src}
+        if cur != val:
             writes[key] = val
-    result["declared"] = dict(writes)
 
     derived = derived_max_in_progress(tpl)
     if derived is not None:
         result["derived"] = {"value": derived[0], "basis": derived[1],
                              "advisory": "input INERT (§8) — derive-and-report"}
-        if "max_in_progress" in writes:
+        if "max_in_progress" in declared:
             result["note"] = (f"derived cap {derived[0]}; declared "
-                              f"{writes['max_in_progress']}; declared wins "
+                              f"{declared['max_in_progress']}; declared wins "
                               f"(§3.1)")
         else:
             result["note"] = (f"derived cap {derived[0]} from {derived[1]}; "
                               f"NOT written — derivation is advisory until its "
                               f"inputs are enforced (§3.1/§8)")
 
-    if not writes:
+    if not declared:
         if not result["note"]:
             result["note"] = ("no caps declared — migration default stands "
-                              "(30/10 fill-if-absent, enable_plugins.py)")
-        return result
+                              "(10/3 fill-if-absent, enable_plugins.py)")
+    if not result["note"]:
+        result["note"] = "; ".join(
+            f"{k}={r['value']} ({r['source']})"
+            for k, r in sorted(result["resolved"].items()))
 
-    def _upd(d: dict) -> dict:
-        kanban = d.get("kanban")
-        if not isinstance(kanban, dict):
-            kanban = {}
-            d["kanban"] = kanban
-        for key, val in writes.items():
-            if kanban.get(key) != val:
+    if writes:
+        def _upd(d: dict) -> dict:
+            kanban = d.get("kanban")
+            if not isinstance(kanban, dict):
+                kanban = {}
+                d["kanban"] = kanban
+            for key, val in writes.items():
                 kanban[key] = val
-        return d
+            return d
 
-    conf = config_yaml or CONFIG_YAML
-    _, changed = atomic_yaml_update(conf, _upd)
-    result["written"] = True
-    result["changed"] = bool(changed)
-    result["keys"] = [f"kanban.{k}" for k in sorted(writes)]
+        _, changed = atomic_yaml_update(conf, _upd)
+        result["written"] = True
+        result["changed"] = bool(changed)
+        result["keys"] = [f"kanban.{k}" for k in sorted(writes)]
+
+    if result["resolved"]:
+        _write_caps_record(conf.parent, result["resolved"])
     return result
 
 
@@ -4856,6 +5008,12 @@ def main():
     apply_parser = subparsers.add_parser("apply", help="Apply a cluster template")
     apply_parser.add_argument("template", help="Template name (without .yaml)")
     apply_parser.add_argument("--confirm", action="store_true", help="Execute without confirmation")
+    apply_parser.add_argument("--force-caps", action="store_true",
+                              help="Write the template's declared kanban caps "
+                                   "even where the root config already names a "
+                                   "pair (default: an existing value is kept — "
+                                   "or pass HSCC_MAX_IN_PROGRESS / "
+                                   "HSCC_MAX_IN_PROGRESS_PER_PROFILE)")
     
     args = parser.parse_args()
     
@@ -4868,7 +5026,8 @@ def main():
         _emit_template(args, result)
     
     elif args.command == "apply":
-        result = apply_template(args.template, confirm=args.confirm)
+        result = apply_template(args.template, confirm=args.confirm,
+                                force_caps=args.force_caps)
         _emit_template(args, result)
     
     else:

@@ -22,7 +22,7 @@ HOOK = REPO / ".githooks" / "pre-commit"
 GUARD = REPO / "scripts" / "commit_identity_guard.py"
 POLICY = REPO / "hscc_daemon" / "commit_identity.py"
 
-POM11 = ("pom11", "parsecoriginalmastercraft@gmail.com")
+POM11 = ("pom11", "60760299+pom11@users.noreply.github.com")
 ROLE = ("backend-engineer", "backend-engineer@hscc.local")
 LOCAL_SHAPE = ("someone", "someone@users.noreply.github.com")
 
