@@ -9,8 +9,9 @@ READY (refused, not dropped); ``None`` lets it start.
 The law this module owns:
 
 * **Fast path.** The FIRST thing :meth:`Gate.check` does is
-  :func:`card_lines.declares_text` — a non-declaring card returns ``None``
-  without touching the tree, the lock, or any board. This is load-bearing,
+  :func:`card_lines.declares_text` — a card with no declaration line
+  (valid or broken) returns ``None`` without touching the tree, the lock,
+  or any board. This is load-bearing,
   not an optimisation: the 0021 boundary FAILS CLOSED on a raising hook, so
   any work done for an ordinary card would be a way to hold a card that the
   design says must start as today.
@@ -422,12 +423,13 @@ class Gate:
         """The veto. Returns a hold reason, or None when the card may start."""
         body = getattr(task, "body", None) or ""
         # FAST PATH — before anything else (0021 fail-closed law depends on
-        # it): a non-declaring card does NO work at all. NOTE the predicate
-        # law: card_lines.declares_text answers only the BROKEN-declaration
-        # half; a gate on it alone would wave a VALID ``Uses: x (write)``
-        # past the one-writer test. declares_or_misdeclares = valid OR
-        # broken, and stays False for prose like "uses: nothing".
-        if not _cl.declares_or_misdeclares(body):
+        # it): a non-declaring card does NO work at all. The predicate is
+        # card_lines.declares_text — a label at line start, VALID or broken,
+        # participates (a gate that only caught broken lines would wave a
+        # valid `Uses: x (write)` past the one-writer test: the exact
+        # collision the design exists to prevent, pinned by
+        # test_valid_write_card_is_held_by_another_cards_claim).
+        if not _cl.declares_text(body):
             return None
         task_id = str(getattr(task, "id", "") or "")
         board = str(board or "")

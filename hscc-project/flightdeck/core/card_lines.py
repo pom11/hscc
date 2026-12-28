@@ -170,10 +170,12 @@ def _is_declaration(raw: str) -> bool:
 
 
 def declares_text(body: str) -> bool:
-    """Does this body carry (possibly broken) declaration lines?
+    """Does this body carry declaration lines — valid or broken?
 
-    The gate's fail-direction probe: a body whose lines cannot parse still
-    DECLARES — such a card must be held, never treated as ordinary.
+    The gate's fast-path predicate and fail-direction probe: a label at
+    line start participates, whether or not its value parses (a body whose
+    lines cannot parse still DECLARES and must be held, never treated as
+    ordinary); a mid-sentence ``uses:`` stays prose.
     """
     return any(_is_declaration(raw) for raw in body.splitlines())
 
@@ -181,21 +183,6 @@ def declares_text(body: str) -> bool:
 def declares(card: CardLines) -> bool:
     """Does this parsed card declare any line?"""
     return bool(card.effort or card.uses or card.waits)
-
-
-def declares_or_misdeclares(body: str) -> bool:
-    """The GATE fast-path predicate: valid declarations, broken ones,
-    either — True means this card participates in the nested law.
-
-    :func:`declares_text` answers only the BROKEN half (a malformed
-    declaration). A gate that trusted it alone would wave a VALID
-    ``Uses: x (write)`` past the one-writer test — the exact collision the
-    design exists to prevent. Parse to completion first; a malformed line
-    DECLARES regardless of its value."""
-    try:
-        return declares(parse_card_lines(body))
-    except MalformedCardLineError:
-        return True
 
 
 # --------------------------------------------------------------------------- #

@@ -194,6 +194,27 @@ def test_second_writer_holds_while_first_runs(tmp_path):
     assert "staging" in reason and "shop-api/t_a" in reason
 
 
+def test_valid_write_card_is_held_by_another_cards_claim(tmp_path):
+    """Reviewer law (PR 1146 fix): the gate's fast path must fire for a
+    WELL-FORMED declaration. A predicate that only caught broken lines
+    would return None here and let every valid 'Uses: x (write)' card
+    through — the exact collision the design exists to prevent."""
+    boards = FakeBoards({("shop-api", "t_holder"): {
+        "status": "running", "worker_pid": 777, "fingerprint": "fp-777"}})
+    g, home = make_gate(tmp_path, boards=boards,
+                        alive=lambda pid, fp: True)
+    assert g.check(writer_task("t_holder"), "shop-api") is None
+    # a perfectly-formed second write card — the class the old predicate
+    # mis-classified as ordinary prose — must be HELD, not started:
+    reason = g.check(
+        Task("t_valid",
+             "Effort: checkout\nUses: staging (write)\n\nBody prose."),
+        "shop-app")
+    assert reason is not None and "shop-api/t_holder" in reason
+    # ...and nothing of the refused card was written
+    assert read_json(lease_path(home, "staging"))["task"] == "t_holder"
+
+
 def test_claim_is_check_and_claim_under_the_host_lock(tmp_path):
     """Design, "Where it hooks in": check and claim are ONE critical section
     under the host-wide lock — the lease of the first tick is on disk before
