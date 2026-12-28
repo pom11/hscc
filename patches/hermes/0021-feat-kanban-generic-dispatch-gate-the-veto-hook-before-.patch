@@ -1,0 +1,443 @@
+From 5356335c011dd94e3a843b24bae487c7c35270d7 Mon Sep 17 00:00:00 2001
+From: pom11 <60760299+pom11@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:39:03 +0200
+Subject: [PATCH] =?UTF-8?q?feat(kanban):=20generic=20dispatch=20gate=20?=
+ =?UTF-8?q?=E2=80=94=20the=20veto=20hook=20before=20claim?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+One upstream hook point so a resource/wait gate can say NO before a card is
+claimed; the existing dispatch hooks are after-the-fact observers and cannot
+veto. register_dispatch_gate(fn) installs a
+kanban_dispatch_gate(task, board) -> reason | None hook; a non-empty reason
+holds the card READY (refused, not dropped), booked as a deduped
+dispatch_gated event — once per CHANGE of reason, not per tick. A hook that
+raises arrives as a hold naming the error (fail-closed: a veto point that
+fails open is no veto point); the hook returns None early for cards outside
+its remit, so a broken gate can only hold what it claims to police. With
+nothing registered the hook is never invoked: zero behaviour change.
+
+The gate is synchronous and documented fast (no network, no subprocess);
+self-imposed budgets are the hook's own business. DispatchResult gains the
+dispatch_gated (task_id, reason) bucket next to respawn_guarded.
+
+Red-first proven on this base: the 16-test law file fails at collection
+(ImportError, commit 1), green after this commit. 16 passed hermetic.
+---
+ hermes_cli/kanban_db_dispatch.py              |  32 +++
+ hermes_cli/kanban_dispatch_gate.py            |  84 ++++++
+ tests/hermes_cli/test_kanban_dispatch_gate.py | 253 ++++++++++++++++++
+ 3 files changed, 369 insertions(+)
+ create mode 100644 hermes_cli/kanban_dispatch_gate.py
+ create mode 100644 tests/hermes_cli/test_kanban_dispatch_gate.py
+
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index 3ec25dc5ef5..62dfaef4597 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
+ 
+ from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
+ from hermes_cli._startup_fast import project_root_str
++from hermes_cli import kanban_dispatch_gate as _kdg
+ from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
+ 
+ if TYPE_CHECKING:
+@@ -114,6 +115,12 @@ class DispatchResult:
+     skipped_locked: bool = False
+     """True when another process held the board's dispatch lock: this tick did
+     no DB writes; the lock holder is making progress on the same board."""
++    dispatch_gated: list[tuple[str, str]] = field(default_factory=list)
++    """``(task_id, reason)`` held before claim by the registered generic
++    dispatch gate (``hermes_cli.kanban_dispatch_gate``). Refused, not
++    dropped: the card stays ``ready`` and spawns once the reason clears.
++    No hook registered = this bucket always empty and the hook is never
++    invoked."""
+     memory_pressure: Optional[str] = None
+     """Memory pressure that restricted this tick: ``"critical"`` (no new
+     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
+@@ -2257,6 +2264,31 @@ def _dispatch_lane_task(
+         if per_profile_cap is not None and name:
+             per_profile_running[name] = per_profile_running.get(name, 0) + 1
+ 
++    # Generic dispatch gate (hscc carrier 0021): the one upstream veto point
++    # before claim. With nothing registered this branch is not even entered —
++    # zero behaviour change (design 2026-12-24, nested projects). A non-empty
++    # reason holds the card READY, refused-not-dropped, with the reason booked
++    # as a dispatch_gated event; the hook's exceptions already arrive as
++    # reasons (check_dispatch_gate never raises).
++    if _kdg.dispatch_gate_registered():
++        gate_task = _kb.get_task(conn, task_id)
++        gate_reason = _kdg.check_dispatch_gate(gate_task, board)
++        if gate_reason:
++            result.dispatch_gated.append((task_id, gate_reason))
++            # Board evidence for `hermes kanban tail`/status, logged ONCE PER
++            # CHANGE (the reason, not the tick): a repeat of the same reason
++            # is not one more event per tick forever. Dry runs write nothing.
++            if not dry_run:
++                with _kb.write_txn(conn):
++                    payload = _kb._json_or_null({"reason": gate_reason})
++                    last = conn.execute(
++                        "SELECT payload FROM task_events WHERE task_id = ? "
++                        "AND kind = 'dispatch_gated' "
++                        "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
++                    if last is None or last["payload"] != payload:
++                        _kb._append_event(conn, task_id, "dispatch_gated", {"reason": gate_reason})
++            return False
++
+     if dry_run:
+         result.spawned.append((task_id, assignee, ""))
+         _count_spawn(assignee)
+diff --git a/hermes_cli/kanban_dispatch_gate.py b/hermes_cli/kanban_dispatch_gate.py
+new file mode 100644
+index 00000000000..d49f42a79ae
+--- /dev/null
++++ b/hermes_cli/kanban_dispatch_gate.py
+@@ -0,0 +1,84 @@
++"""Generic dispatch gate: a veto hook in the kanban claim path (hscc carrier 0021).
++
++The kanban dispatch hooks are observers fired AFTER a tick completed; nothing
++in upstream can say NO before a card is claimed. A resource/wait gate needs
++exactly that veto, so this module is the single upstream hook point:
++
++    register_dispatch_gate(kanban_dispatch_gate)   # e.g. from an hscc plugin
++
++where the hook is ``kanban_dispatch_gate(task, board) -> reason | None``:
++``task`` is the full ``Task`` row about to be claimed, ``board`` is the
++dispatcher's board argument, a non-empty string return HOLDS the card
++(it stays ``ready`` and the reason is booked as a ``dispatch_gated`` event),
++and ``None``/empty lets it start.
++
++Contract for hooks (design 2026-12-24, nested projects):
++
++- Fast and local: no network, no subprocess. The dispatcher calls the hook
++  synchronously on the claim path; a slow hook stalls the tick. Self-imposed
++  budgets are the hook's own business.
++- A hook that raises is treated as a HOLD with the error named (fail-closed
++  for that card). ``check_dispatch_gate`` itself never raises. A hook is
++  therefore responsible for letting cards it does not cover through: return
++  ``None`` early for anything outside its remit, so a partially broken gate
++  can only ever hold the cards it claims to police.
++
++With NOTHING registered there is zero behaviour change: the hook is never
++invoked and no gate work runs on the claim path (pinned by
++``tests/hermes_cli/test_kanban_dispatch_gate.py``).
++"""
++
++from __future__ import annotations
++
++from typing import Any
++from typing import Callable
++from typing import Optional
++
++# Host-global, single hook: the dispatcher is a single-threaded tick loop per
++# board, and a veto point must not need fan-out semantics to stay correct.
++_dispatch_gate: Optional[Callable[[Any, Optional[str]], Optional[str]]] = None
++
++
++def register_dispatch_gate(
++    fn: Optional[Callable[[Any, Optional[str]], Optional[str]]],
++) -> None:
++    """Install (or clear, with ``None``) the dispatch gate. Re-registering
++    replaces the previous hook. Raises ``TypeError`` for a non-callable."""
++    global _dispatch_gate
++    if fn is not None and not callable(fn):
++        raise TypeError(
++            "register_dispatch_gate expects a callable task, board -> reason|None, or None"
++        )
++    _dispatch_gate = fn
++
++
++def get_registered_dispatch_gate() -> Optional[Callable[[Any, Optional[str]], Optional[str]]]:
++    """The currently registered hook, for round-tripping in tests and tools."""
++    return _dispatch_gate
++
++
++def dispatch_gate_registered() -> bool:
++    """Cheap probe the claim path uses: False means it performs no gate work."""
++    return _dispatch_gate is not None
++
++
++def check_dispatch_gate(task: Any, board: Optional[str]) -> Optional[str]:
++    """Ask the gate about one card about to be claimed.
++
++    Returns a non-empty hold reason or ``None`` to let the card start. Never
++    raises: a hook exception becomes a HOLD whose reason names the error —
++    fail-closed, because a veto point that fails open is no veto point.
++    """
++    gate = _dispatch_gate
++    if gate is None:
++        return None
++    try:
++        verdict = gate(task, board)
++    except Exception as exc:  # noqa: BLE001 — the whole point: nothing escapes
++        return f"dispatch gate error: {type(exc).__name__}: {exc}"
++    if not verdict:  # None / False / "" -> the card starts
++        return None
++    if isinstance(verdict, str):
++        stripped = verdict.strip()
++        return stripped or None
++    return str(verdict)
+diff --git a/tests/hermes_cli/test_kanban_dispatch_gate.py b/tests/hermes_cli/test_kanban_dispatch_gate.py
+new file mode 100644
+index 00000000000..79fc1299362
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_dispatch_gate.py
+@@ -0,0 +1,253 @@
++"""Generic dispatch gate hook (hscc carrier 0021, nested-projects design 2026-12-24).
++
++The kanban observers fire AFTER a tick and cannot veto; a resource gate needs a
++NO before a card is claimed. This patch adds one generic hook point,
++``kanban_dispatch_gate(task, board) -> reason | None``, called in the
++dispatcher's claim path. With nothing registered the behaviour is UNCHANGED —
++that is the load-bearing pin of this file.
++
++Fail direction (design): a hook that raises is treated as a HOLD with the error
++named (fail-closed for that card). The hook itself is responsible for letting
++cards it does not cover through — i.e. a gate implementation returns None
++early for cards it does not declare over, so a broken gate never freezes an
++ordinary card. The hook must be fast: no network, no subprocess.
++
++Every test here is hermetic: an isolated ``HERMES_HOME``, a fake spawn fn, no
++network, no subprocess.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli import kanban_db_dispatch as kbd
++from hermes_cli import kanban_dispatch_gate as kdg
++
++
++@pytest.fixture
++def kanban_home(tmp_path, monkeypatch):
++    """Isolated HERMES_HOME with an empty kanban DB."""
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    return home
++
++
++@pytest.fixture(autouse=True)
++def _gate_restored():
++    """The gate is host-global state — every test starts and ends unregistered."""
++    prev = kdg.get_registered_dispatch_gate()
++    yield
++    kdg.register_dispatch_gate(prev)
++
++
++def _seed(conn, *, body="plain card"):
++    return kb.create_task(conn, title="gated", body=body, assignee="alice")
++
++
++def _spawn_recorder():
++    calls = []
++
++    def fake_spawn(task, workspace, board=None):
++        calls.append(task.id)
++        return 4242
++
++    return calls, fake_spawn
++
++
++def _gate_events(conn, task_id):
++    return conn.execute(
++        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'dispatch_gated' "
++        "ORDER BY created_at DESC, id DESC",
++        (task_id,),
++    ).fetchall()
++
++
++# -- no hook = dispatch unchanged (the carrier's central pin) -----------------
++
++def test_no_gate_dispatch_is_unchanged(kanban_home, all_assignees_spawnable):
++    calls, fake_spawn = _spawn_recorder()
++    assert kdg.get_registered_dispatch_gate() is None
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        assert calls == [task_id]
++        assert res.spawned and not res.dispatch_gated
++        assert kb.get_task(conn, task_id).status == "running"
++
++
++def test_no_gate_means_the_hook_is_never_invoked(kanban_home, all_assignees_spawnable, monkeypatch):
++    """Nothing registered → the hook path is never entered: no
++    check_dispatch_gate call, no reason anywhere, dispatch as today."""
++    def boom(*_a, **_k):
++        raise AssertionError("gate consulted with nothing registered")
++
++    monkeypatch.setattr(kdg, "check_dispatch_gate", boom)
++    calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        _seed(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++    assert len(calls) == 1
++    assert not res.dispatch_gated
++
++
++# -- the hook contract ---------------------------------------------------------
++
++def test_gate_receives_task_and_board(kanban_home, all_assignees_spawnable):
++    seen = []
++
++    def gate(task, board):
++        seen.append((task.id if task is not None else None, board))
++        return None
++
++    kdg.register_dispatch_gate(gate)
++    calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++    assert calls == [task_id]
++    assert seen and seen[0][0] == task_id and seen[0][1] is None
++
++
++@pytest.mark.parametrize("pass_value", [None, "", "   ", False])
++def test_falsy_returns_start_the_card(kanban_home, all_assignees_spawnable, pass_value):
++    kdg.register_dispatch_gate(lambda task, board: pass_value)
++    calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++    assert calls == [task_id]
++    assert not res.dispatch_gated
++
++
++# -- a reason holds: refused, not dropped -------------------------------------
++
++def test_reason_holds_the_card_ready_with_the_named_reason(kanban_home, all_assignees_spawnable):
++    reason = "resource repoX (write): held by t_other"
++    kdg.register_dispatch_gate(lambda task, board: reason)
++    calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++
++        # Refused, not half-started: nothing spawned, nothing claimed.
++        assert not calls and not res.spawned
++        assert res.dispatch_gated == [(task_id, reason)]
++        row = kb.get_task(conn, task_id)
++        assert row.status == "ready"
++        assert getattr(row, "claim_lock", None) is None
++        # The reason is durable board evidence, not just a tick return value.
++        assert len(_gate_events(conn, task_id)) == 1
++
++
++def test_hold_is_deferred_not_dropped(kanban_home, all_assignees_spawnable):
++    """When the gate clears, the SAME card spawns on a later tick."""
++    held = {"reason": "busy"}
++    kdg.register_dispatch_gate(lambda task, board: held["reason"])
++    calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        res1 = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        assert not res1.spawned and res1.dispatch_gated
++        held["reason"] = None
++        res2 = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        assert calls == [task_id]
++        assert res2.spawned
++
++
++# -- fail direction -------------------------------------------------------------
++
++def test_gate_raise_holds_with_the_error_named(kanban_home, all_assignees_spawnable):
++    def gate(task, board):
++        raise RuntimeError("tree.yaml unreadable")
++
++    kdg.register_dispatch_gate(gate)
++    calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        # Fail-closed: an exploding gate is a HOLD, never a silent pass.
++        assert not calls
++        assert len(res.dispatch_gated) == 1
++        held_id, held_reason = res.dispatch_gated[0]
++        assert held_id == task_id
++        assert "tree.yaml unreadable" in held_reason
++        assert kb.get_task(conn, task_id).status == "ready"
++
++
++def test_check_dispatch_gate_never_raises():
++    def gate(task, board):
++        raise ValueError("inner")
++
++    kdg.register_dispatch_gate(gate)
++    reason = kdg.check_dispatch_gate(object(), None)
++    assert isinstance(reason, str) and "inner" in reason
++
++
++# -- logging discipline: once per change, not once per tick --------------------
++
++def test_same_reason_logged_once_across_ticks(kanban_home, all_assignees_spawnable):
++    kdg.register_dispatch_gate(lambda task, board: "busy")
++    _calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        for _ in range(3):
++            kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        assert len(_gate_events(conn, task_id)) == 1
++
++
++def test_changed_reason_is_logged_again(kanban_home, all_assignees_spawnable):
++    state = {"reason": "busy: repoX"}
++    kdg.register_dispatch_gate(lambda task, board: state["reason"])
++    _calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        state["reason"] = "waiting on p2/t_done"
++        kbd.dispatch_once(conn, spawn_fn=fake_spawn)
++        rows = _gate_events(conn, task_id)
++        assert len(rows) == 2
++        assert "waiting on p2/t_done" in rows[0]["payload"]
++
++
++# -- dry run: gate checks run, board stays untouched ----------------------------
++
++def test_dry_run_records_bucket_but_writes_no_event(kanban_home, all_assignees_spawnable):
++    kdg.register_dispatch_gate(lambda task, board: "busy")
++    _calls, fake_spawn = _spawn_recorder()
++    with kbc.connect() as conn:
++        task_id = _seed(conn)
++        res = kbd.dispatch_once(conn, spawn_fn=fake_spawn, dry_run=True)
++        assert not res.spawned
++        assert res.dispatch_gated and res.dispatch_gated[0][1] == "busy"
++        assert _gate_events(conn, task_id) == []
++
++
++# -- registration surface -------------------------------------------------------
++
++def test_register_none_clears_and_roundtrip():
++    gate = lambda task, board: None  # noqa: E731
++    kdg.register_dispatch_gate(gate)
++    assert kdg.dispatch_gate_registered()
++    assert kdg.get_registered_dispatch_gate() is gate
++    kdg.register_dispatch_gate(None)
++    assert not kdg.dispatch_gate_registered()
++    # With nothing registered the check is a no-op pass.
++    assert kdg.check_dispatch_gate(object(), "b") is None
++
++
++def test_register_requires_callable_or_none():
++    with pytest.raises(TypeError):
++        kdg.register_dispatch_gate("not callable")
++
++
++# -- helpers --------------------------------------------------------------------
++
++def _connect():
++    return kbc.connect()
+-- 
+2.54.0 (Apple Git-157)
+
