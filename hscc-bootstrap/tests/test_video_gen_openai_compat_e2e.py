@@ -56,6 +56,13 @@ def real_plugin(tmp_path, monkeypatch):
     stubbed suite)."""
     monkeypatch.setenv("HSCC_PROXY_API_KEY", "sk-test-fake")
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # cache/generated/videos lands here
+    # t_56a587d0: HOME too — the fl2va proof gate reads
+    # ~/.hscc/video_gen_fl2va_smoke.json, and this suite must neither read
+    # nor grade itself against the OPERATOR's smoke records. Tests that want
+    # an fl2va request to go out plant a record under this fake home.
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".hscc").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
     import importlib.util
     spec = importlib.util.spec_from_file_location("hscc_openai_compat_real", _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None
@@ -138,7 +145,13 @@ def test_real_sdk_fl2va_sends_task_and_last_frame_via_extra_body(real_plugin, re
     """t_048064f7 against the REAL SDK: the shipped SDK takes no top-level
     extension kwargs (reference_url alone is a TypeError on 2.54.0), so a
     first+last request must go out with task_type=fl2va, last_frame_url and
-    reference_url as form fields of the one multipart create the SDK emits."""
+    reference_url as form fields of the one multipart create the SDK emits.
+
+    t_56a587d0: the request is UNLOCKED first with a passing smoke record in
+    the fake home — belief alone now refuses (pinned in the stubbed suite)."""
+    import fl2va_smoke
+    fl2va_smoke.write_pass_record("MiniMax-H3", "fixture-node",
+                                  root=str(tmp_path / "fake-home" / ".hscc"))
     p = real_plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: real_fake_server.base_url
     p._poll_interval = lambda: 0.05
