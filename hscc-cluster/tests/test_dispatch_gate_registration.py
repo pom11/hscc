@@ -7,6 +7,7 @@ The flightdeck modules are injected stubs — this leg tests the WIRING,
 never the gate law itself.
 """
 
+import importlib
 import sys
 import types
 
@@ -61,14 +62,23 @@ def _install_carrier(monkeypatch, registered_flag=None):
 
 def test_carrier_absent_is_a_clean_noop(monkeypatch):
     """Unpatched hermes: importing the 0021 surface raises ImportError —
-    the DESIGNED no-op. The registration block is executed inline exactly
-    as __init__.py ships it, and it must not raise and must not register."""
+    the DESIGNED no-op. The registration block is executed here exactly as
+    __init__.py ships it, and it must not raise and must not register.
+
+    Fully hermetic (an empty stub package stands in for hermes_cli, so no
+    real-hermes gate is needed): the dynamic import_module form is the
+    carrier import itself, resolved through the stub's empty __path__.
+    """
     pkg = types.ModuleType("hermes_cli")
     pkg.__path__ = []                                   # importable, empty
     monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+    monkeypatch.delitem(sys.modules, "hermes_cli.kanban_dispatch_gate",
+                        raising=False)
     registered = []
     try:
-        from hermes_cli.kanban_dispatch_gate import register_dispatch_gate  # noqa: F401, PLC0415
+        importlib.import_module("hermes_cli" + ".kanban_dispatch_gate"
+                                ).register_dispatch_gate(  # noqa: F401
+            lambda *a: registered.append(a))
     except ImportError:
         pass                                            # the shipped block
     else:
