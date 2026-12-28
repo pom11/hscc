@@ -11,6 +11,7 @@ Skips cleanly when hermes core or the openai SDK is not importable (e.g. a
 stripped CI python) — the stubbed suite still runs everywhere.
 """
 
+import sys
 import threading
 
 import pytest
@@ -59,6 +60,10 @@ def real_plugin(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("hscc_openai_compat_real", _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # 3.14 @dataclass resolves the class's string annotations through
+    # sys.modules[cls.__module__] — register before exec (monkeypatch restores
+    # the absence afterwards). Same reason hermes' own plugin loader registers.
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_config_block", lambda: {})
     return module

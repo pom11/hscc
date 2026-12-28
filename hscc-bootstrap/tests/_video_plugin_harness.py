@@ -120,6 +120,7 @@ def _to_obj(d):
 class FakeSGLang:
     def __init__(self):
         self.mode = "happy"          # happy | url | fail | poll404 | create400
+        self.create400_message = "Invalid size: 1024x1024 is not supported"
         self.base_url = ""
         self.create_calls = []       # parsed JSON bodies of POST /v1/videos
         self.create_multipart = []   # (content_type, raw_body) when multipart
@@ -182,7 +183,7 @@ def make_handler(fake: FakeSGLang):
                 raw = self._read_body()
                 if fake.mode == "create400":
                     return self._json(400, {"error": {
-                        "message": "Invalid size: 1024x1024 is not supported",
+                        "message": fake.create400_message,
                         "type": "invalid_request_error"}})
                 model = None
                 if "multipart/form-data" in ctype:
@@ -267,7 +268,7 @@ def _make_openai_stub():
             return {"Authorization": f"Bearer {self.owner.api_key}"}
 
         def create(self, *, prompt, model=None, seconds=None, size=None, extra_body=None,
-                   input_reference=None, reference_url=None, **kw):
+                   input_reference=None, reference_url=None, video_reference=None, **kw):
             data = {"prompt": prompt, "model": model}
             if seconds:
                 data["seconds"] = seconds
@@ -277,10 +278,18 @@ def _make_openai_stub():
                 data.update(extra_body)
             if reference_url:
                 data["reference_url"] = reference_url
-            if input_reference is not None:
+            if video_reference is not None and input_reference is not None:
+                raise AssertionError("one create call carries at most one upload part")
+            if input_reference is not None or video_reference is not None:
                 # multipart: prompt etc. as fields, the bytes as a file part —
-                # the wire shape POST /v1/videos multipart expects.
-                files = {"input_reference": ("reference.png", bytes(input_reference))}
+                # the wire shape POST /v1/videos multipart expects. The part
+                # NAME is wire contract: input_reference (image row) vs
+                # video_reference (v2v upload row, video-input-capability
+                # spec §3) — task_type rides as a form field via `data`.
+                part = ("input_reference", "reference.png", input_reference) \
+                    if input_reference is not None else \
+                    ("video_reference", "clip.mp4", video_reference)
+                files = {part[0]: (part[1], bytes(part[2]))}
                 r = self.owner._client.post(self.owner.base_url + "/videos",
                                             headers=self._headers(), data=data, files=files)
             else:
@@ -361,10 +370,17 @@ def plugin(tmp_path):
     }
     saved = {name: sys.modules.get(name) for name in stubs}
     sys.modules.update(stubs)
+    # 3.14 @dataclass resolves the class's string annotations through
+    # sys.modules[cls.__module__] — an importlib-loaded module that was never
+    # registered there reads as None and the decorator dies. Register it (and
+    # the stubs stay restorable because the plugin name was never in
+    # sys.modules before).
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
         yield module
     finally:
+        sys.modules.pop(spec.name, None)
         for name, obj in saved.items():
             if obj is None:
                 sys.modules.pop(name, None)
