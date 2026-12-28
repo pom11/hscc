@@ -930,12 +930,13 @@ hdr "Install: pin Hermes settings (v1.1.0 changed defaults)"
 # display.prompt_suggestions=false (a model call per reply),
 # plugins.auto_apply=false (our plugins are pinned by hscc),
 # cron.proactive=false (cron runs only what we ask),
-# goals.max_turns=250 (named value; matches the v1.1.0 default, pinned so an
-# upstream default change can never move it silently).
+# goals.max_turns=20 (HF-01 row 4, 2.24.0: the fleet KEEPS the 20-turn budget;
+# upstream raised its default to 250, so the value is pinned EXPLICITLY — a
+# 60-turn trial runs only as an explicit per-operator override, never here).
 # Same deferral posture as config wiring: a home without config.yaml is
 # Hermes' to create — the stage prints NOT WIRED, not a false ok.
 if $DRY_RUN; then
-  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=250 where absent ($HERMES_HOME resolved up; --home for one profile)"
+  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=20 where absent ($HERMES_HOME resolved up; --home for one profile)"
 elif PIN_OUT=$("$PYBIN" "$BOOT_DIR/pin_settings.py" 2>&1); then
   case "$PIN_OUT" in
     *"NOT WIRED"*) warn "$PIN_OUT" ;;

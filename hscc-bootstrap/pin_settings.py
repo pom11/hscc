@@ -10,8 +10,11 @@ change fleet behavior under us. Measured against a pristine v1.1.0 tree
   display.prompt_suggestions  (default True)  False — a model call per reply
   plugins.auto_apply          (default True)  False — our plugins are pinned by hscc
   cron.proactive              (default True)  False — cron runs only what we ask
-  goals.max_turns             (default 250)   250   — named, so a future upstream
-                                                      default change cannot move it
+  goals.max_turns             (default 250)   20    — fleet decision (HF-01 row 4,
+                                                      2.24.0): the 250-turn budget is
+                                                      NOT fleet policy; 20 stays,
+                                                      pinned so no upstream default
+                                                      moves it silently
 
 Discipline, identical to the config-wiring stage this runs beside:
 
@@ -43,7 +46,10 @@ PINNED = {
     "display.prompt_suggestions": False,
     "plugins.auto_apply": False,
     "cron.proactive": False,
-    "goals.max_turns": 250,
+    # HF-01 row 4 (2.24.0): the fleet KEEPS 20. Upstream raised its default to
+    # 250; a 60-turn trial on one orch runs only as an explicit per-operator
+    # override (never a shipped value), see docs/hermes-features-01-evidence.md.
+    "goals.max_turns": 20,
 }
 
 

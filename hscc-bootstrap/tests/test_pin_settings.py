@@ -8,8 +8,9 @@ v1.1.0 tree (hermes_cli/config_defaults.py at tag v1.1.0):
   display.prompt_suggestions  default True  -> we pin False (extra model call per reply)
   plugins.auto_apply          default True  -> we pin False (our plugins are pinned by hscc)
   cron.proactive              default True  -> we pin False (cron only runs what we ask)
-  goals.max_turns             default 250   -> we pin 250   (named, so a future upstream
-                                                default change cannot move it silently)
+  goals.max_turns             default 250   -> we pin 20    (HF-01 row 4: the fleet
+                                                          KEEPS 20; pinned so no
+                                                          upstream default moves it)
 
 The law these tests hold:
 
@@ -84,7 +85,7 @@ def test_pinned_table_is_exactly_the_four_keys():
         "display.prompt_suggestions": False,
         "plugins.auto_apply": False,
         "cron.proactive": False,
-        "goals.max_turns": 250,
+        "goals.max_turns": 20,
     }
 
 
@@ -97,7 +98,7 @@ def test_absent_keys_are_written_explicitly(tmp_path):
     assert cfg["display"]["prompt_suggestions"] is False
     assert cfg["plugins"]["auto_apply"] is False
     assert cfg["cron"]["proactive"] is False
-    assert cfg["goals"]["max_turns"] == 250
+    assert cfg["goals"]["max_turns"] == 20
     # nothing else touched
     assert cfg["model"] == {"default": "worker-model"}
 
@@ -167,7 +168,7 @@ def test_sweep_never_reads_ambient_hermes_home(tmp_path, monkeypatch):
     pin_settings.sweep(home=str(home))
     decoy_cfg = _read_cfg(decoy / "config.yaml")
     assert decoy_cfg == {}, "ambient HERMES_HOME must not be written"
-    assert _read_cfg(home / "config.yaml")["goals"]["max_turns"] == 250
+    assert _read_cfg(home / "config.yaml")["goals"]["max_turns"] == 20
 
 
 def test_backup_written_once_before_first_change(tmp_path):
@@ -210,5 +211,5 @@ def test_stage_advertises_the_four_pins():
     # to see WHICH defaults are being forced, without opening the module.
     body = _stage_body()
     for key in ("display.prompt_suggestions=false", "plugins.auto_apply=false",
-                "cron.proactive=false", "goals.max_turns=250"):
+                "cron.proactive=false", "goals.max_turns=20"):
         assert key in body, f"{key} missing from the stage's plan line"
