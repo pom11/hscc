@@ -117,7 +117,7 @@ def test_body_opens_with_the_sha_marker_line():
                               decisions=[])
     head = body.splitlines()[0]
     assert head.startswith("hscc:brief ")
-    sha = head.split(" ", 2)[2]
+    sha = head.split(" ")[1]
     assert sha and sha == sha[:12] and all(c in "0123456789abcdef" for c in sha)
 
 
@@ -192,7 +192,7 @@ def test_card_sha_recognizes_only_a_brief_comment():
 
     body = brief.comment_body(effort="checkout", brief="~/b.md",
                               digest=["g"], decisions=[])
-    assert brief.card_sha(body) == body.splitlines()[0].split(" ")[2]
+    assert brief.card_sha(body) == body.splitlines()[0].split(" ")[1]
     assert brief.card_sha("WIP: something a worker left") is None
     assert brief.card_sha("hscc:brief notahex!!") is None
 
@@ -318,6 +318,8 @@ class _FakeConn:
 
 
 def test_list_card_comments_reads_the_owning_board_through_kdb(monkeypatch):
+    from types import SimpleNamespace
+
     from flightdeck.core import kanban
 
     class FakeKdb:
@@ -327,7 +329,10 @@ def test_list_card_comments_reads_the_owning_board_through_kdb(monkeypatch):
 
         def list_comments(self, conn, task_id):
             assert task_id == "t_1"
-            return [dict(id=7, author="hscc", body="b", created_at=1)]
+            # hermes' Comment rows are objects, not dicts — the fake is
+            # the same shape the real kanban_db hands back.
+            return [SimpleNamespace(id=7, task_id="t_1", author="hscc",
+                                    body="b", created_at=1)]
 
     monkeypatch.setattr(kanban, "find_card",
                         lambda cid, **kw: {"id": cid, "board": "shop-api"})
@@ -335,9 +340,10 @@ def test_list_card_comments_reads_the_owning_board_through_kdb(monkeypatch):
     assert out == [{"id": 7, "author": "hscc", "body": "b", "created_at": 1}]
 
 
-def test_list_card_comments_raises_for_a_missing_card():
+def test_list_card_comments_raises_for_a_missing_card(monkeypatch):
     from flightdeck.core import kanban
 
+    monkeypatch.setattr(kanban, "find_card", lambda cid, **kw: None)
     with pytest.raises(KeyError):
         kanban.list_card_comments("t_gone", _kdb=object())
 
@@ -353,11 +359,8 @@ def fake_boards(monkeypatch):
     from flightdeck.core import kanban
 
     store = {"cards": {}, "comments": {}}
-    errors = {}
 
     def read_cards(board):
-        if board in errors:
-            raise RuntimeError(errors[board])
         return store["cards"].get(board, [])
 
     def read_comments(card_id):
@@ -479,12 +482,14 @@ def test_an_unreadable_board_is_an_error_row_and_rc_1_but_others_still_run(
     fake_boards["cards"]["shop-app"] = [card("t_2", "Effort: checkout\n",
                                              board="shop-app")]
 
+    prev = cmd.read_cards                    # the fixture's reader
+
     def boom(board):
         if board == "shop-api":
             raise RuntimeError("database is locked")
-        return cmd.read_cards(board)
+        return prev(board)
 
-    cmd.read_cards = boom                        # fixture already patched it
+    cmd.read_cards = boom                    # fixture already patched it
     rc, out = run_brief(tmp_path, capsys)
     assert rc == 1
     assert "shop-api" in out and "database is locked" in out
@@ -526,8 +531,10 @@ def test_json_prints_the_same_rows_the_text_surface_shows(tmp_path, capsys,
 def test_the_registry_and_tree_files_stay_byte_identical(tmp_path, capsys,
                                                          fake_boards):
     fake_boards["cards"]["shop-api"] = [card("t_1", "Effort: checkout\n")]
+    prefix = seed(tmp_path)                       # files exist from here on
     reg = (tmp_path / "registry.yaml").read_bytes()
     tree = (tmp_path / "tree.yaml").read_bytes()
-    run_brief(tmp_path, capsys)
+    assert main(prefix + ["brief", "checkout"]) == 0
+    capsys.readouterr()
     assert (tmp_path / "registry.yaml").read_bytes() == reg
     assert (tmp_path / "tree.yaml").read_bytes() == tree
