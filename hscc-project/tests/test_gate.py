@@ -651,3 +651,70 @@ def test_gate_task_body_is_read_defensively(tmp_path):
     is an ordinary card — None comes back without a crash."""
     g, home = make_gate(tmp_path)
     assert g.check(Task("t_n", None), "shop-api") is None
+
+
+# --------------------------------------------------------------------------- #
+# Law 10 — a fresh lease in a NOT-YET-RUNNING status is within the grace
+# (PR 1149 review, NESTED 05b hole 1: two boards, same second)
+# --------------------------------------------------------------------------- #
+
+def test_fresh_lease_whose_owner_row_says_ready_HOLDS(tmp_path):
+    """The real order of events: board A ticks, the gate claims and releases
+    the lock; Hermes sets the card to ``running`` only AFTER that. Board B
+    ticks in between and the owner row answers 'ready' — the OLD verdict
+    called that stale, reclaimed, and let BOTH cards start: the exact race
+    this gate exists to prevent. A not-yet-running status of a fresh lease
+    is the claim-to-spawn window, not staleness."""
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "ready", "worker_pid": None, "fingerprint": None}})
+    g, home = make_gate(tmp_path, boards=boards)
+    # Card A passes the gate — its row is still 'ready' on its board:
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    assert lease_path(home, "staging").exists()
+    # Same second, board B's tick checks its own card:
+    reason = g.check(writer_task("t_b"), "shop-checkout")
+    assert reason is not None and "t_a" in reason
+    # the lease was NOT reclaimed and NOT stolen:
+    assert read_json(lease_path(home, "staging"))["task"] == "t_a"
+
+
+def test_fresh_lease_whose_owner_row_says_claimed_holds(tmp_path):
+    """'claimed' is the same claim-to-spawn moment as 'ready' — a fresh
+    lease in either status is live, not stale."""
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "claimed", "worker_pid": None, "fingerprint": None}})
+    g, home = make_gate(tmp_path, boards=boards)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    reason = g.check(writer_task("t_b"), "shop-checkout")
+    assert reason is not None and "t_a" in reason
+
+
+def test_ready_owner_past_the_grace_is_stale(tmp_path):
+    """The grace is a WINDOW, not an amnesty: a lease whose owner is still
+    'ready' past the spawn grace is the old stale verdict — a wedged board
+    cannot strand a resource forever."""
+    boards = FakeBoards({("shop-api", "t_a"): {
+        "status": "ready", "worker_pid": None, "fingerprint": None}})
+    clock = Clock()
+    g, home = make_gate(tmp_path, boards=boards, clock=clock,
+                        spawn_grace=120.0)
+    assert g.check(writer_task("t_a"), "shop-api") is None
+    clock.advance(121.0)
+    assert g.check(writer_task("t_b"), "shop-checkout") is None
+    assert read_json(lease_path(home, "staging"))["task"] == "t_b"
+
+
+def test_non_waiting_status_is_stale_immediately(tmp_path):
+    """'blocked'/'done'/'gave_up' are NOT claim-to-spawn statuses — a lease
+    whose owner sits in one of them is stale at once, grace or not."""
+    for status in ("blocked", "done", "gave_up", "triage", "archived"):
+        base = tmp_path / status
+        boards = FakeBoards({("shop-api", "t_a"): {
+            "status": status, "worker_pid": None, "fingerprint": None}})
+        g = gate.Gate(tree=make_tree(base), home=base / "flightdeck",
+                      boards=boards, worker_alive=lambda pid, fp: True,
+                      now=Clock())
+        assert g.check(writer_task("t_a"), "shop-api") is None, status
+        assert g.check(writer_task("t_b"), "shop-checkout") is None, status
+        assert read_json(lease_path(base / "flightdeck",
+                                    "staging"))["task"] == "t_b", status

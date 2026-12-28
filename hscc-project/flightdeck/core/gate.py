@@ -76,8 +76,16 @@ from .tree import Tree
 #: A fresh worker claim has no ``worker_pid`` yet for a moment (claim →
 #: spawn). Inside this window an unresolvable owner HOLDS (the race window
 #: the lock alone cannot close); past it, it is stale — a crash in that
-#: window can never strand the resource either.
+#: window can never strand the resource either. The same window covers the
+#: row's own not-yet-running statuses below: the 0021 hook lets a card
+#: through BEFORE hermes flips the row to ``running``, so a second board
+#: ticking in between sees exactly ``ready``/``claimed`` + fresh lease.
 SPAWN_GRACE = 120.0
+
+#: Statuses a card sits in between the gate's pass and ``running``. A fresh
+#: lease whose owner row reports one of these is LIVE (in the grace), never
+#: stale — this is the two-boards-same-second case (PR 1149 review).
+_NOT_YET_RUNNING = ("ready", "claimed")
 
 #: Absolute backstop: a lease this old whose owner STILL claims to be
 #: running cannot be trusted forever — a wedged board may not strand a
@@ -624,7 +632,16 @@ class Gate:
                 return None                         # row not visible yet
             return {"reason": "owner card is gone (missing board row)"}
         if rec.get("status") != "running":
-            return {"reason": f"owner card is {rec.get('status')!r}, not running"}
+            status = rec.get("status")
+            # A card sits in 'ready'/'claimed' for the SAME claim-to-spawn
+            # window the pid-less grace covers (the 0021 hook runs BEFORE
+            # hermes sets the row to running — a second board ticking in
+            # between must not call the fresh lease stale and start a
+            # second writer). Other non-running statuses are determinate:
+            # stale at once.
+            if status in _NOT_YET_RUNNING and age <= self._spawn_grace:
+                return None
+            return {"reason": f"owner card is {status!r}, not running"}
         pid, fp = rec.get("worker_pid"), rec.get("fingerprint")
         if pid is None:
             if age <= self._spawn_grace:
