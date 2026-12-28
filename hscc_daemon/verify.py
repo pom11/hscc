@@ -596,6 +596,37 @@ def _stay_down_probe_verdict(witnesses, deliberately_down_fn=None, now=None):
     return _operator_down_label(record)
 
 
+def _pause_covered_reasons(hosts, covering_fn=None):
+    """A recorded pause holding ALL of ``hosts`` — a skip with its reason.
+
+    2.23.0 release finding (t_075ed406 defect 4): a node paused ON PURPOSE
+    (``hscc node pause`` → the ``node_pauses`` overlay) really stops that
+    node's units, and streams like ``workers.json`` truthfully say
+    ``ok: false``. A ``hscc verify`` that calls an operator's recorded
+    pause a FAILURE trains the operator to ignore ``hscc verify`` — the
+    exact anti-pattern the autodown/stay-down excuses above exist for. A
+    pause READS as a skip carrying its recorded reason; a host that is
+    down with NO recorded pause stays a failure. Any inability to read the
+    overlay is NO EVIDENCE ⇒ None ⇒ the fault is reported as before.
+    """
+    if covering_fn is None:
+        from . import node_pauses
+        covering_fn = node_pauses.covering
+    parts = []
+    for h in hosts:
+        try:
+            entry = covering_fn(h)
+        except Exception:
+            return None
+        if not isinstance(entry, dict):
+            return None
+        reason = entry.get("reason")
+        parts.append(f"{h}: {reason.strip()}"
+                     if isinstance(reason, str) and reason.strip()
+                     else f"{h}: pause recorded without a reason")
+    return "; ".join(parts) if parts else None
+
+
 def _live_stream_intervals():
     """Return the live daemon's per-stream check cadence (stream -> seconds).
 
@@ -717,7 +748,8 @@ def _non_stream_state_names():
     return _watcher_stream_names() | _NON_STREAM_STATE_NAMES
 
 
-def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
+def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None,
+                         covering_fn=None):
     """Check all daemon state files are healthy and recent.
 
     OK if every *.json has ok==True and last_check within max_age_s of now,
@@ -825,6 +857,7 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
     issues = []
     expected = []
     expected_operator = []  # t_97f2b38c: excused by the stay-down record
+    expected_pause = []     # t_075ed406: skipped by a recorded node pause
     unchecked = []      # GAP-F-2: dict-shaped but nothing assertable
     unrecognized = []   # GAP-F-1: non-dict JSON (e.g. the cards-monitor ledger)
     checked = 0
@@ -900,6 +933,24 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
                 # this line carries no second parenthetical.
                 expected_operator.append(f"{fn}: {operator_label}")
                 # fall through to the recency check below — stale is still stale
+            elif (isinstance(data.get("paused"), list) and data["paused"]
+                  and not [d for d in (data.get("down") or [])
+                           if d not in set(data["paused"])]):
+                # PAUSE-VERIFY (t_075ed406 defect 4): the stream's OWN
+                # ``paused`` list already names the units a recorded pause
+                # left down. When EVERY down unit is such a unit, a pause
+                # the overlay still CONFIRMS reads as a skipped stream with
+                # its recorded reason — a stale/paused-in-the-meantime
+                # stream (overlay no longer covering) stays a real failure.
+                why = _pause_covered_reasons(
+                    sorted({str(lbl).rsplit(":", 1)[0]
+                            for lbl in data["paused"]}), covering_fn)
+                if why:
+                    expected_pause.append(
+                        f"{fn}: skipped — node(s) paused ({why})")
+                    # fall through to the recency check — stale is still stale
+                else:
+                    issues.append(f"{fn}: ok=False")
             else:
                 issues.append(f"{fn}: ok=False")
 
@@ -933,8 +984,12 @@ def check_daemon_streams(state_dir=None, max_age_s=None, stream_intervals=None):
         notes.append(f"{window_label}: {'; '.join(expected)}")
     if expected_operator:
         notes.append(f"{operator_label}: {'; '.join(expected_operator)}")
+    if expected_pause:
+        # A pause is not an excuse for a stream that does not explain itself:
+        # only streams whose OWN paused list + the overlay agree get here.
+        notes.append("; ".join(expected_pause))
     expected_note = "; ".join(notes)
-    excused = len(expected) + len(expected_operator)
+    excused = len(expected) + len(expected_operator) + len(expected_pause)
 
     if issues:
         detail = "; ".join(issues)
@@ -1542,7 +1597,35 @@ def check_provider_routing(config=None, profiles_dir=None,
     return {"name": "provider_routing", "ok": True, "detail": note}
 
 
-def run_chat_roundtrip():
+def _chat_roundtrip_pause_skip(pause_covering=None, serving_loader=None):
+    """Skip detail when the orchestrator unit's OWN nodes are paused, else None.
+
+    The round trip derives everything from the orchestrator unit in
+    serving.json (nodes[0] + port), so a pause parked on that node IS the
+    round trip's failure (t_075ed406 defect 4). Same two-key law as the
+    stream branch: the probe failed AND the overlay records a pause
+    covering the probe's own host(s). A pauseless dead node stays a
+    failure; an unreadable serving.json or overlay is NO EVIDENCE.
+    """
+    try:
+        if serving_loader is None:
+            from . import serving
+            serving_loader = serving.load_serving
+        svc = serving_loader() or {}
+        hosts = []
+        for u in svc.get("units", []):
+            if u.get("role") == "orchestrator":
+                hosts = [str(n) for n in (u.get("nodes") or [])]
+                break
+        if not hosts:
+            return None
+        why = _pause_covered_reasons(hosts, pause_covering)
+        return f"skipped — orchestrator node(s) paused ({why})" if why else None
+    except Exception:
+        return None
+
+
+def run_chat_roundtrip(pause_covering=None, serving_loader=None):
     """Deep, OPT-IN check: prove a chat message reaches the model and returns.
 
     Delegates to ``scripts/verify_chat_roundtrip.py`` — the single operator-grade
@@ -1579,6 +1662,9 @@ def run_chat_roundtrip():
             [_sys.executable, script, "--json"],
             capture_output=True, text=True, timeout=700)
     except subprocess.TimeoutExpired:
+        skip = _chat_roundtrip_pause_skip(pause_covering, serving_loader)
+        if skip:
+            return {"name": "chat_roundtrip", "ok": None, "detail": skip}
         return {"name": "chat_roundtrip", "ok": False,
                 "detail": "chat round trip exceeded 700s budget"}
     if proc.returncode != 0:
@@ -1586,6 +1672,10 @@ def run_chat_roundtrip():
             detail = json.loads(proc.stdout).get("error", "round trip failed")
         except (json.JSONDecodeError, AttributeError):
             detail = (proc.stdout or proc.stderr).strip() or "round trip failed"
+        skip = _chat_roundtrip_pause_skip(pause_covering, serving_loader)
+        if skip:
+            return {"name": "chat_roundtrip", "ok": None,
+                    "detail": f"{skip} (probe said: {detail})"}
         return {"name": "chat_roundtrip", "ok": False, "detail": detail}
     try:
         data = json.loads(proc.stdout)
