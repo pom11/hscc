@@ -45,6 +45,11 @@ _SERVER_JSON_FIELDS = frozenset({
     "diffusers_kwargs", "perf_dump_path", "profile",
     "num_profiled_timesteps", "profile_all_stages",
     "last_frame_url",  # gated: only legal beside task_type=fl2va (see above)
+    # Gated as a PAIR, never as orphans: the MiniMax-H3 request fields the
+    # conditions route ships (t_69b3aa69). _unknown_conditions() below is
+    # their gate — same discipline as last_frame_url: a name the strict face
+    # allows only in the exact shape the serving pipeline declares.
+    "task", "conditions",
 })
 # create_video multipart signature, video_api.py:474-508:
 _MULTIPART_FORM_FIELDS = frozenset({
@@ -81,6 +86,67 @@ def _unknown_task(text: str):
                     f"{sorted(_SERVER_TASKS)}")
     if "last_frame_url" in text and task != "fl2va":
         return "last_frame_url is not a request field of the pinned server"
+    return None
+
+
+# MiniMax-H3 request vocabulary (t_69b3aa69), docs.sglang.io
+# cookbook/diffusion/MiniMax/MiniMax-H3.md §2 + §4: the strict face admits
+# `task`/`conditions` ONLY as the pipeline-shaped pair — the generic
+# v0.5.22 request has no such fields, so this gate is what keeps an orphan
+# or a malformed condition from ever reading green.
+_MINIMAX_TASKS = {"t2va", "fl2va", "ref2va"}
+_CON_TYPES = {"image", "video", "audio", "video_audio"}
+_CON_ROLES = {"reference", "keyframe"}
+
+
+def _unknown_conditions(body):
+    """400 detail when the JSON body's task/conditions pair is not the
+    shape the H3 pipeline declares. Mirrors the docs' task table:
+    task ∈ {t2va, fl2va, ref2va}; conditions is a list; ref2va needs >=1
+    reference condition (a hybrid may add keyframes); a keyframe names
+    frame_index from {0, -1}; a reference never does. task (MiniMax) and
+    task_type (generic) never share a body — one request, one task plane."""
+    if "task" not in body and "conditions" not in body:
+        return None
+    task = body.get("task")
+    if task not in _MINIMAX_TASKS:
+        return f"unknown task {task!r}; MiniMax-H3 reads {sorted(_MINIMAX_TASKS)}"
+    if "conditions" not in body:
+        return f"task={task!r} must ship conditions (the docs pair them)"
+    if "task_type" in body:
+        return "task (MiniMax) and task_type (generic) cannot share one request body"
+    conds = body["conditions"]
+    if not isinstance(conds, list):
+        return "conditions must be a list of condition objects"
+    refs = 0
+    frames = set()
+    for c in conds:
+        if not isinstance(c, dict):
+            return f"condition {c!r} is not an object"
+        if c.get("type") not in _CON_TYPES:
+            return f"condition type {c.get('type')!r} not in {sorted(_CON_TYPES)}"
+        role = c.get("role")
+        if role not in _CON_ROLES:
+            return f"condition role {role!r} not in {sorted(_CON_ROLES)}"
+        uri = c.get("uri")
+        if not (isinstance(uri, str) and uri):
+            return "condition uri must be a non-empty string"
+        if role == "keyframe":
+            if c.get("frame_index") not in (0, -1):
+                return "keyframe condition needs frame_index 0 or -1"
+            frames.add(c["frame_index"])
+        else:
+            refs += 1
+            if "frame_index" in c:
+                return "reference conditions carry no frame_index"
+    if len(frames) == 2 and frames != {0, -1}:
+        return "keyframe frame_index sets are [0], [-1], [0, -1]"
+    if task == "ref2va" and refs < 1:
+        return "ref2va needs at least one reference condition (keyframes alone are fl2va)"
+    if task == "fl2va" and refs:
+        return "fl2va takes keyframe conditions only"
+    if task == "t2va" and conds:
+        return "t2va ships conditions: []"
     return None
 
 _PLUGIN_PATH = (Path(__file__).resolve().parents[2]
@@ -290,6 +356,9 @@ def make_handler(fake: FakeSGLang):
                             f"unknown field(s) {unknown} are not request fields "
                             "of the pinned server")
                     bad = _unknown_task(json.dumps(body, sort_keys=True))
+                    if bad:
+                        return self._create400(bad)
+                    bad = _unknown_conditions(body)
                     if bad:
                         return self._create400(bad)
                     fake.create_calls.append(body)

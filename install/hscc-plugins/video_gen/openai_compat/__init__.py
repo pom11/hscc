@@ -132,10 +132,20 @@ _MODEL_CAPS: Dict[str, Dict[str, Any]] = {
     # takes image/video/audio references (V2V is a documented ref2va use
     # case); fl2va accepts first, last or BOTH keyframes -> 2 image slots.
     # 1 video / 1 audio: larger envelopes are undocumented upstream.
+    # ``conditions_task`` declares the MULTI-REFERENCE wire route (t_69b3aa69,
+    # MEDIA-09c): refs beyond a single image ship as the model-specific
+    # ``conditions`` list + ``task`` pair through extra_body — the two fields
+    # the SGLang server forwards to the H3 pipeline (they are NOT fields of
+    # the generic v0.5.22 request, which is why the fake server gates them
+    # exactly like the fl2va pair). Only a family with a documented ref2va
+    # shape may carry it; an operator override may set it per served id, but
+    # raising max_reference_* WITHOUT it produces a descriptive refusal,
+    # never a guessed payload.
     "minimaxh3": {
         "supports_audio": True, "supports_upscale": True, "supports_fl2va": True,
         "max_reference_images": 2, "max_reference_videos": 1,
         "max_reference_audios": 1,
+        "conditions_task": "ref2va",
         # Clip-edit door (was the separate ``_VIDEO_INPUT_SPECS`` table in
         # stack B; folded here so ONE table answers every per-model question
         # — media-combine card). Shape per spec §1.2: flat dict, surfaced
@@ -323,6 +333,62 @@ def _size_for(resolution: Optional[str], aspect_ratio: Optional[str]) -> Optiona
     w_num, w_den = _AR[aspect_ratio]
     w = round(h * w_num / w_den / 2) * 2  # even dimensions are what encoders want
     return f"{w}x{h}"
+
+
+# ── multi-reference conditions route (t_69b3aa69, MEDIA-09c) ─────────────────
+#
+# Wire form (measured 2026-12-28 against
+# docs.sglang.io/cookbook/diffusion/MiniMax/MiniMax-H3.md §2 task table + §4
+# request examples): a ref2va request carries ``task: "ref2va"`` and a
+# top-level ``conditions`` LIST of
+#   {"type": "image" | "video" | "audio" | "video_audio",
+#    "uri": <url>, "role": "reference" | "keyframe",
+#    "frame_index": 0 | -1}                      # frame_index: keyframe only
+# — NOT a ``{reference_images: [...], ...}`` dict; the decomposer shorthand
+# on the card does not exist server-side, the docs list is law. Both fields
+# are MINIMAX request fields, forwarded only when the active model declares
+# them, i.e. they ride the model-specific channel (matrix §1): ``extra_body``
+# on this client, and they are NOT the generic ``task_type`` enum — the
+# 09a/09b task_type/last_frame_url emitters never co-fire with them.
+# The docs are explicit that H3 does not lower the generic
+# ``video_path``/``video_url``/``video_reference`` fields into reference
+# conditions — the clip door and the conditions route are two different
+# video doors, and combinations are refused client-side, not guessed.
+# Keyframes: a hybrid ref2va request may also carry the ordered
+# first/last keyframes ``fl2va`` takes — the legal frame-index sets are
+# ``[0]``, ``[-1]``, ``[0, -1]`` — but must still contain at least one
+# ``reference`` condition. This client ships the -1 keyframe (from
+# ``end_image_url``) here; a first-frame keyframe alongside references
+# stays refused, the reviewed 09 combination law stands.
+_KEYFRAME_INDEX = -1  # end_image_url -> last keyframe (docs' [-1] set)
+
+
+def _needs_conditions_route(image_refs: Any, video_refs: Any, audio_refs: Any) -> bool:
+    """True when the reference lists carry more than a single image that
+    would take the legacy first-frame slot — one lone image stays the
+    legacy ``reference_url``/``input_reference`` path (unchanged)."""
+    return bool(video_refs or audio_refs or len(image_refs or ()) > 1)
+
+
+def _refuse_silent_drop(kwargs: Dict[str, Any]) -> Optional[tuple]:
+    """Provider-side re-check of inputs the tool gates on capabilities we
+    NEVER advertise — config can move between schema build and call, and an
+    unknown kwarg must never ride into ``**kwargs`` and vanish (ABC
+    contract). Both cards' texts are exact; the caller maps them to
+    ``invalid_request``.
+    """
+    if kwargs.get("audio_url"):
+        return ("audio_url: no audio_input spec: server field not yet defined "
+                "(no first-class server field exists — matrix §3: the closest "
+                "surface, Wan2.2-S2V, is offline-native, and LongCat-Avatar has "
+                "no server). Leave audio_url out.", "invalid_request")
+    if kwargs.get("camera_motion"):
+        return ("camera_motion: no server-side parameter to wire (refuse-and-"
+                "document per matrix §4 — MiniMax-H3 renders camera moves only "
+                "as a LoRA plus a prompt prefix, no request field of any "
+                "shortlist model was found). Leave camera_motion out.",
+                "invalid_request")
+    return None
 
 
 def _upload_clip(client: Any, call_kwargs: Dict[str, Any], clip_bytes: bytes) -> Any:
@@ -590,6 +656,7 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
 
     def _check_references(
         self,
+        model_id: str,
         image_url: Optional[str],
         image_refs: Any,
         video_refs: Any,
@@ -603,29 +670,35 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
         drop a reference it was handed (ABC contract). Returns
         ``(message, error_type)`` or None when everything can be honoured.
 
-        ``mapped`` below is what this release can actually put on the wire:
-        ONE image (first-frame slot via ``reference_url``/``input_reference``).
-        A reference the model advertises but the client cannot yet express is
-        refused with ``not_implemented`` naming the follow-up card — an
-        explicit refusal beats a job that quietly ignores the caller's input."""
+        Counts only — mapping is real since t_69b3aa69: what a model
+        ADVERTISES (the ceilings above) is what this client can now put on
+        the wire, single images via the first-frame slot and everything
+        beyond via ``_build_reference_conditions``. The old ``mapped``
+        ladder and its ``not_implemented`` follow-up messages retired with
+        the truncation it apologised for.
+        """
         checks = (
             ("reference_image_urls", image_refs,
-             int(caps.get("max_reference_images", 0) or 0), 1, "MEDIA-09c"),
+             int(caps.get("max_reference_images", 0) or 0)),
             ("reference_video_urls", video_refs,
-             int(caps.get("max_reference_videos", 0) or 0), 0, "MEDIA-09b"),
+             int(caps.get("max_reference_videos", 0) or 0)),
             ("reference_audio_urls", audio_refs,
-             int(caps.get("max_reference_audios", 0) or 0), 0, "MEDIA-09c"),
+             int(caps.get("max_reference_audios", 0) or 0)),
         )
-        for arg, items, _cap, _mapped, _fu in checks:
+        for arg, items, _cap in checks:
             if items is None or (isinstance(items, (list, tuple)) and not items):
                 continue
             if not (isinstance(items, (list, tuple)) and all(isinstance(s, str) for s in items)):
                 return (f"{arg} must be a list of URL / path strings", "invalid_request")
-        if image_url and image_refs:
-            return ("image_url and reference_image_urls cannot be combined: this release maps a single "
-                    "image to the wire — send the first frame as image_url, or one reference via "
-                    "reference_image_urls", "invalid_request")
-        for arg, items, cap, mapped, follow_up in checks:
+        if image_url and (image_refs or video_refs or audio_refs):
+            # Reviewed 09 combination law, widened to all three lists: the
+            # first-frame slot and the reference lists are different doors
+            # and a request may name only one of them (a keyframe condition
+            # beside references ships only via end_image_url).
+            return ("image_url and reference_*_urls cannot be combined: the first frame "
+                    "and the reference lists are different doors. Send the first frame as "
+                    "image_url alone, or the references alone.", "invalid_request")
+        for arg, items, cap in checks:
             n = len(items or ())
             if not n:
                 continue
@@ -633,13 +706,87 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                 if cap:
                     return (f"{arg}: at most {cap} with this model, got {n}. Pass fewer.",
                             "invalid_request")
-                return (f"{arg}: the configured video model takes none. Leave it out, or pick a model "
-                        "that does in `hermes tools` → Video Generation.", "invalid_request")
-            if n > mapped:
-                return (f"{arg}: advertised for this model but not yet expressible on the wire by this "
-                        f"client release — ships with follow-up {follow_up} "
-                        "(docs/design/media-serving-support-matrix.md §4).", "not_implemented")
+                return (f"{arg}: the model '{model_id}' takes none. Leave it out, or pick "
+                        "a model that does in `hermes tools` → Video Generation "
+                        "(operators: video_gen.openai_compat.models.<id>.capabilities."
+                        "max_reference_*).", "invalid_request")
         return None
+
+    def _build_reference_conditions(
+        self,
+        model_id: str,
+        *,
+        end_image_url: Optional[str],
+        image_refs: Any,
+        video_refs: Any,
+        audio_refs: Any,
+        caps: Dict[str, Any],
+    ) -> "tuple[Optional[List[Dict[str, Any]]], Optional[tuple]]":
+        """Build the ref2va ``conditions`` list for a multi-reference request
+        (shape pinned at the module header; order = reference kinds
+        image/video/audio, then the -1 keyframe — deterministic, and the
+        docs' prompt tags key off the per-modality order, not the list
+        position). Returns ``(conditions, None)`` or ``(None,
+        (message, error_type))``.
+
+        Doors that must be DECLARED before a payload may ship:
+        ``conditions_task`` (the family wire route) and, when an end frame
+        rides as a keyframe, ``supports_fl2va`` — an operator denial is
+        effective at request time, same 09a law, re-checked here because
+        config can move between the tool's gate and this call.
+        """
+        task = caps.get("conditions_task")
+        if not (isinstance(task, str) and task.strip()):
+            given = ", ".join(f"{arg} x{len(items or ())}"
+                              for arg, items in (("reference_image_urls", image_refs),
+                                                 ("reference_video_urls", video_refs),
+                                                 ("reference_audio_urls", audio_refs))
+                              if items)
+            return None, (
+                f"{given}: the model '{model_id}' declares no conditions_task — the "
+                "multi-reference wire form (task + conditions, the MiniMax-H3 ref2va "
+                "shape) is only defined for a family the server documents. Raise "
+                "max_reference_* together with "
+                "video_gen.openai_compat.models.<id>.capabilities.conditions_task, "
+                "or pick a model that carries both.", "invalid_request")
+        if end_image_url and not caps.get("supports_fl2va"):
+            return None, (
+                f"end_image_url as a ref2va keyframe needs a model whose capabilities "
+                f"declare fl2va (served today by MiniMax-H3); '{model_id}' does not. "
+                "Leave end_image_url out, or grant it per served id via "
+                "video_gen.openai_compat.models.<id>.capabilities.supports_fl2va.",
+                "invalid_request")
+        conds: List[Dict[str, Any]] = []
+        for arg, kind, items in (("reference_image_urls", "image", image_refs),
+                                 ("reference_video_urls", "video", video_refs),
+                                 ("reference_audio_urls", "audio", audio_refs)):
+            for url in items or ():
+                if not url.startswith(("http://", "https://")):
+                    # A conditions entry rides as a `uri` the SERVER reads;
+                    # a data:/local value has no conditions wire form on this
+                    # client (the SDK's one file part is the first-frame
+                    # slot, reserved by the legacy path) — refused, never
+                    # inlined and never dropped.
+                    return None, (
+                        f"{arg}: {url[:40]!r}… is a data:/local value — a conditions "
+                        "entry rides as a URI the server fetches, and this client has "
+                        "no file-part transport for a named reference. Host it at an "
+                        "http(s) URL, or send a single data:/local image as image_url "
+                        "for a plain first-frame job.", "not_implemented")
+                conds.append({"type": kind, "uri": url, "role": "reference"})
+        if end_image_url:
+            # Hybrid ref2va (docs §2): the ordered keyframes fl2va takes may
+            # ride alongside >=1 reference; frame_index -1 = last frame. The
+            # 09a http(s)-only rule carries over — the keyframe is a URI, so
+            # a data:/local end frame has no wire form here either.
+            if not end_image_url.startswith(("http://", "https://")):
+                return None, (
+                    "end_image_url: a ref2va keyframe rides as a URI — a data:/local end "
+                    "frame has no conditions wire form (the 09a rule). Host the end frame "
+                    "at an http(s) URL, or leave it out.", "not_implemented")
+            conds.append({"type": "image", "uri": end_image_url,
+                          "role": "keyframe", "frame_index": _KEYFRAME_INDEX})
+        return conds, None
 
     def generate(
         self, prompt: str, *, model: Optional[str] = None, image_url: Optional[str] = None,
@@ -670,11 +817,19 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             return error_response(error=error, error_type=error_type, provider=self.name,
                                   model=model_id, prompt=prompt, aspect_ratio=aspect_ratio)
 
-        # Reference gate FIRST — every input judged before any file is read.
+        # Inputs with nothing server-side to wire are refused FIRST
+        # (t_69b3aa69), never dropped into **kwargs.
+        dropped = _refuse_silent_drop(kwargs)
+        if dropped is not None:
+            return fail(dropped[0], dropped[1])
+
+        caps = self.model_capabilities(model_id)
+        video_refs = kwargs.get("reference_video_urls")
+        audio_refs = kwargs.get("reference_audio_urls")
+
+        # Reference gate NEXT — every input judged before any file is read.
         ref_error = self._check_references(
-            image_url, reference_image_urls,
-            kwargs.get("reference_video_urls"), kwargs.get("reference_audio_urls"),
-            self.model_capabilities(model_id))
+            model_id, image_url, reference_image_urls, video_refs, audio_refs, caps)
         if ref_error is not None:
             return fail(ref_error[0], ref_error[1])
 
@@ -696,31 +851,56 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                 "video_url must be a non-empty string: an http(s) URL, a data: URL, "
                 "or a local file path", "invalid_request")
         has_end_frame = bool(end_image_url)
-        task_type = self._task_type_for(
-            model_id, has_clip=has_clip, has_end_frame=has_end_frame)
-        if isinstance(task_type, tuple):
-            return fail(task_type[0], task_type[1])
+
+        # ── route decision (t_69b3aa69) ──
+        # References beyond a single image own the request: the MiniMax
+        # task/conditions pair rides instead of the 09a/09b task_type/
+        # last_frame_url machinery, and the clip door is refused beside them
+        # (H3 does not lower the generic video fields into reference
+        # conditions — two video doors in one body is a guess).
+        conds: Optional[List[Dict[str, Any]]] = None
+        task_type = ""
         clip: Optional[Dict[str, Any]] = None
-        if has_clip:
-            try:
-                clip = _clip_wire_fields(video_clip.strip())
-            except (ValueError, OSError) as exc:
-                return fail(f"video input could not be routed: {exc}", "invalid_request")
-        if has_end_frame:
-            if not has_clip and not image_url:
+        if _needs_conditions_route(reference_image_urls, video_refs, audio_refs):
+            if has_clip:
                 return fail(
-                    "fl2va is a first+last keyframe task: pass the first frame as image_url "
-                    "alongside end_image_url.", "invalid_request")
-            if not end_image_url.startswith(("http://", "https://")):
-                # openai SDK videos.create carries exactly one file part
-                # (input_reference, already taken by the first frame), so a
-                # second keyframe only has the URL form on this client today.
-                # Refused, never dropped — an inlined end frame would be lost.
-                return fail(
-                    "end_image_url must be an http(s) URL: this client ships the first frame as the only "
-                    "file part, so a data:/local end frame has no wire form yet. Host the end frame at an "
-                    "http(s) URL, or pass just image_url for a plain image-to-video job.",
-                    "not_implemented")
+                    "video_url and the reference lists cannot be combined: a clip edit "
+                    "rides the generic video_url field while references ride conditions, "
+                    "and the H3 server does not lower the generic video fields into "
+                    "reference conditions (MiniMax-H3 cookbook, V2V row). Send the clip "
+                    "alone as video_url for a V2V edit, or the references alone.",
+                    "invalid_request")
+            conds, cond_error = self._build_reference_conditions(
+                model_id, end_image_url=end_image_url,
+                image_refs=reference_image_urls, video_refs=video_refs,
+                audio_refs=audio_refs, caps=caps)
+            if cond_error is not None:
+                return fail(cond_error[0], cond_error[1])
+        else:
+            task_type = self._task_type_for(
+                model_id, has_clip=has_clip, has_end_frame=has_end_frame)
+            if isinstance(task_type, tuple):
+                return fail(task_type[0], task_type[1])
+            if has_clip:
+                try:
+                    clip = _clip_wire_fields(video_clip.strip())
+                except (ValueError, OSError) as exc:
+                    return fail(f"video input could not be routed: {exc}", "invalid_request")
+            if has_end_frame:
+                if not has_clip and not image_url:
+                    return fail(
+                        "fl2va is a first+last keyframe task: pass the first frame as image_url "
+                        "alongside end_image_url.", "invalid_request")
+                if not end_image_url.startswith(("http://", "https://")):
+                    # openai SDK videos.create carries exactly one file part
+                    # (input_reference, already taken by the first frame), so a
+                    # second keyframe only has the URL form on this client today.
+                    # Refused, never dropped — an inlined end frame would be lost.
+                    return fail(
+                        "end_image_url must be an http(s) URL: this client ships the first frame as the only "
+                        "file part, so a data:/local end frame has no wire form yet. Host the end frame at an "
+                        "http(s) URL, or pass just image_url for a plain image-to-video job.",
+                        "not_implemented")
 
         call_kwargs: Dict[str, Any] = {"model": model_id, "prompt": prompt}
         if duration:
@@ -733,7 +913,11 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
             extra_body["negative_prompt"] = negative_prompt
         if seed is not None:
             extra_body["seed"] = seed
-        if not image_url and reference_image_urls:
+        if conds is None and not image_url and reference_image_urls:
+            # Legacy first-frame slot: the ONE image this gate let through
+            # (more fires the conditions route) IS the first frame. The old
+            # "keep only the first" truncation is gone — a list that still
+            # had something to truncate can never reach this line.
             image_url = reference_image_urls[0]
         try:
             for field, value in self._reference_kwargs(image_url).items():
@@ -746,7 +930,13 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                     call_kwargs[field] = value
         except (ValueError, OSError) as exc:
             return fail(f"image reference could not be read: {exc}", "invalid_request")
-        if task_type:
+        if conds is not None:
+            # ref2va payload (t_69b3aa69): MiniMax request fields, NOT the
+            # generic task_type enum — see the module header for the wire
+            # proof. task and conditions always ride together.
+            extra_body["task"] = caps["conditions_task"]
+            extra_body["conditions"] = conds
+        elif task_type:
             # Single emitter (media-combine): both the V2V clip route and the
             # fl2va keyframe route write it HERE, never at their own call
             # site. task_type is EXPLICIT with every clip on the wire:
@@ -767,11 +957,13 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                 # was a TypeError); _upload_clip sends it the way the
                 # server's create_video form declares it.
                 clip_upload = clip["video_reference"]
-        if has_end_frame:
+        if has_end_frame and conds is None:
             # t_048064f7: the pinned v0.5.22 server has no last_frame_url
             # FIELD (protocol.py VideoGenerationsRequest) and no FL2VA enum
             # member — it answers "fl2va" with its own 400 at submit, never a
-            # silent drop (ruling Q5: the server stays the authority).
+            # silent drop (ruling Q5: the server stays the authority). On the
+            # conditions route the end frame rode as a keyframe condition
+            # instead — this emitter never fires there.
             extra_body["last_frame_url"] = end_image_url
         if extra_body:
             call_kwargs["extra_body"] = extra_body

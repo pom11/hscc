@@ -321,10 +321,11 @@ def test_data_url_image_routes_as_input_reference_bytes(plugin, fake_server):
     assert b"input_reference" in raw and b"png-bytes" in raw
 
 
-def test_reference_image_urls_falls_back_to_first(plugin, fake_server):
-    """The single-image path through the reference LIST: ONE item, and the
-    model must advertise the door (t_192df7a6 per-model capabilities — no
-    global hard-coded 0, but also no unadvertised input)."""
+def test_single_reference_image_routes_as_first_frame(plugin, fake_server):
+    """The single-image legacy path through the reference LIST: ONE item,
+    the model advertises the door (t_192df7a6), and it rides the
+    first-frame slot — reference_url, NO task/conditions pair. Unchanged
+    by the conditions route (t_69b3aa69 acceptance c)."""
     set_key(HSCC_PROXY_API_KEY=KEY)
     set_cfg(openai_compat={"models": {"Wan2.2-T2V-A14B":
                                       {"capabilities": {"max_reference_images": 1}}}})
@@ -334,7 +335,9 @@ def test_reference_image_urls_falls_back_to_first(plugin, fake_server):
     res = p.generate("animate", model="Wan2.2-T2V-A14B",
                      reference_image_urls=["https://example.org/a.png"])
     assert res["success"] is True
-    assert fake_server.create_calls[-1]["reference_url"] == "https://example.org/a.png"
+    body = fake_server.create_calls[-1]
+    assert body["reference_url"] == "https://example.org/a.png"
+    assert "task" not in body and "conditions" not in body
 
 
 def test_reference_image_urls_beyond_advertised_max_are_refused(plugin, fake_server):
@@ -454,24 +457,205 @@ def test_generate_rejects_video_audio_refs_the_model_does_not_take(plugin, fake_
     assert fake_server.create_calls == []
 
 
-def test_advertised_but_unmapped_reference_is_not_implemented(plugin, fake_server):
-    """MiniMax-H3 advertises the ref2va envelope; this client release cannot
-    yet put video refs (MEDIA-09b) or a 2nd keyframe onto the wire
-    (MEDIA-09c). Refuse with not_implemented, naming the follow-up — never
-    quietly ignore the caller's input."""
+# ── multi-reference conditions route (t_69b3aa69, MEDIA-09c) ────────────────
+# refs beyond a single image ship as the MiniMax-H3 ref2va pair —
+# task="ref2va" + conditions=[{type,uri,role[,frame_index]}] — through
+# extra_body (fake-server gate _unknown_conditions is the strict face). The
+# old 'advertised but not yet expressible' not_implemented ladder is GONE:
+# what a model advertises is now what this client puts on the wire.
+
+def _conds_provider(plugin, fake_server):
     set_key(HSCC_PROXY_API_KEY=KEY)
     p = plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: fake_server.base_url
     p._poll_interval = lambda: 0.05
+    return p
+
+
+def test_ref2va_conditions_payload_ships(plugin, fake_server):
+    """AC1 (max declared envelope 2/1/1): 2 image refs + 1 video + 1 audio
+    => task=ref2va + the conditions list, in the docs' shape and order
+    (reference kinds image/video/audio). NOT the decomposer-shorthand
+    {reference_images: [...]} dict — the H3 pipeline reads a list."""
+    p = _conds_provider(plugin, fake_server)
     res = p.generate("restyle", model="MiniMax-H3",
-                     reference_video_urls=["https://example.org/clip.mp4"])
+                     reference_image_urls=["https://example.org/a.png",
+                                           "https://example.org/b.png"],
+                     reference_video_urls=["https://example.org/clip.mp4"],
+                     reference_audio_urls=["https://example.org/voice.wav"])
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task"] == "ref2va"
+    assert body["conditions"] == [
+        {"type": "image", "uri": "https://example.org/a.png", "role": "reference"},
+        {"type": "image", "uri": "https://example.org/b.png", "role": "reference"},
+        {"type": "video", "uri": "https://example.org/clip.mp4", "role": "reference"},
+        {"type": "audio", "uri": "https://example.org/voice.wav", "role": "reference"},
+    ]
+    # One task plane per request: the generic enum and the 09a second-frame
+    # field never co-fire with the MiniMax pair.
+    assert "task_type" not in body and "last_frame_url" not in body
+    assert "reference_url" not in body  # first-frame slot stays empty
+
+
+def test_ref2va_three_image_refs_refused_by_the_gate(plugin, fake_server):
+    """The card's literal '3 image refs' arm: the reviewed 2/1/1 preset
+    (parent t_192df7a6 — >2 is 'undocumented upstream') gates it out
+    BEFORE the wire. Acceptance note: raising the preset is a table/
+    config one-liner; the client never ships what it does not advertise."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3",
+                     reference_image_urls=[f"https://example.org/{n}.png" for n in "abc"],
+                     reference_video_urls=["https://example.org/clip.mp4"],
+                     reference_audio_urls=["https://example.org/voice.wav"])
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "reference_image_urls" in res["error"] and "at most 2" in res["error"]
+    assert fake_server.create_calls == []
+
+
+def test_ref2va_hybrid_carries_the_last_keyframe(plugin, fake_server):
+    """Docs §2 hybrid row: a ref2va request may carry the ordered fl2va
+    keyframes alongside >=1 reference — end_image_url ships as
+    {type: image, role: keyframe, frame_index: -1} after the references,
+    and 09a's top-level last_frame_url / task_type=fl2va never appear."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("cut to", model="MiniMax-H3",
+                     reference_audio_urls=["https://example.org/voice.wav"],
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task"] == "ref2va"
+    assert body["conditions"] == [
+        {"type": "audio", "uri": "https://example.org/voice.wav", "role": "reference"},
+        {"type": "image", "uri": "https://example.org/last.png",
+         "role": "keyframe", "frame_index": -1},
+    ]
+    assert "last_frame_url" not in body and "task_type" not in body
+
+
+def test_ref2va_keyframe_needs_the_fl2va_grant(plugin, fake_server):
+    """09a law extended to the hybrid: an operator fl2va denial (licence
+    gate) kills the keyframe condition at request time too, naming the
+    fix — not just the 09a fl2va task route."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"models": {"minimax-h3-eu-edge":
+                                      {"capabilities": {"supports_fl2va": False}}}})
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("cut to", model="minimax-h3-eu-edge",
+                     reference_audio_urls=["https://example.org/voice.wav"],
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "fl2va" in res["error"]
+    assert fake_server.create_calls == []
+
+
+def test_ref2va_rejects_data_or_local_reference(plugin, fake_server):
+    """A conditions entry rides a URI the SERVER fetches — a data:/local
+    value has no conditions wire form (the SDK's single file part is the
+    first-frame slot). Refused with the fix, never inlined, never dropped."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("restyle", model="MiniMax-H3",
+                     reference_image_urls=["https://example.org/a.png"],
+                     reference_audio_urls=["/srv/secrets/voice.wav"])
     assert res["success"] is False and res["error_type"] == "not_implemented"
-    assert "MEDIA-09b" in res["error"]
-    res = p.generate("keyframes", model="MiniMax-H3",
+    assert "reference_audio_urls" in res["error"] and "http" in res["error"]
+    res = p.generate("restyle", model="MiniMax-H3",
+                     reference_image_urls=["https://example.org/a.png",
+                                           "data:image/png;base64,AAAA"],
+                     )
+    assert res["success"] is False and res["error_type"] == "not_implemented"
+    assert fake_server.create_calls == []
+
+
+def test_ref2va_rejects_data_url_last_keyframe(plugin, fake_server):
+    """The 09a http(s)-only keyframe rule carries over to the conditions
+    route — the keyframe is a URI there too."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("cut to", model="MiniMax-H3",
+                     reference_audio_urls=["https://example.org/voice.wav"],
+                     end_image_url="data:image/png;base64,AAAA")
+    assert res["success"] is False and res["error_type"] == "not_implemented"
+    assert "end_image_url" in res["error"]
+    assert fake_server.create_calls == []
+
+
+def test_conditions_and_clip_are_two_video_doors(plugin, fake_server):
+    """video_url (generic clip field) + beyond-single refs: REFUSED — the
+    H3 server does not lower the generic video fields into reference
+    conditions (cookbook V2V row), so shipping both would send a reference
+    the pipeline silently ignores. The reviewed single-image-ref + clip
+    V2V row above stays the one supported clip shape."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("restyle neon", model="MiniMax-H3",
+                     reference_image_urls=["https://example.org/a.png",
+                                           "https://example.org/b.png"],
+                     video_url="https://example.org/clip.mp4")
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "video_url" in res["error"]
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_conditions_route_needs_a_declared_conditions_task(plugin, fake_server):
+    """Step-4 arm: an operator config raises max_reference_* on a family
+    with NO conditions_task — the 2-ref request is refused naming the
+    model and the missing key, never guessed onto the wire."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"models": {"SomeOtherModel":
+                                      {"capabilities": {"max_reference_images": 2}}}})
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("animate", model="SomeOtherModel",
                      reference_image_urls=["https://example.org/a.png",
                                            "https://example.org/b.png"])
-    assert res["success"] is False and res["error_type"] == "not_implemented"
-    assert "MEDIA-09c" in res["error"]
+    assert res["success"] is False and res["error_type"] == "invalid_request"
+    assert "SomeOtherModel" in res["error"] and "conditions_task" in res["error"]
+    assert fake_server.create_calls == []
+
+
+def test_config_can_grant_conditions_task_per_id(plugin, fake_server):
+    """Escape hatch symmetry: an operator who ships a server that declares
+    the H3-shaped pair on ANOTHER served id gets the same route — the
+    route is capability-driven, not a MiniMax if-branch."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"models": {"my-served-ref-model": {"capabilities": {
+        "max_reference_images": 2, "max_reference_videos": 1,
+        "conditions_task": "ref2va"}}}})
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("animate", model="my-served-ref-model",
+                     reference_image_urls=["https://example.org/a.png",
+                                           "https://example.org/b.png"],
+                     reference_video_urls=["https://example.org/clip.mp4"])
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["task"] == "ref2va" and len(body["conditions"]) == 3
+
+
+def test_audio_url_is_refused_not_dropped(plugin, fake_server):
+    """Card refusal (a): the tool gates audio_url on an audio_input spec we
+    never declare — the provider-side re-check refuses with the exact card
+    text rather than let it ride **kwargs into a silent drop."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("speak", model="MiniMax-H3",
+                     audio_url="https://example.org/voice.wav")
+    assert res["success"] is False
+    assert "no audio_input spec: server field not yet defined" in res["error"]
+    assert res["error_type"] == "invalid_request"
+    assert fake_server.create_calls == []
+
+
+def test_camera_motion_is_refused_not_dropped(plugin, fake_server):
+    """Card refusal (b): camera_motion has no server-side parameter on any
+    shortlist model (matrix §3) — explicit refusal, documented cause."""
+    p = _conds_provider(plugin, fake_server)
+    res = p.generate("orbit", model="MiniMax-H3", camera_motion="orbit")
+    assert res["success"] is False
+    assert res["error"].startswith("camera_motion: no server-side parameter to wire")
+    assert res["error_type"] == "invalid_request"
     assert fake_server.create_calls == []
 
 
