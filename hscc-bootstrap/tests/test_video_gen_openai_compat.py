@@ -1349,3 +1349,55 @@ def test_config_operator_grant_moves_the_request_gate(plugin, fake_server):
     res = p.generate("a cat", model="ltx2.5-edge", upscale=True)
     assert res["success"] is False and res["error_type"] == "invalid_request", res
     assert not fake_server.create_calls
+
+
+def test_default_request_ships_none_of_the_seven_tunable_keys(plugin, fake_server):
+    """AC (b), complete form: a plain generate() — no model_options, no
+    config tunables, no upscale arg — carries NONE of the seven fields,
+    including fps (the omission test above ships fps=30 as its anchor, so
+    fps-absent was pinned only for the other six). Every server default
+    stays authoritative (ruling Q5)."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Wan2.2-T2V-A14B")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    for field in ("fps", "num_frames", "x264_preset", "output_quality",
+                  "enable_upscaling", "upscaling_model_path", "upscaling_scale"):
+        assert field not in body, field
+
+
+def test_config_upscale_companions_ship_on_gated_model(plugin, fake_server):
+    """AC (a) config route for the two companions: config keys keep the card
+    names (tunables.enable_upscaling_model_path/_scale) and land on the wire
+    under the pin's spelling (upscaling_model_path/_scale, no enable_
+    prefix). The bool is NOT required — each field resolves independently."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"tunables": {
+        "enable_upscaling_model_path": "/srv/realesrgan.pth",
+        "enable_upscaling_scale": 2}})
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="LTX-2.5")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert body["upscaling_model_path"] == "/srv/realesrgan.pth"
+    assert body["upscaling_scale"] == 2
+    assert "enable_upscaling" not in body   # config set no bool: no key
+
+
+def test_config_upscale_companions_on_ungated_model_are_omitted(plugin, fake_server):
+    """AC gate, config-only companions: same leave-out-not-fail law as the
+    bool (test_config_upscale_on_ungated_model_is_omitted_not_fatal), proven
+    per-key for the two companions on an ungated family."""
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    set_cfg(openai_compat={"tunables": {
+        "enable_upscaling_model_path": "/srv/realesrgan.pth",
+        "enable_upscaling_scale": 2,
+        "num_frames": 81}})
+    p = _tun(plugin.OpenAICompatVideoGenProvider(), fake_server)
+    res = p.generate("a cat", model="Mystery-V1")
+    assert res["success"] is True, res.get("error")
+    body = fake_server.create_calls[-1]
+    assert "upscaling_model_path" not in body
+    assert "upscaling_scale" not in body
+    assert body["num_frames"] == 81   # GENERAL tunables keep flowing
