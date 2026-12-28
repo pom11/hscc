@@ -150,4 +150,91 @@ def test_cli_orch_sync_json(tmp_path, monkeypatch, capsys):
     assert hscc.cmd_orch_sync(["--dry-run", "--json", "--skills-source", str(src)]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["dry_run"] is True and out["profiles"][0]["soul"] == "updated"
+    assert out["profiles"][0]["playbook"] == "missing"
     assert hscc.cmd_orch_sync(["--bogus"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# PLAYBOOK.md upgrade path (t_36e9ca69)
+# The writer resolves the profile home through hermes' own ladder, so every
+# writing test seals HERMES_HOME to tmp_path — the same assertion
+# rolelib.apply_hermes_home makes live. No test may seed a live home.
+# --------------------------------------------------------------------------- #
+
+def _seal(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+
+def test_sync_creates_missing_playbook(tmp_path, monkeypatch):
+    _seal(tmp_path, monkeypatch)
+    pdir = _profile(tmp_path, "demo-orch", f"{BASE}\n{ROLE}\n{OLD_OPS}")
+    src = str(_source(tmp_path))
+    r = orch_sync.sync_profile(str(pdir), BASE, src, stamp="T")
+    assert r["playbook"] == "created"
+    text = (pdir / "PLAYBOOK.md").read_text()
+    assert "## What it is" in text and "## Never" in text
+    assert "## Operator rules" in text and "## Changes to this file" in text
+    assert "{{" not in text and "demo" in text
+    # idempotent: a second sync answers kept, bytes untouched
+    before = (pdir / "PLAYBOOK.md").read_bytes()
+    assert orch_sync.sync_profile(str(pdir), BASE, src,
+                                  stamp="T2")["playbook"] == "kept"
+    assert (pdir / "PLAYBOOK.md").read_bytes() == before
+
+
+def test_sync_keeps_edited_playbook_byte_identical(tmp_path, monkeypatch):
+    _seal(tmp_path, monkeypatch)
+    pdir = _profile(tmp_path, "demo-orch", f"{BASE}\n{ROLE}\n{OLD_OPS}")
+    edited = "mine\n\n## Never\n- never anything at all\n"
+    (pdir / "PLAYBOOK.md").write_text(edited)
+    r = orch_sync.sync_profile(str(pdir), BASE, str(_source(tmp_path)), stamp="T")
+    assert r["playbook"] == "kept"
+    assert (pdir / "PLAYBOOK.md").read_text() == edited
+
+
+def test_soul_without_markers_left_alone_playbook_still_created(tmp_path, monkeypatch):
+    _seal(tmp_path, monkeypatch)
+    pdir = _profile(tmp_path, "odd-orch", "hand-written soul\n")
+    r = orch_sync.sync_profile(str(pdir), BASE, str(_source(tmp_path)), stamp="T")
+    assert r["soul"] == "unrecognized (left alone)"
+    assert (pdir / "SOUL.md").read_text() == "hand-written soul\n"
+    assert r["playbook"] == "created" and (pdir / "PLAYBOOK.md").exists()
+
+
+def test_playbook_dry_run_writes_nothing(tmp_path, monkeypatch):
+    _seal(tmp_path, monkeypatch)
+    pdir = _profile(tmp_path, "demo-orch", f"{BASE}\n{ROLE}\n{OLD_OPS}")
+    src = str(_source(tmp_path))
+    r = orch_sync.sync_profile(str(pdir), BASE, src, dry_run=True)
+    assert r["playbook"] == "missing"
+    assert not (pdir / "PLAYBOOK.md").exists()
+    (pdir / "PLAYBOOK.md").write_text("mine\n")
+    r2 = orch_sync.sync_profile(str(pdir), BASE, src, dry_run=True)
+    assert r2["playbook"] == "kept"
+    assert (pdir / "PLAYBOOK.md").read_text() == "mine\n"
+
+
+def test_playbook_home_mismatch_refuses(tmp_path, monkeypatch):
+    # Unsealed resolver: the writer would resolve the operator's LIVE home,
+    # not this tmp pdir. The guard must refuse rather than seed a stranger.
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+    pdir = _profile(tmp_path, "demo-orch", f"{BASE}\n{ROLE}\n{OLD_OPS}")
+    r = orch_sync.sync_profile(str(pdir), BASE, str(_source(tmp_path)), stamp="T")
+    assert r["playbook"] == "failed:home-mismatch"
+    assert not (pdir / "PLAYBOOK.md").exists()
+
+
+def test_handwritten_playbook_line_in_role_section_survives(tmp_path, monkeypatch):
+    # Some live homes already say PLAYBOOK.md inside ## Role:. compose keeps
+    # that section byte-for-byte; the re-rendered ## Operational now names it
+    # too — two mentions are harmless and neither may be "cleaned up".
+    _seal(tmp_path, monkeypatch)
+    role = ROLE + "\nRead PLAYBOOK.md before dispatching anything.\n"
+    pdir = _profile(tmp_path, "demo-orch", f"OLD BASE\n\n{role}\n{OLD_OPS}")
+    r = orch_sync.sync_profile(str(pdir), BASE, str(_source(tmp_path)), stamp="T")
+    assert r["soul"] == "updated"
+    soul = (pdir / "SOUL.md").read_text()
+    assert "\nRead PLAYBOOK.md before dispatching anything.\n" in soul
+    assert "Your playbook is law" in soul  # the new ops paragraph
+    assert soul.count("PLAYBOOK.md") >= 2
