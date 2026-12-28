@@ -163,9 +163,6 @@ def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
 
 # ── F5 — a full drain window must not read as a stale stream ────────────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F5: the mutation path "
-                   "costs ~690 s + the release loop, past verify's 600 s "
-                   "floor — the guard reports itself stale mid-drain")
 def test_full_drain_window_is_not_reported_stale(tmp_path):
     """verify must tolerate a stamp aged past 600 s on this stream.
 
@@ -173,6 +170,13 @@ def test_full_drain_window_is_not_reported_stale(tmp_path):
     verify 60 + the release loop, all before the tail stamp. A guard
     executing its one designed duty is the case the cadence comment
     promises verify "never cries wolf" on.
+
+    FIXED t_125ea21a (option b): the stream DECLARES its worst-case tick
+    duration (``gateway_leak.worst_case_tick_s``) through the
+    ``daemon_ops.declared_worst_cases`` registry, and verify's
+    per-stream limit widens to ``declared + jitter`` (780 s here). The
+    700 s mid-drain stamp is inside that bound; the 600 s floor still
+    judges every stream that declares nothing.
     """
     from hscc_daemon import verify
 
