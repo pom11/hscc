@@ -14,7 +14,7 @@ import time
 import pytest
 
 from _video_plugin_harness import (  # noqa: F401  — fixtures + helpers
-    FAKE_MP4, fake_server, plugin, set_cfg, set_key)
+    FAKE_MP4, fake_server, last_form_body, plugin, set_cfg, set_key)
 
 KEY = "sk-fake-proxy-master-key"
 
@@ -75,7 +75,7 @@ def test_config_model_overrides_and_is_sent_verbatim(plugin, fake_server):
     p._base_url = lambda: fake_server.base_url
     res = p.generate("a cat", model=p.default_model())
     assert res["success"] is True
-    assert fake_server.create_calls[-1]["model"] == "video-top"
+    assert last_form_body(fake_server)["model"] == "video-top"
 
 
 def test_provider_scoped_model_used_when_top_level_absent(plugin):
@@ -114,7 +114,7 @@ def test_generate_happy_path_polls_to_completed_and_downloads(plugin, fake_serve
     assert res["modality"] == "text"
     assert res["job_id"] == "job1"
     # created once, polled at least once, content fetched once — the full §2 chain
-    assert len(fake_server.create_calls) == 1
+    assert len(fake_server.create_multipart) == 1  # a faithful create() is form, never JSON
     assert fake_server.poll_count >= 1
     assert fake_server.content_headers == [f"Bearer {KEY}"]
     # every request carried the bearer (proxy auth posture, §7)
@@ -130,13 +130,13 @@ def test_create_body_carries_openai_video_fields(plugin, fake_server):
                      aspect_ratio="16:9", resolution="720p", seed=42,
                      negative_prompt="blur")
     assert res["success"] is True
-    body = fake_server.create_calls[-1]
+    body = last_form_body(fake_server)
     assert body["prompt"] == "a cat"
     assert body["model"] == "Wan2.2-T2V-A14B"
     assert body["seconds"] == "5"            # OpenAI video API: seconds is a string
     assert body["size"] == "1280x720"        # tier x ratio
-    assert body["seed"] == 42                # provider-extension fields ride flattened
-    assert body["negative_prompt"] == "blur"
+    assert body["seed"] == "42"              # form fields arrive as STRINGS — the
+    assert body["negative_prompt"] == "blur" # server coerces to the declared Form type
 
 
 def test_relative_content_url_resolves_against_base(plugin, fake_server):
@@ -287,7 +287,7 @@ def test_unknown_resolution_sends_no_size(plugin, fake_server):
     p._poll_interval = lambda: 0.05
     res = p.generate("a cat", model="Wan2.2-T2V-A14B", resolution="4K")
     assert res["success"] is True
-    assert "size" not in fake_server.create_calls[-1]
+    assert "size" not in last_form_body(fake_server)
 
 
 # ── image-to-video routing (reference_url vs input_reference) ───────────────
@@ -301,7 +301,7 @@ def test_http_image_routes_as_reference_url(plugin, fake_server):
                      image_url="https://example.org/frame.png")
     assert res["success"] is True
     assert res["modality"] == "image"
-    assert fake_server.create_calls[-1]["reference_url"] == "https://example.org/frame.png"
+    assert last_form_body(fake_server)["reference_url"] == "https://example.org/frame.png"
 
 
 def test_data_url_image_routes_as_input_reference_bytes(plugin, fake_server):
@@ -335,7 +335,7 @@ def test_single_reference_image_routes_as_first_frame(plugin, fake_server):
     res = p.generate("animate", model="Wan2.2-T2V-A14B",
                      reference_image_urls=["https://example.org/a.png"])
     assert res["success"] is True
-    body = fake_server.create_calls[-1]
+    body = last_form_body(fake_server)
     assert body["reference_url"] == "https://example.org/a.png"
     assert "task" not in body and "conditions" not in body
 
@@ -353,7 +353,7 @@ def test_reference_image_urls_beyond_advertised_max_are_refused(plugin, fake_ser
     assert res["success"] is False
     assert res["error_type"] == "invalid_request"
     assert "reference_image_urls" in res["error"]
-    assert fake_server.create_calls == []  # nothing may reach the server
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server
 
 
 # ── per-model capabilities (t_192df7a6) ──────────────────────────────────────
@@ -454,7 +454,7 @@ def test_generate_rejects_video_audio_refs_the_model_does_not_take(plugin, fake_
                      reference_audio_urls=["https://example.org/voice.wav"])
     assert res["success"] is False and res["error_type"] == "invalid_request"
     assert "reference_audio_urls" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 # ── multi-reference conditions route (t_69b3aa69, MEDIA-09c) ────────────────
@@ -510,7 +510,7 @@ def test_ref2va_three_image_refs_refused_by_the_gate(plugin, fake_server):
                      reference_audio_urls=["https://example.org/voice.wav"])
     assert res["success"] is False and res["error_type"] == "invalid_request"
     assert "reference_image_urls" in res["error"] and "at most 2" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_ref2va_hybrid_carries_the_last_keyframe(plugin, fake_server):
@@ -548,7 +548,7 @@ def test_ref2va_keyframe_needs_the_fl2va_grant(plugin, fake_server):
                      end_image_url="https://example.org/last.png")
     assert res["success"] is False and res["error_type"] == "invalid_request"
     assert "fl2va" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_ref2va_rejects_data_or_local_reference(plugin, fake_server):
@@ -566,7 +566,7 @@ def test_ref2va_rejects_data_or_local_reference(plugin, fake_server):
                                            "data:image/png;base64,AAAA"],
                      )
     assert res["success"] is False and res["error_type"] == "not_implemented"
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_ref2va_rejects_data_url_last_keyframe(plugin, fake_server):
@@ -578,7 +578,7 @@ def test_ref2va_rejects_data_url_last_keyframe(plugin, fake_server):
                      end_image_url="data:image/png;base64,AAAA")
     assert res["success"] is False and res["error_type"] == "not_implemented"
     assert "end_image_url" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_conditions_and_clip_are_two_video_doors(plugin, fake_server):
@@ -612,7 +612,7 @@ def test_conditions_route_needs_a_declared_conditions_task(plugin, fake_server):
                                            "https://example.org/b.png"])
     assert res["success"] is False and res["error_type"] == "invalid_request"
     assert "SomeOtherModel" in res["error"] and "conditions_task" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_config_can_grant_conditions_task_per_id(plugin, fake_server):
@@ -645,7 +645,7 @@ def test_audio_url_is_refused_not_dropped(plugin, fake_server):
     assert res["success"] is False
     assert "no audio_input spec: server field not yet defined" in res["error"]
     assert res["error_type"] == "invalid_request"
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_camera_motion_is_refused_not_dropped(plugin, fake_server):
@@ -656,7 +656,7 @@ def test_camera_motion_is_refused_not_dropped(plugin, fake_server):
     assert res["success"] is False
     assert res["error"].startswith("camera_motion: no server-side parameter to wire")
     assert res["error_type"] == "invalid_request"
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_advertised_single_image_still_routes(plugin, fake_server):
@@ -669,7 +669,7 @@ def test_advertised_single_image_still_routes(plugin, fake_server):
     res = p.generate("animate", model="MiniMax-H3",
                      reference_image_urls=["https://example.org/a.png"])
     assert res["success"] is True, res
-    assert fake_server.create_calls[-1]["reference_url"] == "https://example.org/a.png"
+    assert last_form_body(fake_server)["reference_url"] == "https://example.org/a.png"
 
 
 def test_image_url_and_reference_list_are_refused_not_dropped(plugin, fake_server):
@@ -683,7 +683,7 @@ def test_image_url_and_reference_list_are_refused_not_dropped(plugin, fake_serve
                      image_url="https://example.org/first.png",
                      reference_image_urls=["https://example.org/a.png"])
     assert res["success"] is False and res["error_type"] == "invalid_request"
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_reference_list_malformed_shape_is_invalid_request(plugin, fake_server):
@@ -776,7 +776,7 @@ def test_http_clip_routes_json_video_url_with_explicit_v2v(plugin, fake_server):
                      source_request_id="req-77")
     assert res["success"] is True, res
     assert res["modality"] == "video"
-    body = fake_server.create_calls[-1]
+    body = last_form_body(fake_server)
     assert body["task_type"] == "V2V"   # explicit — never let the server pick (§2)
     assert body["video_url"] == "https://example.org/clip.mp4"
     assert body["seconds"] == "6"
@@ -924,17 +924,18 @@ def test_no_clip_generates_normally_task_type_never_appears(plugin, fake_server)
     res = p.generate("a cat", duration=4, resolution="768p")
     assert res["success"] is True, res
     assert res["modality"] == "text"
-    body = fake_server.create_calls[-1]
-    assert "task_type" not in body
+    body = last_form_body(fake_server)  # a file part here would RAISE — the
+    assert "task_type" not in body     # upload row is a different body
     assert "video_url" not in body and "video_reference" not in body
-    assert not fake_server.create_multipart
+    assert not fake_server.create_calls  # a faithful create() never posts JSON
     # Provenance stays client-side on the NON-clip row too (spec §3: no
     # server field exists — the only difference from the clip row is the
     # route, never the leak).
     res = p.generate("a cat", source_request_id="req-1")
     assert res["success"] is True, res
-    assert "source_request_id" not in fake_server.create_calls[-1]
-    assert "task_type" not in fake_server.create_calls[-1]
+    body2 = last_form_body(fake_server)
+    assert "source_request_id" not in body2
+    assert "task_type" not in body2
 
 
 def test_absent_or_null_clip_does_not_route(plugin, fake_server):
@@ -990,7 +991,7 @@ def test_f2v_ships_unrouted_config_is_the_only_door(plugin, fake_server):
     p = _v2v_provider(plugin, fake_server)
     res = p.generate("extend", video_url="https://example.org/clip.mp4")
     assert res["success"] is True, res
-    assert fake_server.create_calls[-1]["task_type"] == "V2V"
+    assert last_form_body(fake_server)["task_type"] == "V2V"
     # An operator who DOCUMENTS an f2v variant declares it; the route then
     # forwards exactly that (§4) — still never a client-side guess.
     set_cfg(model="MiniMax-H3", openai_compat={"models": {"MiniMax-H3": {
@@ -1001,7 +1002,7 @@ def test_f2v_ships_unrouted_config_is_the_only_door(plugin, fake_server):
     set_key(HSCC_PROXY_API_KEY=KEY)
     res = p2.generate("extend", video_url="https://example.org/clip.mp4")
     assert res["success"] is True, res
-    assert fake_server.create_calls[-1]["task_type"] == "F2V"
+    assert last_form_body(fake_server)["task_type"] == "F2V"
 
 
 # ── plugin registration contract ─────────────────────────────────────────────
@@ -1183,7 +1184,7 @@ def test_fl2va_sends_task_type_and_last_frame_url(plugin, fake_server):
                      image_url="https://example.org/first.png",
                      end_image_url="https://example.org/last.png")
     assert res["success"] is True, res.get("error")
-    body = fake_server.create_calls[-1]
+    body = last_form_body(fake_server)
     assert body["task_type"] == "fl2va"
     assert body["last_frame_url"] == "https://example.org/last.png"
     assert body["reference_url"] == "https://example.org/first.png"
@@ -1202,7 +1203,7 @@ def test_fl2va_needs_a_first_frame(plugin, fake_server):
     assert res["success"] is False
     assert res["error_type"] == "invalid_request"
     assert "image_url" in res["error"]
-    assert not fake_server.create_calls
+    assert not fake_server.create_calls and not fake_server.create_multipart
 
 
 def test_end_image_url_on_unsupported_model_is_descriptive_error(plugin, fake_server):
@@ -1218,7 +1219,7 @@ def test_end_image_url_on_unsupported_model_is_descriptive_error(plugin, fake_se
     assert res["success"] is False
     assert res["error_type"] == "invalid_request"
     assert "fl2va" in res["error"] and "Wan2.2-T2V-A14B" in res["error"]
-    assert not fake_server.create_calls
+    assert not fake_server.create_calls and not fake_server.create_multipart
 
 
 def test_end_image_url_on_default_model_refuses_without_model_kwarg(plugin, fake_server):
@@ -1240,7 +1241,7 @@ def test_end_image_url_on_default_model_refuses_without_model_kwarg(plugin, fake
     assert res["error_type"] == "invalid_request"
     assert res["model"] == "Wan2.2-T2V-A14B"
     assert "fl2va" in res["error"] and "Wan2.2-T2V-A14B" in res["error"]
-    assert not fake_server.create_calls
+    assert not fake_server.create_calls and not fake_server.create_multipart
 
 
 def test_end_image_url_respects_config_deny(plugin, fake_server):
@@ -1258,7 +1259,7 @@ def test_end_image_url_respects_config_deny(plugin, fake_server):
                      end_image_url="https://example.org/last.png")
     assert res["success"] is False
     assert res["error_type"] == "invalid_request"
-    assert not fake_server.create_calls
+    assert not fake_server.create_calls and not fake_server.create_multipart
 
 
 def test_fl2va_data_url_end_frame_is_not_implemented(plugin, fake_server):
@@ -1305,7 +1306,7 @@ def test_no_end_image_url_request_unchanged(plugin, fake_server):
     res = p.generate("a cat", model="MiniMax-H3",
                      image_url="https://example.org/first.png")
     assert res["success"] is True, res.get("error")
-    body = fake_server.create_calls[-1]
+    body = last_form_body(fake_server)
     assert "task_type" not in body and "last_frame_url" not in body
     assert body["reference_url"] == "https://example.org/first.png"
 
@@ -1344,7 +1345,7 @@ def test_references_plus_clip_is_one_v2v_request(plugin, fake_server):
                      reference_image_urls=["https://example.org/style.png"],
                      video_url="https://example.org/clip.mp4")
     assert res["success"] is True, res.get("error")
-    body = fake_server.create_calls[-1]
+    body = last_form_body(fake_server)
     assert body["task_type"] == "V2V"
     assert body["video_url"] == "https://example.org/clip.mp4"
     assert body["reference_url"] == "https://example.org/style.png"
@@ -1400,7 +1401,7 @@ def test_ref2va_video_refs_beyond_advertised_max_are_refused(plugin, fake_server
                                            "https://example.org/c2.mp4"])
     assert res["success"] is False and res["error_type"] == "invalid_request"
     assert "reference_video_urls" in res["error"] and "at most 1" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_ref2va_audio_refs_beyond_advertised_max_are_refused(plugin, fake_server):
@@ -1412,7 +1413,7 @@ def test_ref2va_audio_refs_beyond_advertised_max_are_refused(plugin, fake_server
                                            "https://example.org/v2.wav"])
     assert res["success"] is False and res["error_type"] == "invalid_request"
     assert "reference_audio_urls" in res["error"] and "at most 1" in res["error"]
-    assert fake_server.create_calls == []
+    assert not fake_server.create_calls and not fake_server.create_multipart  # nothing may reach the server on either transport
 
 
 def test_conditions_pair_gate_rejects_a_malformed_pair():

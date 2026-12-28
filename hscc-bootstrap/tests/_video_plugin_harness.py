@@ -515,17 +515,24 @@ def _make_openai_stub():
                 data["size"] = size
             if extra_body:
                 data.update(extra_body)
+            # t_66a388b7: the REAL create() is ALWAYS multipart, file part or
+            # not (openai/resources/videos.py forces the Content-Type header
+            # and _build_request swaps falsy files for a truthy
+            # ForceMultipartDict). The old `json=data` branch when
+            # input_reference was None was a transport the real client can
+            # never send — the exact gap that let the ref2va conditions
+            # route ship green without ever touching a real wire. No
+            # list-of-objects may ride form fields either: the real
+            # encoder explodes them into `name[][key]` fields, and httpx
+            # (faithfully enough for a gate) refuses non-primitive data
+            # outright — a shape that fails HERE rather than on a real
+            # server is the point of the stub.
             if input_reference is not None:
-                # multipart: prompt etc. as fields, the bytes as a file part —
-                # the wire shape POST /v1/videos multipart expects. This is the
-                # IMAGE row (input_reference); a clip upload has no create
-                # parameter on 2.54.0 and ships through OpenAI.post instead.
                 files = {"input_reference": ("reference.png", bytes(input_reference))}
-                r = self.owner._client.post(self.owner.base_url + "/videos",
-                                            headers=self._headers(), data=data, files=files)
             else:
-                r = self.owner._client.post(self.owner.base_url + "/videos",
-                                            headers=self._headers(), json=data)
+                files = _ForceMultipartDict()
+            r = self.owner._client.post(self.owner.base_url + "/videos",
+                                        headers=self._headers(), data=data, files=files)
             if r.status_code >= 400:
                 raise _HttpError(r.status_code, r.text[:200])
             r.raise_for_status()
@@ -668,3 +675,37 @@ def set_cfg(**video_gen):
     """Populate the video_gen config stand-in for one test."""
     _CFG.clear()
     _CFG.update(video_gen)
+
+
+def form_body(raw: bytes):
+    """The plain-text form fields of a multipart create, as the
+    create_video endpoint holds them: every value a STRING (declared
+    Form types coerce server-side; seed arrives as "42", not 42 —
+    read assertions that way). A STRICT view: raises on a file part or
+    an exploded ``name[key]`` part — both are bugs on a form transport
+    (file parts belong to the upload checks, an exploded list is the
+    t_11753ae4 artifact and must never read as a shape to assert on).
+    """
+    parts = re.findall(
+        rb'name="([^"]+)"(; filename="[^"]*")?\r\n\r\n(.*?)\r\n?--', raw, re.S)
+    body = {}
+    for name, filename, value in parts:
+        n = name.decode()
+        if filename:
+            raise AssertionError(f"file part {n!r} is not a text form field")
+        if "[" in n:
+            raise AssertionError(
+                f"exploded form field {n!r}: a list never ships whole over "
+                "multipart — that is the t_11753ae4 defect shape")
+        body[n] = value.decode("utf-8", "strict")
+    return body
+
+
+def last_form_body(fake):
+    """Parsed text fields of the LAST multipart create seen by the fake
+    server. Any submitted create lands here — a faithful stub's
+    ``videos.create`` is always multipart, exactly like the real 2.54.0
+    client (t_66a388b7)."""
+    if not fake.create_multipart:
+        raise AssertionError("no multipart create reached the server")
+    return form_body(fake.create_multipart[-1][1])
