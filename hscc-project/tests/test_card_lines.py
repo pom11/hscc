@@ -266,8 +266,10 @@ def test_lint_clean_design_card():
         "Uses: staging (write)\n"
         "Waits for: shop-api/t_1234abcd\n"
     )
+    # NESTED 06 tightened this pin: a wait is satisfied by "done" only —
+    # a target merely "ready" means the card is NOT yet done waiting.
     reasons = card_lines.lint_card_lines(
-        d, tree=_tree(), resolve=_resolve("ready"))
+        d, tree=_tree(), resolve=_resolve("done"))
     assert reasons == []
 
 
@@ -364,6 +366,80 @@ def test_lint_surfaces_parse_errors_as_reasons_never_raises():
     assert len(reasons) == 1
     assert "line 1" in reasons[0]
     assert "Uses: staging" in reasons[0]
+
+
+# --------------------------------------------------------------------------- #
+# 3b. Waits — NESTED 06 (t_c097bd82): only DONE releases a wait
+# --------------------------------------------------------------------------- #
+#
+# Design part 3: "Waits for: holds a ready card until the named card is
+# done. A waited-for card that is archived or missing holds with that
+# reason." NESTED 03's resolver contract — ANY live state passes — verified
+# only that the ref resolves to something; a card released while its target
+# is merely "ready" starts before the thing it waits for has happened.
+# NESTED 06 makes the wait's own status answer the question: "done" is the
+# only release, every other status holds NAMING that status.
+#
+# Second law, same task: an UNRESOLVABLE ref is a named fail-closed hold.
+# The resolver reads real boards (the gate injects it); a ref whose board
+# cannot be read must hold the waiting card with a reason naming the ref
+# and the fault — lint never leaks the resolver's exception, and never
+# passes a wait it could not read.
+
+def test_lint_wait_target_done_is_clean():
+    d = card_lines.parse_card_lines("Waits for: shop-api/t_1234abcd\n")
+    assert card_lines.lint_card_lines(d, resolve=_resolve("done")) == []
+
+
+@pytest.mark.parametrize("status", [
+    "todo", "ready", "claimed", "running", "blocked", "review", "triage"])
+def test_lint_wait_target_not_done_holds_naming_the_status(status):
+    d = card_lines.parse_card_lines("Waits for: shop-api/t_1234abcd\n")
+    reasons = card_lines.lint_card_lines(d, resolve=_resolve(status))
+    assert len(reasons) == 1
+    assert "not done" in reasons[0]
+    assert f"'{status}'" in reasons[0]          # the status itself is named
+    assert "line 1" in reasons[0]
+    assert "Waits for: shop-api/t_1234abcd" in reasons[0]
+
+
+def test_lint_wait_resolver_fault_holds_named_fail_closed():
+    def resolver(ref):
+        raise RuntimeError("board 'ghost' is not registered")
+    d = card_lines.parse_card_lines("Waits for: ghost/t_9\n")
+    reasons = card_lines.lint_card_lines(d, resolve=resolver)
+    assert len(reasons) == 1
+    assert "ghost/t_9" in reasons[0]
+    assert "cannot be verified" in reasons[0]
+    assert "board 'ghost' is not registered" in reasons[0]
+
+
+def test_lint_text_wait_resolver_fault_never_raises():
+    # The gate-facing entry point: a raising board read is a REASON, not a
+    # crash — the 0021 boundary's fail-closed law needs lint to be total.
+    def resolver(ref):
+        raise OSError("unreadable board db")
+    reasons = card_lines.lint_card_lines_text(
+        "Waits for: ghost/t_9\n", resolve=resolver)
+    assert len(reasons) == 1
+    assert "ghost/t_9" in reasons[0]
+    assert "unreadable board db" in reasons[0]
+
+
+def test_lint_wait_resolver_fault_is_per_ref_not_whole_card():
+    # One unreadable board must not swallow the other refs' answers:
+    # every wait gets its own verdict (the card is still held — by ALL
+    # of its reasons, not a single blanket fault).
+    def resolver(ref):
+        if ref.board == "ghost":
+            raise RuntimeError("board 'ghost' is not registered")
+        return "done"
+    d = card_lines.parse_card_lines(
+        "Waits for: ghost/t_9\n"
+        "Waits for: shop-api/t_done\n")
+    reasons = card_lines.lint_card_lines(d, resolve=resolver)
+    assert len(reasons) == 1
+    assert "ghost/t_9" in reasons[0]
 
 
 # --------------------------------------------------------------------------- #

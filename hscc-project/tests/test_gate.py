@@ -1029,3 +1029,119 @@ def test_dry_run_flows_through_the_hook(tmp_path):
     files = sorted(p.relative_to(home).as_posix()
                    for p in home.rglob("*") if p.is_file())
     assert files == []
+
+
+# --------------------------------------------------------------------------- #
+# Law 14 — Waits for: cross-board waits (NESTED 06, t_c097bd82)
+#
+# Design part 3: "`Waits for:` holds a ready card until the named card is
+# done. A waited-for card that is archived or missing holds with that
+# reason." The gate resolves every wait target through the SAME injected
+# boards surface it uses for lease validation — one read seam, read-only.
+# An unresolvable ref (unreadable board, resolver fault) is a NAMED
+# fail-closed hold, never a silent pass and never an exception.
+# --------------------------------------------------------------------------- #
+
+def waits_task(task_id, wait_ref, *, effort="checkout"):
+    lines = []
+    if effort:
+        lines.append(f"Effort: {effort}")
+    lines.append(f"Waits for: {wait_ref}")
+    return Task(task_id, "\n".join(lines))
+
+
+def test_waits_card_held_while_target_not_done(tmp_path):
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "running", "worker_pid": 4242, "fingerprint": "f"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    reason = g.check(waits_task("t_new", "shop-api/t_dep"), "shop-app")
+    assert reason is not None
+    assert "shop-api/t_dep" in reason
+    assert "not done" in reason and "'running'" in reason
+    # CROSS-board law: the ref's OWN board is read, not the requester's.
+    assert ("shop-api", "t_dep") in boards.reads
+    # A held card claims NOTHING: no lease dir, no lock file, no audit.
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == []
+
+
+def test_waits_card_starts_when_target_done(tmp_path):
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "done", "worker_pid": None, "fingerprint": None}})
+    g, _ = make_gate(tmp_path, boards=boards)
+    assert g.check(waits_task("t_new", "shop-api/t_dep"), "shop-app") is None
+
+
+def test_waits_card_missing_target_holds_missing(tmp_path):
+    g, _ = make_gate(tmp_path, boards=FakeBoards())
+    reason = g.check(waits_task("t_new", "shop-api/t_gone"), "shop-app")
+    assert reason is not None
+    assert "shop-api/t_gone" in reason and "missing" in reason
+
+
+def test_waits_card_archived_target_holds_archived(tmp_path):
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "archived", "worker_pid": None, "fingerprint": None}})
+    g, _ = make_gate(tmp_path, boards=boards)
+    reason = g.check(waits_task("t_new", "shop-api/t_dep"), "shop-app")
+    assert reason is not None and "archived" in reason
+
+
+def test_waits_card_unreadable_target_board_holds_named_fail_closed(tmp_path):
+    """The card's headline law: an UNRESOLVABLE ref holds the waiting card
+    with a reason NAMING the ref and the fault — a board that cannot be
+    read is never a silent 'no wait' pass."""
+    class DeadBoards(FakeBoards):
+        def get_running(self, board, task_id):
+            raise RuntimeError("board 'ghost' is not registered")
+    g, home = make_gate(tmp_path, boards=DeadBoards())
+    reason = g.check(waits_task("t_new", "ghost/t_dep"), "shop-app")
+    assert reason is not None
+    assert "ghost/t_dep" in reason
+    assert "cannot be verified" in reason
+    assert "board 'ghost' is not registered" in reason
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == []
+
+
+def test_waits_plus_write_needs_both_verdicts(tmp_path):
+    """A card that waits AND writes: the wait being done does not skip the
+    one-writer test, and the resource being free does not skip the wait."""
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "running", "worker_pid": 4242, "fingerprint": "f"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    t = Task("t_new", "Effort: checkout\n"
+                        "Uses: staging (write)\n"
+                        "Waits for: shop-api/t_dep")
+    reason = g.check(t, "shop-app")
+    assert reason is not None and "not done" in reason
+    assert not lease_path(home, "staging").exists()      # held: nothing claimed
+    # flip the target to done: the SAME card now passes and claims
+    boards.running[("shop-api", "t_dep")]["status"] = "done"
+    assert g.check(t, "shop-app") is None
+    assert read_json(lease_path(home, "staging"))["task"] == "t_new"
+
+
+def test_waits_hold_answers_the_same_on_a_dry_run(tmp_path):
+    """Dry run: the hold a real tick WOULD give, still with zero writes —
+    the resolver only READS, so the verdicts agree by construction."""
+    boards = FakeBoards({("shop-api", "t_dep"): {
+        "status": "running", "worker_pid": 4242, "fingerprint": "f"}})
+    g, home = make_gate(tmp_path, boards=boards)
+    reason = g.check(waits_task("t_new", "shop-api/t_dep"), "shop-app",
+                     dry_run=True)
+    assert reason is not None and "not done" in reason
+    files = sorted(p.relative_to(home).as_posix()
+                   for p in home.rglob("*") if p.is_file())
+    assert files == []
+
+
+def test_ordinary_card_never_touches_the_wait_resolver(tmp_path):
+    """Fast-path reinforcement: a NON-declaring card must cause ZERO board
+    reads — the wait resolver is only ever reached through a declaration."""
+    boards = FakeBoards()
+    g, _ = make_gate(tmp_path, boards=boards)
+    assert g.check(Task("t_plain", "ordinary body"), "shop-app") is None
+    assert boards.reads == []
