@@ -302,3 +302,26 @@ class TestProbeUnitModelsRealSockets:
         s.close()
         r = health._probe_unit_models("127.0.0.1", port, timeout=2)
         assert r["ok"] is False and r["error"] == "down"
+
+
+class TestAliasCheckNeverDemandsChatAliasFromMedia:
+    """unit_expected_aliases is chat-vocabulary (role aliases); asserted
+    against a diffusion port it would warn on every healthy media unit —
+    a chat expectation reaching a non-chat unit. Media expectation: EMPTY."""
+
+    def test_uniform_pool_exempts_media(self):
+        sd = {"version": 2, "uniform_pool": True, "units": [CHAT, MEDIA_IMG]}
+        assert health.unit_expected_aliases(sd, MEDIA_IMG) == set()
+        # chat units keep the uniform-pool pair
+        assert health.unit_expected_aliases(sd, CHAT) == {
+            "worker-model", "orchestrator-model"}
+
+    def test_check_never_finds_a_media_unit_guilty(self):
+        sd = {"version": 2, "uniform_pool": False, "units": [MEDIA_VID]}
+
+        def probe(url, timeout=5):
+            # a real diffusion server: answers with its concrete name only
+            return {"ok": True, "models": ["ltx-video"], "error": ""}
+
+        r = health.check_unit_serving_aliases(serving_data=sd, probe=probe)
+        assert r["ok"] is True and r["findings"] == []

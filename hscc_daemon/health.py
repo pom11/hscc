@@ -2272,7 +2272,20 @@ def unit_expected_aliases(serving_data, unit):
     Otherwise: the unit's own role alias (a non-uniform worker legitimately
     does not serve the orchestrator alias — demanding it would warn on every
     healthy fleet).
+
+    MEDIA EXCEPTION (t_f0f93e87, same law as the engine_wedge media branch):
+    a ``kind: image|video`` unit is a SGLang-Diffusion server advertising its
+    concrete serve name only — the M8 serve-name rule (media unit = one
+    media alias, never a chat role alias). Demanding a chat role alias from
+    a diffusion port asserts a chat shape onto a non-chat unit and would
+    warn on every healthy media unit; its liveness surface is the
+    engine_wedge GET /v1/models probe, and mode-tagged advertising is the
+    media_registration surface (media-serving.md §4). Expected set is
+    therefore EMPTY for media units — the check still probes (a unit that
+    cannot answer stays the unverified case), it just asserts nothing.
     """
+    if _is_media_unit(unit):
+        return set()
     if serving.is_uniform_pool(serving_data):
         return {"worker-model", "orchestrator-model"}
     return {serving._role_alias(unit.get("role"))}
