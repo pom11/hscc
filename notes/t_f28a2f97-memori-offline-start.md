@@ -35,4 +35,9 @@ rows); 256 does not (0.75 on long texts).
 + changelog.d fragment, DRAFT PR.
 
 ## Slice log
-(none yet)
+1. `ccdf14856d` — `_cache_env`: atomic repair + `model_cache_status` (+ drift-pin narrowing, mutation-probed). 25 passed.
+2. `ef60205a47` — provider `initialize()` gate (memory OFF + one warning when not ready; fail-open turn paths; wiring order pinned). memori_byodb leg 125 passed.
+3. `5c6b972f8a` — bootstrap `warm_model_cache()` + `--warm-model` CLI (600 s cap, named degraded states, mirror drift pins). 30 passed with existing ensure leg.
+4. `f8b7b0de4c` — separate-process fake hub legs: warm START zero-requests, blackhole ≤10 s (measured 0.28 s child), incident posture repairs zero-request. MEASURED finding: first `embed_texts` re-validates `model.onnx` (3 GETs, real warm cache) → upstream text.
+5. `9e005f049b` — doctor row `memori model cache (offline-start complete)` + registry (order/seams/no-root). hscc-bootstrap leg 1929 passed.
+6. (this) upstream text `docs/UPSTREAM-memori-offline-startup-t_f28a2f97.md` (NOT posted) + `changelog.d/t_f28a2f97.md`.
