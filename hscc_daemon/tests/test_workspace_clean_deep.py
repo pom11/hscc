@@ -31,6 +31,7 @@ since this card ``--apply`` means "run the cache commands" — an unsandboxed
 import io
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -792,3 +793,197 @@ class TestHumanView:
                                 "errors", "freed_bytes", "cache",
                                 "cache_freed_bytes", "report_only"}
         assert payload["apply"] is True
+
+
+# ── 8. leftover test folders under TMPDIR (t_3974e71b) ────────────────────── #
+
+def plant_leftovers(box, *names, age=3 * DAY, root=None):
+    """Old TMPDIR children with the payload written BEFORE the utime, so the
+    folder mtime really is ``age`` old (writing into a dir refreshes it)."""
+    base = box.tmp if root is None else root
+    made = []
+    for name in names:
+        d = base / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "payload.bin").write_bytes(b"z" * 256)
+        old = time.time() - age
+        os.utime(d, (old, old))
+        made.append(d)
+    return made
+
+
+class TestLeftoverTestFolders:
+    """The safe-tier entry for the leaked-test-folder incident (t_176572a3).
+
+    Direct children of the RESOLVED TMPDIR, directories only, user-owned only,
+    older than a day, name on the FIXED prefix list — and reported as ONE
+    counted line per prefix, because this host has measured 434,623 folders.
+    """
+
+    def test_the_prefix_list_is_the_nine_the_card_fixed(self):
+        assert wc.TEST_LEFTOVER_PREFIXES == (
+            "scripts-tests-state-", "fixture-kanban-home", "harness-env",
+            "hscc-bootstrap-tests", "live-deny-refresh", "hscc-site",
+            "hscc-pidguard", "hscc-route-shape", "memori-prefetch-shim")
+
+    def test_plan_reports_one_counted_line_per_prefix(self, lib, cache_sandbox):
+        box = cache_sandbox
+        plant_leftovers(box, "scripts-tests-state-a", "scripts-tests-state-b")
+        plant_leftovers(box, "harness-env-1")
+        plant_leftovers(box, "not-a-test-prefix")
+        rows = named(plan_for(lib, box), wc.TEST_LEFTOVER_NAME)
+        assert [(r["prefix"], r["count"]) for r in rows] == [
+            ("scripts-tests-state-", 2), ("harness-env", 1)], \
+            "one line per prefix with a count, in the fixed prefix order"
+        root = Path(os.path.realpath(str(box.tmp)))
+        assert rows[0]["path"] == str(root / "scripts-tests-state-*")
+        assert all(r["kind"] == wc.KIND_PATH and r["tier"] == wc.TIER_SAFE
+                   and r["status"] == "planned" for r in rows)
+        assert "2 folder" in rows[0]["note"]
+
+    def test_wrong_shape_or_age_is_not_counted(self, lib, cache_sandbox):
+        box = cache_sandbox
+        plant_leftovers(box, "hscc-site-young", age=0)             # < 1 day
+        (box.tmp / "hscc-site-file").write_text("not a dir\n")     # not a dir
+        outside = box.tmp.parent / "link-target"                  # a dir the
+        outside.mkdir(parents=True, exist_ok=True)                # link points at
+        (box.tmp / "hscc-site-link").symlink_to(outside,
+                                               target_is_directory=True)
+        plant_leftovers(box, "hscc-site-nested",                    # not direct
+                        root=box.tmp / "mid")
+        assert named(plan_for(lib, box), wc.TEST_LEFTOVER_NAME) == []
+        # anti-vacuity: the same walk DOES count the old, direct, owned one
+        plant_leftovers(box, "hscc-site-old")
+        assert named(plan_for(lib, box), wc.TEST_LEFTOVER_NAME)
+
+    def test_a_folder_owned_by_another_user_is_not_counted(
+            self, lib, cache_sandbox, monkeypatch):
+        box = cache_sandbox
+        plant_leftovers(box, "hscc-pidguard-1")
+        real = os.getuid()
+        # Every sandbox folder is owned by the real uid; answering a different
+        # one is exactly what the foreign-owned filter must refuse.
+        monkeypatch.setattr(os, "getuid", lambda: real + 1)
+        assert named(plan_for(lib, box), wc.TEST_LEFTOVER_NAME) == []
+
+    def test_apply_removes_only_the_matching_leftovers(self, lib,
+                                                       cache_sandbox):
+        box = cache_sandbox
+        gone = plant_leftovers(box, "scripts-tests-state-a",
+                               "scripts-tests-state-b")
+        kept_other = plant_leftovers(box, "not-a-test-prefix")[0]
+        kept_young = plant_leftovers(box, "scripts-tests-state-young",
+                                     age=0)[0]
+        res = wc.execute(plan_for(lib, box), apply=True, kanban_db=lib)
+        assert res["errors"] == []
+        (row,) = [e for e in res["cache"] if e["name"] == wc.TEST_LEFTOVER_NAME]
+        assert row["status"] == "ran" and row["removed"] == 2
+        assert not gone[0].exists() and not gone[1].exists()
+        assert kept_other.is_dir() and kept_young.is_dir()
+
+    def test_the_conditions_are_re_verified_at_delete_time(
+            self, lib, cache_sandbox, monkeypatch):
+        """A plan is a snapshot: a folder that went young or foreign-owned
+        after it was counted is kept anyway, same discipline as the other
+        cache paths."""
+        box = cache_sandbox
+        d = plant_leftovers(box, "fixture-kanban-home-1")[0]
+        plan = plan_for(lib, box)
+        assert named(plan, wc.TEST_LEFTOVER_NAME)[0]["count"] == 1
+
+        fresh = time.time()                     # went young after the plan
+        os.utime(d, (fresh, fresh))
+        res = wc.execute(plan, apply=True, kanban_db=lib)
+        (row,) = [e for e in res["cache"] if e["name"] == wc.TEST_LEFTOVER_NAME]
+        assert row["status"] == "ran" and row["removed"] == 0
+        assert d.is_dir(), "a folder that is no longer old must survive"
+
+        # Same discipline for the owner check: planned while it was ours,
+        # "foreign" only from the delete-time answer onwards.
+        d2 = plant_leftovers(box, "memori-prefetch-shim-2")[0]
+        plan2 = plan_for(lib, box)
+        assert named(plan2, wc.TEST_LEFTOVER_NAME)[0]["count"] == 1
+        real = os.getuid()
+        monkeypatch.setattr(os, "getuid", lambda: real + 1)
+        res = wc.execute(plan2, apply=True, kanban_db=lib)
+        (row,) = [e for e in res["cache"] if e["name"] == wc.TEST_LEFTOVER_NAME]
+        assert row["removed"] == 0 and d2.is_dir()
+
+    def test_a_forged_path_or_root_is_display_only_never_the_target(
+            self, lib, cache_sandbox):
+        """path/root on this row name nothing: the executor re-derives TMPDIR
+        and the prefix, so a plan that arrived as a dict cannot retarget it."""
+        box = cache_sandbox
+        planted = plant_leftovers(box, "scripts-tests-state-real")[0]
+        hostage = plant_leftovers(box, "scripts-tests-state-hostage",
+                                  root=box.home / "dev" / "repo")[0]
+        plan = plan_for(lib, box)
+        (row,) = named(plan, wc.TEST_LEFTOVER_NAME)
+        row["path"] = str(hostage)
+        row["root"] = str(box.home / "dev")
+        res = wc.execute(plan, apply=True, kanban_db=lib)
+        assert not planted.exists()
+        assert hostage.is_dir(), "the forged path was touched"
+
+    def test_a_forged_prefix_outside_the_fixed_list_is_refused(
+            self, lib, cache_sandbox):
+        box = cache_sandbox
+        planted = plant_leftovers(box, "scripts-tests-state-real")[0]
+        plan = plan_for(lib, box)
+        (row,) = named(plan, wc.TEST_LEFTOVER_NAME)
+        row["prefix"] = "scripts-tests-state"      # the dash dropped: not fixed
+        res = wc.execute(plan, apply=True, kanban_db=lib)
+        (entry,) = [e for e in res["cache"]
+                    if e["name"] == wc.TEST_LEFTOVER_NAME]
+        assert entry["status"] == "skipped" and entry["reason"] == "outside-root"
+        assert any("outside-root" in e for e in res["errors"])
+        assert planted.is_dir()
+
+    def test_a_tmpdir_under_a_protected_root_is_never_touched(
+            self, lib, cache_sandbox, monkeypatch):
+        """On THIS host a worker's TMPDIR sits under ~/.hermes — the
+        protected-roots gate must reach this tier too."""
+        box = cache_sandbox
+        inner = box.home / ".hermes" / "cache" / "scratch"
+        planted = plant_leftovers(box, "scripts-tests-state-in", root=inner)[0]
+        monkeypatch.setenv("TMPDIR", str(inner))
+        plan = plan_for(lib, box)
+        assert named(plan, wc.TEST_LEFTOVER_NAME), "the row is still planned"
+        res = wc.execute(plan, apply=True, kanban_db=lib)
+        (entry,) = [e for e in res["cache"]
+                    if e["name"] == wc.TEST_LEFTOVER_NAME]
+        assert entry["status"] == "skipped" and entry["reason"] == "protected"
+        assert any("protected" in e for e in res["errors"])
+        assert planted.is_dir()
+
+    def test_one_human_line_per_prefix_with_its_count(self, lib,
+                                                      cache_sandbox):
+        box = cache_sandbox
+        plant_leftovers(box, "scripts-tests-state-a", "scripts-tests-state-b")
+        plant_leftovers(box, "harness-env-1")
+        # Structure first: one entry per prefix, each carrying its own count.
+        plan = plan_for(lib, box)
+        rows = named(plan, wc.TEST_LEFTOVER_NAME)
+        assert {r["prefix"]: r["count"] for r in rows} == {
+            "scripts-tests-state-": 2, "harness-env": 1}
+        rc, out = run_clean([], lib)
+        assert rc == 0, out
+        # The render assertion must NOT depend on terminal width: the report
+        # renders at min(COLUMNS, 78) and these sandbox row paths run ~97
+        # chars, so a mid-token break is the NORMAL shape here. Flatten
+        # newlines (re-joins a token Rich broke) and let \s* cover the spot
+        # where a wrap ate the space between a count and its unit.
+        flat = out.replace("\n", "")
+        assert "scripts-tests-state-*" in flat, out
+        assert "harness-env*" in flat, out
+        assert sorted(re.findall(r"(\d+)\s*folder\(s\)", flat)) == ["1", "2"], out
+        # One line per PREFIX, never one per folder: no folder name is ever
+        # rendered.
+        assert "scripts-tests-state-a" not in flat, out
+        assert "scripts-tests-state-b" not in flat, out
+
+    def test_the_rows_are_json_safe(self, lib, cache_sandbox):
+        box = cache_sandbox
+        plant_leftovers(box, "live-deny-refresh-1")
+        plan = plan_for(lib, box)
+        assert json.loads(json.dumps(plan)) == plan

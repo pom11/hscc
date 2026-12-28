@@ -67,9 +67,12 @@ def apply_template(args, **kwargs):
     if not tpl:
         return {"ok": False, "error": "template name required"}
     confirm = args.get("confirm") is True
+    # t_598fae61: an existing root-config cap pair is KEPT by default;
+    # force_caps=True (or the two operator env vars) is the only way through.
+    force_caps = args.get("force_caps") is True
     try:
         ct = _get_cluster_template()
-        return ct.apply_template(tpl, confirm=confirm)
+        return ct.apply_template(tpl, confirm=confirm, force_caps=force_caps)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

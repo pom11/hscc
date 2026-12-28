@@ -773,10 +773,11 @@ def cmd_orch_sync(argv):
         print(json.dumps({"dry_run": opts["dry"], "profiles": reports}, indent=2))
         return 0
     tb = table("hscc-roles orch-sync" + (" (dry run)" if opts["dry"] else ""))
-    for col in ("profile", "SOUL", "skills added", "no shared copy"):
+    for col in ("profile", "SOUL", "playbook", "skills added", "no shared copy"):
         tb.add_column(col)
     for r in reports:
         tb.add_row(escape(r["profile"]), escape(r["soul"]),
+                   escape(r["playbook"]),
                    escape(", ".join(r["skills_added"]) or "-"),
                    escape(", ".join(r["skills_missing_source"]) or "-"))
     make_console().print(tb)

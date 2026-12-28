@@ -93,7 +93,10 @@ printf '%s' "$PREV_BUILD" | grep -Eq '^[0-9]+$' \
   || fail "$BUILD_FILE must contain one integer, got '$PREV_BUILD'"
 BUILD=$((PREV_BUILD + 1))
 
-PREV_TAG="$(git tag -l --sort=-v:refname 'apps-v*' 'ios-v*' 'macos-widgets-v*' | head -1)"
+# Previous app release TAG — parsed per-prefix by apps_release.py (AUDIT
+# t_59350eb0 F1: the old `git tag -l` version-sort pipeline ranked WHOLE
+# refnames, so a legacy ios-/macos-widgets- tag beat every apps-v* tag).
+PREV_TAG="$(python3 "$BUILD_NUMBER_SCRIPT" prev-tag)"
 LAST_VERSION="$(python3 "$BUILD_NUMBER_SCRIPT" last-released)"
 python3 - "$VERSION" "$LAST_VERSION" <<'PY'
 import sys

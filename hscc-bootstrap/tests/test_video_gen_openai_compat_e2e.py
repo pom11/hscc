@@ -11,6 +11,7 @@ Skips cleanly when hermes core or the openai SDK is not importable (e.g. a
 stripped CI python) — the stubbed suite still runs everywhere.
 """
 
+import sys
 import threading
 
 import pytest
@@ -59,6 +60,10 @@ def real_plugin(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("hscc_openai_compat_real", _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    # 3.14 @dataclass resolves the class's string annotations through
+    # sys.modules[cls.__module__] — register before exec (monkeypatch restores
+    # the absence afterwards). Same reason hermes' own plugin loader registers.
+    monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_config_block", lambda: {})
     return module
@@ -70,6 +75,32 @@ def test_plugin_satisfies_real_abc(real_plugin):
     caps = p.capabilities()
     assert set(caps["modalities"]) == {"text", "image"}
     assert "max_duration" not in caps and "min_duration" not in caps  # ruling Q5
+
+
+def test_fake_harness_matches_real_sdk_signatures():
+    """t_d1e65628: the stubbed suite's fake had ``create(..., reference_url,
+    video_reference, **kw)`` — a surface the REAL 2.54.0 client never had —
+    so the plugin's ``videos.create(video_reference=bytes)`` TypeError hid
+    green through every stub run. Pin the two surfaces where this file's
+    gate can see the real SDK: the fake may ONLY ever have exactly the real
+    parameter names (no **kw — a VAR_KEYWORD on either side fails equality).
+    """
+    import inspect
+
+    import openai
+    from _video_plugin_harness import _make_openai_stub
+    from openai.resources.videos import Videos
+
+    def surface(fn):
+        return {name: param.kind
+                for name, param in inspect.signature(fn).parameters.items()
+                if name != "self"}
+
+    client = _make_openai_stub().OpenAI("sk-fake", "http://127.0.0.1:1/v1")
+    assert surface(client.videos.create) == surface(Videos.create)
+    assert surface(client.videos.retrieve) == surface(Videos.retrieve)
+    assert surface(client.videos.download_content) == surface(Videos.download_content)
+    assert surface(client.post) == surface(openai.OpenAI.post)
 
 
 def test_real_sdk_round_trip_against_fake_server(real_plugin, real_fake_server, tmp_path):
@@ -101,6 +132,90 @@ def test_real_sdk_round_trip_against_fake_server(real_plugin, real_fake_server, 
     assert saved[0].read_bytes() == FAKE_MP4
     # the SDK sent the bearer key on every hop
     assert real_fake_server.content_headers == ["Bearer sk-test-fake"]
+
+
+def test_real_sdk_fl2va_sends_task_and_last_frame_via_extra_body(real_plugin, real_fake_server, tmp_path):
+    """t_048064f7 against the REAL SDK: the shipped SDK takes no top-level
+    extension kwargs (reference_url alone is a TypeError on 2.54.0), so a
+    first+last request must go out with task_type=fl2va, last_frame_url and
+    reference_url as form fields of the one multipart create the SDK emits."""
+    p = real_plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: real_fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    res = p.generate("cat pans to owl", model="MiniMax-H3",
+                     image_url="https://example.org/first.png",
+                     end_image_url="https://example.org/last.png")
+    assert res["success"] is True, res.get("error")
+    assert real_fake_server.create_multipart, "SDK sends the videos create as multipart"
+    _ctype, raw = real_fake_server.create_multipart[-1]
+    assert b'name="task_type"' in raw and b"fl2va" in raw
+    assert b'name="last_frame_url"' in raw and b"https://example.org/last.png" in raw
+    assert b'name="reference_url"' in raw and b"https://example.org/first.png" in raw
+
+
+def _real_v2v_provider(real_plugin, real_fake_server):
+    p = real_plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: real_fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    return p
+
+
+def _multipart_names(raw):
+    import re as _re
+    return {n.decode() for n in _re.findall(rb'\bname="([^"]+)"', raw)}
+
+
+def test_real_http_clip_sends_video_url_and_v2v_as_form_fields(real_plugin, real_fake_server, tmp_path):
+    p = _real_v2v_provider(real_plugin, real_fake_server)
+    res = p.generate("restyle the clip", model="MiniMax-H3",
+                     video_url="https://example.org/in.mp4")
+    assert res["success"] is True, res.get("error")
+    # The real create() forces multipart/form-data even without a file —
+    # the fake server's strict face saw the WHOLE create as multipart.
+    assert real_fake_server.create_multipart, "real create() is always multipart on 2.54.0"
+    assert not real_fake_server.create_calls, "nothing went out as JSON"
+    _ctype, raw = real_fake_server.create_multipart[-1]
+    assert _multipart_names(raw) == {"prompt", "model", "size", "video_url", "task_type"}
+    assert b"https://example.org/in.mp4" in raw and b"V2V" in raw
+    assert b"video_reference" not in raw and b"video_path" not in raw
+
+
+def test_real_data_url_clip_uploads_video_reference_part(real_plugin, real_fake_server, tmp_path):
+    """data: clip, REAL SDK + client.post route: the bytes ride as a FILE
+    part named video_reference (the pinned create_video form declares it),
+    task_type=V2V as a form field, bearer key on the hop."""
+    import base64
+    p = _real_v2v_provider(real_plugin, real_fake_server)
+    res = p.generate("restyle", model="MiniMax-H3",
+                     video_url="data:video/mp4;base64," + base64.b64encode(FAKE_MP4).decode())
+    assert res["success"] is True, res.get("error")
+    _ctype, raw = real_fake_server.create_multipart[-1]
+    names = _multipart_names(raw)
+    assert {"prompt", "model", "task_type", "video_reference"} <= names
+    assert b'name="video_reference"; filename="clip.mp4"' in raw
+    assert b"Content-Type: video/mp4" in raw
+    assert FAKE_MP4 in raw and b"V2V" in raw
+    assert b"video_url" not in raw, "exactly ONE clip field (spec 3)"
+    assert "Bearer sk-test-fake" in real_fake_server.auth_seen, "post() rides client auth"
+
+
+def test_real_local_path_clip_uploads_bytes_never_the_path(real_plugin, real_fake_server, tmp_path):
+    """local path clip, REAL SDK: bytes upload; the Hermes-side path never
+    reaches the wire (video_path means a path ON the serving node)."""
+    clip = tmp_path / "in.mp4"
+    clip.write_bytes(FAKE_MP4)
+    p = _real_v2v_provider(real_plugin, real_fake_server)
+    res = p.generate("restyle", model="MiniMax-H3", video_url=str(clip))
+    assert res["success"] is True, res.get("error")
+    _ctype, raw = real_fake_server.create_multipart[-1]
+    assert b'name="video_reference"; filename="clip.mp4"' in raw
+    assert FAKE_MP4 in raw and b"V2V" in raw
+    assert str(clip).encode() not in raw and b"video_path" not in raw
+    # lifecycle: the cast Video from client.post polled to terminal through
+    # the SDK retrieve, and the content download used the bearer key.
+    assert real_fake_server.content_headers == ["Bearer sk-test-fake"]
+    from pathlib import Path
+    assert list(Path(tmp_path, "cache", "generated", "videos").glob("openai_compat_*.mp4"))
 
 
 def test_real_sdk_relative_url_download_uses_core_save_url(real_plugin, real_fake_server, tmp_path):

@@ -108,6 +108,12 @@ class FrameDecoder:
     def __init__(self, max_payload: int = MAX_PAYLOAD):
         self._buf = bytearray()
         self.max_payload = max_payload
+        # AUDIT t_f19ac9c9 B: message reassembly state lives on the decoder,
+        # not in one iter_frames() call, so a fragmented message may span
+        # several recv() feeds (routes_ws._drain_socket re-enters
+        # iter_frames per read and reuses only this object).
+        self.curr_opcode: Optional[int] = None
+        self.curr: bytearray = bytearray()
 
     def feed(self, data: bytes) -> Iterator[tuple[int, bytes, bool]]:
         """Consume ``data``; yield completed ``(opcode, payload, fin)`` frames."""
@@ -180,32 +186,44 @@ def iter_frames(decoder: FrameDecoder, data: bytes
     to answer pings (RFC 6455 §5.5.2) and complete the close handshake.
 
     TEXT/BINARY fragments are reassembled across CONTINUATION frames; control
-    frames may be interleaved anywhere (RFC 6455 §5.4).
-    """
-    curr_opcode: Optional[int] = None
-    curr: bytearray = bytearray()
+    frames may be interleaved anywhere (RFC 6455 §5.4). The reassembly state
+    lives on ``decoder``, so a caller that feeds one ``recv()`` at a time may
+    call this generator anew per read and still finish a message that began
+    on an earlier read (AUDIT t_f19ac9c9 B).
 
+    A reassembled message may not exceed ``decoder.max_payload`` — the fence
+    is checked against the reassembled TOTAL, not just each frame
+    (AUDIT t_f19ac9c9 D).
+    """
     for opcode, payload, fin in decoder.feed(data):
         if opcode in (OP_PING, OP_PONG, OP_CLOSE):
             yield opcode, payload
             continue
         if opcode in (OP_TEXT, OP_BINARY):
-            if curr_opcode is not None:
+            if decoder.curr_opcode is not None:
                 raise WSProtocolError("new data frame while fragment in progress")
             if fin:
+                if len(payload) > decoder.max_payload:
+                    raise WSProtocolError(
+                        f"message {len(payload)} exceeds max")
                 yield opcode, payload
             else:
-                curr_opcode = opcode
-                curr = bytearray(payload)
+                decoder.curr_opcode = opcode
+                decoder.curr = bytearray(payload)
             continue
         if opcode == OP_CONTINUATION:
-            if curr_opcode is None:
+            if decoder.curr_opcode is None:
                 raise WSProtocolError("continuation frame without a data frame")
-            curr.extend(payload)
+            decoder.curr.extend(payload)
+            # AUDIT t_f19ac9c9 D: the per-frame check is trivially defeated
+            # by chunking — only the reassembled TOTAL is the message.
+            if len(decoder.curr) > decoder.max_payload:
+                raise WSProtocolError(
+                    f"reassembled message {len(decoder.curr)} exceeds max")
             if fin:
-                yield curr_opcode, bytes(curr)
-                curr_opcode = None
-                curr = bytearray()
+                yield decoder.curr_opcode, bytes(decoder.curr)
+                decoder.curr_opcode = None
+                decoder.curr = bytearray()
             continue
         raise WSProtocolError(f"reserved opcode 0x{opcode:x}")
 

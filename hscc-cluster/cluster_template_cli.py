@@ -35,7 +35,7 @@ def cmd_cluster_template(args):
                 "status": "Show which template is currently applied",
                 "validate <name>": "Preflight-check a template (is it deployable?)",
                 "preview <name>": "Preview what applying a template would change",
-                "apply <name> [--confirm] [--force-recreate]": "Apply a cluster template (use --confirm to execute; --force-recreate to stop+rerun units so changed serve flags reach vLLM)",
+                "apply <name> [--confirm] [--force-recreate] [--force-caps]": "Apply a cluster template (use --confirm to execute; --force-recreate to stop+rerun units so changed serve flags reach vLLM; --force-caps to write the template's kanban caps over an existing root pair — without it an existing pair is kept)",
             },
         }
 
@@ -82,11 +82,13 @@ def cmd_cluster_template(args):
     elif subcmd == "apply":
         if len(args) < 2:
             return {"error": "Missing template name",
-                    "usage": "cluster-template apply <name> [--confirm] [--force-recreate]"}
+                    "usage": "cluster-template apply <name> [--confirm] [--force-recreate] [--force-caps]"}
         confirm = "--confirm" in args
         recreate = ("--force-recreate" in args) or ("--recreate-on-change" in args)
+        force_caps = "--force-caps" in args
         try:
-            return apply_template(args[1], confirm=confirm, recreate=recreate)
+            return apply_template(args[1], confirm=confirm, recreate=recreate,
+                                  force_caps=force_caps)
         except FileNotFoundError as e:
             return {"error": str(e)}
 

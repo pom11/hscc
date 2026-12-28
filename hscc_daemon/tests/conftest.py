@@ -108,6 +108,36 @@ def spawn_guard():
 
 
 @pytest.fixture(autouse=True)
+def _release_rotating_logs(tmp_path):
+    """Return every rotating-log fd this test opened under its own tmp_path.
+
+    WHY (t_98451317). ``daemon_ops._get_logger`` caches one
+    Logger/handler pair per ABSOLUTE log path, and each pair is pinned
+    three ways (registry dict, Logger.handler list, logging's own
+    manager). Nothing used to release them, so every tmp log path a test
+    opened stayed open for the whole leg — 234 of 243 fds at the leg's
+    end (t_f6db88e9), growing with test count.
+
+    Scope is deliberately narrow: only registry entries whose path lives
+    under THIS test's tmp_path are released, never a global clear. Real
+    long-lived paths (~/.hscc/daemon.log for a non-hermetic process) are
+    not a fixture's to close; a test's tmp dir going away IS. The release
+    helper itself lives in the module (daemon_ops.release_rotating) so
+    non-test callers get the same lifecycle, and
+    ``test_rotating_release_surface_law.py`` fails this leg if the hook
+    here is removed.
+    """
+    yield
+    from hscc_daemon import daemon_ops
+    root = os.path.abspath(str(tmp_path))
+    with daemon_ops._handlers_lock:
+        stale = [p for p in daemon_ops._handlers
+                 if p == root or p.startswith(root + os.sep)]
+    for path in stale:
+        daemon_ops.release_rotating(path)
+
+
+@pytest.fixture(autouse=True)
 def _spawn_guard_live():
     """Install the spawn guard for every test on THIS leg.
 
@@ -125,11 +155,69 @@ def _spawn_guard_live():
         _unguard()
 # --- end RT-10 spawn guard --------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# RT-10's kanban twin: the hermetic-seal autouse (root conftest _kanban_seal)
+# re-installed on THIS leg for the SAME reason as the spawn guard above —
+# the shadowing that lost RT-10 loses the seal identically, and the
+# install/unguard pair is symmetric and idempotent (kanban_seal.install
+# returns its own undo; stacking two is stacking two spawn guards).
+# ---------------------------------------------------------------------------
+
+_KANBAN_SEAL_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))),
+    "kanban_seal.py")
+
+
+def _load_kanban_seal():
+    """Repo-root ``kanban_seal.py`` under the SHARED sys.modules key —
+    the root conftest's own recipe; two loads would mean two
+    ``KanbanLiveRootRefusal`` classes and a pin's ``pytest.raises`` would
+    miss the raised one."""
+    if "hscc_kanban_seal" not in sys.modules:
+        _spec = _spawn_guard_ilu.spec_from_file_location(
+            "hscc_kanban_seal", _KANBAN_SEAL_PATH)
+        if _spec is None or _spec.loader is None:
+            raise ImportError(f"kanban_seal.py not loadable at {_KANBAN_SEAL_PATH}")
+        _mod = _spawn_guard_ilu.module_from_spec(_spec)
+        sys.modules["hscc_kanban_seal"] = _mod      # first, for self-imports
+        _spec.loader.exec_module(_mod)
+    return sys.modules["hscc_kanban_seal"]
+
+
+@pytest.fixture(autouse=True)
+def _kanban_seal_live():
+    """Seal the two real kanban create doors for every test on THIS leg."""
+    _unguard = _load_kanban_seal().install()
+    try:
+        yield
+    finally:
+        _unguard()
+# --- end kanban seal --------------------------------------------------------
+
 
 @pytest.fixture(autouse=True)
 def _fence_sparkrun_argv(monkeypatch):
     """Block any test that would exec the operator's real sparkrun CLI."""
     _sparkrun_fence.install(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_nas_ping(monkeypatch):
+    """Default-stub the NAS timeout-classifier ping (health._host_answers_ping).
+
+    The seam is consulted ONLY when a NAS probe hits its timeout, and a real
+    exec would put ICMP against the operator's NAS host inside the suite.
+    The default is NEUTRAL — None, 'never told' — which reproduces the
+    PRE-change timeout semantics exactly (a bare unnamed timeout, neither
+    'nas-down' nor a wedge, no latch); a default of False would instead
+    silently name every forgetful future timeout test 'nas-down'. A test
+    that wants a named face installs its own answer (a test-body
+    monkeypatch overrides this autouse), per the hscc-daemon-ambient-seam-
+    stub rule.
+    """
+    from hscc_daemon import health
+    monkeypatch.setattr(health, "_host_answers_ping", lambda: None)
+    assert health._host_answers_ping() is None, "NAS ping seal did not stick"
 
 
 _fence_reported = set()
@@ -1104,6 +1192,21 @@ class _FakeSubprocess:
         ))
 
 
+@pytest.fixture(autouse=True)
+def _sealed_memori_db(tmp_path, monkeypatch):
+    """Pin the memori store to a path that never exists (t_d1276904).
+
+    ``memory_capture.resolve_db`` reads ``HSCC_MEMORI_DB_PATH`` at CALL time;
+    unsealed, a cmd_status test on the operator's own box would resolve the
+    LIVE ``~/.hermes/memori_byodb.db``, print the memory-capture line, and
+    break the status byte-comparison pins — the exact environment-flakiness
+    class the twin-scan ``_SCAN_OVERRIDE`` pin exists for. Tests that want a
+    store set the env var themselves to a seeded tmp_path db.
+    """
+    monkeypatch.setenv("HSCC_MEMORI_DB_PATH",
+                       str(tmp_path / "memori-sealed-absent.db"))
+
+
 @pytest.fixture
 def tmp_hfcc_dir(tmp_path):
     """Return a path to use as HSCC_DIR / state dir for a single test."""
@@ -1134,6 +1237,10 @@ def _isolated_dgx_verdict():
         mod = sys.modules.get("hscc_daemon.health")
         if mod is not None:
             mod.reset_dgx_verdict()
+            # Same law for the 2.23.0 stuck-clock rings: per-GPU sample
+            # history is module-global, so a test that ran check_dgx would
+            # otherwise hand its streak to the next test's tick.
+            mod.reset_gpu_clock_state()
 
     _reset()
     yield

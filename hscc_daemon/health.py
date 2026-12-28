@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import datetime
@@ -60,6 +61,150 @@ NAS_MOUNT = os.environ.get(
 # _run_bounded). Env-overridable; default 5s. A timeout reports ok=False, never
 # hangs the daemon thread and never surfaces stale figures as NAS data.
 NAS_PROBE_TIMEOUT = float(os.environ.get("HSCC_NAS_PROBE_TIMEOUT", "5"))
+
+# NFS CLIENT wedge verdicts + backoff (t_0d151a98). An NFSv4 CLIENT wedge on
+# this host blocks open()/opendir of every path under the mount IN EVERY
+# PROCESS while the host itself still answers ICMP and nfsstat shows the OPEN
+# never reaching the wire (measured, t_e25da8f9). A probe timeout is therefore
+# TWO different conditions, named distinctly so they are actionable:
+#   nfs-client-wedge -> host answers ping; only a remount on THIS host heals it
+#   nas-down         -> host does not answer ping; network/host outage
+# Once a wedge is latched the check does NOT re-probe per tick — every probe
+# attempt on a wedge abandons a daemon thread (the 22:23/22:38 accumulation
+# class) — it re-publishes the named verdict until the re-probe window (which
+# doubles per re-detected wedge, capped) expires. In-memory like every other
+# latch here: a daemon restart may re-attempt immediately.
+NAS_PING_TIMEOUT = float(os.environ.get("HSCC_NAS_PING_TIMEOUT", "2"))
+NAS_WEDGE_BACKOFF_INITIAL = float(
+    os.environ.get("HSCC_NAS_WEDGE_BACKOFF", "60"))
+NAS_WEDGE_BACKOFF_MAX = 900.0
+
+# The one latch state. reset_nas_wedge_state() is the test seam; the daemon
+# simply mutates these fields (module-level rebinding would not survive a
+# test's reference).
+NAS_WEDGE_STATE = {
+    "since": None,            # monotonic ts of the last wedge detection
+    "next_probe_at": 0.0,     # re-probe is refused before this instant
+    "backoff_seconds": 0.0,   # window applied by the LAST detection (pinned)
+}
+
+# Timeout verdict names (stream `details.verdict` — machine-readable; the
+# human message always embeds the same name).
+_NFS_VERDICT_WEDGE = "nfs-client-wedge"
+_NFS_VERDICT_DOWN = "nas-down"
+_NFS_VERDICT_UNKNOWN_TIMEOUT = "probe-timeout"   # host unresolvable: no claim
+
+
+def _nas_now():
+    """Clock seam for the wedge backoff window (a test injects a fixed one)."""
+    return time.monotonic()
+
+
+def reset_nas_wedge_state():
+    """Clear the NFS wedge latch (in-memory)."""
+    NAS_WEDGE_STATE["since"] = None
+    NAS_WEDGE_STATE["next_probe_at"] = 0.0
+    NAS_WEDGE_STATE["backoff_seconds"] = 0.0
+
+
+def _host_answers_ping():
+    """Is the NAS HOST reachable at all — ICMP only, never the mount path.
+
+    Decides which timeout we have: a wedge (host answers) vs. down (it does
+    not). Returns None when the answer is unknown: NAS_HOST is a lazy
+    topology name read via PEP-562 at CALL time (never copied to a module
+    local — see the topology note at the top of this file), and unresolved
+    or still the RFC-5737 documentation placeholder from
+    serving._TOPOLOGY_DEFAULTS is treated as 'never told', mirroring
+    scripts/hscc_nas_watchdog.sh — a placeholder address is never probed and
+    a missing answer is never reported as a failure of the host.
+    """
+    from . import serving as _serving
+    try:
+        host = _serving.NAS_HOST
+    except Exception:
+        return None
+    if not host or host == "192.0.2.20":
+        return None
+    try:
+        r = run_cmd(["ping", "-c", "1", "-t", str(int(NAS_PING_TIMEOUT)), host],
+                    timeout=NAS_PING_TIMEOUT + 1)
+    except Exception:
+        # The exec itself died (e.g. missing binary) — that is "could not
+        # ask", not a statement about the host: the same unclassified
+        # posture as an unresolved host. It must never propagate —
+        # check_nas has no catch on this timeout path.
+        return None
+    # Answer from the exit code, exactly like scripts/hscc_nas_watchdog.sh
+    # (`if ! /sbin/ping -c 1 -t 2 …`): `ping -c 1` exits 0 IFF a reply came
+    # back, on every platform, whatever its summary line prints. The old
+    # parse keyed on the GNU string " 0% packet loss"; the macOS ping this
+    # classifier exists for prints "0.0% packet loss", so a host that
+    # ANSWERED read as down and the wedge was never named (PR 1078 F1).
+    return bool(r.get("ok"))
+
+
+def _nas_timeout_verdict(which):
+    """Classify a bounded-probe timeout: wedge / down / unclassified.
+
+    `which` names the gated probe for the log line. The ping is asked only
+    on a timeout — a healthy or plainly-failed check never execs it — and a
+    wedge is claimed ONLY when the host audibly answers, because
+    'cold-opendir-exceeds-budget while the host still answers ping' is the
+    whole definition of the client wedge.
+    """
+    answers = _host_answers_ping()
+    if answers is True:
+        _nas_wedge_latched(now=_nas_now(), record=True)   # refresh latch state
+        message = (
+            f"{NAS_MOUNT} probe timed out after {NAS_PROBE_TIMEOUT:g}s "
+            f"({which}) while the NAS host still answers ping — "
+            "nfs-client-wedge (remount needed); next re-probe in "
+            f"{NAS_WEDGE_STATE['backoff_seconds']:g}s"
+        )
+        return _NFS_VERDICT_WEDGE, message
+    if answers is False:
+        message = (
+            f"{NAS_MOUNT} probe timed out after {NAS_PROBE_TIMEOUT:g}s "
+            f"({which}) and the NAS host does not answer ping — nas-down"
+        )
+        return _NFS_VERDICT_DOWN, message
+    # Host unresolvable: keep the PRE-change outcome — a bare timeout, no
+    # named cause, no latch (the wedge claim requires a ping answer).
+    message = (
+        f"{NAS_MOUNT} probe timed out after {NAS_PROBE_TIMEOUT:g}s "
+        f"({which}) — NAS host unresolved, cannot say which host is down"
+    )
+    return _NFS_VERDICT_UNKNOWN_TIMEOUT, message
+
+
+def _nas_wedge_latched(now=None, record=False):
+    """Wedge-latch gate for one tick. Returns None when the probe ladder may
+    run, else (message, seconds_until_next_probe) for the latched verdict.
+
+    record=True records a FRESH wedge detection: the window doubles per
+    re-detected wedge (60 -> 120 -> ... capped at NAS_WEDGE_BACKOFF_MAX), so
+    a wedge that will not heal costs O(log t) probe threads, not one per
+    tick. THIS IS THE ONLY FS-touching code path of a latched NAS check:
+    when it returns latched, the caller must run NO probe, NO ping and NO
+    mount-table read — only write_state with the returned text.
+    """
+    if now is None:
+        now = _nas_now()
+    if NAS_WEDGE_STATE["since"] is not None and now < NAS_WEDGE_STATE["next_probe_at"]:
+        wait = NAS_WEDGE_STATE["next_probe_at"] - now
+        return (f"{NAS_MOUNT} nfs-client-wedge (remount needed) — latched, "
+                f"re-probing in {wait:.0f}s"), wait
+    if record:
+        backoff = NAS_WEDGE_STATE["backoff_seconds"]
+        if NAS_WEDGE_STATE["since"] is None or backoff <= 0:
+            backoff = NAS_WEDGE_BACKOFF_INITIAL
+        else:
+            backoff = min(backoff * 2, NAS_WEDGE_BACKOFF_MAX)
+        NAS_WEDGE_STATE["since"] = now
+        NAS_WEDGE_STATE["next_probe_at"] = now + backoff
+        NAS_WEDGE_STATE["backoff_seconds"] = backoff
+    return None
 
 # ── Worker auto-heal (WD1) ─────────────────────────────────────────────────
 # A worker unit that stays DOWN across WORKER_AUTOHEAL_DEBOUNCE CONSECUTIVE
@@ -626,7 +771,10 @@ def _workloads_from_cluster_status(data):
         meta = entry.get("meta") or {}
         recipe = meta.get("recipe") or ""
         host = entry.get("host", "?")
-        cid = entry.get("cluster_id", "?")
+        # sparkrun 0.4.2 renamed the solo id to workload_id (fork bba61557);
+        # accept both spellings like node_pause_exec.py:184 so the rename
+        # cannot silently make every standalone workload anonymous.
+        cid = entry.get("workload_id") or entry.get("cluster_id") or "?"
         name = f"{recipe} ({host})" if recipe else f"{cid} ({host})"
         workloads.append({"name": name, "container": cid})
     return workloads
@@ -768,6 +916,147 @@ def reset_dgx_verdict():
         _DGX_VERDICT = None
 
 
+# ── stuck-GPU-clock detection (2.23.0, READ-ONLY) ────────────────────────────
+# Reviewer law: a stuck GPU draws about 10 W — NOT full power — while its
+# clock never climbs (the 2026-12-24 incident measured 12 W at 513 MHz and
+# 14 W at 800 MHz, where a healthy part runs ~2180 MHz at 28-45 W under
+# load). The LOW draw beside a busy utilisation is the wedge signature; the
+# honest trigger is a window of consecutive samples that are ALL busy
+# (utilisation >= 80 %) yet whose MEDIAN clock sits under 1000 MHz — a busy
+# GPU idling its clock low is not idle behaviour, it is a stuck clock.
+# SAMPLES COME FROM THE COLLECTOR, never a second ssh loop: the
+# metrics_history sampler (ONE long-running `sparkrun cluster monitor
+# --json` child, per-node gpu_util_pct + gpu_clock_mhz, zero new ssh per
+# tick) is the fleet's only sanctioned per-node reading — a second poller
+# would give the fleet two disagreeing views of one sample (that module's
+# own header law). EVERY node of the cluster is sampled this way: the node
+# stuck in the incident was a WORKER, and a primary-only read sat silent
+# through it.
+# This block is detection and nothing else: its entire side-effect surface
+# is ONE WARN log line per stuck node (once per lit edge, node NAMED) and
+# ONE additive details key on the dgx stream. It never reboots, never
+# restarts, never auto-actions — a reboot does not fix this, which is
+# exactly what the WARN tells the operator.
+
+#: Median-clock floor (MHz). Strict `<`: a median of exactly 1000 is healthy.
+STUCK_GPU_CLOCK_MEDIAN_MHZ = 1000
+#: Utilisation floor (%) — a low clock below this is just an idle GPU.
+STUCK_GPU_CLOCK_UTIL_PCT = 80.0
+#: Consecutive samples required before the rule may fire. 2-of-3 never fires.
+STUCK_GPU_CLOCK_WINDOW = 3
+#: WARN text, verbatim per the reviewer (2.23.0). Do not reword, do not
+#: "improve" the grammar — it is a fingerprint an operator greps for.
+STUCK_GPU_CLOCK_WARN = "full power drain needed, a reboot does not help"
+
+#: Per-NODE ring of recent samples {node: [{"clock_mhz", "util_pct"}]},
+#: each trimmed to STUCK_GPU_CLOCK_WINDOW. A node that did not report is
+#: kept as a None-valued sample: no evidence breaks a streak, fail-closed
+#: to silence.
+_GPU_CLOCK_SAMPLES: dict = {}
+#: Nodes currently in the WARNed state; a WARN prints only on the rising
+#: edge, so a persistently stuck node does not reprint every 60 s tick.
+_STUCK_CLOCK_LIT: set = set()
+_GPU_CLOCK_LOCK = threading.Lock()
+
+
+def detect_stuck_gpu_clock(samples, median_floor_mhz=STUCK_GPU_CLOCK_MEDIAN_MHZ,
+                           util_floor_pct=STUCK_GPU_CLOCK_UTIL_PCT,
+                           window=STUCK_GPU_CLOCK_WINDOW):
+    """True when the LAST `window` samples form a stuck-GPU-clock window:
+    every sample carries utilisation >= `util_floor_pct` AND the median
+    clock is strictly < `median_floor_mhz`.
+
+    Pure and READ-ONLY — no I/O, no action, nothing to auto-fire. Any
+    None/unparseable value inside the window means "no evidence" and
+    answers False; fewer than `window` samples answers False. The median
+    is deliberately tolerant of ONE high-clock outlier (a stuck GPU can
+    glitch one sample high) but two samples at/above the floor push the
+    median up and mean the GPU genuinely ramped."""
+    if not samples or len(samples) < window:
+        return False
+    clocks = []
+    for smp in list(samples)[-window:]:
+        clock = smp.get("clock_mhz")
+        util = smp.get("util_pct")
+        if clock is None or util is None:
+            return False
+        if util < util_floor_pct:
+            return False
+        clocks.append(clock)
+    return statistics.median(clocks) < median_floor_mhz
+
+
+def _collector_node_samples():
+    """The newest per-node (clock, utilisation) reading of the ONE
+    throughput collector, as ``{node: {"clock_mhz", "util_pct"}}``.
+
+    The collector is the metrics_history sampler — ONE ``sparkrun cluster
+    monitor --json`` child whose open ssh channels already carry every
+    node's CSV row, so reading its tier-0 ring costs zero new ssh. Read it
+    through ``resident_recorder()``, the sanctioned "is this process
+    sampling?" seam: ``get_sampler()`` CONSTRUCTS on first use and would
+    spawn the child from a health tick (that function's own docstring
+    law). No recorder and an empty ring both mean "no evidence" here and
+    fail closed to silence."""
+    from . import metrics_history
+    recorder = metrics_history.resident_recorder()
+    if recorder is None:
+        return {}
+    points = recorder.tier0_points()
+    if not points:
+        return {}
+    out = {}
+    for node, m in (points[-1].get("hosts") or {}).items():
+        out[str(node)] = {"clock_mhz": m.get("gpu_clock_mhz"),
+                          "util_pct": m.get("gpu_util_pct")}
+    return out
+
+
+def _note_gpu_clock_samples(samples):
+    """Append this tick's per-node samples and return the (sorted) nodes
+    whose last window is stuck. Keeps only the last WINDOW samples per
+    node. A node that carried no reading, or dropped out of the
+    collector's newest record entirely, still records a None sample — a
+    lost reading BREAKS the streak rather than silently repeating the
+    last good read."""
+    stuck = []
+    with _GPU_CLOCK_LOCK:
+        for node in sorted(set(samples) | set(_GPU_CLOCK_SAMPLES)):
+            smp = samples.get(node) or {}
+            hist = _GPU_CLOCK_SAMPLES.setdefault(node, [])
+            hist.append({"clock_mhz": smp.get("clock_mhz"),
+                         "util_pct": smp.get("util_pct")})
+            del hist[:-STUCK_GPU_CLOCK_WINDOW]
+            if detect_stuck_gpu_clock(hist):
+                stuck.append(node)
+    return stuck
+
+
+def _report_stuck_gpu_clock(stuck):
+    """WARN on the rising edge, re-arm on recovery — ONE line per node,
+    NAMING the node. The name is the payload: the node stuck in the
+    incident was a worker, and an unnamed line tells the operator nothing
+    they can act on. Logging is the ONLY action — the caller decides what
+    (nothing else) to do with the verdict."""
+    with _GPU_CLOCK_LOCK:
+        if not stuck:
+            _STUCK_CLOCK_LIT.clear()
+            return []
+        fresh = [node for node in stuck if node not in _STUCK_CLOCK_LIT]
+        _STUCK_CLOCK_LIT.update(stuck)
+    for node in fresh:
+        log(f"STUCK GPU CLOCK {node} — {STUCK_GPU_CLOCK_WARN}", "WARN")
+    return fresh
+
+
+def reset_gpu_clock_state():
+    """Forget the sample rings + lit edges (test isolation; nothing in the
+    daemon path calls this — see the autouse reset in tests/conftest.py)."""
+    with _GPU_CLOCK_LOCK:
+        _GPU_CLOCK_SAMPLES.clear()
+        _STUCK_CLOCK_LIT.clear()
+
+
 def check_dgx():
     """DGX check (every 5s): SSH to primary node, check GPU status, sparkrun workloads."""
     log("Running DGX check")
@@ -778,7 +1067,11 @@ def check_dgx():
     results["ssh_reachable"] = ssh_result.get("ok", False)
     results["ssh_error"] = ssh_result.get("output", "")
     
-    # 2. GPU status
+    # 2. GPU status — the gpu inventory only. Utilisation and the SM clock
+    # are deliberately NOT read here: the 2.23.0 stuck-clock rule samples
+    # EVERY node through the ONE collector (2b below), and a second read
+    # of the same physical quantity — even on this one already-paid-for
+    # ssh — is a second view that can disagree with the first.
     gpu_result = ssh_cmd(
         serving.PRIMARY_NODE,
         "nvidia-smi --query-gpu=index,name,memory.total,memory.used,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null",
@@ -803,6 +1096,23 @@ def check_dgx():
     else:
         results["gpu_count"] = 0
         results["gpus"] = []
+
+    # 2b. Stuck-GPU-clock WARN (READ-ONLY, 2.23.0): records this tick's
+    # per-NODE samples — read from the ONE throughput collector, never a
+    # second ssh loop — and on a stuck window adds one additive details
+    # key + one WARN per stuck node, naming the node. Deliberately placed
+    # BEFORE write_state so the stream file and the log describe the same
+    # tick, and deliberately NOT part of `ok`/`publish_ok` below: a stuck
+    # clock is a WARN about a degrading GPU, not a failed read — it must
+    # not flip the stream RED or feed the watchdog's restart/breaker
+    # semantics. Nothing here acts.
+    _stuck_nodes = _note_gpu_clock_samples(_collector_node_samples())
+    if _stuck_nodes:
+        results["stuck_gpu_clock"] = {
+            "nodes": _stuck_nodes,
+            "warn": STUCK_GPU_CLOCK_WARN,
+        }
+    _report_stuck_gpu_clock(_stuck_nodes)
     
     # 3. Sparkrun workloads — with the fail-open CLOSED (t_b543e530). When
     # BOTH status paths are dead (venv python unresolvable AND the legacy
@@ -1540,6 +1850,127 @@ def _proxy_completion_streak_carry(data, streak=None):
     if streak > 0:
         data[PROXY_COMPLETION_STREAK_KEY] = streak
     return data
+
+
+# ── SLOW-under-load: the pre-HUNG load guard (t_8a3f6823) ──────────────────
+#
+# WHY. The HUNG threshold counts completion TIMEOUTS, and a timeout cannot
+# tell "the proxy never answers" from "the fleet is saturated and the proxy
+# queues behind its own backends". Measured 2026-12-24 (reviewer 22:00-22:1x
+# evidence): 19 dispatches against a cap of 10, nodes queued, litellm
+# answered slowly, the daemon read 3 x 10 s as HUNG — and EVERY relaunch
+# killed the calls in flight, deepening the very queue it was meant to cure.
+#
+# THE GUARD. Before the streak may name HUNG, ask the engines themselves:
+# vLLM /metrics `num_requests_running` + `num_requests_waiting` — the SAME
+# busy signal check_engine_wedge trusts, via throughput.fetch_node_metrics
+# (no second Prometheus parser). Requests running or waiting = the fleet is
+# ALIVE and BUSY: never relaunch; the stream carries the NAMED
+# `SLOW-under-load` state, logged ONCE per episode, re-checked every tick.
+# All engines PROVEN idle (0 running + 0 waiting) keeps the HUNG path
+# exactly as it was. Unreadable engines prove nothing and also keep the
+# HUNG path — the guard must never become a mute button for a proxy that
+# truly never answers, so "busy" is claimed only on positive evidence
+# (one busy engine wins; a single unreadable sibling with the rest idle is
+# NO PROOF of an empty fleet and keeps the current path too, logged).
+PROXY_SLOW_UNDER_LOAD_ALARM = "proxy SLOW-under-load"
+#: Key inside the proxy stream state holding the episode record
+#: {"active", "since", "streak", "detail"}. Absent or inactive = no episode.
+#: Same durability rule as the streak itself: the outage class this guards
+#: outlives daemon restarts, and a restart must not re-shout the episode.
+PROXY_SLOW_LOAD_STATE_KEY = "slow_under_load"
+#: Per-node budget for the /metrics read, at CALL time so rigs zero it.
+PROXY_SLOW_LOAD_METRICS_TIMEOUT = float(
+    os.environ.get("HSCC_PROXY_SLOW_LOAD_METRICS_TIMEOUT", "2"))
+
+
+def _proxy_node_load_signals(serving_data):
+    """Tri-state busy signal for the engines behind the proxy.
+
+    Returns ``{"busy": True | False | None, "detail": str}``:
+      True  — a readable engine reports running + waiting > 0
+      False — at least one engine readable and EVERY readable one reports
+              0 running + 0 waiting, none unreadable
+      None  — nothing readable, or a mix of idle and unreadable (no proof
+              either way)
+    Never raises: an unreachable engine is an unreadable signal, not a
+    fault — by the time this runs the completion probe is the fault
+    evidence, and a slow /metrics may not add a second timeout budget.
+    """
+    from . import throughput
+    units = [u for u in ((serving_data or {}).get("units") or [])
+             if isinstance(u, dict) and (u.get("nodes") or [])]
+    seen, busy_hp, idle_hp, unknown_hp = set(), [], [], []
+    for u in units:
+        node = (u.get("nodes") or ["?"])[0]
+        port = u.get("port")
+        hp = f"{node}:{port}"
+        if hp in seen:
+            continue
+        seen.add(hp)
+        m = throughput.fetch_node_metrics(
+            f"http://{node}:{port}/metrics",
+            timeout=PROXY_SLOW_LOAD_METRICS_TIMEOUT)
+        if m is None:
+            unknown_hp.append(hp)
+            continue
+        try:
+            n = int(m.get("running") or 0) + int(m.get("waiting") or 0)
+        except (TypeError, ValueError):
+            unknown_hp.append(hp)
+            continue
+        (busy_hp if n > 0 else idle_hp).append(
+            f"{hp}:{m.get('running', 0)}r/{m.get('waiting', 0)}w")
+    if busy_hp:
+        return {"busy": True,
+                "detail": "engines with work in flight: "
+                          + ", ".join(busy_hp)
+                          + (f"; idle: {', '.join(idle_hp)}" if idle_hp else "")
+                          + (f"; unreadable: {', '.join(unknown_hp)}"
+                             if unknown_hp else "")}
+    if unknown_hp:
+        return {"busy": None,
+                "detail": "no engine reported work in flight but "
+                          f"{len(unknown_hp)} unreadable: "
+                          + ", ".join(unknown_hp)
+                          + (f" (idle: {', '.join(idle_hp)})" if idle_hp else "")}
+    if seen:
+        return {"busy": False,
+                "detail": f"all {len(seen)} engine(s) idle (0 running + 0 "
+                          "waiting)"
+                          + (f": {', '.join(idle_hp)}" if idle_hp else "")}
+    return {"busy": None, "detail": "no serving units configured to ask"}
+
+
+def _proxy_slow_under_load_prev_active():
+    """True when the LAST written proxy row carries an open episode."""
+    from .state import read_state
+    prev = read_state("proxy")
+    rec = prev.get(PROXY_SLOW_LOAD_STATE_KEY) if isinstance(prev, dict) else None
+    return isinstance(rec, dict) and bool(rec.get("active"))
+
+
+def _proxy_slow_under_load_note(streak, detail):
+    """Open (or carry) a slow-under-load episode; log it ONCE per episode.
+
+    Returns the state record to write onto this tick's healthy row. The
+    `since` stamp is carried from the open episode so an audit can measure
+    its length across ticks and daemon restarts (same durability rule as
+    the timeout streak itself).
+    """
+    from .state import read_state
+    prev = read_state("proxy")
+    prev_rec = prev.get(PROXY_SLOW_LOAD_STATE_KEY) if isinstance(prev, dict) else None
+    since = (prev_rec or {}).get("since") if isinstance(prev_rec, dict) else None
+    if not (isinstance(prev_rec, dict) and prev_rec.get("active")):
+        log(f"{PROXY_SLOW_UNDER_LOAD_ALARM} — {streak} consecutive completion "
+            f"timeouts through :{PROXY_PORT} while engines still report work "
+            f"in flight ({detail}). The proxy is ALIVE and BUSY, not HUNG: a "
+            "relaunch would kill the calls in flight and deepen the queue it "
+            "was meant to cure. No relaunch — re-checked every tick until the "
+            "engines drain.", "WARN")
+    return {"active": True, "since": since or now_iso(), "streak": streak,
+            "detail": detail}
 
 
 # ── TCC proxy blackout (t_15be1560, 4th sighting of the class) ──────────────
@@ -4275,6 +4706,9 @@ def check_proxy(pause_directory=None):
     # :func:`_proxy_completion_streak_carry`).
     completion_streak = None
     hung = False
+    # Set only on a suppressed (busy) threshold tick — the episode record
+    # written onto this tick's healthy row (t_8a3f6823).
+    slow_under_load = None
     if healthy:
         completion = _proxy_completion_probe(
             model=_proxy_completion_model(expected, probe.get("models")),
@@ -4292,14 +4726,44 @@ def check_proxy(pause_directory=None):
                 f"{PROXY_COMPLETION_HUNG_STREAK}): {completion_detail}",
                 "WARN")
             if completion_streak >= PROXY_COMPLETION_HUNG_STREAK:
-                # (PIN e) N consecutive never-answers is no longer SLOW.
-                # The verdict is the NAMED HUNG — never TCC: a timeout
-                # produced no denial, and the repair it needs is
-                # stop->clear->start, taken in the repair branch below.
-                hung = True
-                completion_ok = False
-                completion_detail = _proxy_completion_hung_detail(
-                    completion_streak)
+                # (t_8a3f6823) SLOW ≠ HUNG under load: a timeout streak
+                # cannot tell a never-answer from a proxy queueing behind
+                # saturated engines — and relaunching the busy shape kills
+                # the calls in flight, the 2026-12-24 incident class.
+                # Consult the engines' own running/waiting counters FIRST;
+                # only a fleet with NO proven work in flight may be named
+                # HUNG below.
+                load = _proxy_node_load_signals(serving_data)
+                if load["busy"] is True:
+                    # Alive and busy: the tick stays green, the episode is
+                    # NAMED once, the streak keeps counting, and every
+                    # later tick re-asks — suppression is load-scoped,
+                    # never permanent.
+                    slow_under_load = _proxy_slow_under_load_note(
+                        completion_streak, load["detail"])
+                else:
+                    if load["busy"] is False:
+                        # Proven-empty fleet: the never-answer stands. Name
+                        # the episode end when one was open, so the log
+                        # reads busy -> drained -> HUNG, not a silent flip.
+                        if _proxy_slow_under_load_prev_active():
+                            log(f"{PROXY_SLOW_UNDER_LOAD_ALARM} episode "
+                                f"ended — engines drained ({load['detail']}); "
+                                f"the completion still never answers, so the "
+                                f"verdict is {PROXY_HUNG_ALARM}.", "WARN")
+                    elif not _proxy_slow_under_load_prev_active():
+                        log(f"{PROXY_HUNG_ALARM} guard: no engine load signal "
+                            f"readable ({load['detail']}) — nothing proves "
+                            "work in flight, the timeout streak stands as "
+                            "HUNG.", "WARN")
+                    # (PIN e) N consecutive never-answers is no longer SLOW.
+                    # The verdict is the NAMED HUNG — never TCC: a timeout
+                    # produced no denial, and the repair it needs is
+                    # stop->clear->start, taken in the repair branch below.
+                    hung = True
+                    completion_ok = False
+                    completion_detail = _proxy_completion_hung_detail(
+                        completion_streak)
         elif completion.get("skipped"):
             # "could not ask" is neither a timeout nor an answer — the
             # count rides through unchanged, same no-evidence rule as
@@ -4342,7 +4806,7 @@ def check_proxy(pause_directory=None):
     # are the check's own values and the return value below is untouched by it.
     verdict_block = _proxy_verdict_tick(healthy, reason)
     if healthy:
-        write_state("proxy", _proxy_completion_streak_carry({
+        healthy_row = {
             "ok": True, "port": PROXY_PORT,
             "last_check": now_iso(), "message": reason,
             "router_drift": drift["detail"],
@@ -4351,8 +4815,16 @@ def check_proxy(pause_directory=None):
             PROXY_VERDICT_STATE_KEY: verdict_block,
             "completion_ok": completion_ok,
             "completion": completion_detail,
-            "models": sorted(probe.get("models") or [])},
-            completion_streak))
+            "models": sorted(probe.get("models") or [])}
+        if slow_under_load is not None:
+            # The NAMED state on the durable row (t_8a3f6823): the row
+            # reads ok=True WITH the reason the guard is holding — a
+            # reader (CLI, verify row, audit) sees SLOW-under-load without
+            # re-deriving it. A non-timeout answer rebuilds this row fresh,
+            # so an episode record never outlives the streak it names.
+            healthy_row[PROXY_SLOW_LOAD_STATE_KEY] = slow_under_load
+        write_state("proxy", _proxy_completion_streak_carry(
+            healthy_row, completion_streak))
         if drift["warn"]:
             log(f"proxy router drift ({drift['detail']})", "WARN")
         return True
@@ -5240,23 +5712,48 @@ def check_heartbeat():
 
 
 def check_nas():
-    """NAS check (every 30s): verify the local NAS path is a REAL NFS mount.
+    """NAS check: verify the local NAS path is a REAL, responsive NFS mount.
 
     Fix for a silent-failure bug: the old check reported ok=true whenever the
     directory existed, so a bare local directory left behind after the NFS
     export/mount was lost looked perfectly healthy — and `df` on an unmounted
     path silently resolved to the LOCAL boot disk, reporting local figures as
-    NAS figures. The new check requires the path to actually be in the OS mount
+    NAS figures. The check requires the path to actually be in the OS mount
     table and/or to sit on a different device than its parent, NEVER reports
     local disk figures as NAS figures when unmounted, and bounds every
     filesystem probe in a timeout so a wedged (stale-handle) NFS mount cannot
     hang the daemon thread.
+
+    A probe TIMEOUT is classified by verdict (t_0d151a98), because one
+    timeout string covered two different failures: with the NAS host still
+    answering ping it is an NFS CLIENT wedge on this machine —
+    'nfs-client-wedge (remount needed)', healed only by a remount — and
+    without a ping answer it is 'nas-down'. A latched wedge re-publishes its
+    named verdict without touching the filesystem, the ping, or a probe
+    thread until the (doubling, capped) re-probe window expires.
+
+    Every probe below is STAT-family only (see _probe_mount): an OPEN of any
+    kind is precisely what never returns on a wedged client, so the verdict
+    path must never open a file or directory.
     """
     log("Running NAS check")
     results = {"local_mount": NAS_MOUNT}
 
+    # Wedge latch: a known wedge answers the tick from the latch alone. NO
+    # probe thread, NO ping, NO mount-table read on this path — that is the
+    # whole point (every probe attempt on a wedge mints an abandoned
+    # thread; the 22:23/22:38 class).
+    latched = _nas_wedge_latched()
+    if latched is not None:
+        message, next_in = latched
+        results["verdict"] = _NFS_VERDICT_WEDGE
+        results["message"] = message
+        results["next_probe_in_seconds"] = round(next_in)
+        _write_nas(False, results)
+        return False
+
     # The path must at least exist on disk. (Existence alone is NOT enough —
-    # a bare directory satisfies it — but if it does not exist at all, we're
+    # a bare local directory satisfies it — but if it does not exist at all, we're
     # done immediately.) These stat()-backed calls run INSIDE _run_bounded: on
     # a wedged (stale-handle) NFS mount even os.path.exists can block
     # indefinitely, and left unbounded they would freeze the daemon's periodic
@@ -5265,16 +5762,15 @@ def check_nas():
     # gate at the top of this check was the one fs-probe left unguarded.
     done, existence = _run_bounded(_probe_exists, NAS_PROBE_TIMEOUT, NAS_MOUNT)
     if not done:
-        results["message"] = (
-            f"NAS existence probe timed out after {NAS_PROBE_TIMEOUT:g}s — "
-            "stale/wedged mount?"
-        )
+        verdict, results["message"] = _nas_timeout_verdict("existence gate")
+        results["verdict"] = verdict
         _write_nas(False, results)
         return False
     exists, is_dir = existence
     results["mount_exists"] = exists
     results["is_dir"] = is_dir
     if not exists:
+        results["verdict"] = "mount-missing"
         results["message"] = f"{NAS_MOUNT} missing (NAS not mounted)"
         _write_nas(False, results)
         return False
@@ -5293,10 +5789,8 @@ def check_nas():
     # surfaces NO figures (never treats a stale read as NAS data).
     done, probe = _run_bounded(_probe_mount, NAS_PROBE_TIMEOUT, NAS_MOUNT)
     if not done:
-        results["message"] = (
-            f"NAS probe timed out after {NAS_PROBE_TIMEOUT:g}s — "
-            "stale/wedged mount?"
-        )
+        verdict, results["message"] = _nas_timeout_verdict("mount probe")
+        results["verdict"] = verdict
         _write_nas(False, results)
         return False
 
@@ -5316,16 +5810,21 @@ def check_nas():
         # Bare local directory where the NFS mount used to be — the silent-
         # failure bug. Do NOT surface the probe's disk figures: in this state
         # `df` resolves to the LOCAL boot disk, which we must not report as NAS.
+        results["verdict"] = "not-mounted"
         results["message"] = (
             f"{NAS_MOUNT} exists but is not an NFS mount (export/mount lost)"
         )
         _write_nas(False, results)
         return False
 
-    # Genuine mount — safe to surface probe figures as NAS figures.
+    # Genuine mount — safe to surface probe figures as NAS figures. A fully
+    # answered check also clears any wedge latch (a remount happened, or the
+    # wedge healed on its own), so the NEXT timeout can latch fresh.
+    reset_nas_wedge_state()
     for _k in ("st_dev", "parent_dev"):
         probe.pop(_k, None)
     results.update(probe)
+    results["verdict"] = "healthy"
 
     # A genuinely-mounted-but-empty NAS is a DIFFERENT (healthy) condition from
     # "not mounted" — it is still a real mount, so ok stays True; we just note
@@ -5481,6 +5980,14 @@ def _probe_mount(path):
     a probe_error note rather than raising. disk_* figures are only surfaced by
     the caller once it has confirmed `path` is a real mount — otherwise `df`
     would resolve to the LOCAL boot disk.
+
+    LAW (t_0d151a98): every read here is STAT-family (stat/statvfs/isdir/
+    isfile) — NOTHING in this probe may OPEN a file or directory (listdir/
+    scandir/open). On an NFSv4 CLIENT wedge the OPEN-family call is exactly
+    the one that never returns — not even on the wire (measured: nfsstat flat
+    during a hung listdir) — while the stat-family keeps answering from the
+    attr cache. A decorative readdir count of the huggingface dir used to sit
+    here; a liveness verdict must never depend on it.
     """
     r = {}
     try:
@@ -5503,10 +6010,6 @@ def _probe_mount(path):
         r["has_huggingface"] = os.path.isdir(os.path.join(path, "huggingface"))
         r["has_hub"] = os.path.isdir(os.path.join(path, "hub"))
         r["has_memori"] = os.path.isfile(os.path.join(path, "hermes_memori_byodb.db"))
-        hf_dir = os.path.join(path, "huggingface")
-        if os.path.isdir(hf_dir):
-            hf_items = [d for d in os.listdir(hf_dir) if not d.startswith(".")]
-            r["huggingface_cached_items"] = len(hf_items)
     except OSError:
         r["probe_error"] = "filesystem probe failed"
     return r

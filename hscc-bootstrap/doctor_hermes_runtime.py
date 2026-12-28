@@ -50,6 +50,17 @@ HERMES_DEP_KEY = "hermes-agent"
 CHECK_NAME_PIN = "hermes runtime pin (pinned tag + carrier patches)"
 CHECK_NAME_MEMORI = "memori SDK in every env (managed installs + runtime venv)"
 CHECK_NAME_PLIST = "gateway plist HSCC env block (caps + memori augment)"
+#: t_2b16f873: the fourth gate over the SAME plist, a different question.
+#: ``gateway plist HSCC env block`` asks whether OUR keys survived; this row
+#: asks whether HERMES will accept the job at all — a worker's
+#: ``connect_gateway`` refuses the whole connect with
+#: ``service_identity_unverified`` while ``HERMES_SUPERVISED_CHILD`` is unset
+#: or the command carries a flag outside the verifier's allow-set (the
+#: restart window is when no ready owner hides it; parent t_dfaa5a75).
+#: DETECT-ONLY by card ruling: the repair belongs to
+#: ``ensure_gateway_plist.py --apply``, never to a doctor pass.
+CHECK_NAME_IDENTITY = ("gateway plist Hermes service identity "
+                       "(supervised child + argv)")
 
 #: The HSCC env keys the bootstrap writes into the gateway plist. Written once,
 #: here; the plist row and any future writer both read this tuple.
@@ -330,28 +341,103 @@ def check_gateway_plist_env(*, plist_path=None,
                       f"gateway plist ({path.name})", "fix": ""}
 
 
-def doctor_check(pin_row=None, memori_row=None, plist_row=None):
+def check_gateway_service_identity(*, plist_path=None,
+                                   _load: Optional[Callable] = None) -> dict:
+    """Would Hermes' service-identity verifier accept the installed gateway
+    job right now? (t_2b16f873, detect-only.)
+
+    The verdict is NOT re-implemented here — it is
+    ``ensure_gateway_plist.check_service_identity``, the same predicate the
+    installer's invariant 4 and the red-first suite run (the
+    doctor-row-registry rule: a verdict re-implemented at the reader drifts
+    from the writer). This row only reads the installed file and names
+    whichever of the two rules is broken — Hermes' own branches report them
+    in opposite order, so an operator who saw one message may well not know
+    the other arm is broken too; this row always names both.
+
+    No gateway job installed is SKIPPED, not red (the ``doctor_supervision``
+    fail-open rule — a row that calls an absent install a failure gets
+    ignored, and the env-block row already owns the 'plist missing' alarm).
+    """
+    name = CHECK_NAME_IDENTITY
+    if plist_path is None and _load is None and doctor_rows.under_pytest():
+        return _refused(name, "plist_path",
+                        "plist_path=<tmp plist> built from a plistlib "
+                        "fixture; a suite must never read the operator's "
+                        "~/Library/LaunchAgents")
+    path = Path(plist_path) if plist_path else Path(gateway_plist_path())
+    load = _load or plistlib.load
+    try:
+        with path.open("rb") as f:
+            data = load(f)
+    except FileNotFoundError:
+        return {"name": name, "ok": True, "fatal": False,
+                "detail": f"skipped — no gateway plist at {path}; nothing "
+                          "installed to be wrong about (the env-block row "
+                          "owns that alarm)", "fix": ""}
+    except Exception as exc:  # unreadable / unparseable — one honest line
+        return {"name": name, "ok": False, "fatal": False,
+                "detail": f"cannot parse {path}: {str(exc)[:80]}",
+                "fix": "Restore the gateway plist (`plutil -lint` it)."}
+    if not isinstance(data, dict):
+        return {"name": name, "ok": False, "fatal": False,
+                "detail": f"{path} is not a property list dict",
+                "fix": "Restore the gateway plist from the last bootstrap."}
+    try:
+        import ensure_gateway_plist as egp
+    except ImportError:
+        return {"name": name, "ok": False, "fatal": False,
+                "detail": "ensure_gateway_plist not importable — the "
+                          "service-identity grammar cannot be checked",
+                "fix": "Deploy the hscc-bootstrap plugin next to the doctor "
+                       "(re-run bootstrap)."}
+    checked = egp.check_service_identity(data)
+    if checked["ok"]:
+        return {"name": name, "ok": True, "fatal": False,
+                "detail": f"{path.name}: {egp.SUPERVISED_CHILD_KEY} set, "
+                          "argv verifier-clean (gateway run + allow-set only)",
+                          "fix": ""}
+    return {"name": name, "ok": False, "fatal": False,
+            "detail": f"SERVICE IDENTITY UNVERIFIED — {path.name}: "
+                      + ", ".join(checked["problems"])
+                      + " (workers die service_identity_unverified whenever "
+                         "no ready gateway owner is attachable — a restart "
+                         "opens that window)",
+            "fix": "Run `python hscc-bootstrap/ensure_gateway_plist.py "
+                   "--apply` (restores both faces: sets "
+                   f"{egp.SUPERVISED_CHILD_KEY}="
+                   f"{egp.SUPERVISED_CHILD_VALUE}, strips the disallowed "
+                   "argv flags), then have the operator reload the job — "
+                   "an edit only reaches the loaded job on reload, and "
+                   "this row never touches launchd."}
+
+
+def doctor_check(pin_row=None, memori_row=None, plist_row=None,
+                 identity_row=None):
     """The registry entry point — :meth:`doctor_rows.build_row` calls exactly
     ``feature.doctor_check(**context)``, and a row forwards ONLY the
     ``row_kwargs`` name it declares (``pin_row`` / ``memori_row`` /
-    ``plist_row``). ``run_doctor`` supplies each name's value as doctor's own
+    ``plist_row`` / ``identity_row``). ``run_doctor`` supplies each name's
+    value as doctor's own
     CHECK_NAME constant, so dispatch keys on an existing constant — no new
     string vocabulary between the two files. Called bare (possible only when
-    no marker and no seam are in sight — a direct human call), runs all three
+    no marker and no seam are in sight — a direct human call), runs all four
     and aggregates.
     """
     dispatch = {
         CHECK_NAME_PIN: check_runtime_pin,
         CHECK_NAME_MEMORI: lambda: check_memori_envs(),
         CHECK_NAME_PLIST: lambda: check_gateway_plist_env(),
+        CHECK_NAME_IDENTITY: lambda: check_gateway_service_identity(),
     }
-    for name in (pin_row, memori_row, plist_row):
+    for name in (pin_row, memori_row, plist_row, identity_row):
         if name is not None:
             return dispatch[name]()
     results = [check_runtime_pin(), check_memori_envs(),
-               check_gateway_plist_env()]
+               check_gateway_plist_env(), check_gateway_service_identity()]
     bad = [r for r in results if not r["ok"]]
-    return {"name": "hermes runtime group (pin + memori envs + gateway plist)",
+    return {"name": ("hermes runtime group (pin + memori envs + gateway "
+                     "plist + service identity)"),
             "ok": not bad, "fatal": False,
             "detail": "; ".join(r["detail"] for r in results),
             "fix": "; ".join(r["fix"] for r in bad) or ""}

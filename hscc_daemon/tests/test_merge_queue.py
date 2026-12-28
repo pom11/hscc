@@ -1361,6 +1361,378 @@ def test_a_real_red_gate_still_drops_the_entry(tmp_path, monkeypatch):
     assert gh.merged == []
 
 
+# ── a red gate's output must SURVIVE the run (t_5655fdfd) ──────────────────
+#
+# Reviewer ask, 2026-12-24. PR #1074's 00:45Z queue gate went red inside the
+# daemon and the log kept exactly one line:
+#
+#   [2026-12-24T00:45:39] [ WARN] merge-queue hscc: PR #1074 gate failed:
+#       bash scripts/run_tests.sh
+#
+# That is the whole record — the command, and no output. The same head came back
+# 12/12 green from the reviewer's shell two hours later, so the one question the
+# log could have answered (what actually broke?) was the one it could not. The
+# gate's words were not lost to a truncation: `_run_gate` returns a real report,
+# and the red branch handed it to the handback body and then threw it away
+# without ever naming it in a log line or a file. Two sinks now — the WARN
+# line's details, and a per-attempt file under the queue's own dir.
+
+#: Stands in for the line only the gate itself would have printed.
+GATE_MARKER = "FAILED hscc_daemon/tests/test_x.py::test_the_gate_said_no - boom"
+
+
+def _tick_with_a_red_gate(tmp_path, monkeypatch, *, pr, card, stdout="",
+                          popem=None):
+    """One tick whose single gate leg prints ``stdout`` and exits 1.
+
+    ``popem`` replaces the whole leg runner — how a test gets a leg that
+    never starts at all (a raising ``Popen``) rather than one that runs and
+    answers red.
+    """
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 1'"],
+                         timeout_s=42)
+    gh = FakeGh({pr: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    mq.add_to_queue("alpha", pr, card=card, assignee="worker",
+                    path=_state(tmp_path))
+    fake, _calls = _fake_subprocess(
+        popem=popem or _exit_popem(1, stdout=stdout))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    lines = []
+    result = mq.tick(
+        state_path=_state(tmp_path), root=str(tmp_path / "queue"),
+        registry_path=registry, gh_runner=gh, git_runner=subprocess.run,
+        log=lambda msg, level="INFO": lines.append((level, msg)))
+    return result, lines, pair
+
+
+def test_a_red_gate_writes_its_output_into_the_log_line(tmp_path, monkeypatch):
+    """The gate's own words must reach the daemon log, not just the handback."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=71, card="t_logtail",
+        stdout=f"{GATE_MARKER}\n1 failed in 0.04s\n")
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg]
+    assert len(warn) == 1, lines
+    # The line the queue has always written is still the FIRST line: anything
+    # grepping for a red gate keeps landing, and the evidence hangs below it.
+    assert warn[0].startswith("merge-queue alpha: PR #71 gate failed:"), warn[0]
+    assert GATE_MARKER in warn[0], warn[0]
+
+
+def test_a_red_gate_archives_its_output_to_a_file_under_the_queue(
+        tmp_path, monkeypatch):
+    """The file is what outlives log rotation and a rewritten fix card."""
+    result, _lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=72, card="t_filetail",
+        stdout=f"{GATE_MARKER}\n1 failed in 0.04s\n")
+
+    tail_path = result["processed"][0]["gate_log"]
+    assert tail_path, result["processed"][0]
+    # Under the queue's own dir, and NOT inside a project's worktree — a file
+    # in the worktree is a dirty tree to the next `git status` the queue runs.
+    queue_root = tmp_path / "queue"
+    path = pathlib.Path(tail_path)
+    assert path.is_file(), tail_path
+    assert path.relative_to(queue_root).parts[0] == mq.GATE_TAIL_DIRNAME, path
+    assert path.parent.name == "alpha", path
+    text = path.read_text()
+    assert GATE_MARKER in text, text
+    assert "pr72" in path.name and "attempt1" in path.name, path.name
+
+
+def test_a_green_gate_writes_no_evidence_file(tmp_path, monkeypatch):
+    """Green stays silent: an evidence dir full of passing runs is noise."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 0'"],
+                         timeout_s=42)
+    gh = FakeGh({73: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    mq.add_to_queue("alpha", 73, card="t_green", assignee="worker",
+                    path=_state(tmp_path))
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(0, stdout="649 passed in 1358.65s\n"))
+    monkeypatch.setattr(mq, "subprocess", fake)
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run)
+
+    assert result["processed"][0]["result"] == "merged", result
+    assert not (tmp_path / "queue" / mq.GATE_TAIL_DIRNAME).exists()
+
+
+def test_gate_tails_are_pruned_to_the_newest(tmp_path):
+    """Bounded per project — a red PR retried every tick cannot grow without end."""
+    directory = pathlib.Path(mq.gate_tail_dir("alpha", root=str(tmp_path)))
+    directory.mkdir(parents=True)
+    for i in range(mq.GATE_TAIL_FILES_KEPT + 6):
+        path = directory / f"pr9-attempt1-t{i:03d}.txt"
+        path.write_text("x")
+        os.utime(path, (1_000 + i, 1_000 + i))
+
+    mq._prune_gate_tails(directory)
+
+    left = sorted(p.name for p in directory.iterdir())
+    assert len(left) == mq.GATE_TAIL_FILES_KEPT, left
+    # The survivors are the NEWEST, not the first-written.
+    assert left[0] == "pr9-attempt1-t006.txt", left
+    assert left[-1] == f"pr9-attempt1-t{mq.GATE_TAIL_FILES_KEPT + 5:03d}.txt", left
+
+
+def test_a_crashed_evidence_write_is_swept_by_the_next_prune(tmp_path):
+    """N1: the `.txt` bound never saw the tmp a killed write left behind."""
+    directory = pathlib.Path(mq.gate_tail_dir("alpha", root=str(tmp_path)))
+    directory.mkdir(parents=True)
+    stale = directory / ".gate-tail-dead.tmp"
+    stale.write_text("half a suite")
+    fresh = directory / ".gate-tail-live.tmp"
+    fresh.write_text("a write in flight")
+    # Timed off the clock the prune itself reads, not the wall clock: an
+    # injected clock must not decide which of these two survives.
+    now = mq.time.time()
+    os.utime(stale, (now - mq.GATE_TAIL_TMP_STALE_S - 10,) * 2)
+    os.utime(fresh, (now,) * 2)
+
+    mq._prune_gate_tails(directory)
+
+    assert not stale.exists(), "the orphan of a crashed write survives"
+    assert fresh.is_file(), "a write in flight was swept out from under us"
+
+
+def test_unwritable_evidence_never_changes_the_verdict(tmp_path, monkeypatch):
+    """A lost file is a WARN, not a queue that dies inside its own failure path."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=74, card="t_nowrite",
+        stdout=f"{GATE_MARKER}\n")
+    assert result["processed"][0]["result"] == "red-gate", result
+
+    # A queue ROOT that is a FILE: every path under it is unlinkable, and the
+    # write dies exactly where a read-only disk would kill it — no global `os`
+    # monkeypatch, which would reach the rest of the suite's file writes too.
+    blocked = tmp_path / "not-a-dir"
+    blocked.write_text("x")
+    path = mq._persist_gate_tail("boom", project="alpha", pr=74, gate="g",
+                                 attempt=1, root=str(blocked),
+                                 log=lambda msg, level="INFO":
+                                 lines.append((level, msg)))
+
+    assert path is None
+    assert [m for lvl, m in lines if lvl == "WARN" and "could not be" in m], lines
+    # And the log line says so, rather than pointing at a file that is not there.
+    detail = mq._red_gate_log("alpha", 74, "g", "boom", None)
+    assert "could NOT be written" in detail, detail
+
+
+# ── the SAVED tail is the RAW window, cut where the raw text still exists ──
+#
+# Reviewer r1 on this card (2026-12-24, at e7d5fbcac7) measured the first cut as
+# an evidence artifact that kept lying about its own depth: both sinks were
+# wired to what the RUNNER RETURNS, and what the runner returns on a fail is
+# :func:`_gate_report` — a curated digest of a 3-regex failure-line harvest plus
+# a 40-line tail.  A real 12-leg leg prints hundreds of lines, and the line that
+# names the problem is usually one the harvest does not match (no FAILED/ERROR/✗
+# prefix), sitting far above the 40-line window.  That line is absent from the
+# digest, so both sinks archived a digest while the file header and the WARN
+# label claimed "last 200 lines of stdout+stderr" — an after-the-fact reader
+# would conclude the gate never printed the 160 missing lines.
+#
+# The raw text exists in exactly one place: the `full` local inside `_run_gate`.
+# So the 200-line window is cut THERE and handed out through `raw_tail_sink`;
+# the 40-line handback comment stays curated, deliberately — a PR comment is
+# read from the top by a human, and 200 lines of green-leg noise below the
+# failure lines serves nobody.
+#
+# The two markers below are shaped like a real leg's prose, not like pytest's
+# short summary, so `_failure_lines` cannot harvest them: they are exactly the
+# class of line the digest drops and the raw window exists to keep.
+
+#: 101 lines from the end of :func:`_deep_gate_output` — outside the 40-line
+#: digest tail, inside the 200-line raw window.
+DEEP_GATE_MARKER = ("note from leg 6: the sandbox fixture never came up "
+                    "(no FAILED line, no ✗ row)")
+
+#: Second line of the same run: outside BOTH windows, the bound's pin.
+TOP_GATE_MARKER = "first lines of the run, from a leg nobody reads"
+
+#: Inside the 40-line digest tail, so a test can tell the two windows apart.
+END_GATE_MARKER = "note from the last leg: the run ended here"
+
+
+def _deep_gate_output(total=251):
+    """A `run_tests.sh`-shaped run of ``total`` lines carrying all markers.
+
+    251 is a real leg's order of magnitude (the 12-leg gate prints a few hundred
+    lines per leg), and it is deliberately >200 so the bound itself is
+    exercised: what falls off the top must stay off.
+    """
+    rows = [f"[leg {i % 12 + 1}] collected 41 items" for i in range(total)]
+    rows[1] = TOP_GATE_MARKER
+    rows[total - 101] = DEEP_GATE_MARKER
+    rows[total - 3] = END_GATE_MARKER
+    return "\n".join(rows) + "\n"
+
+
+def test_run_gate_cuts_the_raw_window_before_the_digest_can_drop_it(
+        tmp_path, monkeypatch):
+    """The window is cut in the runner, where `full` still exists."""
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(1, stdout=_deep_gate_output()))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    raw = []
+
+    verdict, report = mq._run_gate("bash scripts/run_tests.sh", str(tmp_path),
+                                   42, raw_tail_sink=raw.append)
+
+    assert verdict == "fail", verdict
+    assert len(raw) == 1, raw
+    window = raw[0].splitlines()
+    # Exactly the bound: 200 lines, not the whole 251-line run.
+    assert len(window) == mq.MAX_LOG_TAIL_LINES, len(window)
+    assert DEEP_GATE_MARKER in window, window[-1]
+    assert TOP_GATE_MARKER not in window, "the window is a TAIL, not a rewind"
+    # And the handback stays the curated digest: the raw window is an extra
+    # output of the runner, never a replacement for the comment body.
+    assert DEEP_GATE_MARKER not in report, report
+
+
+def test_a_green_gate_hands_out_no_raw_window(tmp_path, monkeypatch):
+    """Green legs print a whole suite nobody will read; no sink, no cost."""
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(0, stdout=_deep_gate_output()))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    raw = []
+
+    mq._run_gate("bash scripts/run_tests.sh", str(tmp_path), 42,
+                 raw_tail_sink=raw.append)
+
+    assert raw == []
+
+
+def test_a_deep_line_survives_into_both_sinks_of_a_red_gate(tmp_path,
+                                                            monkeypatch):
+    """The card's real ask: a line the digest drops reaches log AND file."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=75, card="t_deepgate",
+        stdout=_deep_gate_output())
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg]
+    assert len(warn) == 1, lines
+    assert DEEP_GATE_MARKER in warn[0], warn[0][:200]
+    text = pathlib.Path(result["processed"][0]["gate_log"]).read_text()
+    assert DEEP_GATE_MARKER in text, text
+    # Bounded: what fell off the top of the window is not there either.
+    assert TOP_GATE_MARKER not in warn[0]
+    assert TOP_GATE_MARKER not in text
+
+
+def test_the_sinks_never_overstate_their_provenance(tmp_path, monkeypatch):
+    """Provenance is part of the evidence: raw window vs runner report."""
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=76, card="t_provenance",
+        stdout=_deep_gate_output())
+    text = pathlib.Path(result["processed"][0]["gate_log"]).read_text()
+    assert "raw stdout+stderr" in text.splitlines()[5], text
+
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg][0]
+    assert "raw stdout+stderr" in warn, warn
+
+    # A runner that kept nothing raw — a gate that never started — says so
+    # instead of claiming a raw window it never had.
+    header = mq._gate_tail_header(mq.REPORT_TAIL_SOURCE,
+                                  "2026-12-24T06:00:00Z", project="alpha",
+                                  pr=76, attempt=1, gate="sh -c 'exit 1'")
+    assert "digest" in header and "raw stdout+stderr" not in header, header
+    detail = mq._red_gate_log("alpha", 76, "g", "boom", "/p",
+                              source=mq.REPORT_TAIL_SOURCE)
+    assert "digest" in detail, detail
+
+
+def test_a_gate_that_never_starts_archives_a_digest_never_a_raw_claim(
+        tmp_path, monkeypatch):
+    """A run that never happened may not be archived as a raw run that did.
+
+    The never-started leg produces exactly one line — a message the runner
+    CONSTRUCTED — and no raw stdout/stderr at all. If that line travelled
+    through the raw sink, every attempt on an un-startable gate (a deleted
+    worktree, a gone interpreter) would persist an evidence file claiming to
+    be a "verbatim tail of ... raw stdout+stderr" of a run that never
+    happened: the false-provenance artifact this card exists to kill,
+    re-introduced through the runner's own OSError branch.
+    """
+    def raiser(argv, kwargs):
+        raise OSError(2, "No such file or directory")
+
+    result, lines, _pair = _tick_with_a_red_gate(
+        tmp_path, monkeypatch, pr=78, card="t_neverstarted", popem=raiser)
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    text = pathlib.Path(result["processed"][0]["gate_log"]).read_text()
+    assert "digest" in text, text               # what it actually is
+    assert "raw stdout+stderr" not in text, text  # never what it is not
+    assert "could not run gate" in text, text     # the reason survives
+
+    warn = [msg for level, msg in lines if level == "WARN"
+            and "gate failed" in msg]
+    assert len(warn) == 1, lines
+    assert "digest" in warn[0], warn[0][:200]
+    assert "raw stdout+stderr" not in warn[0], warn[0][:200]
+
+
+def test_a_never_started_leg_hands_the_raw_sink_nothing(tmp_path, monkeypatch):
+    """The runner-level face of the same law: no raw window, zero sink calls.
+
+    The end-to-end pin above can only read what reached the sinks; this one
+    pins the contract AT the source, so the sink cannot be handed a
+    constructed message and honestly called raw by any future caller.
+    """
+    def raiser(argv, kwargs):
+        raise OSError(2, "No such file or directory")
+
+    fake, _calls = _fake_subprocess(popem=raiser)
+    monkeypatch.setattr(mq, "subprocess", fake)
+    raw = []
+
+    verdict, output = mq._run_gate("bash scripts/run_tests.sh", str(tmp_path),
+                                   42, raw_tail_sink=raw.append)
+
+    assert verdict == "fail", verdict
+    assert raw == [], raw
+    assert "could not run gate" in output, output
+
+
+def test_the_handback_comment_stays_the_curated_digest(tmp_path, monkeypatch):
+    """The 40-line handback is a comment a human reads; it does not grow."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["sh -c 'exit 1'"],
+                         timeout_s=42)
+    gh = FakeGh({77: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}})
+    mq.add_to_queue("alpha", 77, card="t_handback", assignee="worker",
+                    path=_state(tmp_path))
+    fake, _calls = _fake_subprocess(
+        popem=_exit_popem(1, stdout=_deep_gate_output()))
+    monkeypatch.setattr(mq, "subprocess", fake)
+    handed = []
+
+    result = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda card_, assignee, msg: handed.append(msg)
+                     or True)
+
+    assert result["processed"][0]["result"] == "red-gate", result
+    assert len(handed) == 1, handed
+    assert DEEP_GATE_MARKER not in handed[0], handed[0][:400]
+    assert END_GATE_MARKER in handed[0], "the 40-line tail must stay put"
+
+
 # ── the failing TEST NAME must survive the tail ────────────────────────────
 #
 # Measured on main 2026-11-23: PR #673 came back `red-gate` and its handback
@@ -3222,13 +3594,13 @@ def test_heartbeat_stops_the_moment_the_gate_leg_ends(tmp_path, monkeypatch):
 
     interval = 0.2
     monkeypatch.setattr(mq, "LIVENESS_STAMP_S", interval)
-    # Stub matches the real `_run_gate` signature, `cancel_check` and `on_start`
-    # included: a stub that silently absorbed `**kwargs` would keep passing if a
-    # parameter were renamed, and the real caller would then be the only thing
-    # that knows.
+    # Stub matches the real `_run_gate` signature, `cancel_check`, `on_start`
+    # and `raw_tail_sink` included: a stub that silently absorbed `**kwargs`
+    # would keep passing if a parameter were renamed, and the real caller would
+    # then be the only thing that knows.
     monkeypatch.setattr(mq, "_run_gate",
-                        lambda c, w, t, cancel_check=None,
-                        on_start=None: ("pass", ""))
+                        lambda c, w, t, cancel_check=None, on_start=None,
+                        raw_tail_sink=None: ("pass", ""))
 
     result = mq.tick(state_path=_state(tmp_path),
                      root=str(tmp_path / "queue"), registry_path=registry,
@@ -3550,6 +3922,117 @@ def test_ci_red_on_the_pushed_head_hands_the_card_back(tmp_path):
     assert [r["state"] for r in mq.view(
         state_path=_state(tmp_path), registry_path=registry)["rows"]] == [
             "resolve"]
+
+
+def _red_drop_one_tick(tmp_path, pr, handback_ok=None):
+    """One tick to a genuine `red-ci` drop of a gate-passing PR.
+
+    The 1076 incident shape: the queue pushed the head, GitHub graded it
+    red, the claim was terminal — the PR is OUT of every list. Returns
+    ``(registry, gh, watched_record)`` with the checks still pinned RED,
+    so the caller flips the green transition deliberately.
+    """
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"])
+    green = [{"__typename": "CheckRun", "status": "COMPLETED",
+              "conclusion": "SUCCESS"}]
+    red = [{"__typename": "CheckRun", "status": "COMPLETED",
+            "conclusion": "FAILURE"}]
+    # The drop rides the SAME 2-read path the existing red-ci test proves:
+    # a green intake read, then a red read on the pushed head. `rollup`
+    # holds every LATER read red too (views are consumed); the caller
+    # flips `gh.rollup = None` for the green transition.
+    gh = FakeGh({pr: {"headRefName": pair["branch"],
+                      "headRefOid": pair["head"]}},
+                views={pr: [{"statusCheckRollup": green}]}, rollup=red)
+    mq.add_to_queue("alpha", pr, card="t_red_drop", assignee="worker",
+                    path=_state(tmp_path))
+    result = mq.tick(state_path=_state(tmp_path), root=str(tmp_path / "queue"),
+                     registry_path=registry, gh_runner=gh,
+                     git_runner=subprocess.run,
+                     handback=handback_ok or (lambda c, a, b: True))
+    assert result["processed"][0]["result"] == "red-ci", result
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["in_flight"] is None and ps["queue"] == [] and \
+        ps["waiting"] == [], "the drop is real: the PR is out of every list"
+    watched = ps.get("red_dropped") or []
+    assert [w.get("pr") for w in watched] == [pr], ps
+    return pair, registry, gh, watched[0]
+
+
+def test_ci_red_drop_records_the_head_on_the_self_heal_watch(tmp_path):
+    """A red-ci drop is not just a verdict — it is a WATCHED head."""
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 31)
+    assert record["head_sha"], "identity without a SHA cannot be re-checked"
+    assert record["card"] == "t_red_drop"
+    assert record["branch"] == pair["branch"]
+
+
+def test_red_ci_drop_self_heals_back_to_the_fifo_when_green(tmp_path):
+    """1076: a re-run turned a dropped PR green and nobody re-added it.
+
+    The watch is the somebody: unchanged head + green checks on a later
+    tick re-admits the PR to the FIFO, and the ordinary queue path then
+    gates and lands it.
+    """
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 32)
+
+    gh.rollup = None                       # a human re-ran the killed jobs
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == [32], second       # re-admitted AND landed
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["red_dropped"] == [], "a resolved watch is no longer owed"
+    assert ps["last"]["result"] == "merged"
+
+
+def test_red_dropped_watch_never_re_admits_a_moved_head(tmp_path):
+    """The head-must-equal identity guard: a new head was never gated.
+
+    An author push makes the watched green-when-it-happens-true answer
+    meaningless — the new code has not been gated. Such a PR STAYS OUT
+    (and stops being watched: the identity that justified the watch is
+    gone; re-adding is an explicit act).
+    """
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 33)
+
+    repo, branch = pair["repo"], pair["branch"]
+    _git(repo, "fetch", "origin", branch)
+    _git(repo, "checkout", "-B", branch, f"origin/{branch}")
+    (repo / "author-fix.txt").write_text("new work\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "author fix")
+    _git(repo, "push", "origin", branch)
+
+    gh.rollup = None                       # green, but on a head never gated
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == [], "a moved head must NOT re-admit"
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["queue"] == [] and ps["waiting"] == []
+    assert ps["red_dropped"] == [], "dead identity: the watch is forgotten"
+
+
+def test_red_dropped_watch_holds_a_still_red_pr(tmp_path):
+    """Still red = still watched: no re-admission, no forgetting."""
+    pair, registry, gh, record = _red_drop_one_tick(tmp_path, 34)
+
+    second = mq.tick(state_path=_state(tmp_path),
+                     root=str(tmp_path / "queue"), registry_path=registry,
+                     gh_runner=gh, git_runner=subprocess.run,
+                     handback=lambda c, a, b: True)
+
+    assert gh.merged == []
+    ps = mq.load_state(_state(tmp_path))["projects"]["alpha"]
+    assert ps["queue"] == [] and ps["waiting"] == []
+    assert [w.get("pr") for w in ps["red_dropped"]] == [34]
+    assert ps["red_dropped"][0]["head_sha"] == record["head_sha"]
 
 
 def test_ci_pending_timeout_releases_to_the_rechecked_wait_list(tmp_path):
@@ -5141,6 +5624,201 @@ def test_head_check_run_state_answers_red_waiting_or_nothing():
                                     runner=runner_for(rc=1)) is None
     assert mq._head_check_run_state("o/r", "",
                                     runner=_no_runner) is None
+
+
+# ── The wait-list hand-back consults the capacity probe (t_6c05c81c) ──────
+#
+# PR 1074 / run 51450664237 attempt 3 (measured 2026-12-24 via the API,
+# head e2d6b4899f2be21e7a1ae9337303ffcf24e3b313, branch release/2.22.2):
+# the leg `leg hscc_daemon 2/2` (159031580668) was CANCELLED with ZERO
+# steps carrying both capacity annotations, and the only FAILED row is
+# the `legs` aggregator (159039980176, 3 steps) labelled the derived
+# capacity kill. The shipped 1073 predicate attributes THAT run as a
+# pure capacity kill — but it ran only for heads the QUEUE pushed
+# (`_settle_pushed_head`), so the wait-list drain confirmed the red,
+# called it the author's verdict and handed the card back (23:37Z,
+# "red-after-refresh" + fix card t_a237f208). These fixtures replay the
+# run verbatim: rows, job ids, conclusions, step counts, annotations.
+
+_1074_RUN = "51450664237"
+_1074_VICTIM = "159031580668"
+_1074_AGG = "159039980176"
+
+
+def _1074_url(job_id):
+    return (f"https://github.com/pom11/hscc/actions/runs/{_1074_RUN}"
+            f"/job/{job_id}")
+
+
+def _1074_rows():
+    """The check-run rows of the 1074 head — the two non-green ones."""
+    return [
+        {"name": "leg hscc_daemon 2/2", "status": "COMPLETED",
+         "conclusion": "CANCELLED", "html_url": _1074_url(_1074_VICTIM)},
+        {"name": "legs", "status": "COMPLETED",
+         "conclusion": "FAILURE", "html_url": _1074_url(_1074_AGG)},
+    ]
+
+
+def _1074_jobs():
+    """The run's job rows: one success, the 0-step victim, the derived
+    aggregator (a skipped row completes the real run but changes no
+    verdict, so it stays out of the replay)."""
+    return [
+        {"id": int(_1074_VICTIM), "name": "leg hscc_daemon 2/2",
+         "conclusion": "cancelled", "steps": []},
+        {"id": 159031581032, "name": "leg hscc-bootstrap",
+         "conclusion": "success", "steps": [{"name": "Checkout"}]},
+        {"id": int(_1074_AGG), "name": "legs", "conclusion": "failure",
+         "steps": [{"name": "Verdict", "conclusion": "failure"}]},
+    ]
+
+
+_1074_ANNOTATIONS = {
+    _1074_VICTIM: [
+        {"annotation_level": "failure", "title": "",
+         "message": "The job was not acquired by Runner of type hosted "
+                    "even after multiple attempts"},
+        {"annotation_level": "notice", "title": "",
+         "message": "Due to capacity constraints, jobs targeting macOS "
+                    "arm64 runners may experience longer queue times."},
+    ],
+    _1074_AGG: [
+        {"annotation_level": "failure", "title": "",
+         "message": "Process completed with exit code 1."},
+        {"annotation_level": "failure", "title": "",
+         "message": "a leg job was cancelled/timeout (matrix result "
+                    "abandoned) — no step reported; a capacity kill, not "
+                    "a test failure — re-run the leg"},
+    ],
+}
+
+
+def _drain_fn(cfg, state, gh, handed, logged):
+    def drain():
+        return mq._drain_waiting("alpha", cfg, state_path=state,
+                                 gh_runner=gh, git_runner=subprocess.run,
+                                 handback=_handback_recorder(handed),
+                                 log=lambda msg, *a, **k: logged.append(msg))
+    return drain
+
+
+def test_a_wait_list_capacity_kill_re_runs_instead_of_handing_back(tmp_path):
+    """1074 replay: a drain-confirmed red the probe attributes to runner
+    capacity RE-RUNS the victim job — no comment, no card hand-back."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    cfg = mq.project_config("alpha", registry_path=registry)
+    gh = FakeGh({9: {"headRefName": pair["branch"],
+                     "headRefOid": pair["head"]}},
+                rollup=_named_red("legs"),
+                head_check_runs=_1074_rows(),
+                run_jobs={_1074_RUN: _1074_jobs()},
+                annotations=_1074_ANNOTATIONS)
+    state = _state(tmp_path)
+    _park(state_path=state, project="alpha",
+          entries=[_waiting_entry(9, pair["branch"])])
+    handed, logged = [], []
+    drain = _drain_fn(cfg, state, gh, handed, logged)
+
+    drain()                       # tick 1: refreshed onto the current main
+    assert gh.updates == [9] and handed == []
+
+    drain()                       # tick 2: red again — but it is a kill
+    assert gh.reruns == [["gh", "run", "rerun", _1074_RUN, "--job",
+                          _1074_VICTIM, "--repo", str(pair["repo"])]], \
+        gh.reruns
+    assert handed == [] and gh.comments == []      # NOT the author's fault
+    assert any("capacity kill" in line for line in logged), logged
+    assert not any("handed back" in line for line in logged), logged
+    entry = _waiting(state, "alpha", 9)
+    assert entry["capacity_reruns"] == 1
+    assert entry["capacity_rerun_sha"] == pair["head"]
+    assert not entry.get("handed_back_main_sha")
+
+    drain()                       # try 2 on the SAME head, still bounded
+    assert len(gh.reruns) == 2
+    assert _waiting(state, "alpha", 9)["capacity_reruns"] == 2
+
+
+def test_wait_list_capacity_reruns_are_bounded_then_hand_back(tmp_path):
+    """3 re-runs on one head, then the hand-back proceeds — and says so."""
+    pair = _repo_pair(tmp_path)
+    registry = _registry(tmp_path, pair["repo"], gates=["true"],
+                         gate_comments=True)
+    cfg = mq.project_config("alpha", registry_path=registry)
+    gh = FakeGh({9: {"headRefName": pair["branch"],
+                     "headRefOid": pair["head"]}},
+                rollup=_named_red("legs"),
+                head_check_runs=_1074_rows(),
+                run_jobs={_1074_RUN: _1074_jobs()},
+                annotations=_1074_ANNOTATIONS)
+    state = _state(tmp_path)
+    _park(state_path=state, project="alpha",
+          entries=[_waiting_entry(9, pair["branch"])])
+    handed, logged = [], []
+    drain = _drain_fn(cfg, state, gh, handed, logged)
+
+    drain()                                    # refresh
+    for _ in range(3):
+        drain()                                # three re-runs
+    assert len(gh.reruns) == 3 and handed == []
+    assert _waiting(state, "alpha", 9)["capacity_reruns"] == 3
+
+    drain()                                    # the cap is the cap
+    assert len(gh.reruns) == 3                 # never a 4th
+    assert len(handed) == 1 and len(gh.comments) == 1
+    body = gh.comments[0][-1]
+    assert "already spent 3/3 capacity re-run tries" in body
+    assert "Failing check(s): legs" in body
+    assert _waiting(state, "alpha", 9)["handed_back_main_sha"] == \
+        _origin_sha(pair)
+
+    drain()                                    # once per main sha
+    assert len(handed) == 1 and len(gh.reruns) == 3
+
+
+def test_a_genuine_or_unprovable_wait_red_still_hands_back(tmp_path):
+    """The probe never masks a real verdict: an OWN-answer failure
+    (probe []) and an unreadable run read (probe None) both hand back
+    with zero re-runs."""
+    genuine = _1074_jobs()
+    genuine[0] = {"id": int(_1074_VICTIM), "name": "leg hscc_daemon 2/2",
+                  "conclusion": "failure",
+                  "steps": [{"name": "Run tests", "conclusion": "failure"}]}
+    for pr_setup, jobs, anns in (
+            ("genuine", genuine,
+             {_1074_VICTIM: [{"annotation_level": "failure", "title": "",
+                              "message": "Process completed with exit "
+                                         "code 1."}]}),
+            ("unreadable", {(_1074_RUN): None}, {})):
+        tmp = tmp_path / pr_setup
+        tmp.mkdir()
+        pair = _repo_pair(tmp)
+        registry = _registry(tmp, pair["repo"], gates=["true"],
+                             gate_comments=True)
+        cfg = mq.project_config("alpha", registry_path=registry)
+        run_jobs = (None if pr_setup == "unreadable"
+                    else {_1074_RUN: jobs})
+        gh = FakeGh({9: {"headRefName": pair["branch"],
+                         "headRefOid": pair["head"]}},
+                    rollup=_named_red("legs"),
+                    head_check_runs=_1074_rows(),
+                    run_jobs=run_jobs or {},
+                    annotations=anns or {})
+        state = _state(tmp)
+        _park(state_path=state, project="alpha",
+              entries=[_waiting_entry(9, pair["branch"])])
+        handed, logged = [], []
+        drain = _drain_fn(cfg, state, gh, handed, logged)
+
+        drain()                                # refresh
+        drain()                                # red again, NOT a kill
+        assert gh.reruns == [], pr_setup
+        assert len(handed) == 1 and len(gh.comments) == 1, pr_setup
+        assert any("red-after-refresh" in line for line in logged)
+        assert not _waiting(state, "alpha", 9).get("capacity_reruns")
 
 
 def test_a_green_or_unmovable_waiting_pr_is_never_handed_back(tmp_path):
@@ -6972,7 +7650,7 @@ def test_merge_withheld_when_pr_carries_a_non_fleet_author(tmp_path):
     registry = _registry(tmp_path, pair["repo"], gates=["true"])
     gh = FakeGh({7: {"headRefName": pair["branch"], "headRefOid": pair["head"]}},
                 commit_authors={7: [
-                    ("pom11", "parsecoriginalmastercraft@gmail.com"),
+                    ("pom11", "60760299+pom11@users.noreply.github.com"),
                     ("worker", "worker@hscc.local"),
                     ("someone", "someone@users.noreply.github.com")]})
     mq.add_to_queue("alpha", 7, card="t_card", assignee="worker",

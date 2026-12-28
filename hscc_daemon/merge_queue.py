@@ -118,6 +118,57 @@ ORPHAN_GATE_TERM_POLLS = 20
 #: the traceback; the cap keeps a pathological traceback out of the ledger.
 MAX_LAST_ERROR_CHARS = 2000
 
+#: How much of a red gate's output the engine keeps for AFTER-THE-FACT triage
+#: (t_5655fdfd: PR #1074's 00:45Z leg went red inside the daemon and NOTHING was
+#: written down — the WARN line named only the command, and the same head came
+#: back 12/12 green from the reviewer's shell two hours later. With nothing
+#: kept, "flaky leg" vs "real break" is unanswerable and the only remedy is to
+#: re-run and hope.)
+#:
+#: Two sinks, because they answer two different readers: the DAEMON LOG is what
+#: an operator greps at the moment of failure, so it gets the tail inline; the
+#: per-attempt FILE is what survives log rotation and is what a card written an
+#: hour later can still quote.
+#:
+#: 200 lines, not 40: the 40-line handback tail is a comment body and is
+#: deliberately short (see :data:`MAX_GATE_TAIL_LINES`); an archived evidence
+#: file has no such cost, and a 12-leg run buries its failing leg far deeper
+#: than 40 lines.
+MAX_LOG_TAIL_LINES = 200
+
+#: Provenance labels for the two sinks. These are not decoration: the reader of
+#: a red-gate artifact hours later decides *whether a line the file does not
+#: contain was ever printed* from this label alone, so the label must describe
+#: exactly what the runner kept.
+#:
+#: The window is cut inside :func:`_run_gate`, where the raw text still exists.
+#: What the runner RETURNS on a fail is :func:`_gate_report` — a curated digest
+#: of a 3-regex failure-line harvest plus a 40-line tail — and the line that
+#: names the problem is usually prose the harvest does not match, sitting far
+#: above the 40-line window. Feeding the sinks that digest and calling it
+#: "stdout+stderr" is how an evidence file ends up lying about the run.
+RAW_TAIL_SOURCE = (f"verbatim tail of the last {MAX_LOG_TAIL_LINES} lines of "
+                   f"raw stdout+stderr")
+#: The fallback, and the honest wording for it: a digest is still worth keeping,
+#: it just is not the raw run.
+REPORT_TAIL_SOURCE = (f"curated digest only: failure lines + the last "
+                      f"{MAX_GATE_TAIL_LINES} lines (no raw window)")
+
+#: How many evidence files a project keeps. The dir lives with the queue, so it
+#: is bounded the way the queue is: a red PR retried every tick must not grow
+#: the directory without limit (the files are per-attempt, and a leg prints a
+#: whole suite).
+GATE_TAIL_FILES_KEPT = 10
+
+#: Dir name under the queue root. Dotted so it can never be confused with a
+#: project's worktree, which is also a direct child of the queue root.
+GATE_TAIL_DIRNAME = ".gate-tails"
+
+#: Age after which a `.gate-tail-*.tmp` in that dir is a crashed write rather
+#: than one in flight (see :func:`_prune_gate_tails`). The queue runs one gate
+#: per project at a time, so nothing legitimately lives here for a minute.
+GATE_TAIL_TMP_STALE_S = 60
+
 #: How many verbatim failure lines a red handback carries ahead of the tail.
 #:
 #: The tail alone cannot name a failing test: `scripts/run_tests.sh` runs 12
@@ -188,6 +239,11 @@ CI_PENDING_TIMEOUT_KEY = "ci_pending_timeout_s"
 #: with ``waiting_max_age_s`` in its registry ``merge_queue`` block (seconds).
 WAITING_MAX_AGE_S = 24 * 3600
 WAITING_MAX_AGE_KEY = "waiting_max_age_s"
+
+#: Rows the red-drop self-heal watch (:func:`_watch_red_dropped`) keeps at
+#: most, newest first. The 24 h budget already ages rows out; this bounds
+#: the ledger against one project whose branch is red forever.
+WATCH_RED_DROPPED_KEPT = 20
 
 #: The gate runs at the daemon's OWN scheduling posture: no `taskpolicy` prefix.
 #:
@@ -531,6 +587,15 @@ def _project_state(doc, project):
     # gate drops the PR), so a later failure of the same PR reuses the card
     # instead of cutting a duplicate one.
     ps.setdefault("fix_cards", {})
+    # PRs the queue dropped on a terminal `red-ci` verdict, WATCHED for a
+    # self-heal: `[{pr, card, assignee, branch, head_sha, dropped_at}]`.
+    # The 1076 incident: a 0-step kill graded the pushed head red, the
+    # verdict released the claim, and a green re-run later NOTHING brought
+    # the PR back — every existing self-heal path re-drives only an
+    # IN-FLIGHT claim. The watch re-admits on an UNCHANGED green head only;
+    # a moved head was never gated and stays out (see
+    # :func:`_watch_red_dropped`).
+    ps.setdefault("red_dropped", [])
     ps.setdefault("in_flight", None)
     ps.setdefault("last", None)
     return ps
@@ -1694,6 +1759,153 @@ def _gate_report(text, *, note=None):
     return "\n".join([header, *lines, "", tail])
 
 
+def gate_tail_dir(project, root=None):
+    """Where a project's red-gate evidence files live (sibling of its worktree).
+
+    Under the queue's OWN dir, next to the worktrees :func:`ensure_worktree`
+    creates — never inside one, where the next `git status` would call the
+    evidence a dirty tree. Dotted name, so it cannot collide with a project.
+    """
+    safe = str(project).strip()
+    if not safe or safe in (".", "..") or os.sep in safe:
+        raise ValueError(f"invalid project name for a gate-tail dir: {project!r}")
+    return os.path.join(root or queue_root(), GATE_TAIL_DIRNAME, safe)
+
+
+def _prune_gate_tails(directory, *, keep=GATE_TAIL_FILES_KEPT):
+    """Delete all but the ``keep`` newest evidence files. Never raises.
+
+    Bounded by COUNT, not age: the queue has no clock on this path (a red PR can
+    be retried minutes apart or days apart), and the thing being bounded is what
+    a directory of 200-line files costs. Newest-by-mtime is the honest order
+    when two attempts land in the same second.
+
+    The write goes through a `.gate-tail-*.tmp` renamed into place, so a run
+    killed mid-write leaves one behind — invisible to the `.txt` bound above and
+    never read by anyone. Sweeping them is bounded the same way the queue is:
+    anything younger than :data:`GATE_TAIL_TMP_STALE_S` may still belong to a
+    write in flight and is left alone.
+    """
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    now = time.time()
+    rows = []
+    for name in names:
+        path = os.path.join(directory, name)
+        if name.startswith(".gate-tail-") and name.endswith(".tmp"):
+            try:
+                if now - os.stat(path).st_mtime > GATE_TAIL_TMP_STALE_S:
+                    os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if name.endswith(".txt"):
+            rows.append(path)
+    if len(rows) <= keep:
+        return
+    scored = []
+    for path in rows:
+        try:
+            scored.append((os.stat(path).st_mtime, path))
+        except OSError:
+            continue
+    for _, path in sorted(scored, reverse=True)[keep:]:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _gate_tail_header(source, written, *, project, pr, attempt, gate):
+    """The header block of an evidence file — with an honest ``source``.
+
+    The last line is the provenance of everything below it, and it is the part
+    that must never over-claim. An after-the-fact reader decides "the gate never
+    printed this" from this line alone, so a file holding a 40-line curated
+    digest may not say it holds 200 lines of raw output.
+    """
+    return (f"# merge-queue gate evidence\n"
+            f"# project: {project}\n"
+            f"# pr: {int(pr)}    attempt: {int(attempt)}\n"
+            f"# gate: {gate}\n"
+            f"# written: {written}\n"
+            f"# {source} (the full run was not kept)\n\n")
+
+
+def _persist_gate_tail(output, *, project, pr, gate, attempt, root=None,
+                       log=None, source=REPORT_TAIL_SOURCE):
+    """Archive the tail of a red gate's output. Returns the path, or None.
+
+    ``source`` says what ``output`` actually is (see :data:`RAW_TAIL_SOURCE`);
+    the default is the WEAKER claim, so a caller that forgets to say can
+    understate the evidence but never inflate it.
+
+    Nothing about an evidence write may change the queue's verdict: a read-only
+    dir, a full disk or a name clash all answer None and the caller logs that
+    the evidence was LOST rather than dying inside the failure path it is
+    reporting on (the same rule as :func:`_stream_stamp`).
+    """
+    log = log or (lambda *a, **k: None)
+    try:
+        directory = gate_tail_dir(project, root=root)
+        os.makedirs(directory, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+            "%Y%m%dT%H%M%S.%fZ")
+        path = os.path.join(directory,
+                           f"pr{int(pr)}-attempt{int(attempt)}-{stamp}.txt")
+        header = _gate_tail_header(source, _now_iso(), project=project,
+                                   pr=pr, attempt=attempt, gate=gate)
+        body = _tail(output, MAX_LOG_TAIL_LINES)
+        fd, tmp = tempfile.mkstemp(prefix=".gate-tail-", suffix=".tmp",
+                                   dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(header + body + "\n")
+            os.replace(tmp, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        os.chmod(path, 0o600)
+        _prune_gate_tails(directory)
+        return path
+    except Exception as exc:
+        log(f"merge-queue {project}: PR #{pr} gate evidence could not be "
+            f"written: {type(exc).__name__}: {exc}", "WARN")
+        return None
+
+
+def _gate_log_tail(output):
+    """The tail a red-gate log line carries: :data:`MAX_LOG_TAIL_LINES`, verbatim.
+
+    Deliberately NOT :func:`_failure_lines`: the log is the after-the-fact
+    record, and the whole lesson of #1074 is that the two lines a grep would
+    have matched were exactly the ones a curated digest drops. The line-count
+    bound is what makes that affordable; nothing here rewrites a line.
+    """
+    return _tail(output, MAX_LOG_TAIL_LINES)
+
+
+def _red_gate_log(project, pr, command, output, evidence_path, *,
+                  source=REPORT_TAIL_SOURCE):
+    """The WARN line for a red gate, WITH its evidence.
+
+    The first line is byte-for-byte the one the queue has always written, so
+    every existing grep and monitor pattern still lands; the tail is appended
+    below it as a block, the way :func:`_tick_failure` appends a traceback.
+
+    ``source`` labels what that block actually is, for the same reason the
+    evidence file's header labels itself: this line is often the only thing an
+    after-the-fact reader has, and an unlabeled block is read as the whole run.
+    """
+    head = (f"merge-queue {project}: PR #{pr} gate failed: {command}")
+    where = (f"full tail kept: {evidence_path}" if evidence_path
+             else "full tail could NOT be written — this is all that is left")
+    return (f"{head}\n"
+            f"  gate output — {source} ({where}):\n"
+            f"{_gate_log_tail(output)}")
+
+
 #: Conclusions that read as "this run finished green enough".
 _PASSING_CONCLUSIONS = ("SUCCESS", "NEUTRAL", "SKIPPED")
 
@@ -2548,7 +2760,7 @@ class _OverlapCiWatch:
 
 
 def _run_gate(command, worktree, timeout_s, cancel_check=None,
-              *, cancel_poll_s=None, on_start=None):
+              *, cancel_poll_s=None, on_start=None, raw_tail_sink=None):
     """Run one shell gate; returns ``(verdict, output)``.
 
     ``verdict`` is one of ``"pass"``, ``"fail"``, ``"timeout"`` or
@@ -2581,9 +2793,32 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
     leg goes through :func:`_gate_report`, which puts the verbatim failure lines
     ahead of the tail.
 
+    That fourth rule is why the RETURNED string cannot be the archival evidence,
+    and why ``raw_tail_sink`` exists.  `_gate_report` is a handback comment —
+    harvest + 40 lines, sized for a human reading a card — and a leg that dies
+    in the daemon needs a wider window than a comment can carry.  The window is
+    cut HERE, off `full`, the only place the raw text is still in hand; a
+    downstream sink handed the returned digest would archive 40 lines and, per
+    #1074, be the last thing anyone ever had.  The sink is called with the last
+    :data:`MAX_LOG_TAIL_LINES` raw lines on a `fail` only — a green leg prints a
+    whole suite nobody reads, and a timeout or a cancel is not a verdict the
+    archive should pretend to hold.  A sink that raises is swallowed for the
+    same reason `on_start` is: nothing about evidence may change a verdict.
+
     Internal contract only (``process_entry`` is the sole caller plus injected
     test runners); nothing outside this module parses this tuple.
     """
+    def _keep_raw(text):
+        # Best-effort by contract. An evidence sink that dies must not replace a
+        # real gate verdict with its own exception, and a caller that passed no
+        # sink costs nothing.
+        if raw_tail_sink is None:
+            return
+        try:
+            raw_tail_sink(text)
+        except Exception:
+            pass
+
     argv = _gate_shell_argv(command)
     # Bound before the try: `TimeoutExpired` is raised from *inside* Popen on
     # some paths, and reading an unbound name there would replace the timeout
@@ -2634,6 +2869,11 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
                 f"gate cancelled ({watch.reason}) before it finished")
         verdict = "pass" if proc.returncode == 0 else "fail"
         full = _stream_text(stdout) + _stream_text(stderr)
+        if verdict == "fail":
+            # The one place the raw run is still in hand. Cut the archival
+            # window here, from the raw text, BEFORE `_gate_report` curates it
+            # down to a comment — see the docstring.
+            _keep_raw(_tail(full, MAX_LOG_TAIL_LINES))
         # A passing leg keeps the plain tail it always kept — the digest is
         # triage evidence for a red run, and scanning 12 green legs for markers
         # would only risk reformatting output nobody reads.
@@ -2644,6 +2884,16 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
         # readable reason, and it must NOT be reported as a timeout: a timeout
         # requeues and retries forever, which is how a broken gate becomes an
         # invisible one.
+        #
+        # The reason goes NO further than the return value: there is no raw
+        # stdout/stderr of a run that never started, so handing this
+        # runner-CONSTRUCTED message to `raw_tail_sink` would have the archive
+        # and the WARN label a fabricated line as a "verbatim tail of ... raw
+        # stdout+stderr" — the false-provenance artifact this whole path exists
+        # to kill.  With the raw list left empty, the caller archives the
+        # returned digest under REPORT_TAIL_SOURCE, which is exactly what it
+        # is (pinned end-to-end by
+        # test_a_gate_that_never_starts_archives_a_digest_never_a_raw_claim).
         return "fail", _tail(f"could not run gate: {exc}")
 
 
@@ -3532,6 +3782,10 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
         # (t_593c32a4).  Cleared on every way out of the leg, so a finished
         # gate can never leave a recycled pgid behind for recovery to signal.
         gate_pgids = []
+        #: The leg's raw archival window, cut inside `_run_gate`. One leg at a
+        #: time, so a fresh list per command: a sink that outlived its leg would
+        #: let a later red be evidenced with an earlier leg's output.
+        raw_tails = []
 
         def _record_gate_pgid(pid):
             gate_pgids.append(int(pid))
@@ -3543,7 +3797,8 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
                 verdict, output = _run_gate(
                     command, worktree, timeout_s,
                     cancel_check=_gate_cancel_check,
-                    on_start=_record_gate_pgid)
+                    on_start=_record_gate_pgid,
+                    raw_tail_sink=raw_tails.append)
         finally:
             if gate_pgids:
                 try:
@@ -3580,6 +3835,8 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
                     f"{resolve_instructions(entry.get('branch'), base)}\n")
                 _finish(None, project, state_path, None, "red-ci", entry,
                         head_sha=pushed_sha, log=log)
+                _record_red_drop(state_path, project, entry, pushed_sha,
+                                 log=log)
                 _handback(entry, cfg, body, handback, gh_runner, log=log,
                           reason="CI red", state_path=state_path,
                           project=project)
@@ -3635,6 +3892,24 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
             # `attempts` counts retries ALREADY SPENT (0 on a first pass), so the
             # handback reports the 1-based attempt the reader expects to see.
             attempt = int(entry.get("attempts") or 0) + 1
+            # Archive BEFORE anything else can drop this verdict. The handback
+            # below is a comment on a PR and a card body — neither is durable
+            # evidence (comments get deleted, a fix card is rewritten by its own
+            # worker), and the daemon log line used to carry nothing but the
+            # command. #1074's 00:45Z leg is the case: red in the daemon, green
+            # from the reviewer's shell on the same head two hours later, with
+            # nothing written down either way to say which was true.
+            #
+            # What gets archived is the leg's RAW window from `_run_gate`, not
+            # the handback digest; when a runner kept no raw window, the digest
+            # is archived instead and labelled as such rather than being
+            # silently upgraded to "stdout+stderr".
+            raw = raw_tails[-1] if raw_tails else None
+            evidence = _persist_gate_tail(
+                output if raw is None else raw, project=project,
+                pr=entry["pr"], gate=command, attempt=attempt, root=root,
+                log=log,
+                source=REPORT_TAIL_SOURCE if raw is None else RAW_TAIL_SOURCE)
             # Evidence first, boilerplate last: `output` leads with the verbatim
             # failure lines, so the comment names the broken test above the
             # resolve script instead of below six lines of it.
@@ -3650,10 +3925,13 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
             _handback(entry, cfg, body, handback, gh_runner, log=log,
                       reason="gate failed", state_path=state_path,
                       project=project)
-            log(f"merge-queue {project}: PR #{entry['pr']} gate failed: "
-                f"{command}", "WARN")
+            log(_red_gate_log(project, entry["pr"], command,
+                              output if raw is None else raw, evidence,
+                              source=(REPORT_TAIL_SOURCE if raw is None
+                                      else RAW_TAIL_SOURCE)),
+                "WARN")
             return {"pr": entry["pr"], "result": "red-gate",
-                    "gate": command}
+                    "gate": command, "gate_log": evidence}
 
     # A remove/pause/disable that landed while the gates ran wins before the
     # force-push. The claim is re-read under the file lock, never from our
@@ -4127,6 +4405,21 @@ def _own_red_body(base, base_sha, reason, branch, checks, entry, card):
     return body
 
 
+def _waiting_capacity_tries(entry, head_sha):
+    """Re-runs a WAIT entry has spent on a capacity kill at ``head_sha``.
+
+    The count is keyed to the head, not to the waiting episode: a
+    refresh (or any author push) moves the head and re-arms the budget,
+    exactly as a fresh claim does on the pushed-head path.
+    """
+    if str(entry.get("capacity_rerun_sha") or "") != str(head_sha or ""):
+        return 0
+    try:
+        return int(entry.get(CAPACITY_RERUN_KEY) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
                        gh_runner=None, handback=None, log=None):
     """Comment on the PR and hand the card back; keep the entry waiting.
@@ -4136,21 +4429,52 @@ def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
     bookkeeping is written on a FRESH read under the file lock and only onto
     entries still in this project's wait list: a CLI ``add`` during the ``gh``
     call moves the entry, and its history belongs wherever it landed.
+
+    Before blaming an author for a ``red-after-refresh``, the head is put
+    to the 1073 capacity probe (t_6c05c81c, PR 1074): that probe used to
+    run ONLY for heads the queue itself pushed (``_settle_pushed_head``),
+    so a drain-confirmed pure 0-step capacity kill was handed back as an
+    author verdict — a fix-card for a runner that never started. A
+    proven kill re-runs the victims instead (``CAPACITY_RERUN_MAX_TRIES``
+    per head, fail-closed: an unattributable or unreadable red hands
+    back unchanged).
     """
     log = log or (lambda *a, **k: None)
     handback = handback or default_handback
     if not candidates:
         return []
     patches = {}
+    reruns = {}
     for entry, info, reason in candidates:
         try:
             pr = int(str(entry["pr"]))
         except (TypeError, ValueError, KeyError):
             continue
+        head_sha = str(info.get("headRefOid") or "")
+        tries = _waiting_capacity_tries(entry, head_sha) if head_sha else 0
+        if reason == "red-after-refresh" and head_sha and \
+                tries < CAPACITY_RERUN_MAX_TRIES:
+            victims = _capacity_kill_job_ids(cfg["repo"], head_sha,
+                                             runner=gh_runner)
+            if victims:
+                _rerun_capacity_kills(project, cfg, entry, victims, None,
+                                      gh_runner, log, repo=cfg["repo"])
+                reruns[pr] = {CAPACITY_RERUN_KEY: tries + 1,
+                              "capacity_rerun_sha": head_sha}
+                log(f"merge-queue {project}: PR #{pr} wait-list red is a "
+                    f"pure 0-step capacity kill ({len(victims)} job(s)); "
+                    f"re-ran them, try {tries + 1}/"
+                    f"{CAPACITY_RERUN_MAX_TRIES} on head "
+                    f"{head_sha[:12]} — no hand-back", "INFO")
+                continue
         branch = entry.get("branch") or info.get("headRefName")
         card, assignee = _handback_target(entry, cfg, branch=branch)
         body = _own_red_body(base, base_sha, reason, branch,
                              _failing_check_names(info), entry, card)
+        if tries:
+            body += (f"\nThe queue already spent {tries}/"
+                     f"{CAPACITY_RERUN_MAX_TRIES} capacity re-run tries on "
+                     "this head — this red is not a runner problem.\n")
         target = dict(entry)
         target["card"], target["assignee"] = card, assignee
         _handback(target, cfg, body, handback, gh_runner, log=log,
@@ -4162,7 +4486,7 @@ def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
         log(f"merge-queue {project}: PR #{pr} handed back to card "
             f"{card or '(none — branch names no card)'}: {reason} on main "
             f"{base_sha[:12]}", "WARN")
-    _stamp_waiting(state_path, project, patches)
+    _stamp_waiting(state_path, project, {**patches, **reruns})
     return sorted(patches)
 
 
@@ -4496,6 +4820,181 @@ def _drain_waiting(project, cfg, *, state_path, git_runner=None,
     return moved
 
 
+def _red_drop_record(entry, head_sha):
+    """One row of the ``red_dropped`` watch, or None when it is unprovable.
+
+    Identity without a SHA cannot be re-checked later, so a red-ci verdict
+    that never learned the head it fell on records NOTHING rather than a
+    watch that would re-admit on faith.
+    """
+    pr = _entry_pr(entry)
+    head_sha = str(head_sha or "")
+    if pr is None or not head_sha:
+        return None
+    return {"pr": pr,
+            "card": entry.get("card"),
+            "assignee": entry.get("assignee"),
+            "branch": entry.get("branch"),
+            "head_sha": head_sha,
+            "dropped_at": _now_iso()}
+
+
+def _record_red_drop(state_path, project, entry, head_sha, *, log=None,
+                     keep=WATCH_RED_DROPPED_KEPT):
+    """Park a red-ci-dropped PR on the self-heal watch.
+
+    Called from every terminal ``red-ci`` exit. Re-reads under the file
+    lock like every other writer, and de-dupes by PR: a re-gated PR that
+    falls red again REPLACES its row (the fresh ``head_sha`` is the one
+    the next tick must match). The list is capped to the newest
+    ``keep`` rows so a chronically red branch cannot grow the ledger
+    forever; a row that ages out is forgotten, exactly as a moved head
+    is (re-adding is then an explicit act).
+    """
+    log = log or (lambda *a, **k: None)
+    record = _red_drop_record(entry, head_sha)
+    if record is None:
+        return
+    pr = record["pr"]
+    with _file_lock():
+        doc = load_state(state_path)
+        ps = _project_state(doc, project)
+        watch = [r for r in (ps.get("red_dropped") or [])
+                 if isinstance(r, dict) and r.get("pr") != pr]
+        watch.append(record)
+        if len(watch) > keep:
+            dropped = watch[:-keep]
+            watch = watch[-keep:]
+            log(f"merge-queue {project}: red-drop watch kept its newest "
+                f"{keep} row(s); forgot "
+                f"{', '.join('#' + str(r.get('pr')) for r in dropped)}",
+                "INFO")
+        ps["red_dropped"] = watch
+        save_state(doc, state_path)
+
+
+def _watch_red_dropped(project, cfg, *, state_path, now_s=None,
+                       gh_runner=None, log=None):
+    """Re-read PRs the queue dropped red; return the ones it re-admitted.
+
+    The 1076 self-heal. An entry returns to the FIFO ONLY when GitHub still
+    reports the head THIS row was dropped on (identity law, the same
+    head-must-equal guard the in-flight re-drive obeys — a stale read is a
+    reason to skip, never a reason to guess) AND the checks on that
+    unchanged head are now green. A human re-ran a killed job and nothing
+    else; the queue's own 1073 capacity re-run only exists INSIDE a live
+    claim, so a PR this function does not re-admit is a PR nobody re-adds.
+
+    Everything else that resolves a row for gets, and FORGETS it:
+
+    * the head moved (an author push, a rebase, anything) — the new head
+      has never been gated, so it stays out and the queue says nothing;
+      re-adding it is an explicit ``merge-queue add``.
+    * the PR is merged or closed — the queue has no claim on it.
+    * the row aged past ``WAITING_MAX_AGE_S`` — the watch is bounded by the
+      same budget the wait list uses, so a permanently-red PR eventually
+      stops costing a ``gh pr view`` every tick.
+
+    Green is read exactly as the drain reads it, so the PR that lands here
+    is the PR the FIFO would have landed anyway: this only moves it back
+    INTO the FIFO. The next tick gates and merges it through the ordinary
+    path; nothing here pushes, gates or merges.
+    """
+    log = log or (lambda *a, **k: None)
+    gh_runner = gh_runner or _default_runner
+    with _file_lock():
+        ps = _project_state(load_state(state_path), project)
+        watch = [dict(r) for r in (ps.get("red_dropped") or [])
+                 if isinstance(r, dict) and _entry_pr(r) is not None]
+    if not watch:
+        return []
+    now_s = now_s if now_s is not None else _epoch(_now_iso())
+    admitted, forgotten = [], []
+    for row in watch:
+        pr = _entry_pr(row)
+        recorded = str(row.get("head_sha") or "")
+        if not recorded:
+            forgotten.append((row, "no recorded head"))
+            continue
+        age_s = _age_seconds(row.get("dropped_at"), now_s)
+        if _waiting_expired(age_s, WAITING_MAX_AGE_S):
+            forgotten.append((row, f"watch budget {_age_span(age_s)}"))
+            continue
+        info = pr_view(cfg["repo"], pr, runner=gh_runner)
+        if not isinstance(info, dict):
+            continue                                   # ask again next tick
+        gone = _pr_gone(info)
+        if gone is not None:
+            forgotten.append((row, gone))
+            continue
+        head = str(info.get("headRefOid") or "")
+        if head != recorded:
+            forgotten.append((row, "head moved"))
+            continue
+        if not _pr_ready(info):
+            continue                                   # still red/pending
+        admitted.append(row)
+    for row, why in forgotten:
+        _forget_red_drop(state_path, project, row, why, log=log)
+    moved = []
+    for row in admitted:
+        if _readmit_red_dropped(state_path, project, row, log=log):
+            moved.append(row["pr"])
+    return moved
+
+
+def _forget_red_drop(state_path, project, row, why, log):
+    """Drop one watch row once its identity or claim is gone."""
+    pr = _entry_pr(row)
+    with _file_lock():
+        doc = load_state(state_path)
+        ps = _project_state(doc, project)
+        watch = ps.get("red_dropped") or []
+        remaining = [r for r in watch
+                     if not (isinstance(r, dict) and r.get("pr") == pr
+                             and str(r.get("head_sha") or "")
+                             == str(row.get("head_sha") or ""))]
+        if len(remaining) != len(watch):
+            ps["red_dropped"] = remaining
+            save_state(doc, state_path)
+            log(f"merge-queue {project}: PR #{pr} left the red-drop watch "
+                f"({why})", "INFO")
+
+
+def _readmit_red_dropped(state_path, project, row, *, log):
+    """Return a green, unchanged-head PR to the FIFO. Idempotent by PR.
+
+    The fresh-read discipline of ``add_to_queue``: a CLI ``add`` or a
+    drain that moved this PR in the meantime wins, and this writes nothing.
+    """
+    pr = _entry_pr(row)
+    with _file_lock():
+        doc = load_state(state_path)
+        ps = _project_state(doc, project)
+        if _hold_of(ps, pr) is not None:
+            return False
+        if (_find_entry(ps["queue"], pr) is not None
+                or _find_entry(ps["waiting"], pr) is not None):
+            return False
+        entry = {
+            "pr": pr,
+            "card": row.get("card"),
+            "assignee": row.get("assignee"),
+            "branch": row.get("branch"),
+            "enqueued_at": _now_iso(),
+            "attempts": 0,
+        }
+        ps["queue"].append(entry)
+        ps["red_dropped"] = [r for r in (ps.get("red_dropped") or [])
+                             if not (isinstance(r, dict)
+                                      and r.get("pr") == pr)]
+        save_state(doc, state_path)
+    log(f"merge-queue {project}: PR #{pr} checks went green on the dropped "
+        f"head {str(row.get('head_sha'))[:12]} — re-admitted to the FIFO "
+        "(no hand-back: this is the 1076 self-heal)", "INFO")
+    return True
+
+
 def _capped_error(error):
     """Cap a retry error while keeping its first line and traceback tail."""
     error = str(error)
@@ -4704,9 +5203,12 @@ DERIVED_RED_MARKERS = ("a capacity kill", "did not succeed (abandoned)")
 #: red-ci hand-back runs unchanged — the reviewer decides, not the queue.
 CAPACITY_RERUN_MAX_TRIES = 3
 
-#: in_flight field counting the re-runs already spent on THIS claim. A new
-#: claim (fresh push, fresh gate) starts at 0 — the loop is bounded per
-#: claim, never fleet-wide.
+#: Re-run counter field name, on two different hosts with two different
+#: bounds. On an in_flight CLAIM (t_8308f8e3) it counts re-runs for THAT
+#: claim — a new claim (fresh push, fresh gate) starts at 0, never
+#: fleet-wide. On a WAITING entry (t_6c05c81c) it counts re-runs bought
+#: before the ``red-after-refresh`` hand-back, keyed to the head it was
+#: tried against via ``capacity_rerun_sha`` — a head move re-arms it.
 CAPACITY_RERUN_KEY = "capacity_reruns"
 
 
@@ -4809,16 +5311,22 @@ def _capacity_kill_job_ids(repo, head_sha, runner=None):
 
 
 def _rerun_capacity_kills(project, cfg, entry, candidates, cwd, gh_runner,
-                          log):
+                          log, repo=None):
     """Re-issue ``gh run rerun`` for the capacity victims of a graded run.
 
     One call per victim job (``gh run rerun <run-id> --job <job-id>``).
     A rejected re-run is NOT a CI verdict — it is logged, costs a try
     like any other, and leaves the next tick to decide.
+
+    ``repo`` qualifies every re-run with ``--repo`` when the caller has
+    no repo cwd: the wait-list drain runs wherever the daemon happens to
+    be, and gh would else resolve the repo from that cwd (t_6c05c81c).
     """
     for run_id, job_id in candidates:
-        proc = _gh(["run", "rerun", str(run_id), "--job", str(job_id)],
-                   cwd, gh_runner)
+        argv = ["run", "rerun", str(run_id), "--job", str(job_id)]
+        if repo:
+            argv += ["--repo", str(repo)]
+        proc = _gh(argv, cwd, gh_runner)
         if proc is None or proc.returncode != 0:
             log(f"merge-queue {project}: PR #{entry['pr']} capacity re-run "
                 f"gh run rerun {run_id} --job {job_id} was rejected: "
@@ -4969,6 +5477,7 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                      "to the reviewer.\n")
         _finish(None, project, state_path, None, "red-ci", entry,
                 head_sha=head_sha, log=log)
+        _record_red_drop(state_path, project, entry, head_sha, log=log)
         _handback(entry, cfg, body, handback, gh_runner, log=log,
                   reason="CI red", state_path=state_path, project=project)
         log(f"merge-queue {project}: PR #{pr} CI red on pushed head "
@@ -5515,6 +6024,9 @@ def _process_batch(project, cfg, batch, *, state_path, root=None,
         if verdict != "pass":
             # Cheap bisect: the ordinary single path names the culprit and
             # gives it the normal red handling; the rest still proceed.
+            # No evidence sink here on purpose: a batch leg going red is not a
+            # verdict on any one PR, and each `_single` below re-runs its own
+            # gate, where the red branch archives that leg's raw window.
             log(f"merge-queue {project}: batch red -> singles", "WARN")
             _release_batch(state_path, project, entries=kept)
             for entry in kept:
@@ -5801,6 +6313,20 @@ def tick(*, state_path=None, root=None, registry_path=None,
             if not drained:
                 continue
             doc = load_state(state_path)
+
+            # The 1076 self-heal, on the SAME per-tick cadence as the drain:
+            # a PR the queue dropped on a terminal red-ci has no other way
+            # back — the 1073 capacity re-run only exists inside a live
+            # claim, and auto-enqueue never sees a PR whose card left the
+            # ready set. Contained like the drain: one repo's watch failing
+            # costs that repo this tick only.
+            for name in active:
+                try:
+                    _watch_red_dropped(name, cfgs[name],
+                                       state_path=state_path,
+                                       gh_runner=gh_runner, log=log)
+                except Exception as exc:
+                    _tick_failure(log, result, name, "red-drop watch", exc)
 
             # Auto-enqueue only when this repo's whole FIFO is empty, so a
             # shared repo never stacks new work in front of queued entries.

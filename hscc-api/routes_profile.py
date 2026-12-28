@@ -414,10 +414,29 @@ def handle_profile_install(server, ctx, query, body):
     if not source or not str(source).strip():
         raise ApiError(400, "bad_request", "missing required field 'source'",
                        "A profile source is required.")
+    source = str(source).strip()
+    # AUDIT t_f19ac9c9 E: user strings may only ever be VALUES of the
+    # ['profile', 'install', <source>, ...] argv — an option-looking source
+    # would be consumed as an OPTION of the hermes CLI (argument injection).
+    if source.startswith("-"):
+        raise ApiError(
+            400, "bad_request",
+            "source must not start with '-' (it would reach the CLI as an option)",
+            "The profile source is not valid.",
+        )
     name = data.get("name")
     if name is not None and not str(name).strip():
         name = None
-    result = _backing_install(str(source), str(name) if name else None)
+    if name is not None:
+        name = str(name).strip()
+        # Same law as the export path: a profile name is a bare token.
+        if not _valid_profile_name(name):
+            raise ApiError(
+                400, "bad_request",
+                f"invalid profile name {name!r}",
+                "That is not a valid profile name.",
+            )
+    result = _backing_install(source, name)
     payload = dict(result)
     payload["message"] = f"installed profile {result['name']}"
     payload["speak"] = f"Installed profile {result['name']}."

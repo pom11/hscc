@@ -11,6 +11,607 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.23.0] - 2026-12-28
+
+### Added
+- **`doctor` row: kanban dispatch caps synced to every profile.** The
+  standing proof the propagation stayed true: root declares positive caps
+  and every on-disk profile config carries them, equal and int; offenders
+  are named with both sides of the drift. A fleet that never ran the new
+  bootstrap step reads RED by design. `hscc-bootstrap/doctor_kanban_caps.py`
+  reuses the propagation's own readers so the row cannot drift from the
+  writer it audits; registry carve-out `row_kwargs=("hermes_home",)`
+  pinned with its why.
+- bootstrap: a new `Install: pin Hermes settings (v1.1.0 changed defaults)`
+  stage (pin_settings.py) writes four settings EXPLICITLY into every
+  config.yaml of the Hermes home tree wherever the key is ABSENT —
+  `display.prompt_suggestions=false` (a model call per reply),
+  `plugins.auto_apply=false` (hscc pins plugin versions itself),
+  `cron.proactive=false` (cron runs only what the operator asks), and
+  `goals.max_turns=250` (named, so a future upstream default change cannot
+  move it silently). v1.1.0 made all four default-bearing keys silent: an
+  absent key now means "inherit the new default", which is exactly what an
+  unattended fleet must not do. Operator-set values are never rewritten; a
+  home without config.yaml reports NOT WIRED instead of fabricating one
+  (same deferral posture as the config-wiring stage); a re-run is a
+  byte-for-byte no-op.
+- **`env_republish` — the managed-env republish watchdog (C3).** When the shared Hermes
+  `facts.json` selection moves between ticks, the daemon publishes ONE named alert
+  (`HSCC Managed-Env Republish`): old -> new generation id, the publication timestamp
+  (the gateway log at that timestamp names the apply that moved it), and whether the
+  manually-installed package set survives in the NEW env — probed as
+  `import memori.embeddings` + `import orchpad`, the two witnesses of the five. A DEAD
+  verdict names the heal (`ensure_memori_sdk.py --apply`); the repair lane (t_5c2b05c9)
+  consumes exactly that alert. Alerts are latched per (old, new) transition and
+  persisted — a still-unhealed env does not nag every minute, but a NEW transition
+  always alerts even while an old wound is open. Baseline is silent; an unreadable
+  selection is a NAMED fault in `state/env_republish.json`, never a silence and never a
+  raise. This is the visibility leg of the 2026-12-25 memory-death chain fix; C2 (hermes
+  7612705e5f0) made the unattended plugin auto-apply that caused it default-off, and C1
+  (docs/design/2026-12-24-resync-carry-verdict-t_2ce24614.md) records why the package set
+  cannot ride a generation at all (verdict: no carrier seam — a pm/carry.py upstream
+  proposal, no new patches/hermes entry; next free MANIFEST 0017).
+- **`hscc clean` now removes leftover test folders and no longer misses
+  commits that only a detached HEAD holds.** The safe tier gets one counted
+  line per known test-folder prefix in the temp directory (user-owned, older
+  than one day, checked again right before each delete). The workspace scan
+  now also asks for commits reachable from HEAD but from no branch, remote or
+  tag, in clones and worktrees alike, and keeps such a workspace as
+  `unpushed` instead of archiving and removing it.
+- **Bootstrap stage 'node clock guard' (`install_node_clock_guard.py`)** —
+  a GB10 defect class: a kernel write to the hardware clock may hang the
+  power controller and leave the GPU stuck at 500-850 MHz (NVIDIA has not
+  published the cause). The stage applies ONLY where that class is observed:
+  a node whose GPU name (`nvidia-smi`) contains `GB10` — hscc is public and
+  any other GPU name (or none) reports `not needed` and is left untouched,
+  the gate being the node script's own first step in every mutating mode.
+  On a GB10 node it keeps the node clock source deterministic — chrony
+  installed/enabled/active,
+  `systemd-timesyncd` disabled AND masked (a merely-disabled timesyncd is
+  D-Bus-activatable), and every ACTIVE `rtcsync` directive in the effective
+  chrony conf commented out (main conf + `conf.d`, backup-suffixed, managed
+  comment-only drop-in states the opt-out). Detection is a scan, not a
+  byte-compare: a node guarded by hand scans clean and is a zero-write
+  no-op. Read-back verified; default is a dry-run plan, `--apply` writes,
+  `--uninstall --apply` is the documented rollback (drop-in removed,
+  timesyncd restored, chrony disabled — rtcsync stays commented). Doctor
+  check `node clock guard (node-recovery)`; opt-out
+  `node_recovery.clock_guard=false`.
+* GPU low-power wedge detector (`hscc_daemon/gpu_low_power_wedge.py`): a read-only watchdog for the wedge class where the GB10 sits stuck at a few hundred MHz under full utilisation (~513 MHz @ 12 W / ~800 MHz @ 14 W measured in the incident class; healthy is ~2180 MHz @ 28-45 W). Over the tier-1 `host_rollup` history, when `gpu_util > 80 AND gpu_clock < 1500 MHz` holds for 10 contiguous minutes per host, it declares the named condition `gpu-low-power-wedge` — red stream + one critical keyed alert per node per episode (latched; no per-sample spam), clearing when a stored minute shows the AND no longer holds. Missing/unreported minutes break the window (confirmed evidence, not inferred). Fixture traces cover healthy, stuck, and the mixed-duration case that makes the 10-minute window load-bearing. Detection only — no automatic action of any kind; daemon-loop registration is a separate change.
+The 12-row release check from the nested-projects design is now one runnable
+script: `scripts/release_check.py`. Every row builds a throwaway home from
+fixtures (HOME moved, PATH narrowed, sealed gh/hermes/sparkrun stubs) and runs
+the RELEASED artifact's own bootstrap.sh — never a live home. Each row prints
+its evidence (exit codes, hashed-file diffs, planted-fixture counts). Rows
+2,3,4,5,6,9,11 are 2.23.0 release blockers and fail the exit code if they
+cannot run; rows 1,7,8,10,12 report now and gate at 2.24.0. CI wiring:
+`.github/workflows/release-check-12row.yml` (dispatch + weekly, macOS and
+ubuntu); release-window steps: the runbook section in `scripts/README.md`.
+Disk watermarks, named before they bite. A data volume that bottomed at
+178 MiB free silently crashed ~7 workers and blocked the replay gate with
+nothing on any surface naming the cause. New daemon stream `disk`
+(hscc_daemon/disk_pressure.py, 60 s): one read-only statvfs per tick, a
+named WARN condition under `WARN_FREE_BYTES` (15 GB) logged once per
+episode with a clean recovery line, a `refuse` condition under
+`REFUSE_FREE_BYTES` (5 GB); the stamp carries the measured free bytes.
+`hscc status` gains the `disk` row plus an always-printed line naming
+both watermarks and the current reading. The dispatcher-side clause
+(refuses new card starts under 5 GB, cards stay ready, nothing
+half-started) ships as hermes carrier 0019. No delete and no cleanup
+logic anywhere — measurement and two thresholds only.
+* GPU low-power wedge SURFACED on three read-only views (follows the detector, t_4b4460ef): the detector's stamp now carries per-episode `measured` numbers (`clock_mhz`/`power_w`/`util_pct`/`window_min`, averaged over the SAME stored minutes that made the verdict, refreshed every tick) and the public readers (`read_wedge_state`/`wedge_fields`/`wedge_message`/`wedge_lines`) give every surface ONE wording — including the verbatim fix, `Fix is to shut down, pull the power for a minute — a reboot is NOT enough, per community reports.`, now also carried in the alert body. (1) `hscc status` prints one `[error]` line per wedged node, measured; (2) the monitor node views mark the wedged row with the condition name and print the same line under the host table (no new view — a `wedge=None`/empty stamp renders byte-identically to before, pinned); (3) the doctor GPU-clock-cap row gains a `wedge_fn` seam: a DECLARED wedge forces the row non-ok and quotes the real clock observed UNDER LOAD, because a node wedged at 513 MHz PASSES every cap condition (SM clock UNDER the cap is a pass) — the benign `N/N node(s) capped at 2200 MHz` aggregate can no longer cover that incident class. doctor.py wires the reader through the detector's own state reader with the orch-waker in-suite fence (unchecked, named). Detection only — alert + advice, no automatic action of any kind. 26 new fixture tests across the three surfaces render BOTH the healthy and the wedged state; synthetic 192.0.2.x/`node-a` traces only.
+- **`scripts/check_launcher_env_contract.py`** — a per-seam CHECK that
+  imports a pristine hermes-agent checkout's real env-builder chain
+  (`build_subprocess_env`, `strip_launch_profile_env`,
+  `worker_client_env`, `anchor_pythonpath`/`pin_hermes_tree_on_pythonpath`,
+  `apply_subprocess_home_env`) with a synthetic launch env and asserts a
+  pinned arrival set per seam: the gateway plist block
+  (`ensure_gateway_plist.PRESERVED_ENV_KEYS` + `DERIVED_ENV_KEYS`),
+  HOME handling, and a pre-existing `PYTHONPATH` surviving the tree pin.
+  The pinned gap — the dispatcher's `worker_client_env` allowlist does not
+  carry the `HSCC_*` block to a routed dispatch's cold-started assignee
+  gateway — is asserted MISSING on purpose and named on failure.
+- **`hscc status` now shows the age of the newest captured memori
+  fact.** The 2026-12 fleet ran memory-dead for ~4.5h while every
+  stream read green — capture is not a daemon stream and nothing on
+  the status surface ever looked at the memori store. One
+  detect-only line (`hscc_daemon/memory_capture.py`):
+  `memory capture: 3m`, read as a single julianday query against
+  `memori_entity_fact.date_created`. When no new fact has landed for
+  >2h while kanban workers are provably running, the line names it
+  (`memory capture: 4h — STALE: no new fact while 2 workers are
+  running`). Worker liveness uses the sanctioned `kanban_live.collect`
+  pass and is only paid for once the age exceeds the threshold; an
+  unreadable board can never name STALE. No store at the resolved
+  path renders nothing (un-onboarded machines keep byte-identical
+  status output); a store that exists but cannot be read is named,
+  never shown as a fake age. No action is ever taken.
+- **The dgx stream now WARNs on a stuck GPU clock — per node, detection
+  only, never auto-action.** Trigger: the MEDIAN GPU SM clock < 1000 MHz
+  while utilisation >= 80 %, over 3 consecutive samples (2-of-3 never
+  fires). Every node of the cluster is sampled, not just the primary —
+  the node stuck in the 2026-12-24 incident was a WORKER. The samples come
+  from the ONE throughput collector (the metrics_history sampler: a single
+  `sparkrun cluster monitor` child already carrying per-node
+  `gpu_util_pct` + `gpu_clock_mhz`, zero new ssh per tick); no second ssh
+  loop was added and the nvidia-smi read stays the 6-column gpu
+  inventory. One WARN line per stuck node, naming the node, carrying the
+  reviewer's verbatim text, 'full power drain needed, a reboot does not
+  help', printed once per lit edge; an additive `stuck_gpu_clock` details
+  key ({"nodes": [...], "warn": ...}) lands on `state/dgx.json`. The
+  stream's `ok` is untouched, nothing reboots, nothing restarts, the
+  watchdog never sees it. A stuck GPU draws about 10 W — not full power.
+  Any missing value fails closed to silence.
+
+### Changed
+* The GPU low-power wedge detector (t_4b4460ef) is now a live daemon stream: a `"gpu_low_power_wedge": 60` cadence in `PERIODIC_INTERVALS` and a row in `run_daemon_loop`'s CHECKS table wiring it to `check_gpu_low_power_wedge`. Until now the detector shipped unregistered, so nothing ever ticked it and `gpu_low_power_wedge.json` never appeared. 60 s is the watchdog class — the detector's own rule needs a contiguous 10-minute window of stored minutes, so a faster tick only adds reads. The tick stamps `ok` + `last_check` on every path, so `hscc verify` judges the stream with the usual per-stream rule (max(600, 2*60+90) = the 600 s floor): a quiet stream is a live stream, and a red row is a declared `gpu-low-power-wedge` episode, never a detector that fell over.
+**Hermes runtime pin v1.0.8 -> v1.1.1 (#1095).** `hscc-bootstrap/runtime-versions.json` now pins `hermes-agent` `v1.1.1`. The 12-row release check (`scripts/release_check.py`) gates this window on the released artifact: rows 2,3,4,5,6,9,11 green on macOS at #1095.
+**orchpad pin v0.3.0 -> v0.3.1.** `install_orchpad.py` `PIN`/`PIN_VERSION` and `ensure_memori_sdk.py` `ORCHPAD_PIN` move together (the parity test pins the two literals equal). v0.3.1 fixes a pad tool of an agent session that wrote to the shared pad.
+
+### Fixed
+- **A test-run card create resolved under the live Hermes root now dies
+  at a named seal, before any write — over the REAL create paths.**
+  Incident class: an unsealed card-rig test run leaked 15 `cap-gate-*`
+  cards onto the live board; the reactive guards (board-pin scrub,
+  no-live-leak) only bite when their patched primitive is the one the
+  write uses. The rework (reviewer CHANGES on this PR's first cut,
+  which carried its own guard AND its own fake card-create — it
+  proved only itself) lands the ported REFUSE clause (Hermes fork
+  `tests/_fixtures/kanban_seal.py`) as a ROOT-conftest autouse
+  (`conftest.py::_kanban_seal`, sharing the `_load_spawn_guard`
+  absolute-path + shared-key recipe) installed over the two paths a
+  card actually gets created through: (a) a `hermes kanban … create`
+  subprocess, rules reading the CHILD ENV the exec inherits
+  (`HERMES_KANBAN_HOME` / `HERMES_KANBAN_DB` / the bare-HOME default),
+  refused before the fork; (b) any direct `sqlite3.connect` to a
+  `kanban.db*` under the live root — the door `hermes_cli.kanban_db`
+  writes through — refused before the connect. `KanbanLiveRootRefusal`
+  names both resolved paths.
+- **`run_tests.sh` raises the fd soft ceiling toward the hard one.** The merge
+  queue's gate is spawned by the hscc daemon, which inherits launchd's soft
+  `RLIMIT_NOFILE` (256 here), while a worker shell carries 4096 — so the
+  fd-heavy `hscc_daemon` leg could go green from a worker shell and die EMFILE
+  inside the queue's 256: 1 F, a ~200-case `E` cascade, and pytest itself
+  crashing at `pytest_sessionfinish` inside `_pytest/tmpdir.py`
+  (`OSError: [Errno 24] Too many open files`) — a red rc=1 whose short summary
+  never printed, leaving the digest with no FAILED line (PR #1116
+  attempt-1, raw evidence in `.gate-tails/hscc/`). The runner now raises the
+  soft limit to `min(hard, 10240)` before any leg spawns — soft only, never
+  the hard — best-effort, with one honest `fd ceiling:` banner line when it
+  moves. Pinned by `scripts/tests/test_run_tests_fd_ceiling.py`.
+* NAS stream: the probe verdict no longer depends on a directory LISTING. `_probe_mount` is stat-family only — the decorative cached-items `listdir` count was the one OPEN-family call on the verdict path, and an OPEN is exactly what never returns on an NFSv4 client wedge (measured: the open never reaches the wire while the host pings).
+* NAS stream: a probe timeout is now classified, not just reported. While the NAS host still answers a bounded ping the check reports the NAMED verdict `nfs-client-wedge (remount needed)` (only a remount on this host heals it); when the host does not answer it reports `nas-down`; an unresolved host keeps the previous bare `timed out` outcome. Every exit now carries a machine-readable `details.verdict`.
+* NAS stream: a detected wedge latches. Per-tick checks re-publish the named verdict with no probe thread, no ping and no mount-table read; re-probes resume on a doubling backoff (60s start, 900s cap, `HSCC_NAS_WEDGE_BACKOFF`), so an unhealing wedge costs O(log t) abandoned probe threads instead of one per tick. A fully-answered check clears the latch.
+- **The gateway-leak drain was blind from poll #0.**
+  `_enum_boards_ok` was the only consumer of
+  `autodown._enum_board_names` that did not unpack its
+  `(boards, multi)` tuple: the `list()` wrap yielded the two-item
+  poison list `[<all slugs>, True]`, both "boards" of which fail
+  every per-board read, so the running-count answered UNKNOWN on
+  every poll and the hold dispatch inventoried nothing — the
+  09:43:31Z blind kickstart (t_c5a05226 forensics). Unpacked at
+  source; the legacy single-board `[None]` answer now resolves to
+  hermes' own default-board slug instead of reaching argv as `None`.
+- **Dispatch caps never reached profile configs — a manual
+  `hermes kanban dispatch` from any profile ran UNCAPPED.** Hermes resolves
+  `kanban.max_in_progress` / `max_in_progress_per_profile` from the config of
+  the home the dispatch runs under, but bootstrap wrote the kanban section
+  only into the ROOT config (`enable()` wires exactly one config; the
+  memory-provider / 1.0.2-tuning / goal-judge tree sweeps never touched
+  `kanban:`). 2026-12-25 proved it: 19 workers against the fleet's slots,
+  nodes queued, the proxy restarted under load. New
+  `enable_plugins.ensure_kanban_caps_everywhere()` runs from `main()` and
+  propagates root's caps into every profile config — drift is OVERWRITTEN
+  (a profile cap that disagrees with root silently widens the fleet-wide
+  gate; the 0009 disagreement class arriving through config), root itself is
+  never rewritten, re-runs write nothing, `profiles/.deleted` is never
+  walked.
+- **`hscc check` arg handling: unrecognized argv is now a usage error, a
+  failed check exits non-zero, and `--json` is honoured on every path.**
+  (AUDIT-cli t_95a306d6 F1-F5.) A mistyped `hscc check --repo` reported
+  the cwd's guard posture at exit 0 — a false green for a repo the
+  caller never named; it is now refused (exit 2) before anything is
+  examined. An unknown stream name or a stray positional (`check
+  gatewayy`, `check dgx extra`, the advertised global `--theme` after
+  `check`) silently ran the default DGX sweep at exit 0 — every such
+  shape is now refused before a probe runs, naming the tokens. A failed
+  single/all/default check printed FAIL but left the shell at 0 — every
+  branch now exits 1 (dispatch propagates it, matching `hscc verify`).
+  A consumed `--json` was discarded on the non-`--repo` paths —
+  the stream, `all` and default branches now emit machine JSON (stdout
+  stays parseable under failure; rc is the signal). And the check help
+  text names the full dispatchable set — 10 streams plus the `all`
+  meta-branch — instead of a stale 6-stream subset.
+* scripts/tests autouse fixture no longer leaks one temp sandbox per test — 434,623 leaked folders in the temp dir sat behind the disk incident; every audited mkdtemp site in the scripts and bootstrap legs now removes exactly its own path on teardown
+* new TMPDIR-residue guard in the scripts leg: a child run of a small subset must leave a watched, fresh temp dir empty, and the failure names every leftover prefix
+* the memori SDK bootstrap stage now HARD-FAILS when `ensure_memori_sdk.py`
+  resolves zero managed environments: the empty sweep used to exit 0 with
+  `environments: []`, a green indistinguishable from "every environment is
+  covered" — the silent form of the exact outage the stage exists to catch.
+  The empty class is named (`no-environments-resolved`), the stage dies on
+  it, and only a per-environment install failure keeps the old
+  degrade-to-warn posture
+* fabricated installer homes in the bootstrap e2e harnesses carry one sealed
+  managed environment (`hermes_tree.seed_sealed_managed_env`), the state a
+  machine that ran a real Hermes install has — so those runs keep reaching
+  the later stages instead of (correctly) dying at the memori sweep
+- **"no available worker nodes" now names the blockers** (MEDIA 08,
+  t_22fbdbd5). The 3node-flux2-media placement check failed on the live
+  fleet with `(pool=[], claimed=[])` while both workers sat occupied in
+  serving.json — the double-provision guard had dropped them, but the
+  message blamed an empty pool, indistinguishable from a broken resolver
+  or a cluster with no workers (the exact confusion
+  test_validate.py:11-13 exists to prevent). `resolve()` now appends
+  `blocked=<ip>-><family>` per reserved node the guard dropped, so
+  'occupied fleet' reads differently from 'no workers' and 'resolver
+  broken'. Workers absent from the cluster entirely keep the exact old
+  message byte-for-byte. No placement behaviour changes: the same
+  guard, the same verdict, now legible. Pinned red-first, incl. the
+  shipped draft resolving clean on an idle cluster (the declaration
+  itself is placeable — 0.25/0.70 fractions are not involved).
+* `ensure_memori_sdk` now repairs a named FIVE-package set: memori, faiss-cpu,
+  grpcio, pyfiglet and orchpad. What is new is the VERDICT on this row: an env
+  that kept memori but lost orchpad no longer reads `present` to
+  `ensure_memori_sdk`. This sits alongside the existing version-aware repair
+  sweep `ensure_orchpad.py`, which stays the owner of orchpad version drift —
+  this row only probes importability. Report entries name what is absent via
+  `missing_packages`.
+* The orchpad install obeys `install_orchpad.package_install_refused`
+  (the `HSCC_ORCHPAD_NO_PACKAGE` guard, #997): under an isolated run a target
+  resolving outside that run's Hermes root is refused, excluded from the
+  install set, and reported via `orchpad_refused` — never force-written into
+  the shared/live venv.
+- **The gateway launchd plist re-asserts Hermes' service identity (invariant 4)**
+  (t_2b16f873, follows the t_dfaa5a75 repro). `ensure_gateway_plist.py` now
+  checks and repairs a fourth surface FOR EXISTING INSTALLS: the
+  `HERMES_SUPERVISED_CHILD` environment variable (value = Hermes' own
+  generator's literal `1`) and a `verify_gateway_argv`-clean command
+  (`gateway run` + only the verifier's two allowed flags; the historical
+  `--replace` tail is stripped surgically, an operator `--quiet` or
+  `-p <selector>` pair rides along byte-identical, and
+  `expected_program_arguments` drops the tail so a full-argv rewrite can
+  never re-introduce it). While either rule breaks, Hermes' verifier
+  refuses the whole job and a worker's `connect_gateway` dies
+  `service_identity_unverified` the moment no ready owner is attachable —
+  exactly the window a gateway restart opens. The repair is idempotent
+  (the write is a fixed point), preserves every HSCC env value, and stays
+  read-only without `--apply`; it never touches the service manager — the
+  reload stays an operator action (the 2.22.3 window). Pinned red-first
+  against Hermes' own `gateway_runtime_service_identity` functions
+  (fixture docs only, never the live plist, never launchd) and against
+  `gateway_liveness.argv_is_gateway`, so the `kickstart
+  gui/<uid>/ai.hermes.gateway` route `gateway_restart.py` runs keeps
+  seeing its gateway. New doctor row `gateway_service_identity`
+  (detect-only) names whichever of the two rules the installed plist
+  breaks — Hermes' two branches check them in opposite order, so one
+  reported message never reveals the other is broken too; the row's
+  fix-text names `ensure_gateway_plist.py --apply` + operator reload as
+  the repair path.
+* `hscc bootstrap` no longer dies mid-run for users whose Hermes is not a
+  managed install: the 1075 posture made EVERY empty memori-SDK sweep fatal,
+  but an older or hand-made Hermes has no `<checkout>/.hermes/bin/hermes`
+  launcher by design — those users run bootstrap to UPDATE hscc and watched
+  every later stage vanish behind a memori hard stop. The empty sweep is
+  now split by cause: `no-environments-resolved` (a managed launcher exists
+  and its environment does not resolve — a broken layout, still fatal) and
+  `hermes-not-managed` (no managed launcher anywhere on the homes ladder —
+  a loud warning that memory is off, the official quick-install to move to
+  a managed Hermes, and the run goes on). Proven both ways through the real
+  `bootstrap.sh` (`test_bootstrap_memori_unmanaged.py`, HOME-sealed so the
+  homes ladder cannot resolve the operator's own managed checkout)
+- **A red merge-queue gate is no longer an evidence-free verdict.** The queue ran its gate, got a real failure report back, and then wrote down only `gate failed: <command>` — so a leg that went red inside the daemon and green from an interactive shell on the same head was undiagnosable after the fact. A red gate now keeps the last 200 lines of its output twice over: inline in the WARN log line (its first line unchanged, so every existing grep still lands), and in a per-attempt file under `~/.hscc/merge-queue/.gate-tails/<project>/`, pruned to the 10 newest per project and never written inside a worktree. That window is cut in the gate runner, where the raw text still exists — what the runner hands back for the PR comment is a curated digest (verbatim failure lines + a 40-line tail), and a leg that dies 100+ lines deep buries the line that names the problem in it. Both sinks state which of the two they hold, so an evidence file never claims a raw run it did not keep. An evidence write that fails is a WARN, never a changed verdict.
+* Daemon: new `memori_env` stream (900 s) — the memory repair-on-check from the t_7a628dc5 forensics. It resolves the env THE LAUNCHER RUNS (the 1076 launcher-truth `ensure_memori_sdk.environments`, path-loaded, never re-derived), probes that it imports `memori.embeddings` AND `orchpad`, and repairs a miss inside the tick through the ONE named installer — `ensure_memori_sdk --apply`, whose five-package set has included orchpad since 1105, never a per-package sweep.
+* Daemon: uv-not-on-PATH is an explicit arm — a repair needed while uv is off PATH can never land (the pip fallback is dead on a uv-managed env), so none is attempted: the tick ends `broken` with reason `uv-not-on-PATH` and the once-per-episode alert fires. Never `ok`.
+* Daemon: a repair that FAILED to restore an import pages the operator exactly once per breakage (in-memory latch, released on recovery; the alert is keyed in the durable feed so a restart cannot double-page the same episode). A self-healed tick never pages.
+* Daemon: the tick stamps `state/memori_env.json` on every path — ok/repaired/unresolved/unchecked/broken — so "no launcher env" and "cannot resolve" are named postures, never a silently-green or dark stream.
+* Daemon: the `env_republish` dead-package alert now names the AUTOMATIC heal — the memori_env stream repairs the named set within 15 min — with the manual `ensure_memori_sdk.py --apply` command beside it (1116 reports, 1115 repairs).
+- Carried hermes patch 0017: a worker killed by a guard-initiated (or any
+  planned) gateway restart now books as a `gateway_restart` requeue — the
+  card returns to ready with a named reason and `consecutive_failures` is
+  never charged, so an expected operational event can no longer push a
+  card to `gave_up` + `blocked`. The restart leaves a persistent
+  `.gateway-restart.json` marker beside the gateway home — written by
+  every planned-stop write, consumed by nobody, retired only by a 30-min
+  reader-side TTL — so the cause is knowable after the bounce.
+* **The wait-list `red-after-refresh` hand-back now consults the capacity
+  probe before blaming the author.** Measured 2026-12-23 on release PR
+  1074 (run 51450664237 attempt 3): a 0-step `cancelled` leg carrying
+  GitHub's capacity annotations, with the `legs` aggregator restating it,
+  was confirmed red on the refreshed head and handed back with a fix
+  card — the 1073 probe that re-runs exactly this shape ran only for
+  heads the queue itself pushed, never on the wait-list drain. The
+  drain's hand-back decision now asks the same probe: a proven pure
+  capacity kill re-runs the victim jobs instead (3 tries per head,
+  fail-closed — a genuine or unattributable red still hands back, its
+  comment naming the re-runs already spent).
+* `/cluster-apt-upgrade` now refuses the whole run when a node's simulated transaction installs a new kernel with no matching nvidia module/dkms package pinned to that kernel version — the refusal names the kernel version and no apt runs on any node (previously a plain upgrade left GPU nodes unbootable-into-GPU)
+* an unverifiable transaction (simulation cannot run on a node) also refuses, fail-closed
+* the transaction is parsed ONLY from apt's `Inst ` install-plan lines and only the real module families count (`linux-modules-nvidia-*`, `nvidia-dkms-*`, `linux-objects-nvidia-*` carrying the exact kernel version) — a DGX kernel image like `linux-image-7.0.0-1028-nvidia` (which contains `nvidia` and ends with the kernel version) or a module merely listed as *kept back* no longer passes the gate
+* a kernel already installed but not yet booted must pass the same nvidia check — it is gated before any apt runs and again before the reboot-required chain fires `/cluster-reboot`, so nothing reboots into a kernel with no GPU module
+* the dpkg-query reads now carry the package status (`${db:Status-Status} ${Package}`) and only `installed` rows count — a removed `rc`/`hc` kernel or module, and one dpkg only knows about (`un`/`hn`), no longer satisfy or defeat the gate (four real nodes refused every run before this)
+* a dpkg-query exit 1 whose every stderr line is `no packages found matching` is read as the NORMAL answer — that pattern family is absent from the node — and the rows the other patterns matched are still used; genuine failures (ssh/transport, dpkg errors) stay fail-closed
+* only a kernel NEWER than the booted one can block a run, compared with dpkg version order (`6.17.0` > `6.8.0`, not string order), and the GPUDirect storage family `linux-modules-nvidia-fs-*` never counts as the GPU driver in either arm
+- **A SLOW-under-load proxy is never relaunched as HUNG.** The
+  completion-timeout streak counted 3 x 10 s and named HUNG even while
+  the vLLM engines reported `num_requests_running` /
+  `num_requests_waiting` > 0 — the 2026-12-24 22:00 incident class
+  (fleet oversaturated, litellm answered slowly, every relaunch killed
+  the calls in flight and deepened the queue). The HUNG predicate now
+  consults the engines' own counters
+  (`_proxy_node_load_signals`, the same `throughput.fetch_node_metrics`
+  parser `check_engine_wedge` trusts) before any relaunch: work in
+  flight -> tick stays green, no command issued, and the stream carries
+  the NAMED `slow_under_load` episode (logged once, `since` durable,
+  re-checked every tick). All engines proven 0 running + 0 waiting, or
+  no readable signal, keep the current HUNG path unchanged; a drained
+  episode names its own end before the verdict stands.
+* `ensure_memori_sdk.environments()` no longer sweeps every install under
+  `installs/`: it resolves ONLY the runtime checkout's launcher env —
+  published `<checkout>/.hermes/bin/hermes`, install state
+  `installs/<install_key(checkout)>`, that install's `facts.json`
+  `packages.venv.environment` under pm's own checks. On the real home the
+  previous head answered 19 interpreters (every marked test install with a
+  valid record); bootstrap would have pip-installed memori into 18 test
+  throwaways. It now answers exactly 1.
+- Closed the hscc_daemon test leg's descriptor growth (234 of ~243 open fds
+  at leg end were per-test `daemon.log`/`api.log` handlers, t_f6db88e9):
+  each entry in `daemon_ops._handlers` is pinned by the registry dict, the
+  Logger's handler list, and logging's own name->Logger manager, and
+  nothing released any of them. `daemon_ops.release_rotating(log_file)` is
+  now the single end-of-life point — registry pop under the lock,
+  `removeHandler` + `close`, then the Logger and the path-derived
+  `PlaceHolder` nodes (logging reads the dotted
+  `hscc_daemon.rotating.<path>` name hierarchically) are forgotten from
+  the manager. Re-registering a released path re-appends, never truncates.
+- The leg's lifecycle hook is an autouse conftest finalizer that releases
+  only the registry entries under the finished test's own `tmp_path` —
+  never a global clear. `TestLogRotation`'s `_handlers.clear()` fixture is
+  removed: it emptied the dict while every fd stayed open, the leak's
+  camouflage; a surface-law test now bans registry-wide `.clear()` in test
+  code and pins the hook's autouse + tmp_path scoping.
+* **A PR the queue dropped for a red CI is now re-checked, and returns to
+  the FIFO by itself once its checks turn green on the SAME head.**
+  Measured 2026-12-25 on PR 1076: a 0-step kill graded the pushed head
+  red, the terminal `red-ci` verdict released the claim and the PR fell
+  out of every list — and a green re-run later, nothing brought it back
+  (a week of queue self-heal — the 1073 capacity re-run, the 1080
+  recovery, carrier 0015 — re-drives only the IN-FLIGHT abandoned path).
+  Every red-ci drop now records the head it dropped on, and every tick
+  re-reads those PRs: unchanged head + green checks re-admits the entry
+  to the FIFO under the same identity law as the existing re-drive
+  (head-must-equal, no stale heads); a moved head stays OUT and the
+  watch is dropped with it — the new code has never been gated, and
+  re-adding it is an explicit act.
+* gateway-leak guard: a drain-window timeout or an unreadable board (UNKNOWN running-count) now REFUSES the gateway kickstart, naming the refusal (workers-still-running / workers-unknown) in the daemon log and the stream stamp — the 600 s grace bounds the wait, never the workers' right to finish (a blind timed-out restart is what killed the running fleet)
+* the hard-swap emergency ceiling keeps its drain-skipping restart path, unchanged — it remains the only sanctioned kickstart without a confirmed-drained board
+`install_cli.py` refused the console script uv writes for a deep venv path, so
+bootstrap failed its CLI-shim stage and every release-check row that installs
+the CLI died with it (measured: rows 4, 9, 11 on macOS 27.2/arm64). Past the
+kernel's 127-byte shebang limit uv emits a POSIX-sh trampoline — `#!/bin/sh`
+plus `'''exec' '<venv>/bin/python3' "$0" "$@"` — which RUNS ON THE VENV
+INTERPRETER, i.e. it is correct. The verifier now accepts that shape when the
+exec target is a python of the same venv bin dir, and prints which shape it
+saw (`shape:` in the status dict). The refusal half is unchanged: a trampoline
+naming a foreign interpreter, or a `/bin/sh` first line with no exec, is still
+drift and still fails — and no path can ever satisfy a >127-char direct
+shebang, so refusing it was unsatisfiable, not conservative.
+- **`.githooks/commit-msg` fails CLOSED like its sibling hooks**
+  (AUDIT 2026-12 `docs/audit/2026-12/AUDIT-guards.md` F-1). The message
+  guards resolved the git top-level and a PATH python with `|| exit 0`
+  and skipped their blocks when a guard script was absent — three
+  environmental failures at which the ONLY gate for the message classes
+  committed the message unscanned, silently. Each failure now blocks the
+  commit (exit 1), with one interpreter resolution shared by both
+  message guards (the pre-commit preference: declared env override,
+  then the Hermes venv python by full path — PATH-independent — then
+  PATH python3/python).
+- **The two commit-time guards now judge the same populations**
+  (AUDIT 2026-12 F-2..F-6). The private-name tree scan reads tracked
+  PATHS, not just content lines — a rename to a banned name is no longer
+  green, and the offender line masks the name (the names report keeps
+  its value-free law). `scan_blob_names` honours `ALLOWED_BINARY_PATHS`
+  exactly as `scan_blob` does (the hatch may say "may be tracked",
+  never "may be unread"). `ai_name_guard --staged` uses the same
+  `ACMRT` filter as the address gate, `--tracked` resolves the
+  toplevel and scans the WHOLE repo regardless of the caller's cwd, and
+  the message modes judge `#`-lines — the old strip rested on a false
+  premise (`git commit -m` keeps them committed) and the other message
+  gate always judged them raw.
+- **`install_hooks`/`posture()` interrogate the whole committed hook
+  set** (AUDIT 2026-12 F-7). `.githooks` ships three executable guards;
+  a hook that lost its exec bit is silently SKIPPED by git, so the
+  one-hook read let a checkout report `armed` over a dead
+  commit-msg/pre-push fence. The installer now repairs every committed
+  hook's exec bit, and `posture()` refuses the word `armed` while any
+  committed hook is dead (it reads `armed-but-absent`, the fail-open
+  alarm state).
+- **A dispatch from a cap-less profile could fan out past the host.**
+  Carrier patch 0018 makes hermes' `resolve_dispatch_caps` fall back to the
+  ROOT home's declared `kanban` caps when the profile home declares none
+  (home values always win, incl. `max_spawn: 0`; unreadable root = today's
+  behavior, fail-safe per 0009's law). Defense-in-depth behind
+  #1107 (`ensure_kanban_caps_everywhere` + the `doctor_kanban_caps` row)
+  for the 2026-12-25 overload entry. Ships the literal gate:
+  `hscc-bootstrap/tests/test_kanban_caps_dispatch_gate.py` drives a REAL
+  hermes tree (5 ready cards, both caps at 2, `dry_run=True`) — arm A
+  proves never-more-than-cap spawns, arm B pins
+  `skipped_per_profile_capped` carrying the excess 3.
+- Carried hermes patch 0020: the auto-decomposer now REFUSES block-loop cards
+  at the `decompose_task` entry — a triage task whose `block_recurrences` sit
+  at the unblock-loop breaker limit (`block_loop_detected` provenance) is
+  skipped before the auxiliary LLM call, so a card blocked twice for a
+  legitimate gate can no longer be fanned into invented children, have its
+  title/body promoted from the refusal text, or be silently re-assigned. The
+  card stays byte-identical in triage for a human/orchestrator; plain
+  rough-idea triage intake (zero recurrences) still decomposes — the guard
+  keys on provenance, not the column.
+- **`env_republish` fault stamps carry state.** The fault stamp used to drop the
+  baseline, so one tick with an unreadable `facts.json` — exactly what a re-sync mid-rewrite
+  produces — re-baselined the stream and the next selection move was silent (A->B alerts,
+  unreadable tick, B->C: no alert). Fault stamps now carry `env`, `stamp`,
+  `alerted_transition` and `alerted_ts` through, so a move landing during a fault window
+  still alerts against the last known env.
+
+### Verified
+- `hscc_daemon/tests/test_kanban_seal_refusal_t_07048a53.py`: 26
+  cases (F2 added the HERMES_HOME resolver-input rows; the r3
+  send-back added the HERMES_HOME-wins-over-HOME free row and fixed
+  the default pair into alternatives — the HOME default is consulted
+  only when HERMES_HOME is empty, so a dispatched child with
+  HERMES_HOME under tmp and the real account HOME stays free).
+  One real-path refusal arm goes through the production
+  `subprocess.run` entry point (global `Popen` lookup, the incident's
+  exact child env, a synthetic live root — a guard regression cannot
+  leak into the operator's tree); one through a real
+  `hermes_cli.kanban_db_connect` door. Non-vacuity is real too: a
+  REAL `hermes` CLI child lands a card in a sealed sandbox, and a
+  real hermes library connect writes a sandbox board (mac legs; CI
+  has no Hermes and skips those two). The autouse install is pinned
+  by a wrapper-chain walk (the daemon leg re-installs spawn_guard ON
+  TOP of the seal — identity checks break, walks don't). Mutation
+  probes: dropping the `spawn_reason` call in the Popen wrapper fails
+  the real-subprocess arm; dropping `connect_reason` in the connect
+  wrapper fails the canary, the real-connect, and the real-library
+  arms. The test file's leg-split registration (first cut) is
+  unchanged; `leg_split.py --check` stays exact.
+- `hscc_daemon/tests/test_gateway_leak.py`: 60 -> **66** cases, green;
+  the 5 repro tests failed first on the incident shape (WARN pair
+  naming a stringified board list and a bare `True`), and the
+  per-board read-error guard stays green through the real enum.
+- `hscc-bootstrap/tests/test_enable_plugins_kanban_caps.py`: 12 cases —
+  fresh-profile fill keeps profile-local keys, stale caps overwritten to
+  root, idempotent steady state writes zero files, root never rewritten,
+  no root intent propagates nothing, int-like root values land as ints,
+  scalar `kanban:` section left byte-identical, missing profile config not
+  created, `.deleted` recycle dir untouched, dry-run plans only,
+  cap-at-2 propagation reaches the dispatch reader, and `main()` runs the
+  sweep against the wired root.
+- `hscc-bootstrap/tests/test_doctor_kanban_caps.py`: 9 cases (green synced
+  tree, missing/drifted caps named, no-caps root names the incident
+  posture, no root config red-not-crash, ghost profile and `.deleted`
+  never move the verdict, single-key root checks only that key, pytest
+  fence).
+- `test_doctor_row_registry.py`: +1 carve-out test; registry order,
+  CHECK_NAMES and the seam set updated (4 registry edits).
+- `hscc-bootstrap/tests`: 1851 passed (full leg, hermes venv python).
+- 64 hermetic cases on the Mac (`test_install_node_clock_guard.py`):
+  fabricated-transport decision table + a bash-backed fake node running the
+  REAL generated script against shimmed sudo/systemctl/apt-get/sed/
+  nvidia-smi — GB10 stock-node apply → idempotent second run,
+  hand-guarded no-op with zero files written, non-GB10 GPU name a
+  zero-touch not-needed no-op in every mutating mode (sudo absent from
+  those sandboxes), a runner-planted nvidia-smi never satisfies the gate,
+  dry-run never writes, rollback restores timesyncd, sudo-refusal fails
+  the named node.
+- `hscc_daemon/tests/test_proxy_slow_under_load_t_8a3f6823.py`: 7
+  cases, red-first on the incident shape (busy-and-slow relaunched),
+  green after the guard; opposite controls keep the empty-and-timeout
+  relaunch, the unreadable-signal HUNG, and the threshold-tick-only
+  fetch. `test_proxy_timeout_not_tcc_t_f92fc770.py` (25 paired), the
+  other 12 proxy suites, `test_health.py`, wedge/throughput and the
+  verify suites all green.
+- Launcher env contract v1.0.8 -> v1.1.0: all six seam arrival sets
+  identical, and every builder function proven byte-identical across the
+  two tags (`build_subprocess_env`, `served_profile_child_env`,
+  `strip_launch_profile_env`, `apply_subprocess_home_env`,
+  `anchor_pythonpath`, `pin_hermes_tree_on_pythonpath`;
+  `hermes_cli/kanban_worker_env.py` whole-file unchanged). New check run
+  green against both pristine checkouts.
+- `hscc_daemon/tests/test_memory_capture.py`: 25 new cases — fresh
+  fact renders the age with zero worker probes; aged-out + running
+  workers names STALE; idle/unknown workers never name; absent/empty
+  store is silent; garbage store is named. `HSCC_MEMORI_DB_PATH` is
+  sealed to an absent path suite-wide (daemon conftest) so no test
+  reads the operator's store.
+- `hscc_daemon/tests/test_stuck_gpu_clock.py` — the pure rule on synthetic
+  sequences (stuck triggers, normal does not, 2-of-3 does not; low-util
+  idle does not; one high-clock outlier cannot rescue, two at/above the
+  floor clear it; median-at-floor is healthy since `<` is strict;
+  None-in-window is no-evidence), the collector read (absent recorder and
+  empty ring are no-evidence, the newest record decides, a field never
+  reported reads as None), and the per-node check_dgx wiring run on the
+  MAC: a stuck WORKER with a healthy primary warns exactly once naming the
+  worker, two stuck workers warn once each, a dropped node breaks the
+  streak, no collector means silence, an 8-column nvidia-smi answer is
+  inventory and never a source, a firing tick calls zero
+  run_cmd/subprocess, recovery clears the state key and re-arms, and the
+  per-node sample rings are reset by the daemon conftest's existing
+  per-test hygiene autouse.
+
+### Docs
+- **`docs/design/media-serving-support-matrix.md` gained the MEDIA 09 video
+  addendum** (t_a0d78a25): the five video asks — T2V, I2V, first+last frame
+  (FLF2V), extend (F2V), V2V edit/restyle — checked against the SGLang
+  Diffusion `/v1/videos` task enum and per-model cookbooks (Wan2.2,
+  LTX-2.5, MiniMax-H3, Wan-Animate-2, LongCat-Video, Helios, Cosmos3,
+  HunyuanVideo-1.5) with memory + licence per row, then diffed against the
+  Hermes `video_generate` tool surface and what `video_gen/openai_compat`
+  actually sends today (T2V/I2V only). Proposed follow-up cards
+  MEDIA-09a..d (last-frame, clip-edit, multi-reference, audio/tunables) are
+  specified in §4. Nothing was executed on GB10 — every readiness claim
+  carries the UNVERIFIED flag. Docs-only: no test files added, so
+  `.github/scripts/leg_split.py` is untouched.
+## [2.22.2] - 2026-12-24
+
+### Changed
+- **Hermes runtime pin v1.0.2 -> v1.0.8 (#991).** `hscc-bootstrap/runtime-versions.json` now pins `hermes-agent` `v1.0.8`. The carried kanban patch set rebases onto v1.0.8 without conflicts, and the hscc patch series is already contained upstream (bootstrap prints "already patched"). After upgrading, the gateway and REPLs run from the Hermes-managed environment under `$HERMES_HOME/installs/`; check that the memory provider initialises there.
+
+### Fixed
+* memori_byodb augmentation failures now log the exception CLASS and message —
+  the 2026-12-21 proxy outage's 'Local LLM augmentation failed:' lines were
+  empty because several aiohttp connection errors str() to ''
+* a turn whose extraction fails on a connection error is spooled and
+  re-extracted when a later turn reaches the endpoint; the spool is bounded
+  (20 turns, 3 attempts each, oldest dropped at cap) so an outage can no
+  longer silently erase every capture with no retry
+* **A 0-step capacity-annotated cancel re-runs instead of grading red.**
+  Measured 2026-12-22 (t_42c0bb91): macOS arm64 leg jobs queued with no
+  runner are cancelled by GitHub at ~901 s with ZERO steps and GitHub's
+  own capacity annotations, while the rollup's FAILED row is only the
+  needs-aggregator restating that kill. The queue now probes the
+  confirmed head's per-run jobs and their annotations: when every
+  non-green job is such a victim or a self-labelled derived aggregator,
+  it re-runs the victims (`gh run rerun <run-id> --job <job-id>`) and
+  holds the claim, up to 3 tries per claim — beyond the cap the red-ci
+  hand-back runs unchanged, naming the spent tries. Any job whose steps
+  actually answered, a cancelled row the rule cannot attribute, or an
+  unreadable probe grades red immediately: the mask-a-real-failure
+  face stays closed, and the 24 h wait-list drop law is untouched.
+* hscc-dep-watcher: the generated stub now resolves `hscc_daemon` itself (target
+  tree first, installed plugins dir as fallback), so a cron shell without
+  PYTHONPATH — the shape only the daemon's launchd plist escapes — can no
+  longer crash `ensure_cards` on its `board_pin` import. The 08:00 job failed
+  10 consecutive passes this way while the watcher-side fix sat merged but
+  unpulled in the checkout the stub pointed at (merged-not-live).
+* install_dep_watcher.sh: install-time TARGET resolution prefers the
+  brew-installed tree (`<brew --prefix hscc>/libexec/hscc/scripts`, which the
+  formula ships whole) over the invoking checkout, so `brew upgrade` — the
+  same event that redeploys `~/.hermes/plugins` — moves the live job. Source
+  installs without the formula keep the checkout target.
+* CI: the `pytest-legs` leg matrix runs `max-parallel: 1`, one concurrent leg
+  job at a time. Since the hscc_daemon split each run requests two macos
+  runners simultaneously, and t_42c0bb91 measured 5 of 8 daemon-half attempts
+  cancelled at 901 s with 0 steps (macos runner-acquisition starvation, no
+  runner ever acquired) against ~20% per-run pre-split. Serialising costs
+  ~7 min of wall time in the worst case and takes the macos kill exposure back
+  to one request per run; `fail-fast: false` is unchanged, so every selected
+  leg still reports its own verdict.
+
+### Verified
+* Hermetic end-to-end test: installer-generated stub, EMPTY PYTHONPATH,
+  tmp HOME, fake gh/hermes_cli/notifier — full card-creating pass records
+  board=hscc, idempotency key, stamp and desktop delivery all under tmp; a
+  negative control runs the pre-fix stub on the same tree and demands the
+  original ModuleNotFoundError. 38/38 green in
+  scripts/tests/test_install_dep_watcher.py + test_dep_pr_watcher.py on the
+  hermes venv interpreter under a sealed HOME.
+* The workflow parses and the rendered `leg` job reads
+  `strategy: {fail-fast: False, max-parallel: 1, matrix: {include: ...}}`
+  (PyYAML render, job order still `select, leg, alone-sweep, legs`).
+* New pin `test_the_leg_matrix_serialises_at_one_parallel_job` bites on all
+  three mutations — key dropped, value changed to 2, key moved out of the leg
+  job slice — with the unmutated copy green; the full pin file is
+  26/26 in `.github/scripts/tests/test_pytest_legs_workflow.py`.
 ## [2.22.1] - 2026-12-22
 
 ### Added

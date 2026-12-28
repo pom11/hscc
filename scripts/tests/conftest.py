@@ -23,6 +23,7 @@ fixture's setup, so it wins.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 
@@ -55,6 +56,12 @@ def _watcher_stamps_cannot_reach_live_state(monkeypatch):
     except Exception:
         pass  # covered by the HOME redirect at standalone-load time
     yield os.path.join(sandbox, ".hscc", "state")
+    # t_176572a3 (P0 disk incident): this fixture ran autouse for EVERY test
+    # and never removed its sandbox — 434,623 ``scripts-tests-state-*``
+    # folders had piled up in the temp dir. Remove exactly the directory
+    # this fixture created (never anything pre-existing), keeping the
+    # one-folder-per-test isolation semantics unchanged.
+    shutil.rmtree(sandbox, ignore_errors=True)
 
 
 @pytest.fixture(scope="session", autouse=True)

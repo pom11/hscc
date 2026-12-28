@@ -681,7 +681,88 @@ def ensure_plugins_tier_for_new_home(home):
     return {"tier": tier, "added": added, "pruned": pruned}
 
 
-def _ensure_kanban_routing(cfg):
+def _caps_env_override() -> dict:
+    """``{cap key: int}`` for the two operator variables EXPLICITLY passed to
+    this run (t_598fae61).
+
+    Before this card the env vars only moved the DEFAULT — a value no
+    existing config asked for — so an operator who passed them against a
+    stricter/lower existing pair believed a move that never happened. An
+    explicit directive now applies, up or down. A garbage value RAISES: a
+    half-read directive is an operator statement we cannot honour, and
+    silently falling back to a default is the fail-open class.
+    """
+    out = {}
+    for key, env in (("max_in_progress", "HSCC_MAX_IN_PROGRESS"),
+                     ("max_in_progress_per_profile",
+                      "HSCC_MAX_IN_PROGRESS_PER_PROFILE")):
+        raw = os.environ.get(env)
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            out[key] = int(str(raw).strip())
+        except ValueError:
+            raise ValueError(
+                f"{env}={raw!r} is not an int — refusing to guess the "
+                "dispatch cap this run was meant to set")
+    return out
+
+
+#: Twin literal of ``cluster_template.CAPS_RECORD_NAME`` (hscc-cluster) and
+#: ``doctor_kanban_caps.RECORD_NAME`` — the bootstrap leg never imports the
+#: cluster leg, and a shared module for one filename invites a drift nobody
+#: can bisect. Written there by ``_apply_caps_declaration`` and, since
+#: t_6d1a393d, HERE by ``_write_caps_record`` whenever this run carried an
+#: explicit cap directive: the doctor row's own fix text says "re-run
+#: bootstrap WITH HSCC_MAX_IN_PROGRESS / HSCC_MAX_IN_PROGRESS_PER_PROFILE
+#: set", and a fix that leaves the record at the OLD pair keeps the row red
+#: forever. That is why the record is a GOVERNED-run record, not an
+#: any-write record: a fill-only run that re-stamped the record from values
+#: it resolved nothing FROM would launder an unsanctioned drift back to
+#: green, so without a passed directive the record is not touched at all.
+CAPS_RECORD_NAME = "caps-last-set.json"
+
+
+def _write_caps_record(directory, resolved):
+    """Record this run's per-key resolution beside the config it resolved.
+
+    Mirrors ``cluster_template._write_caps_record`` (same payload shape —
+    ``{generated_at, resolved: {key: {value, source}}}`` — same
+    same-directory tmp + fsync + ``os.replace``, same swallow-OSError with
+    a loud WARN: the config write this run did is already committed and a
+    bookkeeping failure must not unwind a completed directive; the visible
+    cost is the doctor row reading the OLD pair until the next governed
+    run). Success prints its path — a bookkeeping write nobody can see is
+    how the last-set record became an unsweepable guess.
+    """
+    import json
+    import tempfile
+    from datetime import datetime
+    payload = {"generated_at": datetime.now().astimezone()
+                                     .isoformat(timespec="seconds"),
+               "resolved": {k: resolved[k] for k in sorted(resolved)}}
+    path = os.path.join(directory, CAPS_RECORD_NAME)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".caps-last-set.",
+                               suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        print(f"[WARN] caps: last-set record NOT written at {path}: {e} — "
+              "doctor cannot compare live caps against last-set values",
+              file=sys.stderr)
+        return
+    print(f"caps: last-set record written at {path}")
+
+
+def _ensure_kanban_routing(cfg, config_dir=None):
     """Route catch-all kanban work to a worker + size concurrency. Returns the
     keys changed.
 
@@ -690,6 +771,21 @@ def _ensure_kanban_routing(cfg):
     ``failure_limit`` in this function: a lower operator value is deliberate
     (STRICTER — limits concurrency or escalates sooner), so we preserve it.
     Only fill when absent or invalid (not an int).
+
+    t_598fae61 adds the two exits the preserve rule never had: an EXPLICITLY
+    passed HSCC_MAX_IN_PROGRESS / HSCC_MAX_IN_PROGRESS_PER_PROFILE now
+    overrides an existing value (it used to only move the fill default), and
+    EVERY cap key reports its resolution with its SOURCE on stdout — kept /
+    explicit env / fresh-install default — because a bootstrap run that
+    silently keeps or moves a live pair is what the release check could not
+    attribute after the fact.
+
+    t_6d1a393d adds the record: when an explicit directive WAS passed and
+    ``config_dir`` names where the config lives, the run's full per-key
+    resolution is written to ``caps-last-set.json`` beside it — the same
+    record a governed template apply writes, so the doctor row the fix text
+    points at actually clears. ``config_dir=None`` (the direct-call suites)
+    writes nothing to a directory nobody named.
     """
     k = cfg.setdefault("kanban", {})
     if not isinstance(k, dict):
@@ -698,6 +794,8 @@ def _ensure_kanban_routing(cfg):
     if not (k.get("default_assignee") or "").strip():
         k["default_assignee"] = DEFAULT_ASSIGNEE
         changed.append("default_assignee")
+    env_over = _caps_env_override()
+    resolved = {}
     for key, want in (("max_in_progress", MAX_IN_PROGRESS),
                       ("max_in_progress_per_profile", MAX_IN_PROGRESS_PER_PROFILE)):
         cur = k.get(key)
@@ -706,9 +804,23 @@ def _ensure_kanban_routing(cfg):
         # number. Accept int-like values (a cap stored as "6" or 6.0 is still
         # an operator-set cap) so we never clobber a deliberate low cap back to
         # the default — the exact concurrency-reversion footgun this guards.
-        if not _is_int_like(cur):
-            k[key] = want
+        if key in env_over:
+            val = env_over[key]
+            src = "explicit env (operator directive for this run)"
+        elif not _is_int_like(cur):
+            val = want
+            src = "fresh-install default (fleet answer)"
+        else:
+            val, src = cur, ("kept existing value in root config "
+                             "(pass HSCC_MAX_IN_PROGRESS / "
+                             "HSCC_MAX_IN_PROGRESS_PER_PROFILE to move it)")
+        resolved[key] = {"value": val, "source": src}
+        if cur != val:
+            k[key] = val
             changed.append(key)
+        print(f"kanban.{key}={val!r} — {src}")
+    if env_over and config_dir is not None:
+        _write_caps_record(config_dir, resolved)
     # WS4: auto_review pairing — only fill when absent (operator override kept).
     # If the key exists but is not a dict, preserve it (operator intent) and warn.
     if "auto_review" not in k:
@@ -1329,6 +1441,145 @@ def ensure_tuning_everywhere(home=None, dry_run=False):
     return report
 
 
+# ── kanban cap propagation (card t_100699c2) ────────────────────────────────
+# The 2026-12-25 incident: a manual ``hermes kanban dispatch`` run from a
+# profile path spawned 19 workers against the fleet's slots. Hermes resolves
+# ``kanban.max_in_progress`` / ``max_in_progress_per_profile`` from the config
+# of the home the dispatch RUNS UNDER — and only the ROOT config carried
+# them: ``enable()`` wires the kanban section into exactly the one config it
+# is handed, and the tree sweeps here (memory provider, 1.0.2 tuning, goal
+# judge) never touched the kanban section. A dispatch from any profile was
+# therefore UNCAPPPED by config — every entry point (CLI, dashboard,
+# standalone loop, gateway tick) honestly resolved "no cap" from the profile
+# file it could see.
+#
+# Profiles get DIFFERENT semantics than the tuning sweep above, on purpose:
+# a per-profile cap that disagrees with root is not an operator statement to
+# preserve, it is a silent widening (or narrowing) of the fleet-wide gate —
+# the same boot-snapshot-vs-live-config disagreement class carrier patch 0009
+# fixed for the gateway, arriving through config instead of code. So root is
+# the SOT and its value OVERWRITES profile drift. Root itself is never
+# rewritten here: the fill-when-absent / stricter-wins law for the root
+# kanban section stays with ``_ensure_kanban_routing``, the single writer.
+KANBAN_CAP_KEYS = ("max_in_progress", "max_in_progress_per_profile")
+
+
+def _root_kanban_caps(root_cfg) -> dict:
+    """``{cap key: int}`` the ROOT config declares — int-like values only.
+
+    Acceptance mirrors :func:`_is_int_like` (``"8"`` and ``8.0`` are
+    statements); the value is COERCED to a plain int so profiles always
+    receive the canonical form — hermes' own ``_positive_int`` accepts the
+    loose shapes, but a doctor diff and every equality assert do not.
+    Absent, non-positive, bool, or unparseable is "root declares no intent"
+    for that key: nothing propagates, and filling the root's own defaults is
+    ``_ensure_kanban_routing``'s job, not this sweep's.
+    """
+    k = root_cfg.get("kanban") if isinstance(root_cfg, dict) else None
+    out = {}
+    if not isinstance(k, dict):
+        return out
+    for key in KANBAN_CAP_KEYS:
+        v = k.get(key)
+        if isinstance(v, bool) or not _is_int_like(v):
+            continue
+        try:
+            iv = int(float(v))
+        except (TypeError, ValueError):        # digit-strings only get here; belt
+            continue
+        if iv >= 1:
+            out[key] = iv
+    return out
+
+
+def _ensure_kanban_caps_profile(cfg, want: dict):
+    """Assert ``want`` (root's caps) on ONE profile config, in place.
+
+    Returns ``(changed, asserted, skipped)`` — changed entries carry
+    ``key=<old>-><new>`` so a drifted profile is named with BOTH sides of the
+    overwrite; a missing kanban section is a hole, so it is created; a
+    non-mapping kanban section is an operator statement we cannot edit
+    safely — skipped, named, file untouched.
+    """
+    changed, asserted, skipped = [], [], []
+    if "kanban" not in cfg:
+        cfg["kanban"] = {}
+    sec = cfg["kanban"]
+    if not isinstance(sec, dict):
+        return [], [], [f"kanban={sec!r} (section is {type(sec).__name__}, "
+                        "not a mapping)"]
+    for key, wv in want.items():
+        cur = sec.get(key)
+        if cur is None:                        # absent or explicit null: a hole
+            sec[key] = wv
+            changed.append(f"kanban.{key}={'-' if cur is None else 'null'}->{wv}")
+        elif type(cur) is int and cur == wv:   # type-strict: "8" is drift to fix
+            asserted.append(f"kanban.{key}")
+        else:
+            sec[key] = wv
+            changed.append(f"kanban.{key}={cur!r}->{wv}")
+    return changed, asserted, skipped
+
+
+def ensure_kanban_caps_everywhere(home=None, dry_run=False):
+    """Propagate the root config's kanban caps into EVERY profile config.
+
+    Tree walk and discipline per the family above: the root is resolved from
+    the ARGUMENT, never ambient ``HERMES_HOME`` (t_267f9d88); a config that
+    does not exist is Hermes' to create; a file is backed up and rewritten
+    ONLY when a key actually changes, so the steady state writes nothing.
+    Profiles are enumerated through ``skill_guard.discover_profiles`` —
+    ``profiles/.deleted`` is a recycle dir and a config under it must stay
+    byte-identical (skill hscc-doctor-row: a finding there can never be
+    fixed).
+
+    Reports ``{config_path: {"changed": [...], "asserted": [...],
+    "skipped": [...]}}`` for the profiles EXAMINED (root is the source,
+    never rewritten, so it is not a row). Overwritten drift also warns to
+    stderr naming profile + key + both values: silent widening was the
+    incident. ``dry_run`` writes nothing and prints one plan line each.
+    """
+    from skill_guard import discover_profiles
+
+    root = backup_util._hermes_root(home or os.environ.get("HERMES_HOME")
+                                    or os.path.expanduser("~/.hermes"))
+    root_cfg, _ = _load_config_preserving(os.path.join(root, "config.yaml")) \
+        if os.path.isfile(os.path.join(root, "config.yaml")) else (None, None)
+    want = _root_kanban_caps(root_cfg)
+    report = {}
+    if not want:
+        print("[WARN] kanban caps: the root config declares no positive "
+              "kanban.max_in_progress / max_in_progress_per_profile — nothing "
+              f"to propagate (checked {os.path.join(root, 'config.yaml')})",
+              file=sys.stderr)
+        return report
+    for _name, pdir in discover_profiles(root):
+        path = os.path.join(str(pdir), "config.yaml")
+        if not os.path.isfile(path):
+            continue                           # Hermes owns config creation
+        cfg, write = _load_config_preserving(path)
+        if cfg is None or write is None or not isinstance(cfg, dict):
+            continue                           # unreadable/corrupt: not ours
+        changed, asserted, skipped = _ensure_kanban_caps_profile(cfg, want)
+        report[path] = {"changed": changed, "asserted": asserted,
+                        "skipped": skipped}
+        label = os.path.basename(str(pdir))
+        for note in skipped:
+            print(f"[WARN] {label}: {note} — left as the operator set it",
+                  file=sys.stderr)
+        for note in changed:
+            if dry_run:
+                print(f"[dry-run] {label}: would set {note} ({path})")
+            else:
+                print(f"[WARN] {label}: {note} — root config is the source for "
+                      "dispatch caps", file=sys.stderr)
+        if dry_run or not changed:
+            continue
+        backup_util.backup_file(path)
+        write(path, cfg)
+    return report
+
+
 def _ensure_fallback(cfg):
     """Seed a fallback provider = the worker LB (M5), so a wedged orchestrator
     degrades to the worker tier instead of hanging. Only fills an EMPTY
@@ -1854,7 +2105,8 @@ def enable(config_path, plugins=HSCC_PLUGINS, toolsets=HSCC_TOOLSETS,
     added_plugins, pruned_plugins, _tier = _write_plugins_tier(
         cfg, os.path.dirname(os.path.abspath(config_path)), plugins)
     added_toolsets = _ensure_toolsets(cfg, toolsets)
-    changed_kanban = _ensure_kanban_routing(cfg)
+    changed_kanban = _ensure_kanban_routing(
+        cfg, config_dir=os.path.dirname(os.path.abspath(config_path)))
     changed_worktree = _ensure_worktree_placement(cfg)
     changed_delegation = _ensure_delegation(cfg)
     changed_compaction = _ensure_compaction(cfg)
@@ -2044,6 +2296,13 @@ def main(argv=None):
     # the count visible through bootstrap.sh's stdout capture.
     tune_report = ensure_tuning_everywhere(
         home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
+    # kanban dispatch caps (t_100699c2): root config is the SOT and every
+    # profile must carry it — a dispatch run under a profile resolves its caps
+    # from THAT home's config, and 2026-12-25 proved an uncapped profile file
+    # means an uncapped dispatch. Same root-from-argument rule as the sweeps
+    # above; drift is overwritten and each overwrite already WARNs to stderr.
+    caps_report = ensure_kanban_caps_everywhere(
+        home=backup_util._hermes_root(os.path.dirname(os.path.abspath(path))))
     missing = res.get("config_missing")
     parts = [f"{k}: {', '.join(v)}" for k, v in res.items()
              if v and isinstance(v, (list, tuple))]
@@ -2078,6 +2337,15 @@ def main(argv=None):
                          if not r["changed"] and not r["skipped"])
         parts.append(f"tuning {n_changed} changed, {n_asserted} asserted, "
                      f"{n_skipped} skipped-stricter")
+    # The caps sweep is per-profile changed/asserted/skipped lists too; the
+    # count that matters through bootstrap's capture is "how many profiles
+    # were still uncapped-by-config until now".
+    if caps_report:
+        n_caps_changed = sum(1 for r in caps_report.values() if r["changed"])
+        n_caps_ok = sum(1 for r in caps_report.values()
+                        if not r["changed"] and not r["skipped"])
+        parts.append(f"kanban caps: {n_caps_changed} profile(s) capped, "
+                     f"{n_caps_ok} already in sync")
     # The hook-script install status is a dict, not a "changed" section; report
     # it separately as a status line if it failed so it is never silent.
     hf = res.get("hooks_file") or {}

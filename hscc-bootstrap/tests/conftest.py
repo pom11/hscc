@@ -81,6 +81,14 @@ _redirect_bootstrap_writes()
 
 import pytest  # noqa: E402
 
+
+@pytest.fixture(scope="session", autouse=True)
+def _remove_import_time_sandbox():
+    """t_176572a3: the import-time sandbox used to leak (hscc-bootstrap-tests-*)."""
+    yield
+    import shutil
+    shutil.rmtree(_SANDBOX, ignore_errors=True)
+
 # ---------------------------------------------------------------------------
 # RT-10 spawn guard (t_d3567f87) — the module behind the ROOT conftest's
 # autouse wrapper, exposed to this leg's tests as a fixture. The live
@@ -235,3 +243,14 @@ def _doctor_seams_default_no_data():
     finally:
         doctor._run_cluster_status, doctor._run_cluster_list = saved
 # --- end RT-10 doctor bare-sparkrun seams -----------------------------------
+
+# t_598fae61: the caps DIRECTIVES (HSCC_MAX_IN_PROGRESS / _PER_PROFILE) are
+# read at CALL time by _ensure_kanban_routing's _caps_env_override — an
+# operator value inherited from a gateway-spawned shell would silently move
+# existing caps inside tests. Every test starts directive-free; tests that
+# pass a directive setenv it themselves (the reload-based cap-default pins
+# remain: a directive-free floor is exactly what they assume).
+@pytest.fixture(autouse=True)
+def _caps_directive_scrub(monkeypatch):
+    monkeypatch.delenv("HSCC_MAX_IN_PROGRESS", raising=False)
+    monkeypatch.delenv("HSCC_MAX_IN_PROGRESS_PER_PROFILE", raising=False)

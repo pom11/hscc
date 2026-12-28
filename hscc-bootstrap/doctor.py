@@ -1511,6 +1511,50 @@ def _load_orch_waker():
 _ORCH_WAKER_CHECK_NAME = "orch-waker (orchestrator waker)"
 
 
+def _load_gpu_low_power_wedge():
+    """Import ``hscc_daemon/gpu_low_power_wedge.py`` for the clock-cap row.
+
+    Same rule as :func:`_load_orch_waker`: the verdict and the ONE wording
+    live with the feature; doctor only quotes them. Returns the module or
+    None (the clock-cap row then reports the wedge dimension UNCHECKED —
+    never a silent "no wedges" dressed from an unreadable detector).
+    """
+    try:
+        from hscc_daemon import gpu_low_power_wedge
+        return gpu_low_power_wedge
+    except Exception:
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from hscc_daemon import gpu_low_power_wedge
+        return gpu_low_power_wedge
+    except Exception:
+        return None
+
+
+def _gpu_wedge_report():
+    """``{"status", ...}`` for the clock-cap row's wedge dimension (t_b3264d8c).
+
+    Reads ONLY the detector's own stamp through the detector's own reader —
+    no second SQL path, no re-derived verdict. The in-suite fence is the
+    orch-waker rule: a pytest process never reads the operator's daemon
+    state, and says so as ``unchecked`` instead of claiming an all-clear.
+    """
+    gw = _load_gpu_low_power_wedge()
+    if gw is None:
+        return {"status": "unchecked",
+                "detail": "gpu_low_power_wedge.py not importable — "
+                          "wedge dimension cannot be verified"}
+    if doctor_rows.under_pytest():
+        return {"status": "unchecked",
+                "detail": "refused inside a pytest process — inject wedge_fn"}
+    return {"status": "ok",
+            "wedges": [(f["host"], gw.wedge_message(f["host"], f))
+                       for f in gw.wedge_fields(gw.read_wedge_state())]}
+
+
 def _refused_orch_waker_check() -> dict:
     """In-suite stand-in for the orch-waker check when no seam was injected.
 
@@ -2444,6 +2488,13 @@ def _refused_orchpad_check() -> dict:
 _HERMES_RUNTIME_PIN_CHECK_NAME = "hermes runtime pin (pinned tag + carrier patches)"
 _MEMORI_ENVS_CHECK_NAME = "memori SDK in every env (managed installs + runtime venv)"
 _GATEWAY_PLIST_ENV_CHECK_NAME = "gateway plist HSCC env block (caps + memori augment)"
+#: t_2b16f873 — fourth gate over the same plist: would HERMES accept the job
+#: at all (supervised-child var + verifier-allowed argv). Must stay
+#: byte-identical to ``doctor_hermes_runtime.CHECK_NAME_IDENTITY`` (pinned by
+#: test_doctor_hermes_runtime_t_ca46414d.py, same convention as the other
+#: three).
+_GATEWAY_SERVICE_IDENTITY_CHECK_NAME = (
+    "gateway plist Hermes service identity (supervised child + argv)")
 
 #: Fallback for the MT-5 row name when its feature module cannot be imported
 #: (t_b4d646e7). Must stay equal to ``doctor_memori.CHECK_NAME`` — pinned by
@@ -2489,6 +2540,45 @@ def _refused_memori_check() -> dict:
                    "doctor_memori.doctor_check(root=<tmp fixture>) against a "
                    "fixture home; a suite must never open the operator's "
                    "live state.db, memori DB or gateway log."}
+
+
+def _load_doctor_kanban_caps():
+    """Import the kanban-caps-sync row module (t_100699c2).
+
+    The verdict lives with the reader: ``doctor_kanban_caps.py`` reuses the
+    propagation's own readers, so the row cannot drift from the writer it
+    audits. Returns None when the module is not deployed next to bootstrap —
+    the row then reports itself UNVERIFIABLE rather than vanishing.
+    """
+    try:
+        import doctor_kanban_caps
+        return doctor_kanban_caps
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        return None
+
+
+#: Must equal ``doctor_kanban_caps.CHECK_NAME`` — pinned in
+#: test_doctor_kanban_caps.py (a missing check must still print).
+_KANBAN_CAPS_CHECK_NAME = "kanban dispatch caps synced to every profile"
+
+
+def _refused_kanban_caps_check() -> dict:
+    """In-suite refusal when no seam was injected: the row's real target is
+    the operator's config tree (root + every profile ``config.yaml``). An
+    ERROR naming the seam, never a silent pass, never a real read."""
+    mod = _load_doctor_kanban_caps()
+    refused_hook = getattr(mod, "refused", None)
+    if callable(refused_hook):
+        verdict = refused_hook()
+        if isinstance(verdict, dict):
+            return verdict
+    return {"name": _KANBAN_CAPS_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "kanban-caps row refused inside a pytest process — "
+                      "inject _kanban_caps_check",
+            "fix": "Pass _kanban_caps_check=lambda: {...} built from a tmp "
+                   "home fixture, or call doctor_kanban_caps.doctor_check("
+                   "hermes_home=<fixture>) directly; a suite must never read "
+                   "the operator's config tree."}
 
 
 def _load_doctor_hermes_runtime():
@@ -2549,6 +2639,24 @@ def _refused_gateway_plist_env_check() -> dict:
                    "read ~/Library/LaunchAgents."}
 
 
+def _refused_gateway_service_identity_check() -> dict:
+    """In-suite stand-in for the service-identity check when no seam is
+    injected (t_2b16f873).
+
+    Its real target is the operator's ``~/Library/LaunchAgents``; an
+    uninjected suite must never read it (``doctor_process_posture`` rule).
+    """
+    return {"name": _GATEWAY_SERVICE_IDENTITY_CHECK_NAME, "ok": False,
+            "fatal": False,
+            "detail": "gateway service-identity check refused inside a "
+                      "pytest process — inject "
+                      "_gateway_service_identity_check",
+            "fix": "Call doctor_hermes_runtime.check_gateway_service_identity"
+                   "(plist_path=<tmp plist>), or pass "
+                   "_gateway_service_identity_check=lambda: {...}; a suite "
+                   "must never read ~/Library/LaunchAgents."}
+
+
 # ---------------------------------------------------------------------------
 # FEATURE ROW REGISTRY (t_32a06db9)
 #
@@ -2587,6 +2695,46 @@ def _refused_gateway_plist_env_check() -> dict:
 # ledger it reads is written by processes that never see HSCC_DIR (t_adb66608,
 # note on that entry).
 # ---------------------------------------------------------------------------
+def _load_playbook_status():
+    """Import ``hscc-roles/playbook_status.py`` for the project-playbooks row.
+
+    The verdict and the ONE wording live with the feature (t_c9c9addf): which
+    facts make a playbook stale, the 8 KB ceiling, the fill-in token, the
+    staleness budget. Doctor only quotes them. Returns None when the tree has
+    no hscc-roles next to it (the row reports UNVERIFIABLE, never silence).
+    """
+    try:
+        import playbook_status
+        return playbook_status
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    roles = os.path.join(repo_root, "hscc-roles")
+    if roles not in sys.path:
+        sys.path.insert(0, roles)
+    try:
+        import playbook_status
+        return playbook_status
+    except Exception:
+        return None
+
+
+#: Must stay byte-identical to playbook_status.CHECK_NAME (pinned in
+#: tests/test_doctor_playbooks.py) so the row prints the same name either way.
+_PLAYBOOKS_CHECK_NAME = "project playbooks (PLAYBOOK.md)"
+
+
+def _refused_playbooks_check() -> dict:
+    """In-suite stand-in when no seam was injected (same fence as the waker's):
+    an ERROR naming the seam, never a silent pass, never a real read of the
+    operator's homes and registry."""
+    return {"name": _PLAYBOOKS_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "project-playbooks check refused inside a pytest "
+                      "process — inject _playbooks_check",
+            "fix": "Pass _playbooks_check=lambda: {...} built from tmp "
+                   "hermes-home/registry fixtures."}
+
+
 FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
     # orch-waker W3 (t_2b34b5c7): is the daemon-resident orchestrator waker
     # enabled and ticking? Its own check (hscc_daemon/orch_waker.py) owns the
@@ -2918,6 +3066,27 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "env block cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
+    # t_2b16f873 (the gateway-restart kills workers incident): the LIVE
+    # gateway job breaks Hermes' service-identity rules — no
+    # HERMES_SUPERVISED_CHILD, and a `--replace` argv tail
+    # verify_gateway_argv refuses — so the moment a restart leaves no ready
+    # owner attachable, every worker connect dies
+    # service_identity_unverified. DETECT-ONLY row: it names whichever of the
+    # two rules the installed plist breaks; the repair is
+    # ensure_gateway_plist.py --apply plus an operator reload (the 2.22.3
+    # window), never a doctor-side write.
+    doctor_rows.FeatureCheckRow(
+        key="gateway_service_identity",
+        seam_kwarg="_gateway_service_identity_check",
+        row_kwargs=("identity_row",),
+        loader="_load_doctor_hermes_runtime",
+        refusal="_refused_gateway_service_identity_check",
+        fallback_name="_GATEWAY_SERVICE_IDENTITY_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_hermes_runtime.py not importable "
+                       "— whether Hermes would accept the gateway job at all "
+                       "cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
     # MT-5 (t_b4d646e7): is memori's capture/augmentation/prefetch pipeline
     # actually producing? Three measurements over a 24 h window — facts written
     # (memori_entity_fact), augmentation ok/no-list/failed (the gateway agent
@@ -2942,6 +3111,43 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "producing cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
+    # t_100699c2: the 2026-12-25 incident class — a profile config without
+    # kanban.max_in_progress* is a dispatch entry with NO cap, config-legal
+    # and silent. Root's caps are the fleet's only dispatch gate; this row is
+    # the standing proof bootstrap's propagation stayed true. hermes_home
+    # ONLY: its inputs are the install-tree configs the installers write
+    # honouring a passed home (the row_kwargs carve-out, pinned by
+    # test_kanban_caps_row_gets_hermes_home_and_no_hscc_dir); nothing here
+    # reads ~/.hscc, so no hscc_dir.
+    doctor_rows.FeatureCheckRow(
+        key="kanban_caps", seam_kwarg="_kanban_caps_check",
+        row_kwargs=("hermes_home",),
+        loader="_load_doctor_kanban_caps",
+        refusal="_refused_kanban_caps_check",
+        fallback_name="_KANBAN_CAPS_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_kanban_caps.py not importable — "
+                       "whether every profile carries root's dispatch caps "
+                       "cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # PLAYBOOK 03 (t_c9c9addf): is each orchestrator's PLAYBOOK.md present,
+    # under 8 KB, filled, and touched this month? A playbook is the operator's
+    # calendar, never an install blocker — the verdict is WARN-only by
+    # construction (playbook_status.doctor_check never returns fatal=True, and
+    # every unverifiable path keeps fatal False). NO row_kwargs, the orch_waker
+    # rule (t_be690204): its readers resolve the profile homes, the registry
+    # and the main identity from HOME/HSCC_REGISTRY at call time; a HSCC_DIR
+    # root would be a directory none of those writers reaches.
+    doctor_rows.FeatureCheckRow(
+        key="project_playbooks", seam_kwarg="_playbooks_check",
+        row_kwargs=(),
+        loader="_load_playbook_status",
+        refusal="_refused_playbooks_check",
+        fallback_name="_PLAYBOOKS_CHECK_NAME",
+        missing_detail="hscc-roles/playbook_status.py not importable — the "
+                       "fleet's playbooks cannot be verified",
+        missing_fix="Deploy hscc-roles next to hscc-bootstrap (re-run "
+                    "bootstrap)."),
 ]
 
 #: The seam keywords the registry owns. run_doctor() validates its
@@ -3053,7 +3259,8 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
         # doctor's own CHECK_NAME constants (no new string vocabulary).
         pin_row=_HERMES_RUNTIME_PIN_CHECK_NAME,
         memori_row=_MEMORI_ENVS_CHECK_NAME,
-        plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME)
+        plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME,
+        identity_row=_GATEWAY_SERVICE_IDENTITY_CHECK_NAME)
     if fleet_checks:
         # A pytest process must never acquire sparkrun's production ssh
         # transport, even when a test forces fleet_checks=True: the transport
@@ -3159,6 +3366,12 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
     # GPU clock cap — same shape as the notifier block: own module, own check,
     # the transport refuses to exist inside pytest (inject via
     # install_gpu_clock_cap.doctor_check(ssh_factory=...)).
+    #
+    # wedge_fn (t_b3264d8c): a node wedged LOW passes the cap check (SM clock
+    # UNDER the cap is a PASS), so this row must also carry the detector's
+    # declared-episode lines — the real clock observed UNDER LOAD plus the
+    # fix — or a 513 MHz wedge reads as a benign 2200 cap, which is exactly
+    # how the 2026-12 incident class stayed green for a week.
     try:
         import install_gpu_clock_cap
     except ImportError:
@@ -3170,11 +3383,32 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
                             fatal=False))
     else:
         if fleet_checks:
-            gc = install_gpu_clock_cap.doctor_check(_node_hosts(_cluster_runner))
+            gc = install_gpu_clock_cap.doctor_check(_node_hosts(_cluster_runner),
+                                                    wedge_fn=_gpu_wedge_report)
             checks.append(Check(name=gc["name"], ok=gc["ok"], detail=gc["detail"],
                                 fix=gc["fix"], fatal=gc["fatal"]))
         else:
             checks.append(Check(install_gpu_clock_cap.CHECK_NAME, True,
+                                detail="skipped (fleet checks off)", fatal=False))
+    # node clock guard — same self-contained shape as the notifier / GPU-clock
+    # blocks: own module, own check, the transport refuses to exist inside
+    # pytest (inject via install_node_clock_guard.doctor_check(ssh_factory=...)).
+    try:
+        import install_node_clock_guard
+    except ImportError:
+        checks.append(Check("node clock guard (node-recovery)", not fleet_checks,
+                            detail=("install_node_clock_guard.py missing — the guard cannot "
+                                    "be verified" if fleet_checks
+                                    else "skipped (fleet checks off)"),
+                            fix="Restore hscc-bootstrap/install_node_clock_guard.py (re-run bootstrap).",
+                            fatal=False))
+    else:
+        if fleet_checks:
+            cg = install_node_clock_guard.doctor_check(_node_hosts(_cluster_runner))
+            checks.append(Check(name=cg["name"], ok=cg["ok"], detail=cg["detail"],
+                                fix=cg["fix"], fatal=cg["fatal"]))
+        else:
+            checks.append(Check(install_node_clock_guard.CHECK_NAME, True,
                                 detail="skipped (fleet checks off)", fatal=False))
     # sparkrun execution reservations (t_7dd19947, t_5f419e01, t_1df8accd) —
     # same self-contained shape as the notifier / GPU-clock blocks: own

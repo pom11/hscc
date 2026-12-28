@@ -34,6 +34,7 @@ import json
 import re
 import sys
 import time
+import types
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -340,7 +341,27 @@ class TestDryRunHumanView:
 # ── 4b. --json is the engine's dict, verbatim ──────────────────────────────
 
 class TestJsonIsTheEngineDict:
-    def test_dry_run_json_matches_the_plan_key_set_exactly(self, lib):
+    @pytest.fixture
+    def frozen_clock(self, monkeypatch):
+        """Pin the engine's clock for BOTH plan calls in these tests.
+
+        The cutoff is ``int(time.time()) - days*SECONDS_PER_DAY``, and
+        these assertions compare TWO separate ``plan_clean`` passes (the
+        CLI's and the direct one — or two CLI passes). A wall-clock tick
+        between them shifts ``cutoff`` by a whole second and the exact
+        equality fails with nothing else differing (CI 2026-12-26 leg
+        hscc_daemon 1/2: 1797635355 != 1797635356). Freezing to
+        ``int(time.time())`` at test start keeps the plans honest —
+        fixture stamps (PAST, the +600 s claim) stay valid against it —
+        while making the comparison exact, not a coin flip.
+        """
+        frozen = int(time.time())
+        monkeypatch.setattr(
+            wc, "time", types.SimpleNamespace(time=lambda: frozen))
+        return frozen
+
+    def test_dry_run_json_matches_the_plan_key_set_exactly(self, lib,
+                                                            frozen_clock):
         two_board_lib(lib)
         rc, out = run_clean(["--json"], lib)
         assert rc == 0
@@ -361,7 +382,9 @@ class TestJsonIsTheEngineDict:
                 set(entry) <= set(direct["actions"][0]) | {"reason"}
         assert all(e["kind"] == wc.KIND for e in payload["actions"])
 
-    def test_json_is_byte_stable_and_free_of_ansi(self, lib):
+    def test_json_is_byte_stable_and_free_of_ansi(self, lib, frozen_clock):
+        # Same 1 s cutoff race as above, in byte form: two CLI passes
+        # 500 ms apart are byte-equal only under a frozen clock.
         two_board_lib(lib)
         first = run_clean(["--json"], lib)[1]
         second = run_clean(["--json"], lib)[1]

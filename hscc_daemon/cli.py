@@ -398,7 +398,11 @@ def cmd_stop():
 # plane entrypoint outage must never be representable as "all streams OK".
 _STATUS_STREAMS = ["dgx", "gateway", "local", "heartbeat", "nas", "watchdog",
                    "triggers", "engine_wedge", "dispatcher", "gateway_leak",
-                   "proxy"]
+                   "proxy",
+                   # t_a51cbbed: the disk watermarks. A full volume is the
+                   # one fault that kills EVERY worker class identically and
+                   # leaves no per-stream fingerprint — it earns its own row.
+                   "disk"]
 
 
 def _open_proxy_alarm(proxy_state):
@@ -531,6 +535,19 @@ def cmd_status():
     # one line on this surface that does not depend on stream state at all.
     _print_update_notice(console)
 
+    # MEMORY-CAPTURE AGE (t_d1276904): the fleet ran memory-dead 4.5h with
+    # every stream below green — capture is not a daemon stream, so this is
+    # the one status line that looks at the memori store. Detect-only;
+    # silence on an un-onboarded machine keeps every pre-existing status
+    # assertion below byte-identical (hscc_daemon/memory_capture.py).
+    try:
+        from . import memory_capture
+        memory_capture.render_status(console)
+    except Exception as exc:
+        # Same naming posture as the row itself: a broken diagnostic is
+        # reported, never swallowed.
+        console.print(f"[warn]  ! memory capture: check unavailable: {esc(exc)}[/warn]")
+
     states = read_all_states()
 
     if not states:
@@ -560,8 +577,18 @@ def cmd_status():
             # the table's FAIL alone buried the 2026-12-21 outage for 1h44m.
             alarm = (_open_proxy_alarm(state)
                      if stream_name == "proxy" else None)
+            # t_a51cbbed: the disk watermark is a NAMED condition, never a
+            # FAIL — the check is healthy, the volume is low. The row names
+            # which watermark is current so `hscc status` reads as the same
+            # episode the daemon log named once.
+            wm = (state.get("watermark") if stream_name == "disk"
+                  and isinstance(state, dict) else None)
             if alarm:
                 row_status = "[error]FAIL (stall alarm)[/error]"
+            elif wm in ("warn", "refuse"):
+                row_status = f"[warn]WARN ({esc(wm)})[/warn]"
+            elif wm == "unknown":
+                row_status = "[warn]UNKNOWN (probe failed)[/warn]"
             elif status_str == "FAIL":
                 row_status = f"[error]{status_str}[/error]"
             elif status_str == "BLOCKED":
@@ -587,7 +614,33 @@ def cmd_status():
                 "(tracked PID dead), the measured recovery is "
                 "`sparkrun proxy stop` then `sparkrun proxy start` with the "
                 "fleet hosts.[/error]")
+
+        # t_a51cbbed: the disk line is printed on EVERY posture, green
+        # included — both watermarks belong on the surface BEFORE they bite
+        # (an operator who first learns the trip points from a red row has
+        # learned them one incident late).
+        disk_state = states.get("disk")
+        if disk_state:
+            from . import disk_pressure as _dp
+            console.print(f"[dim]{esc(_dp.status_detail(disk_state))}[/dim]")
         console.print()
+
+    # GPU LOW-POWER WEDGE (t_b3264d8c): a declared episode gets its OWN
+    # named node lines, measured — the 2026-12 incident class ran SEVEN
+    # DAYS with every surface reading OK, so "a row somewhere in a table"
+    # is not enough; each wedged node is named with its clock/W and the
+    # fix. Reads the states dict ALREADY loaded above — no new IO, and
+    # membership of _STATUS_STREAMS is the registration card's move.
+    try:
+        from . import gpu_low_power_wedge as _gw
+        for _line in _gw.wedge_lines(states.get("gpu_low_power_wedge") or {},
+                                     escape=esc):
+            console.print(f"[error]  ! {_line}[/error]")
+    except Exception:
+        # Same silence contract as the twin-loop diagnostic: a broken
+        # extra must never take the status surface down.
+        pass
+    console.print()
 
     wd_state = states.get("watchdog")
     if wd_state:
@@ -712,6 +765,18 @@ def _extract_repo_flag(argv):
     return repo, has_repo, json_mode, rest
 
 
+def _refuse_check_argv(msg):
+    """Refuse a malformed ``hscc check`` invocation: named, exit 2.
+
+    Same refusal shape ``_cmd_check_repo``'s leftover-token branch already
+    uses (``cli.py`` sys.exit(2)) — a usage error must never fall through
+    into an executing branch (the rule the repo adopted post-incident;
+    AUDIT-cli t_95a306d6).
+    """
+    _console().print(f"[error]{esc(msg)}[/error]")
+    sys.exit(2)
+
+
 def cmd_check(stream=None, *rest):
     """Run a single check cycle — or, with ``--repo``, the address-guard posture.
 
@@ -729,17 +794,28 @@ def cmd_check(stream=None, *rest):
     line the operator asked to see: config advertises protection, this checkout
     resolves no runnable hook) and ``not-a-repo`` are all non-zero so
     scripts/cron can key off it. ``--json`` carries the posture dict verbatim.
+
+    A plain (non-repo) check keeps the same rc discipline: 0 only when the
+    checked stream(s) pass — a FAIL or an exploding probe exits 1
+    (AUDIT t_95a306d6 F2).
     """
     from .state import persist_disabled
 
     argv = ([stream] if stream is not None else []) + [a for a in rest]
     repo, has_repo, json_mode, leftover = _extract_repo_flag(argv)
+    if has_repo and repo is None:
+        # F1 (AUDIT t_95a306d6): the extractor's own contract — `--repo`
+        # with no value is an error the caller surfaces. Never let a
+        # mistyped `hscc check --repo` read as the cwd's posture: this
+        # command's whole point is the posture of the repo NAMED.
+        _refuse_check_argv("check --repo needs a value — usage: "
+                           "hscc check --repo <path>")
     if has_repo:
         with persist_disabled():
             return _cmd_check_repo(repo, json_mode, leftover)
 
     with persist_disabled():
-        return _cmd_check_impl(stream)
+        return _cmd_check_impl(*leftover, json_mode=json_mode)
 
 
 def _cmd_check_repo(repo, json_mode, leftover):
@@ -827,8 +903,16 @@ def _cli_watchdog_with_dgx():
     return pipeline_watchdog()
 
 
-def _cmd_check_impl(stream=None):
-    """The actual check cycle; runs under persist_disabled()."""
+def _cmd_check_impl(*streams, json_mode=False):
+    """The actual check cycle; runs under persist_disabled().
+
+    F3/F4 (AUDIT t_95a306d6): the non-flag argv reaches this function
+    verbatim — zero or one token is a stream name, and anything else is
+    refused as a usage error (rc 2) BEFORE any probe runs. An unknown
+    stream is never allowed to fall through into the default DGX sweep
+    ("the most expensive probe in the fleet"), and a consumed ``--json``
+    is honoured on every branch instead of discarded on the human one.
+    """
     from .health import check_dgx, check_gateway, check_local, check_heartbeat, check_nas, check_idle_monitor, check_workers, check_engine_wedge
     from .dispatcher_wedge import check_dispatcher_wedge
     from .trigger import trigger_engine
@@ -855,18 +939,34 @@ def _cmd_check_impl(stream=None):
         "dispatcher": check_dispatcher_wedge,
     }
 
-    if stream and stream == "all":
+    # Refusals first — nothing runs for argv that never asked for it.
+    if len(streams) > 1:
+        _refuse_check_argv("check takes at most one stream (got: "
+                           + " ".join(streams) + ")")
+    stream = streams[0] if streams else None
+    if stream is not None and stream != "all" and stream not in check_map:
+        _refuse_check_argv("unknown check stream '" + stream + "' — streams: "
+                           + " ".join(check_map) + " | all")
+
+    if stream == "all":
         results = {}
         for name, fn in check_map.items():
-            console.print(f"Running {name}...")
+            if not json_mode:
+                console.print(f"Running {name}...")
             try:
                 ok = fn()
                 results[name] = ok
             except Exception as e:
                 # A check's exception text can quote a path, a host, or tool
-                # output — DATA, never markup.
-                console.print(f"  Error: {esc(e)}")
+                # output — DATA, never markup. In --json the machine
+                # contract holds: a failed check is RECORDED, not printed
+                # (rc 1 is the signal).
+                if not json_mode:
+                    console.print(f"  Error: {esc(e)}")
                 results[name] = False
+        if json_mode:
+            print(json.dumps(results))
+            return 0 if all(results.values()) else 1
         console.print()
         table = make_table("Results")
         table.add_column("Check", justify="left")
@@ -876,31 +976,65 @@ def _cmd_check_impl(stream=None):
                       else "[error]FAIL[/error]")
             table.add_row(esc(name), status)
         console.print(table)
-        return
+        # F2 (AUDIT t_95a306d6): a failed table is a failed run — scripts and
+        # cron chain `hscc check all && …` and key on the rc.
+        return 0 if all(results.values()) else 1
 
-    if stream and stream in check_map:
+    if stream is not None:  # a name in check_map — anything else refused above
         fn = check_map[stream]
-        console.print(f"Running {stream} check...")
+        if not json_mode:
+            console.print(f"Running {stream} check...")
+        ok = False
+        msg = ""
+        error = None
         try:
             ok = fn()
             state = read_state(stream)
-            console.print(f"  Result: {'[ok]OK[/ok]' if ok else '[error]FAIL[/error]'}")
-            if state:
-                msg = state.get("message", "")
+            msg = (state or {}).get("message", "")
+            if not json_mode:
+                console.print(f"  Result: {'[ok]OK[/ok]' if ok else '[error]FAIL[/error]'}")
                 if msg:
                     # The message is written by the check itself and commonly
                     # quotes command output — escape it.
                     console.print(f"  Detail: {esc(msg)}")
         except Exception as e:
-            console.print(f"  Error: {esc(e)}")
-        return
+            ok = False
+            error = str(e)
+            if not json_mode:
+                console.print(f"  Error: {esc(e)}")
+        if json_mode:
+            payload = {"stream": stream, "ok": ok}
+            if msg:
+                payload["message"] = msg
+            if error is not None:
+                payload["error"] = error
+            print(json.dumps(payload))
+        # F2: FAIL/Error must be process-visible, not just printed (same
+        # contract as the --repo lane's rc table and `hscc verify`).
+        return 0 if ok else 1
 
-    console.print("Running DGX check...")
+    # No stream token at all: the historical default — the DGX check, now
+    # reached ONLY because the caller asked for nothing else (F3: an unknown
+    # name is refused above, it no longer lands here).
+    if not json_mode:
+        console.print("Running DGX check...")
+    ok = False
+    error = None
     try:
         ok = check_dgx()
-        console.print(f"  Result: {'[ok]OK[/ok]' if ok else '[error]FAIL[/error]'}")
+        if not json_mode:
+            console.print(f"  Result: {'[ok]OK[/ok]' if ok else '[error]FAIL[/error]'}")
     except Exception as e:
-        console.print(f"  Error: {esc(e)}")
+        ok = False
+        error = str(e)
+        if not json_mode:
+            console.print(f"  Error: {esc(e)}")
+    if json_mode:
+        payload = {"dgx": ok}
+        if error is not None:
+            payload["error"] = error
+        print(json.dumps(payload))
+    return 0 if ok else 1
 
 
 def cmd_watch(stream=None):
