@@ -2916,8 +2916,8 @@ def _handle_profiles():
 # table (the doubled form always works); adding it here upgrades that verb to
 # the short form.
 _PROJECT_SUBGROUP_VERBS = frozenset(
-    {"chat", "digest", "link", "list", "new", "pull", "push", "remove",
-     "repair", "sessions", "sync", "unlink"})
+    {"chat", "digest", "link", "list", "new", "pull", "playbook", "push",
+     "remove", "repair", "sessions", "sync", "unlink"})
 
 
 def _handle_project():
