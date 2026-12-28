@@ -2735,6 +2735,36 @@ def _refused_playbooks_check() -> dict:
                    "hermes-home/registry fixtures."}
 
 
+def _load_fl2va_smoke():
+    """Import ``hscc-bootstrap/fl2va_smoke.py`` for the t_56a587d0 row.
+
+    The record store and its verdict share one module on purpose: the store's
+    shape is the verdict's only input, and splitting them lets the two drift.
+    """
+    try:
+        import fl2va_smoke
+    except ImportError:
+        return None
+    return fl2va_smoke
+
+
+#: Must stay byte-identical to ``fl2va_smoke.CHECK_NAME`` (pinned by
+#: tests/test_fl2va_smoke.py) so the row prints one name either way.
+_FL2VA_SMOKE_CHECK_NAME = "fl2va smokes (proven last-frame models)"
+
+
+def _refused_fl2va_smoke_check() -> dict:
+    """In-suite stand-in when no seam was injected: the real read is the
+    operator's ``~/.hscc/video_gen_fl2va_smoke.json``. An ERROR naming the
+    seam, never a silent pass, never a real read."""
+    return {"name": _FL2VA_SMOKE_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "fl2va smoke check refused inside a pytest process — "
+                      "inject _fl2va_smoke_check",
+            "fix": "Pass _fl2va_smoke_check=lambda: {...}, or call "
+                   "fl2va_smoke.doctor_check(root=<tmp home>); a suite must "
+                   "never read the operator's ~/.hscc."}
+
+
 FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
     # orch-waker W3 (t_2b34b5c7): is the daemon-resident orchestrator waker
     # enabled and ticking? Its own check (hscc_daemon/orch_waker.py) owns the
@@ -3148,6 +3178,28 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "fleet's playbooks cannot be verified",
         missing_fix="Deploy hscc-roles next to hscc-bootstrap (re-run "
                     "bootstrap)."),
+    # t_56a587d0 (replaces the closed PR 1140): one INFO line over the local
+    # fl2va smoke store — the records that unlock the use-time refusal of
+    # believed-but-unproven last-frame requests. Information only by the
+    # card's ruling: absent records, green records, even an unreadable store
+    # stay fatal=False — an unproven feature is a fact about one call path,
+    # never a reason to stop a bootstrap (that gate-at-install shape is
+    # exactly what this card retires).
+    # NO row_kwargs (t_be690204): the record file lives at HOME's ~/.hscc
+    # root and its only writer is scripts/gb10_fl2va_smoke.py, a human-run
+    # script that resolves from HOME and never sees HSCC_DIR — a handed root
+    # would be a directory no writer reaches. The feature module keeps a
+    # ``root=`` caller seam for tests.
+    doctor_rows.FeatureCheckRow(
+        key="fl2va_smoke", seam_kwarg="_fl2va_smoke_check",
+        row_kwargs=(),
+        loader="_load_fl2va_smoke",
+        refusal="_refused_fl2va_smoke_check",
+        fallback_name="_FL2VA_SMOKE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/fl2va_smoke.py not importable — the "
+                       "local fl2va smoke records cannot be reported",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
 ]
 
 #: The seam keywords the registry owns. run_doctor() validates its

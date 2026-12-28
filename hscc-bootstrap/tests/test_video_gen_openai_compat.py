@@ -14,7 +14,7 @@ import time
 import pytest
 
 from _video_plugin_harness import (  # noqa: F401  — fixtures + helpers
-    FAKE_MP4, fake_server, plugin, set_cfg, set_key)
+    FAKE_MP4, fake_server, fl2va_smoke_record, plugin, set_cfg, set_key)
 
 KEY = "sk-fake-proxy-master-key"
 
@@ -988,10 +988,13 @@ def test_fl2va_config_override_both_directions(plugin):
 # extra_body — openai SDK videos.create() takes no other extension fields
 # (top-level reference_url is a TypeError on 2.54.0; proven by the e2e leg).
 
-def test_fl2va_sends_task_type_and_last_frame_url(plugin, fake_server):
-    """AC1: end_image_url + fl2va-capable model => outbound body carries
-    task_type=fl2va and the second-image field, first frame untouched."""
+def test_fl2va_sends_task_type_and_last_frame_url(plugin, fake_server, tmp_path):
+    """AC1 (t_56a587d0 update): an UNLOCKED fl2va model + end_image_url =>
+    outbound body carries task_type=fl2va and the second-image field, first
+    frame untouched. The unlock here is a passing smoke record; the
+    table row alone only buys a refusal (pinned just below)."""
     set_key(HSCC_PROXY_API_KEY=KEY)
+    fl2va_smoke_record(tmp_path, "MiniMax-H3")
     p = plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: fake_server.base_url
     p._poll_interval = lambda: 0.05
@@ -1095,10 +1098,12 @@ def test_fl2va_data_url_end_frame_is_not_implemented(plugin, fake_server):
     assert not fake_server.create_calls and not fake_server.create_multipart
 
 
-def test_fl2va_bytes_first_frame_with_url_end_frame(plugin, fake_server):
+def test_fl2va_bytes_first_frame_with_url_end_frame(plugin, fake_server,
+                                                    tmp_path):
     """input_reference multipart + extra_body fields ride the same form: a
     data:/local FIRST frame with an http(s) end frame ships working."""
     set_key(HSCC_PROXY_API_KEY=KEY)
+    fl2va_smoke_record(tmp_path, "MiniMax-H3")  # unlock (t_56a587d0)
     p = plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: fake_server.base_url
     p._poll_interval = lambda: 0.05
@@ -1124,6 +1129,100 @@ def test_no_end_image_url_request_unchanged(plugin, fake_server):
     body = fake_server.create_calls[-1]
     assert "task_type" not in body and "last_frame_url" not in body
     assert body["reference_url"] == "https://example.org/first.png"
+
+
+# ── fl2va proof gate: believed (table) vs proven (t_56a587d0) ────────────────
+# An unproven feature is refused at the moment of USE, never at install —
+# the closed PR 1140 gated bootstrap and the release check for everybody
+# over exactly this wire guess. The unlock is either an explicit operator
+# grant (an act needs no proof appended) or a passing GB10 smoke record at
+# ~/.hscc/video_gen_fl2va_smoke.json (the plugin-fixture fake home).
+
+def _fl2va_request(plugin, fake_server, model="MiniMax-H3"):
+    set_key(HSCC_PROXY_API_KEY=KEY)
+    p = plugin.OpenAICompatVideoGenProvider()
+    p._base_url = lambda: fake_server.base_url
+    p._poll_interval = lambda: 0.05
+    return p.generate("cat pans to owl", model=model,
+                      image_url="https://example.org/first.png",
+                      end_image_url="https://example.org/last.png")
+
+
+def test_fl2va_table_grant_alone_is_refused_at_use(plugin, fake_server):
+    """Belief ships, proof must be earned: the shipped table row alone does
+    NOT put an fl2va pair on the wire. The refusal carries all three
+    actionable facts — what is unproven, how to run the smoke, how to
+    allow it — and NOTHING left this process (no request)."""
+    res = _fl2va_request(plugin, fake_server)
+    assert res["success"] is False
+    assert res["error_type"] == "not_implemented"
+    err = res["error"]
+    assert "MiniMax-H3" in err and "NOT PROVEN" in err
+    assert "scripts/gb10_fl2va_smoke.py" in err
+    assert "video_gen_fl2va_smoke.json" in err
+    assert "supports_fl2va: true" in err
+    assert not fake_server.create_calls and not fake_server.create_multipart
+
+
+def test_fl2va_explicit_config_grant_unlocks(plugin, fake_server):
+    """The operator grant is the fast path: config setting the capability
+    IS the decision, no record needed (the licence-denial path above stays
+    effective because an explicit False refuses upstream of this gate)."""
+    set_cfg(openai_compat={
+        "models": {"MiniMax-H3": {"capabilities": {"supports_fl2va": True}}},
+    })
+    res = _fl2va_request(plugin, fake_server)
+    assert res["success"] is True, res.get("error")
+    assert fake_server.create_calls[-1]["task_type"] == "fl2va"
+
+
+def test_fl2va_passing_smoke_record_unlocks(plugin, fake_server, tmp_path):
+    """A passing record for the model is the proven path — request goes out."""
+    fl2va_smoke_record(tmp_path, "MiniMax-H3", status="pass")
+    res = _fl2va_request(plugin, fake_server)
+    assert res["success"] is True, res.get("error")
+    assert fake_server.create_calls[-1]["task_type"] == "fl2va"
+
+
+def test_fl2va_failed_or_other_model_record_does_not_unlock(plugin, fake_server,
+                                                            tmp_path):
+    fl2va_smoke_record(tmp_path, "MiniMax-H3", status="fail")
+    res = _fl2va_request(plugin, fake_server)
+    assert res["success"] is False and "NOT PROVEN" in res["error"]
+    fl2va_smoke_record(tmp_path, "Wan2.2-T2V-A14B", status="pass")
+    res = _fl2va_request(plugin, fake_server)  # a pass for ANOTHER model
+    assert res["success"] is False and "NOT PROVEN" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_fl2va_unlock_matches_normalized_alias(plugin, fake_server, tmp_path):
+    """The record names ONE model but served aliases of it are the same
+    model to every other gate in this plugin — the unlock matches through
+    the SAME normalization the capability table keys on."""
+    fl2va_smoke_record(tmp_path, "minimax_h3_edge", status="pass")
+    res = _fl2va_request(plugin, fake_server, model="MiniMax-H3-EDGE")
+    assert res["success"] is True, res.get("error")
+    assert fake_server.create_calls[-1]["task_type"] == "fl2va"
+
+
+def test_fl2va_corrupt_record_file_fails_closed(plugin, fake_server, tmp_path):
+    """An unreadable store is not a pass (fail-closed at use, one refused
+    call) — but it is also never an exception path out of generate()."""
+    (tmp_path / "fake-home" / ".hscc" / "video_gen_fl2va_smoke.json").write_text(
+        "{not json", encoding="utf-8")
+    res = _fl2va_request(plugin, fake_server)
+    assert res["success"] is False and "NOT PROVEN" in res["error"]
+    assert not fake_server.create_calls
+
+
+def test_fl2va_proof_gate_touches_no_install_surface(plugin):
+    """The card law in code form: the gate reads ONE file under HOME and
+    nothing else — no HSCC_DIR, no configs/, no exit-4 vocabulary."""
+    import inspect
+    src = inspect.getsource(plugin)
+    for banned in ("install_payload", "release_check", "exit 4", "HSCC_DIR",
+                   "configs/video_gen"):
+        assert banned not in src, banned
 
 
 # ── combination law: last frame + clip, references + clip (media-combine) ────

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import logging
 import os
 import re
@@ -231,6 +232,66 @@ def _config_model_overlay(model_id: str) -> Dict[str, Any]:
                         del out[key]
             return out
     return {}
+
+
+# ── fl2va proof gate (t_56a587d0): believed vs PROVEN ────────────────────────
+# The ``_MODEL_CAPS`` row above records what server docs SAY (believed). A
+# last-frame request on a believed model is therefore REFUSED at the moment of
+# USE until the operator either
+#   (a) grants the capability explicitly in config —
+#       video_gen.openai_compat.models.<id>.capabilities.supports_fl2va: true —
+#       an explicit grant is an operator ACT and needs no proof appended, or
+#   (b) records a passing GB10 smoke: scripts/gb10_fl2va_smoke.py fires the
+#       real first+last keyframe request and writes a ``status: "pass"``
+#       record to ``~/.hscc/video_gen_fl2va_smoke.json``, unlocking the model.
+# Deliberately NOT an install- or release-time gate (the closed PR 1140):
+# a refused feature at use costs one call and says so; a gated install costs
+# every user an update. The record lives at the ``.hscc`` ROOT, not in
+# ``state/`` — a one-shot record is not a daemon stream and must never
+# inherit verify's freshness verdict.
+# These constants are a DELIBERATE copy of ``hscc-bootstrap/fl2va_smoke.py``
+# — this payload deploys standalone and never imports repo modules; the two
+# files are pinned together by tests/test_fl2va_smoke.py.
+_FL2VA_SMOKE_FILE = "video_gen_fl2va_smoke.json"
+
+
+def _fl2va_smoke_records_path() -> str:
+    """``~/.hscc/video_gen_fl2va_smoke.json`` — one full-string
+    ``expanduser``, the shape every relocated-HOME reader needs."""
+    return os.path.expanduser(os.path.join("~", ".hscc", _FL2VA_SMOKE_FILE))
+
+
+def _fl2va_smoke_unlocks(model_id: str) -> bool:
+    """True iff the local smoke records hold ``status: "pass"`` for this
+    model (normalized). Missing/unreadable/malformed => False: the gate
+    fail-closes at USE (one more refused call), never opens on noise."""
+    path = _fl2va_smoke_records_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):  # unreadable is not a pass
+        logger.debug("openai_compat: fl2va smoke records unreadable at %s", path)
+        return False
+    smokes = doc.get("smokes") if isinstance(doc, dict) else None
+    if not isinstance(smokes, list):
+        return False
+    norm = _normalize_model(model_id)
+    for rec in smokes:
+        if (isinstance(rec, dict)
+                and str(rec.get("status", "")).lower() == "pass"
+                and _normalize_model(rec.get("model", "")) == norm):
+            return True
+    return False
+
+
+def _fl2va_explicitly_granted(model_id: str) -> bool:
+    """True only when the OPERATOR's own config sets ``supports_fl2va``
+    truthy for this served id — as opposed to the shipped table granting it.
+    ``model_capabilities`` merges config last, so an explicit False is
+    already refused upstream; here only an explicit True unlocks."""
+    return bool(_config_model_overlay(model_id).get("supports_fl2va"))
 
 
 # ── video_input specs + task_type wire enum (t_53172652) ─────────────────────
@@ -537,6 +598,22 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                     "video_gen.model at an fl2va-capable id (operators: grant/deny per served id via "
                     "video_gen.openai_compat.models.<id>.capabilities.supports_fl2va).",
                     "invalid_request")
+            # Believed is not proven (t_56a587d0): a table row is server-doc
+            # belief. Refuse at USE until the operator granted it themselves
+            # or a passing GB10 smoke is recorded — nothing here ever
+            # touches install or release.
+            if not _fl2va_explicitly_granted(model_id) and not _fl2va_smoke_unlocks(model_id):
+                return (
+                    f"fl2va (last keyframe) on '{model_id}' is believed (shipped capability table) but "
+                    "NOT PROVEN on this cluster, so it is refused at use. Prove it once: run "
+                    "`python3 scripts/gb10_fl2va_smoke.py --model <id> --base-url <serving-url> "
+                    "--end-image-url <url> --gb10-node-label <label>` against a node serving this model — "
+                    f"a passing run records to {_fl2va_smoke_records_path()} and unlocks it. "
+                    "Or allow it without a smoke: set "
+                    "video_gen.openai_compat.models.<id>.capabilities.supports_fl2va: true in config.yaml "
+                    "(the grant makes the request go out unproven — the operator carries what the smoke "
+                    "would have shown).",
+                    "not_implemented")
             return "fl2va"
         return ""
 
@@ -696,6 +773,25 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                 "video_url must be a non-empty string: an http(s) URL, a data: URL, "
                 "or a local file path", "invalid_request")
         has_end_frame = bool(end_image_url)
+        # End-frame SHAPE validation runs BEFORE routing (t_56a587d0): a
+        # malformed keyframe pair is answered with its fix, not with the
+        # proof gate — a caller who never passed a first frame must not be
+        # told to run a GB10 smoke. ``_task_type_for`` stays the only
+        # task_type emitter; these two refuse inputs, they emit nothing.
+        if has_end_frame and not has_clip and not image_url:
+            return fail(
+                "fl2va is a first+last keyframe task: pass the first frame as image_url "
+                "alongside end_image_url.", "invalid_request")
+        if has_end_frame and not end_image_url.startswith(("http://", "https://")):
+            # openai SDK videos.create carries exactly one file part
+            # (input_reference, already taken by the first frame), so a
+            # second keyframe only has the URL form on this client today.
+            # Refused, never dropped — an inlined end frame would be lost.
+            return fail(
+                "end_image_url must be an http(s) URL: this client ships the first frame as the only "
+                "file part, so a data:/local end frame has no wire form yet. Host the end frame at an "
+                "http(s) URL, or pass just image_url for a plain image-to-video job.",
+                "not_implemented")
         task_type = self._task_type_for(
             model_id, has_clip=has_clip, has_end_frame=has_end_frame)
         if isinstance(task_type, tuple):
@@ -706,21 +802,6 @@ class OpenAICompatVideoGenProvider(VideoGenProvider):
                 clip = _clip_wire_fields(video_clip.strip())
             except (ValueError, OSError) as exc:
                 return fail(f"video input could not be routed: {exc}", "invalid_request")
-        if has_end_frame:
-            if not has_clip and not image_url:
-                return fail(
-                    "fl2va is a first+last keyframe task: pass the first frame as image_url "
-                    "alongside end_image_url.", "invalid_request")
-            if not end_image_url.startswith(("http://", "https://")):
-                # openai SDK videos.create carries exactly one file part
-                # (input_reference, already taken by the first frame), so a
-                # second keyframe only has the URL form on this client today.
-                # Refused, never dropped — an inlined end frame would be lost.
-                return fail(
-                    "end_image_url must be an http(s) URL: this client ships the first frame as the only "
-                    "file part, so a data:/local end frame has no wire form yet. Host the end frame at an "
-                    "http(s) URL, or pass just image_url for a plain image-to-video job.",
-                    "not_implemented")
 
         call_kwargs: Dict[str, Any] = {"model": model_id, "prompt": prompt}
         if duration:

@@ -496,12 +496,23 @@ def _make_openai_stub():
 # ── plugin import fixture (stubbed seams, restored after) ───────────────────
 
 @pytest.fixture()
-def plugin(tmp_path):
-    """Import the plugin file with hermes-core seams stubbed. Yields the module."""
+def plugin(tmp_path, monkeypatch):
+    """Import the plugin file with hermes-core seams stubbed. Yields the module.
+
+    HOME points at a tmp fake home for every plugin test (t_56a587d0): the
+    fl2va proof gate reads ``~/.hscc/video_gen_fl2va_smoke.json`` at request
+    time, and a suite that forgot the seam would read — and grade itself
+    against — the OPERATOR's real smoke records. Tests that want a record
+    plant one via :func:`fl2va_smoke_record` into the same tmp home.
+    """
     _ProviderMedia.calls = []
     _ProviderMedia.tmp = str(tmp_path)
     _FAKE_SECRETS.clear()
     _CFG.clear()
+    fake_home = tmp_path / "fake-home"
+    (fake_home / ".hscc").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("USERPROFILE", raising=False)  # expanduser on Windows
 
     spec = importlib.util.spec_from_file_location("hscc_openai_compat_video_plugin", _PLUGIN_PATH)
     assert spec is not None and spec.loader is not None, f"plugin file missing: {_PLUGIN_PATH}"
@@ -570,3 +581,22 @@ def set_cfg(**video_gen):
     """Populate the video_gen config stand-in for one test."""
     _CFG.clear()
     _CFG.update(video_gen)
+
+
+def fl2va_smoke_record(tmp_path, model, status="pass"):
+    """Append a smoke record to the plugin fixture's fake-home
+    ``~/.hscc/video_gen_fl2va_smoke.json``; returns its path. The shape is
+    pinned byte-for-pose against ``hscc-bootstrap/fl2va_smoke.py``'s writer
+    by test_fl2va_smoke.py — this helper only plants, never vouches."""
+    import json as _json
+    root = tmp_path / "fake-home" / ".hscc"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "video_gen_fl2va_smoke.json"
+    doc = {"version": 1, "smokes": []}
+    if path.exists():
+        doc = _json.loads(path.read_text(encoding="utf-8"))
+    doc.setdefault("smokes", []).append(
+        {"model": model, "status": status, "task_type": "fl2va",
+         "gb10_node": "fixture-node", "recorded_at": "2026-12-28T00:00:00Z"})
+    path.write_text(_json.dumps(doc), encoding="utf-8")
+    return path
