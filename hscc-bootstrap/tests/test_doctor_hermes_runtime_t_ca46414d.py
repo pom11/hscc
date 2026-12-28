@@ -120,6 +120,7 @@ def test_derived_subjects_match_the_real_carrier_series():
     raw Subject header wraps is re-checked independently against its derived
     subject, so 0001..00N and anything added later are all covered."""
     from pathlib import Path
+    import apply_patches
     here = Path(dhr.__file__).resolve().parent
     pdir = here.parent / "patches" / "hermes"
     files = sorted(pdir.glob("*.patch"))
@@ -146,17 +147,12 @@ def test_derived_subjects_match_the_real_carrier_series():
         if not cont:
             continue
         folded += 1
-        frag = cont[-1]
-        if "=?" in frag:
-            # RFC 2047 header: git am commits the DECODED subject
-            # (carrier 0020's em dash forced the encoding — t_075ed406),
-            # so the verbatim check compares decoded text.
-            from email.header import decode_header
-            frag = "".join(
-                tok.decode(enc or "utf-8", errors="replace")
-                if isinstance(tok, bytes) else tok
-                for tok, enc in decode_header(frag))
-        assert frag.lstrip() in s, (f.name, s)
+        # The fragment may itself be an RFC2047 encoded-word (0020): the
+        # fold law is about CONTENT surviving the join, so the fragment is
+        # decoded with the SAME production helper before the membership
+        # check — raw-vs-decoded would pin the pre-decode shape.
+        frag = apply_patches._decode_encoded_words(cont[-1])
+        assert frag in s, (f.name, s)
     assert folded, "no folded Subject headers in patches/hermes/ — the fold " \
         "regression this test exists for can no longer be exercised here"
 
