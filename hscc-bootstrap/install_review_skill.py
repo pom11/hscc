@@ -55,11 +55,13 @@ Contract
   hscc reports collisions; the operator decides. There is no ``--no-backup``
   escape hatch — a replacing write without a backup is a deletion.
 * ``<profile home>/.no-bundled-skills`` (hermes' ``--no-skills`` marker) is
-  OVERRIDDEN for reviewer-capable homes and BINDS everywhere else, decided
-  inside ``plan_home`` BEFORE any write. Reasoning in the B3 note at the fan-out
-  loop below; the short version is that hscc itself mints that marker for every
-  ``*-orch`` via ``create_profile(no_skills=True)``, and honouring it there
-  would guarantee dead review spawns.
+  OVERRIDDEN for ``REVIEW_SKILL`` at EVERY home and BINDS for the two extra
+  names at non-reviewer homes, decided inside ``plan_home`` BEFORE any write.
+  Reasoning in the B3 note + the t_3f8b2c29 note at the fan-out loop below:
+  hscc itself mints that marker for every ``*-orch`` via
+  ``create_profile(no_skills=True)``, and an operator-minted marker on a
+  ``general``/``marketing`` home still cannot be allowed to guarantee dead
+  review spawns — the dispatcher injects the name for ANY assignee.
 * ``--dry-run`` prints the plan — including every guard decision — and writes
   nothing at all.
 """
@@ -83,9 +85,10 @@ except ImportError:  # pragma: no cover - import-path robustness only
 
 REVIEW_SKILL = "sdlc-review"
 #: Skills this installer may place: the dispatcher-injected review skill plus
-#: the two names that collided in June (card acceptance set). Absence of the
-#: extras is only *fixed* for reviewer-capable homes (REVIEWER-ROLE SET);
-#: ``--skill`` selects names explicitly.
+#: the two names that collided in June (card acceptance set). ``sdlc-review``
+#: installs into EVERY home (card t_3f8b2c29 — any assignee can be handed a
+#: review spawn); absence of the extras is only *fixed* for reviewer-capable
+#: homes (REVIEWER-ROLE SET); ``--skill`` selects names explicitly.
 INSTALLABLE = skill_guard.GUARDED_SKILLS
 #: Where hermes' own sync records provenance for a synced copy (v2
 #: ``name:hash`` lines) — the only evidence at install time that a differing
@@ -296,11 +299,14 @@ def plan_home(label, skills_dir, name, bundle, *, dry_run, stamp,
       install proceeds (subject to the reviewer-only policy below).
 
     ``reviewer_only`` restricts *installs into homes that lack the skill* to
-    the REVIEWER-ROLE SET (``skill_guard.is_reviewer_capable``): a
-    non-reviewer home that is simply missing the skill is reported
-    ``skipped-not-reviewer`` (informational) — the card forbids nagging or
-    installing for profiles that never review. Guard decisions apply to every
-    home regardless.
+    the REVIEWER-ROLE SET (``skill_guard.is_reviewer_capable``) — but ONLY for
+    the two extra names (``systematic-debugging``, ``test-driven-development``),
+    which the reviewer role profile preloads. Since card t_3f8b2c29 the review
+    skill itself (``REVIEW_SKILL``) is NEVER gated this way: the dispatcher
+    force-injects it for a review-lane spawn to ANY assignee (general,
+    marketing, worker — all crashed on its absence in December), so every
+    profile present is a home that must resolve it. Guard decisions apply to
+    every home regardless.
 
     Actions:
       ``write`` / ``installed``          first install (name resolves nowhere)
@@ -369,10 +375,12 @@ def plan_home(label, skills_dir, name, bundle, *, dry_run, stamp,
             plan["reason"] = ("skipped: name already present at "
                               + ", ".join(res["paths"])
                               + " (would create collision)")
-    elif reviewer_only and not (label == "default (root)"
-                                or skill_guard.is_reviewer_capable(label)):
+    elif (reviewer_only and name != REVIEW_SKILL
+          and not (label == "default (root)"
+                   or skill_guard.is_reviewer_capable(label))):
         plan["action"] = "skipped-not-reviewer"
-        plan["reason"] = "non-reviewer profile missing the skill (informational)"
+        plan["reason"] = ("non-reviewer home missing an extra guarded skill "
+                          "(informational — only sdlc-review is fleet-wide)")
     else:
         # Belt-and-braces: resolution() already said missing, but the write
         # goes through the same guard the doctor/tests pin, so a future
@@ -424,10 +432,13 @@ def install_review_skill(home=None, repo_root=None, *, dry_run=False,
     Returns a report dict. ``skills`` selects which bundled names to place
     (default: ``sdlc-review`` only — the dispatcher force-injection; pass
     ``skill_guard.GUARDED_SKILLS`` to place the full acceptance set).
-    ``reviewer_only=True`` restricts installs into homes that LACK the skill
-    to reviewer-capable profiles (the ``*-orch`` set + the reviewer role
-    profile); collision reporting and the guard run for every home either
-    way, and homes that already resolve the skill are no-ops regardless.
+    Since card t_3f8b2c29 ``sdlc-review`` installs into EVERY home present
+    (reviewer-capable or not, marker or not) — a review-lane spawn can target
+    any assignee, and general/marketing crashed on exactly this.
+    ``reviewer_only=True`` still restricts the two EXTRA names' missing
+    installs to reviewer-capable profiles; collision reporting and the guard
+    run for every home either way, and homes that already resolve the skill
+    are no-ops regardless.
 
     There is deliberately NO ``--no-backup`` escape hatch (S3): every write
     that replaces anything is backed up first, because a replacing write
@@ -494,11 +505,20 @@ def install_review_skill(home=None, repo_root=None, *, dry_run=False,
         # The collision guard still decides every write, and doctor reports an
         # opted-out reviewer-capable home that cannot resolve the injected name
         # RED — never silent.
+        #
+        # t_3f8b2c29 EXTENDED the override to EVERY home for REVIEW_SKILL
+        # itself: a non-reviewer home carrying the marker (operator
+        # `--no-skills`, or an auto-created profile) was still skipped for
+        # sdlc-review and died on the first review-lane spawn dispatched to
+        # it — the exact general/marketing crash this card fixes. The marker
+        # keeps binding for the two EXTRA names outside the reviewer-role set
+        # (they are preloads of the reviewer role profile, not
+        # dispatcher-injected).
         opted_out = skill_guard.bundled_seeding_opted_out(profile_home)
         reviewer_home = (label == "default (root)"
                          or skill_guard.is_reviewer_capable(label))
         # Where the marker BINDS, it binds before anything is written (see the
-        # honor_opt_out note in plan_home).
+        # honor_opt_out note in plan_home). REVIEW_SKILL is never bound by it.
         honor_marker = opted_out and not reviewer_home
         if honor_marker and all(s != REVIEW_SKILL for s in skills):
             report["targets"].append({
@@ -516,7 +536,8 @@ def install_review_skill(home=None, repo_root=None, *, dry_run=False,
                              dry_run=dry_run, stamp=stamp,
                              profile_home=profile_home,
                              reviewer_only=reviewer_only,
-                             honor_opt_out=honor_marker)
+                             honor_opt_out=(honor_marker
+                                            and name != REVIEW_SKILL))
             if opted_out:
                 plan["opted_out"] = True
                 if reviewer_home:
@@ -525,6 +546,12 @@ def install_review_skill(home=None, repo_root=None, *, dry_run=False,
                         f"reviewer-capable home: the marker was minted by "
                         f"hscc's own create_profile(no_skills=True), and "
                         f"review readiness for {name} wins (see module docstring)")
+                elif name == REVIEW_SKILL:
+                    plan["opt_out_override"] = (
+                        f"{NO_BUNDLED_MARKER} is present but no longer binds "
+                        f"for {name}: the dispatcher force-injects it for a "
+                        f"review-lane spawn to ANY assignee, so every home "
+                        f"must resolve it (card t_3f8b2c29)")
             if replace_top_level:
                 plan["top_level"] = _plan_top_level(
                     label, skills_dir, name, plan, dry_run=dry_run,
@@ -540,26 +567,23 @@ def install_review_skill(home=None, repo_root=None, *, dry_run=False,
         counts[plan["action"]] = counts.get(plan["action"], 0) + 1
     report["counts"] = counts
     # ok == nothing is left unresolvable WHERE IT MATTERS: a collision blocks
-    # anywhere (it breaks the bare name for any spawn asking it), while a
-    # missing review skill only counts against reviewer-capable homes + the
-    # root (the same REVIEWER-ROLE SET the doctor check uses — the card
-    # forbids treating a non-reviewer profile's absence as a failure). A
-    # non-reviewer home missing an EXTRA skill is informational, never
+    # anywhere (it breaks the bare name for any spawn asking it). Since card
+    # t_3f8b2c29 a missing/disabled review skill also blocks EVERY home, not
+    # just reviewer-capable ones: the installer now writes the review skill
+    # into every home, so a residual absence means a guard blocked the write
+    # or the write failed — a review spawn to that assignee would die. A
+    # non-reviewer home missing an EXTRA skill stays informational, never
     # blocked. A name the operator listed under ``skills.disabled`` counts as
     # unresolvable too (S2: build_preloaded_skills_prompt treats disabled as
-    # missing), for reviewer-capable homes only.
+    # missing).
     reasons: dict[str, set[str]] = {}
     for p in report["targets"]:
         verdict = p.get("bare_name_resolves")
-        reviewer_home = (p["profile"] == "default (root)"
-                         or skill_guard.is_reviewer_capable(p["profile"]))
         if verdict == "ambiguous":
             reasons.setdefault(p["profile"], set()).add("collision")
-        elif verdict == "disabled" and p.get("skill") == REVIEW_SKILL \
-                and reviewer_home:
+        elif verdict == "disabled" and p.get("skill") == REVIEW_SKILL:
             reasons.setdefault(p["profile"], set()).add("disabled")
-        elif verdict == "not-found" and p.get("skill") == REVIEW_SKILL \
-                and reviewer_home:
+        elif verdict == "not-found" and p.get("skill") == REVIEW_SKILL:
             reasons.setdefault(p["profile"], set()).add("missing")
     report["blocked"] = sorted(f"{name} ({'+'.join(sorted(states))})"
                                for name, states in reasons.items())
@@ -642,9 +666,9 @@ def _summary_lines(report):
         if missing:
             lines.append(
                 "  ⚠ review skill still missing for: " + ", ".join(missing) +
-                " — the guarded install skipped these; re-run without "
-                "--dry-run to place them (missing installs go to "
-                "reviewer-capable profiles + the root home only).")
+                " — the installer writes sdlc-review into every home, so a "
+                "residual absence means a guard blocked it (collision) or the "
+                "write failed — re-run with --json for the per-profile verdict.")
         if disabled:
             lines.append(
                 "  ⚠ review skill present but DISABLED for: "
@@ -674,9 +698,10 @@ def main(argv=None):
                         help="skill name to install (repeatable; default: "
                              f"{REVIEW_SKILL}; 'all' = {','.join(INSTALLABLE)})")
     parser.add_argument("--all-profiles", action="store_true",
-                        help="install the requested skills into EVERY profile "
-                             "(default: missing-skill installs go only to "
-                             "reviewer-capable profiles)")
+                        help="install the EXTRA guarded skills into EVERY "
+                             "profile too (sdlc-review already goes to every "
+                             "profile; the extras default to reviewer-capable "
+                             "profiles only)")
     parser.add_argument("--json", action="store_true", help="emit the report as JSON")
     args = parser.parse_args(argv)
 

@@ -333,19 +333,20 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
 
     Finding (i) — duplicate skill NAMES — runs over EVERY home (root + every
     named profile): a duplicated name is a resolver landmine whatever the
-    profile. Finding (ii) — reviewer readiness — runs over the REVIEWER-ROLE
-    SET only (``skill_guard.is_reviewer_capable``: the ``*-orch`` set + the
-    reviewer role profile; the root home counts as ``default (root)``,
-    which a spawn CAN target): the dispatcher force-injects ``sdlc-review``
-    for review-lane spawns for ANY assignee, so every profile that can
-    review must resolve it EXACTLY ONCE — using the FULL resolver rule,
-    including the same-root rank gate (identical copies resolve only when
-    their ranks differ; identical equal-rank copies refuse) and
-    ``skills.disabled`` (a disabled name is MISSING for a preload spawn).
-    A non-reviewer profile missing the skill is not listed at all — the card
-    forbids nagging profiles that never review. A reviewer-capable home that
-    carries ``.no-bundled-skills`` and cannot resolve the name is listed like
-    any other broken home, annotated with the marker (never silent).
+    profile. Since card t_3f8b2c29 finding (ii) — review readiness — runs over
+    EVERY home TOO (root + every named profile, reviewer-capable or not): the
+    dispatcher force-injects ``sdlc-review`` for review-lane spawns for ANY
+    assignee, and the December crashes (bc-ai-connector t_b03cd861,
+    t_eb0acf86: reviews dispatched to ``general``, ``hscc-orch``,
+    ``marketing``) proved the REVIEWER-ROLE SET filter under-reported — a
+    profile nobody thinks of as a reviewer still dies on the injected name.
+    Readiness therefore demands EVERY profile resolve it EXACTLY ONCE — using
+    the FULL resolver rule, including the same-root rank gate (identical
+    copies resolve only when their ranks differ; identical equal-rank copies
+    refuse) and ``skills.disabled`` (a disabled name is MISSING for a preload
+    spawn). A home that carries ``.no-bundled-skills`` and cannot resolve the
+    name is listed like any other broken home, annotated with the marker
+    (never silent) — the installer now seeds the review skill there too.
 
     Global-vs-profile duplication is deliberately NOT reported: a profile
     session scans ONLY ``<profile>/skills`` + that profile's
@@ -373,9 +374,9 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
                 dups.setdefault(name, []).extend(paths)
         for name in sorted(dups):
             dup_lines.append(f"{label}: {name} -> " + "; ".join(dups[name]))
-        reviewer = label == "default (root)" or skill_guard.is_reviewer_capable(label)
-        if not reviewer:
-            continue
+        # t_3f8b2c29: NO reviewer-capability filter here — every home is a
+        # home a review spawn can target (dispatcher force-injection, any
+        # assignee), so every home missing the name is a finding.
         res = skill_guard.resolution(
             roots, skill_guard.REVIEW_SKILL,
             disabled=skill_guard.disabled_skills_for_home(path))
@@ -387,7 +388,8 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
         # guard deliberately writes nothing and only the operator can fix it.
         has_marker = skill_guard.bundled_seeding_opted_out(path)
         marker_note = (" (home carries .no-bundled-skills; hscc still seeds "
-                       "this reviewer-capable home on bootstrap)"
+                       "this home on bootstrap — the review skill is seeded "
+                       "everywhere)"
                        if has_marker else "")
         marker_note_guarded = (" (home carries .no-bundled-skills)"
                                if has_marker else "")
@@ -451,8 +453,10 @@ def _skills_duplicates_ok(hermes_home, *, _scan=None) -> "Check":
 
 
 def _reviewer_readiness_ok(hermes_home, *, _scan=None) -> "Check":
-    """Doctor finding (ii): every reviewer-capable profile resolves
-    ``sdlc-review`` exactly once (the skill the dispatcher force-injects).
+    """Doctor finding (ii): EVERY profile (root included) resolves
+    ``sdlc-review`` exactly once — the skill the dispatcher force-injects for
+    a review-lane spawn to ANY assignee (card t_3f8b2c29 widened this from the
+    REVIEWER-ROLE SET after general/hscc-orch/marketing crashed reviews).
 
     Same seam and same ruling as :func:`_skills_duplicates_ok` above — they are two
     renderings of one scan (t_0d991e1d).
@@ -474,7 +478,7 @@ def _reviewer_readiness_ok(hermes_home, *, _scan=None) -> "Check":
                      detail=f"scan skipped ({type(exc).__name__}: {exc})")
     if not rev_lines:
         return Check("reviewer readiness (sdlc-review)", True, fatal=False,
-                     detail="every reviewer-capable profile resolves it once")
+                     detail="every profile resolves sdlc-review exactly once")
     shown = rev_lines[:6]
     more = f"; ... (+{len(rev_lines) - len(shown)} more)" if len(rev_lines) > len(shown) else ""
     return Check(
@@ -2502,6 +2506,10 @@ _GATEWAY_SERVICE_IDENTITY_CHECK_NAME = (
 #: _PROCESS_POSTURE_CHECK_NAME).
 _MEMORI_CHECK_NAME = "memori (capture, augmentation, prefetch, last 24h)"
 
+#: Fallback name for the model-cache row (t_f28a2f97), equal to
+#  ``doctor_memori_model.CHECK_NAME`` (pinned by its own suite).
+_MEMORI_MODEL_CACHE_CHECK_NAME = "memori model cache (offline-start complete)"
+
 
 def _load_doctor_memori():
     """Import the memori-truth row module (t_b4d646e7).
@@ -2540,6 +2548,36 @@ def _refused_memori_check() -> dict:
                    "doctor_memori.doctor_check(root=<tmp fixture>) against a "
                    "fixture home; a suite must never open the operator's "
                    "live state.db, memori DB or gateway log."}
+
+
+def _load_doctor_memori_model():
+    """Import the model-cache row module (t_f28a2f97).
+
+    Same loader idiom as :func:`_load_doctor_memori`: not-deployed is an
+    UNVERIFIABLE row, never a vanished one.
+    """
+    try:
+        import doctor_memori_model
+        return doctor_memori_model
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        return None
+
+
+def _refused_memori_model_check() -> dict:
+    mod = _load_doctor_memori_model()
+    refused_hook = getattr(mod, "refused", None)
+    if callable(refused_hook):
+        verdict = refused_hook()
+        if isinstance(verdict, dict):
+            return verdict
+    return {"name": _MEMORI_MODEL_CACHE_CHECK_NAME, "ok": False,
+            "fatal": False,
+            "detail": "memori model-cache row refused inside a pytest "
+                      "process — inject _memori_model_cache_check",
+            "fix": "Pass _memori_model_cache_check=lambda: {...}, or call "
+                   "doctor_memori_model.doctor_check(cache_dir=<tmp "
+                   "fixture>); a suite must never read the operator's "
+                   "~/.cache/fastembed."}
 
 
 def _load_doctor_kanban_caps():
@@ -3109,6 +3147,25 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
         missing_detail="hscc-bootstrap/doctor_memori.py not importable — "
                        "whether memori capture, augmentation and prefetch are "
                        "producing cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # t_f28a2f97 (the offline worker-death window): is the shared fastembed
+    # model cache COMPLETE, i.e. can a worker load the embedder without ever
+    # reaching huggingface.co? Half-warm = every worker runs memory-off
+    # (the provider gate), no warm at all = ditto until
+    # ``ensure_memori_sdk.py --warm-model`` succeeds. row_kwargs=() : the
+    # cache dir resolves from HOME / FASTEMBED_CACHE_DIR exactly as the
+    # provider itself resolves it — a handed HSCC_DIR root would be a
+    # directory no writer can reach (t_be690204 rule).
+    doctor_rows.FeatureCheckRow(
+        key="memori_model_cache", seam_kwarg="_memori_model_cache_check",
+        row_kwargs=(),
+        loader="_load_doctor_memori_model",
+        refusal="_refused_memori_model_check",
+        fallback_name="_MEMORI_MODEL_CACHE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_memori_model.py not importable "
+                       "— whether the embedding model cache can start a "
+                       "worker offline cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
     # t_100699c2: the 2026-12-25 incident class — a profile config without
