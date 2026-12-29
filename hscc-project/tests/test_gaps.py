@@ -116,6 +116,38 @@ def test_a_project_that_never_released(tmp_path):
     assert row["state"] == "gap" and "no release ever" in row["detail"]
 
 
+def test_a_tag_re_made_on_the_remote_still_counts(box):
+    """Seen live: the remote's v1.0.0 was moved, the local one is the old one,
+    and the report said "no release ever" about a released project."""
+    old = box.git("rev-parse", "HEAD").strip()
+    box.write("app.py", "print(2)\n")
+    box.done("second")
+    box.tag("v1.1.0")
+    box.git("tag", "-f", "v1.1.0", old)       # local only
+    rows = box.scan(days=100)
+    assert "remote" not in rows
+    assert rows["merged, not released"]["state"] == "ok"
+    assert "v1.1.0" in rows["merged, not released"]["detail"]
+
+
+def test_an_annotated_tag_counts(box):
+    box.write("app.py", "print(2)\n")
+    box.done("second")
+    box.git("tag", "-a", "v1.1.0", "-m", "x")
+    box.git("push", "-q", "origin", "v1.1.0")
+    for fetch in (True, False):
+        rows = {r["check"]: r for r in gaps.scan(box.path, now=box.clock, fetch=fetch)}
+        assert "v1.1.0" in rows["merged, not released"]["detail"]
+
+
+def test_tags_that_are_not_on_the_branch_are_not_no_release(box):
+    box.git("checkout", "-q", "--orphan", "fresh")
+    box.git("commit", "-q", "-m", "history made new")
+    box.git("push", "-q", "-f", "origin", "fresh:main")
+    row = [r for r in box.scan().values() if "v1.0.0" in r["detail"]]
+    assert {r["state"] for r in row} == {"unchecked"}
+
+
 def test_a_draft_release_is_not_published(box):
     box.releases = [{"tagName": "v1.0.0", "isDraft": True}]
     assert box.scan()["tag without a release page"]["state"] == "gap"
@@ -213,7 +245,9 @@ def test_no_answer_is_never_ok_and_stops_nothing(box):
 
 def test_a_failed_fetch_is_said(box):
     os.rename(box.origin, box.origin + ".away")
-    assert box.scan()["remote"]["state"] == "unchecked"
+    rows = box.scan()
+    assert rows["remote"]["state"] == "unchecked"
+    assert not any("no release ever" in r["detail"] for r in rows.values())
 
 
 def test_not_a_repo(tmp_path):

@@ -85,8 +85,9 @@ def _call(argv, _run=None, timeout=60) -> str:
 class Repo:
     """One repository, read at its remote default branch."""
 
-    def __init__(self, path: str, *, run=None, now=None):
+    def __init__(self, path: str, *, run=None, now=None, remote=True):
         self.path = path
+        self.remote = remote
         self._run = run
         self.now = time.time() if now is None else now
         self.ref = self._default_ref()
@@ -126,6 +127,32 @@ class Repo:
             self._files = self.git("ls-tree", "-r", "--name-only", "-z",
                                    self.ref).split("\0")[:-1]
         return self._files
+
+    def tags(self) -> dict[str, str]:
+        """{commit: tag}, asked from the remote: a local tag can be missing or
+        point somewhere else (fetch refuses to move one that was re-made)."""
+        out = {}
+        if self.remote:
+            raw = self.git("ls-remote", "--tags", "origin")
+        else:
+            raw = self.git("for-each-ref", "refs/tags",
+                           "--format=%(objectname) %(refname)%0a%(*objectname) %(refname)")
+        for line in raw.splitlines():
+            sha, _, ref = line.strip().replace("\t", " ").partition(" ")
+            if ref.startswith("refs/tags/"):
+                out[sha] = ref[len("refs/tags/"):].removesuffix("^{}")
+        return out
+
+    def newest_tag(self) -> tuple[str, str] | None:
+        """(commit, name) of the last tag on the branch. None when the repo has no tag at all."""
+        tags = self.tags()
+        if not tags:
+            return None
+        for sha in self.git("rev-list", self.ref).split():
+            if sha in tags:
+                return sha, tags[sha]
+        raise Unreadable(f"the tags ({', '.join(sorted(set(tags.values()))[-3:])}) "
+                         f"are not on {self.ref}")
 
     def show(self, path: str) -> str:
         return self.git("show", f"{self.ref}:{path}")
@@ -168,11 +195,9 @@ def _code_commits(repo: Repo, since: str | None) -> list[tuple[int, str]]:
 def check_unreleased(repo: Repo) -> dict:
     """Merged code that no release carries."""
     name = "merged, not released"
-    try:
-        tag = repo.git("describe", "--tags", "--abbrev=0", repo.ref).strip()
-    except Unreadable:
-        tag = None
-    commits = _code_commits(repo, tag)
+    found = repo.newest_tag()
+    since, tag = found or (None, None)
+    commits = _code_commits(repo, since)
     if not commits:
         return _row(name, "ok", f"nothing since {tag}" if tag else "no code yet")
     age = _days(repo.now - commits[-1][0])
@@ -188,10 +213,10 @@ def check_unreleased(repo: Repo) -> dict:
 def check_release_page(repo: Repo) -> dict:
     """The newest tag has a published release page."""
     name = "tag without a release page"
-    try:
-        tag = repo.git("describe", "--tags", "--abbrev=0", repo.ref).strip()
-    except Unreadable:
+    found = repo.newest_tag()
+    if not found:
         return _row(name, "ok", "no tag yet")
+    tag = found[1]
     rows = repo.gh("release", "list", "--limit", "50", "--json", "tagName,isDraft")
     if any(r["tagName"] == tag and not r["isDraft"] for r in rows):
         return _row(name, "ok", f"{tag} is published")
@@ -204,7 +229,7 @@ def check_changelog_tags(repo: Repo) -> dict:
     logs = [f for f in repo.files() if re.fullmatch(r"(?i)changelog(\.\w+)?", f)]
     if not logs:
         return _row(name, "ok", "no changelog")
-    tags = {t.lstrip("v") for t in repo.git("tag", "--list").split()}
+    tags = {t.lstrip("v") for t in repo.tags().values()}
     found = re.findall(r"(?m)^#+\s*\[?v?(\d+\.\d+(?:\.\d+)*)\]?[^\n]*\d{4}-\d{2}-\d{2}",
                        repo.show(logs[0]))
     if found and found[0] not in tags:
@@ -346,12 +371,12 @@ def scan(path: str, *, run=None, now=None, fetch=True) -> list[dict]:
     rows = []
     if fetch:
         try:
-            _call(["git", "-C", path, "fetch", "--quiet", "--tags", "origin"], run, 120)
+            _call(["git", "-C", path, "fetch", "--quiet", "--no-tags", "origin"], run, 120)
         except Unreadable as exc:
             rows.append(_row("remote", "unchecked",
                              f"could not fetch, the rest is as of the last fetch ({exc})"))
     try:
-        repo = Repo(path, run=run, now=now)
+        repo = Repo(path, run=run, now=now, remote=fetch)
     except Unreadable as exc:
         return rows + [_row("repository", "unchecked", str(exc))]
     for check in CHECKS:
