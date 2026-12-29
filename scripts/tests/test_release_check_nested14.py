@@ -192,11 +192,11 @@ def _row7(tmp_path, monkeypatch, doctor_out):
     monkeypatch.setattr(rc_mod, "run", rec)
     monkeypatch.setattr(rc_mod, "make_sandbox", lambda *a, **k: sb)
     verdict, ev = rc_mod.row_7(_ctx(art, tmp_path))
-    return verdict, ev, rec, seen
+    return verdict, ev, rec, seen, sb
 
 
 def test_row7_passes_with_warning_and_lock_report(tmp_path, monkeypatch):
-    verdict, ev, rec, seen = _row7(
+    verdict, ev, rec, seen, _sb = _row7(
         tmp_path, monkeypatch,
         "○ one-writer lock NOT active — the 0021 dispatch-gate patch is "
         "not in the Hermes history")
@@ -205,14 +205,29 @@ def test_row7_passes_with_warning_and_lock_report(tmp_path, monkeypatch):
 
 
 def test_row7_fails_without_the_lock_report(tmp_path, monkeypatch):
-    verdict, ev, rec, seen = _row7(tmp_path, monkeypatch, "all rows green")
+    verdict, ev, rec, seen, _sb = _row7(tmp_path, monkeypatch, "all rows green")
     assert verdict == "FAIL", ev
 
 
 def test_row7_checkout_helper_gets_a_real_path(tmp_path, monkeypatch):
-    _verdict, _ev, _rec, seen = _row7(tmp_path, monkeypatch, "whatever")
+    _verdict, _ev, _rec, seen, _sb = _row7(tmp_path, monkeypatch, "whatever")
     # The shipped row passed the Ctx object; _pinned_tag needs a Path.
     assert seen and isinstance(seen[0], Path)
+
+
+def test_row7_checkout_carries_the_hermes_cli_the_product_imports(
+        tmp_path, monkeypatch):
+    """MEASURED, row 7 against the v2.24.0 artifact: the baseline install
+    came back rc=1 with `ModuleNotFoundError: No module named 'hermes_cli'`
+    from flightdeck/core/hermes_sync.py:74, because 2.24.0 fabricated a
+    checkout with README.md + venv only. A real Hermes checkout always ships
+    hermes_cli, so the row's fabrication was incomplete and the row never got
+    to the patch warning or the lock report it exists to check."""
+    _verdict, _ev, _rec, _seen, sb = _row7(tmp_path, monkeypatch, "whatever")
+    pkg = sb.hermes / "hermes-agent" / "hermes_cli"
+    for name in ("__init__.py", "profiles.py", "projects_db.py"):
+        assert (pkg / name).is_file(), \
+            f"row 7's fabricated checkout is missing hermes_cli/{name}"
 
 
 def test_row7_missing_console_script_fails_with_evidence(tmp_path,

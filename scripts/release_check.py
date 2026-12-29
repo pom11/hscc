@@ -1018,6 +1018,15 @@ def row_7(ctx):
     # _pinned_tag's file read. The artifact root is the argument's contract
     # (row 6 passes it correctly).
     _fake_hermes_checkout(agent, "local", art)   # at pin + a commit
+    # The fabricated checkout must carry the one Hermes module the RELEASED
+    # code actually imports. MEASURED (row 7 on v2.24.0, baseline install
+    # rc=1): the install reaches flightdeck.core.hermes_sync._load_projects_db,
+    # which does `from hermes_cli import projects_db` off HERMES_AGENT_PATH —
+    # and a real Hermes checkout always ships hermes_cli, so an absent one is
+    # a fabrication gap, not a product state. Without it the row dies in its
+    # FIRST bootstrap with ModuleNotFoundError: No module named 'hermes_cli'
+    # and never gets near the patch warning or the lock report it asserts on.
+    _plant_fake_hermes_cli(sb)
     # Real patches against a fabricated upstream: they cannot apply —
     # exactly the user state the row names.
     boot = art / BOOTSTRAP_REL
