@@ -2611,8 +2611,31 @@ def _handle_verify():
         result["checks"] = result.get("checks", []) + [chat_check]
         result["ok"] = result.get("ok", True) and bool(chat_check["ok"])
 
+    # RT-1b self-audit (t_7c31ea22, REPORTING-TRUTH family): the
+    # fleet-check surface runs the ONE core :mod:`report_audit` — a
+    # verify check that cannot see is never read as a clean result here
+    # either. Rows are namespaced under surface "verify", so a check
+    # named like a daemon stream can never share that stream's blind-run
+    # budget. The render is READ-ONLY on the shared
+    # ~/.hscc/report-audit-counters.json (SEND-BACK 1061): counts advance
+    # in memory for this render only; the daemon's
+    # report_audit.persist_pass is the ledger's only writer.
+    # The ledger stays OUTSIDE state/ (health_cache
+    # doctrine: a verify verdict must never be published into the
+    # daemon's periodic-streams dir, or verify would feed its own row).
+    # No re-run of the battery happens here: the audit is pure over the
+    # checks run_all just produced, so the render blocks no more than it
+    # already did.
+    audit_findings, audit_problems = _run_verify_audit(
+        result.get("checks", []))
+
     if json_mode:
+        # The machine view stays an exact raw JSON dump — the audit
+        # never touches stdout. A broken audit still names itself
+        # (REPORTING-TRUTH: silence is the defect), on stderr only.
         print(json.dumps(result))
+        for msg in audit_problems:
+            print(msg, file=sys.stderr)
     else:
         console = theme.make_console(theme_name)
         checks = result.get("checks", [])
@@ -2655,7 +2678,50 @@ def _handle_verify():
         else:
             overall = "\N{CHECK MARK} All checks passed"
         console.print(f"[{'error' if not result.get('ok') else 'ok'}]{overall}[/]")
+        # Self-audit lines render AFTER every pre-existing line (RT-1
+        # convention): the surface's shape is unchanged while nothing
+        # persists, and a matured blind-check finding cannot be missed
+        # at the end of the report.
+        for msg in audit_problems:
+            # Audit wording is our own but embeds exception text — DATA.
+            console.print(f"[warn]  ! {theme.esc(msg)}[/warn]")
+        for finding in audit_findings:
+            # Row name/reason come from the checks' own dicts — DATA.
+            console.print(f"[warn]  ! {theme.esc(finding['text'])}[/warn]")
     sys.exit(0 if result.get("ok") else 1)
+
+
+def _run_verify_audit(checks):
+    """One fleet-check audit pass: named blind-check findings + problems.
+
+    RT-1b (t_7c31ea22) wires the :mod:`report_audit` core into
+    ``hscc verify`` — the SAME core, ONE ledger, verdict law and count
+    law unchanged (see :mod:`hscc_daemon.report_audit`). Checks arrive in
+    verify's native shape (``{name, ok, detail}``); ``ok=None`` is the
+    UNVERIFIABLE feed, ``ok=False`` is VERIFIED (a seen failure saw
+    something). Blind checks name as ``row verify/<name> has not verified
+    anything since <ts>: <reason>`` after ``threshold_runs`` blind
+    passes; a check that verifies anything resets to zero.
+
+    Returns ``(findings, problems)``; never raises — the
+    broken-audit-must-name-itself law turns any exception into a problem
+    string the caller renders. Persisting is NOT part of the pass
+    (SEND-BACK 1061, RT-1c taken to its logical end): an observer's read
+    must not mutate the audit ledger, so a sealed-home ``hscc verify``
+    writes NOTHING into the home and still renders matured findings —
+    the run advances counts in memory for this render only, and the
+    daemon's :func:`report_audit.persist_pass` is the ledger's only
+    writer.
+    """
+    try:
+        from hscc_daemon import report_audit
+        rows = report_audit.rows_from_checks(checks, surface="verify")
+        findings, _counters_next = report_audit.evaluate(
+            rows, report_audit.load_counters(),
+            threshold=report_audit.load_config())
+        return findings, []
+    except Exception as exc:
+        return [], [f"self-audit unavailable: {exc}"]
 
 
 def _handle_stats():

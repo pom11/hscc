@@ -139,8 +139,9 @@ def test_suite_never_writes_live_hscc(tmp_path):
            "model:\n  provider: custom\n  base_url: http://192.0.2.11:8000/v1\n")
 
     # ── RT-1 self-audit (t_b6345dfc) ────────────────────────────────────
-    # report-audit-counters.json: the blind-run counter ledger cmd_status
-    # WRITES every pass; report-audit.json: the operator's N config it
+    # report-audit-counters.json: the blind-run counter ledger — written
+    # ONLY by the daemon's persist_pass (1061), READ by every observer
+    # render; report-audit.json: the operator's N config it
     # READS. Planted realistic so the manifest diff catches both leak
     # shapes — a test creating the ledger at the live root (a fresh
     # machine), and one overwriting an operator's accumulated counts or
@@ -251,13 +252,18 @@ def test_suite_never_writes_live_hscc(tmp_path):
         # the sandbox so the planted samples above prove the seal load-bearing
         # — a dropped LEDGER_PATH seal writes/overwrites the operator's ledger.
         "test_kanban_live.py",
-        # RT-1 (t_b6345dfc): cmd_status's self-audit WRITES the blind-run
-        # counter ledger every pass and READS the N config. Its surface
-        # tests run cmd_status for real, so they are the code that touches
-        # the two planted report-audit files — a dropped
-        # report_audit.COUNTERS_PATH seal shows up as a new file (or a
-        # rewrite) in the planted tree.
+        # RT-1 (t_b6345dfc): the two report-audit files — the observer
+        # renders READ them, the writer-side contracts (persist_pass /
+        # save_counters) WRITE them. Its tests exercise both under a
+        # sealed COUNTERS_PATH, so a dropped seal shows up as a new
+        # file (or a rewrite) in the planted tree.
         "test_report_audit_t_b6345dfc.py",
+        # RT-1b (t_7c31ea22): the SAME two files on the SECOND surface —
+        # these tests drive the real _handle_verify (hscc verify), whose
+        # audit persists the shared ledger and reads the N config on
+        # every battery run, in BOTH render modes. Same seal-bite proof:
+        # a dropped path seal lands as a new/rewritten plant.
+        "test_verify_self_audit_t_7c31ea22.py",
     ]
     paths = [os.path.join(tests_dir, t) for t in targets]
 
