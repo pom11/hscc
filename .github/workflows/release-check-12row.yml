@@ -16,10 +16,10 @@ name: release-check-12row
 # print their own evidence lines; the job log IS the release evidence and is
 # kept un-trimmed (no -q anywhere).
 #
-# POSTURE. The run executes the 2.23.0 gate rows (2,3,4,5,6,9,11) by default;
-# a non-green blocker reddens the job — the script's exit code is the gate,
-# this file adds no second policy. `rows=all` runs the full table (rows
-# 1,7,8,10,12 report but do not decide until 2.24.0).
+# POSTURE. From 2.24.0 the run executes ALL 12 gate rows by default (the
+# design's full-check law); a non-green blocker reddens the job — the
+# script's exit code is the gate, this file adds no second policy.
+# `--rows` stays as the triage surface; it does not change what gates.
 
 on:
   workflow_dispatch:

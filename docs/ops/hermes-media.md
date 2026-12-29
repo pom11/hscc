@@ -108,7 +108,27 @@ video_gen:
         capabilities: {...}          # PER-MODEL (support-matrix addendum
                                      # §4): T2V+I2V today; f2v/v2v/FLF2V
                                      # stay refused
+    # Optional server tunables (t_5eac6299) — fleet defaults; the tool's
+    # model_options / upscale args win per field. Any key left out ships
+    # nothing and keeps the SERVER default; values are never clamped.
+    # tunables:
+    #   fps: 24                      # general /v1/videos fields
+    #   num_frames: 121
+    #   x264_preset: medium
+    #   output_quality: 20
+    #   enable_upscaling: true       # the three upscale keys ship only for
+    #   enable_upscaling_scale: 2    #   models declaring supports_upscale
 ```
+
+Server tunables reach a single request two ways: fleet-wide through the
+`tunables` block above, or per call through the `video_generate` tool —
+`model_options: {fps, num_frames, x264_preset, output_quality,
+enable_upscaling_model_path, enable_upscaling_scale}` (advertised for the
+configured model; the upscale pair only with `supports_upscale`) plus the
+tool's `upscale` switch, which maps to the server's `enable_upscaling`.
+The wire spellings of the upscale companions are the pin's
+`upscaling_model_path`/`upscaling_scale` — config and tool accept the
+`enable_`-prefixed names of the support-matrix §1 and the plugin maps them.
 
 `HSCC_MEDIA_ENABLE=0` is the kill-switch: a re-run then touches nothing,
 even with a media unit serving. To wire a specific profile rather than the

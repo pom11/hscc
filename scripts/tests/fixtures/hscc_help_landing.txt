@@ -1,4 +1,4 @@
-HSCC — Hermes Spark Cluster Control   v2.22.2
+HSCC — Hermes Spark Cluster Control   v2.23.0
 Turn a DGX Spark GPU cluster into a self-running fleet of AI agents.
 Usage:  hscc <command> [args]        hscc help <command>   for details
 Daemon control
@@ -32,6 +32,7 @@ Health & monitoring
       Clear one node's heal-breaker strikes (mutates; not /heal)
   heal-status
       List heal-breaker strikes per node (read-only; not /heal)
+  gateway-leak <cmd>   Leak guard limits: status set unset
 
 Cluster & templates
   cluster status       Running workloads + idle hosts

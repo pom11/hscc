@@ -314,7 +314,10 @@ def test_tick_swap_low_small_gateway_warns_never_restarts(tmp_path):
                        (et, payload, k)))
     assert calls == []
     assert ok is True
-    assert st["ok"] == "WARN" and st["status"] == "host-pressure-swap-low"
+    # F2 law (AUDIT t_f73d5f21): ok is a BOOLEAN contract — the WARN
+    # rides the "WARN:"-prefixed detail, never the ok field.
+    assert st["ok"] is True and st["status"] == "host-pressure-swap-low"
+    assert st["host_pressure"].startswith("WARN:")
     assert "1.7 GB" in st["host_pressure"]
     assert "no restart" in st["host_pressure"]
     assert events[0][0] == "host_swap_pressure"
@@ -373,7 +376,8 @@ def test_tick_sticky_swap_after_completed_restart_does_not_refire(tmp_path):
 
 # ---------------------------------------------------------------- restart
 
-def _restart(tmp_path, rec, now=1000.0, ceiling=False, cfg=None, **over):
+def _restart(tmp_path, rec, now=1000.0, ceiling=False, cfg=None, record_path=None,
+             **over):
     r = over.pop("r", None) or Recorder(**over)
     saved = []
     out = gl.run_restart(
@@ -382,7 +386,7 @@ def _restart(tmp_path, rec, now=1000.0, ceiling=False, cfg=None, **over):
         kickstart_fn=r.kickstart, gateway_ok_fn=r.green, sleep_fn=r.sleep,
         emit_fn=lambda *a, **k: None,
         save_fn=lambda rec_, path=None: saved.append(dict(rec_)),
-    )
+        record_path=record_path)
     return out, r, saved
 
 
@@ -417,7 +421,7 @@ def test_restart_rate_limit_is_per_record_value():
     assert out["action"] == "confirmed-restart"
 
 
-def test_drain_timeout_refuses_the_kickstart():
+def test_drain_timeout_refuses_the_kickstart(tmp_path):
     # LAW (t_c5a05226, 2026-12-24 11:43 fleet-kill): the 600 s grace bounds
     # the WAIT, never the workers' right to finish. 3 running FOREVER,
     # drain_timeout 30 / poll 10 -> 3 polls, then REFUSE the kickstart.
@@ -425,7 +429,8 @@ def test_drain_timeout_refuses_the_kickstart():
     # workers (five named past-grace cards plus two fresh spawns, the
     # 11:43 drain having run fully blind).
     out, r, saved = _restart(None, {}, running_seq=[3], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0))
+        drain_timeout_s=30.0, drain_poll_s=10.0),
+        record_path=str(tmp_path / "state.json"))
     sleeps = [c for c in r.calls if c.startswith("sleep")]
     assert len(sleeps) == 3 and out["drain"] == "timeout"
     assert "kickstart" not in r.calls
@@ -433,18 +438,22 @@ def test_drain_timeout_refuses_the_kickstart():
     assert out["refused"] == "workers-still-running"
     # the dispatch gate is still released (no forever-hold behind a refusal)
     assert "hold" in r.calls and "release" in r.calls
-    # the rate window STAYS claimed (promise-before-action unchanged):
-    # a refusal retries next window, not every tick
-    assert saved and saved[0]["last_restart_at"] == 1000.0
+    # the rate window is RETIRED by a refusal (t_3b31491c): the claim
+    # exists only as the crash marker (saved[0]); the final record says
+    # last_refused_at, retried after refused_retry_s, not next 6 h window.
+    assert saved[0]["last_restart_at"] == 1000.0
+    assert "last_restart_at" not in saved[-1]
+    assert saved[-1]["last_refused_at"] == 1000.0
 
 
-def test_drain_unknown_never_kickstarts():
+def test_drain_unknown_never_kickstarts(tmp_path):
     # UNKNOWN is not "drained". The 11:43 kick had drain=unknown from
     # poll #0 (poisoned board enumeration) and restarted BLIND; the
     # module's own doctrine — a failed scan may never read as drained,
     # UNKNOWN acts on nothing — now gates the kickstart itself.
     out, r, _ = _restart(None, {}, running_seq=[None], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0))
+        drain_timeout_s=30.0, drain_poll_s=10.0),
+        record_path=str(tmp_path / "state.json"))
     assert out["action"] == "kickstart-refused"
     assert out["refused"] == "workers-unknown"
     assert out["drain"] == "unknown"

@@ -93,9 +93,6 @@ def test_no_swap_host_reads_as_unknown_not_zero(tmp_path, monkeypatch):
 
 # ── F2 — the host-pressure stamp must not put a string in ok ─────────────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F2: stamp['ok'] = "
-                   '"WARN" breaks the boolean contract and verify.py + '
-                   "trigger.py then report the episode HEALTHY")
 def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
     """ok is a BOOLEAN contract field; the WARN lives in the detail.
 
@@ -109,6 +106,57 @@ def test_host_pressure_stamp_ok_stays_boolean(tmp_path):
     assert st["status"] == "host-pressure-swap-low"
     assert isinstance(st["ok"], bool), f"ok is {type(st['ok']).__name__}"
     assert st["host_pressure"].startswith("WARN:")
+
+
+def test_host_pressure_warn_surfaces_on_both_consumer_surfaces(tmp_path):
+    """Flipping ok to True may not make the episode INVISIBLE.
+
+    The sweep composes its own detail from the files, so a healthy
+    stream's named WARN needs a channel: a top-level string starting
+    with "WARN: " is surfaced verbatim by check_daemon_streams (row
+    stays ok=True — a WARN is not a fault), and the `hscc status`
+    table's _status_for renders such a stamp as WARN, never OK.
+    """
+    from hscc_daemon import verify
+    from hscc_daemon.cli import _status_for
+
+    _ok, st = _TICK(tmp_path, footprint=1.7, swap=303.0)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "gateway_leak.json").write_text(json.dumps(st))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is True, res["detail"]
+    assert "gateway_leak.json" in res["detail"] and "WARN: swap free" \
+        in res["detail"], res["detail"]
+
+    # The failure path keeps the law (F2's aside rule): a WARN is never
+    # hidden behind another stream's real failure.
+    (state / "nas.json").write_text(json.dumps({
+        "ok": False,
+        "last_check": datetime.now(timezone.utc).isoformat(),
+    }))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is False
+    assert "WARN: swap free" in res["detail"], res["detail"]
+
+    # CLI surface: the row shows WARN, not the old string-in-ok hack
+    # and not a plain OK.
+    assert _status_for(st)[0] == "WARN"
+
+
+def test_healthy_stamp_without_warn_detail_stays_plain_ok(tmp_path):
+    """Negative control: no "WARN:" field, no WARN on any surface."""
+    from hscc_daemon import verify
+    from hscc_daemon.cli import _status_for
+
+    _ok, st = _TICK(tmp_path)          # the healthy tick
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "gateway_leak.json").write_text(json.dumps(st))
+    res = verify.check_daemon_streams(state_dir=str(state))
+    assert res["ok"] is True
+    assert "WARN" not in res["detail"], res["detail"]
+    assert _status_for(st) == ("OK", "✓")
 
 
 # ── F4 — a second episode may never clobber a KEPT (unreleased) trail ────
@@ -163,9 +211,6 @@ def test_second_episode_plan_merges_the_kept_trail(tmp_path, monkeypatch):
 
 # ── F5 — a full drain window must not read as a stale stream ────────────
 
-@pytest.mark.xfail(strict=True, reason=f"AUDIT {AUDIT} F5: the mutation path "
-                   "costs ~690 s + the release loop, past verify's 600 s "
-                   "floor — the guard reports itself stale mid-drain")
 def test_full_drain_window_is_not_reported_stale(tmp_path):
     """verify must tolerate a stamp aged past 600 s on this stream.
 
@@ -173,6 +218,13 @@ def test_full_drain_window_is_not_reported_stale(tmp_path):
     verify 60 + the release loop, all before the tail stamp. A guard
     executing its one designed duty is the case the cadence comment
     promises verify "never cries wolf" on.
+
+    FIXED t_125ea21a (option b): the stream DECLARES its worst-case tick
+    duration (``gateway_leak.worst_case_tick_s``) through the
+    ``daemon_ops.declared_worst_cases`` registry, and verify's
+    per-stream limit widens to ``declared + jitter`` (780 s here). The
+    700 s mid-drain stamp is inside that bound; the 600 s floor still
+    judges every stream that declares nothing.
     """
     from hscc_daemon import verify
 

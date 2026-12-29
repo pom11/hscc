@@ -249,8 +249,8 @@ silently dropped**.
 | `audio_url` (avatar/audio-driven) | `audio_input` spec | ❌ — no first-class server field found (closest: Wan2.2-S2V offline, LongCat-Avatar no server) |
 | `camera_motion` | capability | ❌ — and no server-side request field found for any shortlist model: refuse-and-document, no card |
 | `audio` (generate sound) | `supports_audio` | ❌ False — yet LTX-2.5 and MiniMax-H3 **mux native audio into the MP4 by default**; the flag is cosmetic, but declaring truth unlocks correct tool descriptions |
-| `upscale` | `supports_upscale` | ❌ False — server exposes `enable_upscaling` (+ `_model_path`/`_scale`): cheap passthrough gap |
-| `fps`/`num_frames`, `task_type`, `guidance_scale`, frame-interpolation, `x264_preset`, `output_quality` | — (provider-side, not tool inputs) | ❌ never sent — provider sends only `model, prompt, seconds, size, negative_prompt, seed` + one image |
+| `upscale` | `supports_upscale` | ✅ (t_5eac6299) — maps to the pin's `enable_upscaling`; the companions ship as `upscaling_model_path`/`upscaling_scale` via `model_options` (matrix §1's `enable_` spelling is the tool/config key, the plugin maps it) |
+| `fps`/`num_frames`, `task_type`, `guidance_scale`, frame-interpolation, `x264_preset`, `output_quality` | — (provider-side, not tool inputs) | ◐ (t_5eac6299) — `fps`/`num_frames`/`x264_preset`/`output_quality` pass through via `model_options` / `video_gen.openai_compat.tunables` (opt-in, verbatim, Q5); `task_type` ships only on routed edits; `guidance_scale`/frame-interpolation still never sent |
 
 Reading: the plugin is a correct **T2V/I2V-only** client of a server that
 already speaks more. Everything FLF2V/edit needs server-side either exists
