@@ -187,7 +187,7 @@ automatable end-to-end in 2.24.0; A is the kill switch.
   media-4node-layouts.md passages that claim apply lowers caps on its own
   (headers now state: 4/2 lands only on a fresh config or via
   `--force-caps`; restore is the pre-switch pair via the operator envs).
-- **D2 — M6 client-default files** `hscc-cluster/templates/media/
+- **D2 — M6 client-default files** `hscc-cluster/media-defaults/
   {ltx-video,flux-klein-gen}.yaml` per media-serving.md §4: client-facing
   defaults, not apply inputs, topology-free, one per alias.
 - **D3 — this design doc.**

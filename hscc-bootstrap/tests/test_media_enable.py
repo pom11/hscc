@@ -5,7 +5,7 @@ Contract (media-4node-shape-t_5cb98093.md §6 + card decisions):
 1. Gate-off is a HARD nothing: no media unit in serving.json and no opt-in
    means the media provider keys NEVER appear (a blind enable would
    advertise a dead capability and 400 "Invalid model name").
-2. Gate-on writes come from the templates/media/<alias>.yaml files — no
+2. Gate-on writes come from the media-defaults/<alias>.yaml files — no
    model literal lives in bootstrap.
 3. Capabilities are per-model config, and the ltx-video truth stays
    T2V+I2V: supports_fl2va False + no reference counts >0 (the
@@ -243,7 +243,7 @@ def test_foreign_provider_kept_and_reported(tmp_path, monkeypatch):
 
 
 def test_media_unit_without_template_named_not_guessed(tmp_path, monkeypatch):
-    # A media unit whose alias has no templates/media file (a future
+    # A media unit whose alias has no media-defaults file (a future
     # recipe) writes NOTHING for it — reported as no-templated-unit.
     _empty_env(monkeypatch)
     serving = json.loads(json.dumps(VIDEO_SERVING))

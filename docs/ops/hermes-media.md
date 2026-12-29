@@ -98,7 +98,7 @@ plugins:
 toolsets: [..., video_gen]
 video_gen:
   provider: openai_compat
-  model: ltx-video                   # from hscc-cluster/templates/media/
+  model: ltx-video                   # from hscc-cluster/media-defaults/
   openai_compat:                     # <alias>.yaml — the single source
     base_url: http://localhost:4000/v1   # the proxy (:4000), never a node
     api_key_env: HSCC_PROXY_API_KEY  # same bearer as image_gen

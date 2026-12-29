@@ -17,11 +17,11 @@ The gate (design MEDIA 09, card t_c618b57b):
   when a media unit IS serving.
 
 Model ids, client defaults and per-model capabilities come from
-``hscc-cluster/templates/media/<alias>.yaml`` — the M6 client-facing
+``hscc-cluster/media-defaults/<alias>.yaml`` — the M6 client-facing
 defaults files (media-serving.md §4). The unit→alias link is the recipe
 basename minus the ``-sgld`` suffix, which is the naming those recipes
 already pin (``recipes/media/ltx-video-sgld.yaml`` → ``defaults:
-served_model_name: ltx-video`` → ``templates/media/ltx-video.yaml``). No
+served_model_name: ltx-video`` → ``media-defaults/ltx-video.yaml``). No
 model literal is duplicated in code, per the card decision.
 
 Capabilities are written PER MODEL (``video_gen.openai_compat.models.<id>
@@ -83,10 +83,10 @@ _FALSY = {"0", "false", "no", "off"}
 #: the sibling path resolves from this file in BOTH the repo checkout
 #: (bootstrap runs from here) and any copied tree that keeps the pair side
 #: by side. Env override exists for tests and for a runtime dir that ships
-#: the templates elsewhere — never for production drift.
+#: the defaults files elsewhere — never for production drift.
 MEDIA_TEMPLATES_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "hscc-cluster", "templates", "media")
+    "hscc-cluster", "media-defaults")
 MEDIA_TEMPLATES_DIR_ENV = "HSCC_MEDIA_TEMPLATES_DIR"
 
 
@@ -130,7 +130,7 @@ def media_units_from_serving(path):
 
 
 def media_alias(unit):
-    """Map a serving.json media unit to its ``templates/media/<alias>`` name.
+    """Map a serving.json media unit to its ``media-defaults/<alias>`` name.
 
     The alias is the recipe basename minus ``.yaml`` minus a trailing
     ``-sgld`` — the naming law the M1 recipes pin (ltx-video-sgld serves
@@ -149,7 +149,7 @@ def media_alias(unit):
 
 
 def media_template(alias, templates_dir=None):
-    """Read ``templates/media/<alias>.yaml`` (M6 client-facing defaults).
+    """Read ``media-defaults/<alias>.yaml`` (M6 client-facing defaults).
     Returns the mapping, or None when absent/unreadable/not a mapping."""
     import yaml
     d = os.environ.get(MEDIA_TEMPLATES_DIR_ENV) or templates_dir \
@@ -251,7 +251,7 @@ def ensure_media_provider(cfg, env=None, serving_path=None, templates_dir=None):
       ``wired``                  — keys written this call.
       ``already-wired``          — gate ON, every key already present.
       ``no-templated-unit``      — media serving but no unit resolves to a
-                                   ``templates/media/<alias>.yaml`` (named,
+                                   ``media-defaults/<alias>.yaml`` (named,
                                    never guessed).
       ``foreign-provider-kept``  — video_gen.provider names someone else:
                                    left byte-identical, reported.
