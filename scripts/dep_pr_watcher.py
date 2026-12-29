@@ -151,14 +151,19 @@ def _card_body(pr):
         f"(\"{pr.get('title', '')}\").\n\n"
         "Steps:\n"
         "1. Read the PR — which dependency moved and to what version.\n"
-        "2. Upgrade the runtime with a recovery point "
-        "(`hermes update` / rebase-bump sparkrun in ~/sparkrun).\n"
-        "3. Re-bootstrap HSCC: `~/dev/hscc/hscc-bootstrap/bootstrap.sh`.\n"
+        "2. NEVER upgrade the running system. No `hermes update`, no change in "
+        "~/.hermes or the live sparkrun checkout, no bootstrap, no gateway or "
+        "proxy restart: this card runs INSIDE that system. The upgrade is done "
+        "by a person, in a maintenance window, after this card.\n"
+        "3. Put the new version in a separate folder with its own environment "
+        "(a fresh clone at the new tag, HERMES_HOME set to a throwaway "
+        "directory).\n"
         "4. Run every component test suite (bootstrap, cluster, commands, "
-        "roles, daemon, sparkrun-hermes).\n"
-        "5. Verify live: daemon streams, multiplex served profiles, a slash "
-        "command, and the :4000 proxy.\n"
-        "6. Report what worked and any incompatibilities fixed. Do NOT merge "
+        "roles, daemon, sparkrun-hermes) against that copy.\n"
+        "5. Check that the carried patches still apply to the new tag, and "
+        "list what changed upstream in the parts HSCC uses.\n"
+        "6. Report what works, what breaks and the steps for the upgrade "
+        "window. Do NOT merge "
         "the PR — leave that to the human reviewer."
     )
     # sparkrun cards carry the fork-branch rule inline: the deployed runtime
@@ -195,7 +200,7 @@ def _card_body(pr):
                 "not load hscc_daemon/dep_bump_guard.py; read it in the repo "
                 "first. sparkrun runs from a FORK BRANCH, not upstream main.",
             ]
-        body += ("\n\n**sparkrun fork-branch rule (read before step 2):**\n"
+        body += ("\n\n**sparkrun fork-branch rule (for the upgrade window):**\n"
                  + "\n".join(f"- {ln}" for ln in lines))
     return body
 
