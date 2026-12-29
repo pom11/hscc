@@ -109,3 +109,46 @@ def test_ctx_refuses_a_prior2_equal_to_current(tmp_path):
     ctx = _ctx(tmp_path, prior2_tag="v2.23.0")
     with pytest.raises(RuntimeError, match="equals the current tag"):
         ctx.tag("prior2")
+
+
+# ── the run's own folder: gone after green, kept otherwise ──────────────────
+
+def _main_with_rows(monkeypatch, tmp_path, verdicts, *extra):
+    def row(verdict):
+        def fn(ctx):
+            (ctx.workdir / "sandbox").mkdir(exist_ok=True)
+            return verdict, ["ran"]
+        fn.name = "fake"
+        return fn
+    monkeypatch.setattr(release_check, "ROWS",
+                        {i: row(v) for i, v in enumerate(verdicts, 1)})
+    monkeypatch.setattr(release_check, "GATE_ROWS",
+                        tuple(range(1, len(verdicts) + 1)))
+    monkeypatch.setattr(release_check, "build_fabricated_venv",
+                        lambda workdir: workdir)
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "not-ours").mkdir()
+    cache = tmp_path / "cache"
+    rc = release_check.main(["--all", "--workdir", str(base),
+                             "--cache", str(cache), *extra])
+    left = sorted(p.name for p in base.iterdir())
+    assert "not-ours" in left and cache.is_dir()
+    return rc, [n for n in left if n != "not-ours"]
+
+
+def test_green_run_removes_only_its_own_folder(monkeypatch, tmp_path):
+    assert _main_with_rows(monkeypatch, tmp_path, ["PASS", "PASS"]) == (0, [])
+
+
+@pytest.mark.parametrize("bad", ["FAIL", "SKIP"])
+def test_a_row_that_did_not_pass_keeps_the_folder(monkeypatch, tmp_path,
+                                                  capsys, bad):
+    rc, left = _main_with_rows(monkeypatch, tmp_path, ["PASS", bad])
+    assert rc == 1 and len(left) == 1
+    assert left[0] in capsys.readouterr().out
+
+
+def test_keep_flag_keeps_a_green_run(monkeypatch, tmp_path):
+    rc, left = _main_with_rows(monkeypatch, tmp_path, ["PASS"], "--keep")
+    assert rc == 0 and len(left) == 1

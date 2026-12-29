@@ -29,14 +29,15 @@ python3 scripts/release_check.py --rows 1,4,9              # triage one row
    `--current-tag` = the tag once pushed, prior/prior2 default to the two
    releases before it (fetched from the tap formula / the canonical tag
    archive, sha256-pinned when the tap has the revision).
-2. Every gate row (2,3,4,5,6,9,11) must print PASS. A SKIP is a failure:
+2. Every row must print PASS, all 12 gate the release. A SKIP is a failure:
    the exit code is non-zero precisely so a row cannot retire by going
    unscheduled.
 3. Paste the job log (or the printed evidence lines) on the release card.
    Each row prints its own evidence — rc, hashed-file counts, the diff
    itself — so a PASS in the summary is re-checkable by hand, not a claim.
-4. Rows 1,7,8,10,12 run too (`--all`) and report, but only gate from
-   2.24.0 — the nested-projects surface they cover ships then.
+4. When every row passed, the run removes the folder it made under `/tmp`
+   (about 1 GB). Any other result keeps it and prints the path; remove it by
+   hand after the look. `--keep` keeps it always.
 
 The CI wiring (`.github/workflows/release-check-12row.yml`) is the
 dispatchable/scheduled form of the same command on macOS AND ubuntu; a

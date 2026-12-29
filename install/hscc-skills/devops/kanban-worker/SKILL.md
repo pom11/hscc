@@ -213,13 +213,26 @@ varies, and the deployed skill dir under `~/.hermes/plugins` cannot link to it).
   host**, not just yours. On 2026-10-06 one worker's `pkill -f "run_tests.sh"` aborted
   two concurrent full-suite legs (a third rc=143 abort that day came from a
   harness-mediated `process.kill`) and the whole board spent a day chasing a
-  phantom "reaper".
+  phantom "reaper"; on 2026-12-24 another worker's hygiene attempt — a
+  wildcard-shaped kill sweep — SIGTERMed a live merge-queue gate mid-run and a PR
+  reported a false red (t_2ae3ae18).
+  The mechanical form of the rule: a kill command may carry ONLY an explicit
+  numeric pid from YOUR OWN run's bookkeeping — never a pattern, never a
+  wildcard, not even a "narrow" one. Before signalling any pid you did not
+  record at spawn, check it against the queue gate's lifecycle publication at
+  `~/.hscc/merge-queue/.gate-lifecycle/*.json`: each running gate republishes
+  its runner pid + start-time and its live-leg pids there at every leg
+  start/finish. A pid listed there — or any child of one (`pgrep -P <pid>` is a
+  lookup, not a kill) — is NOT yours. Verify liveness the honest way: re-ask
+  `ps -o lstart= -p <pid>` and compare to the recorded `runner_lstart`;
+  a mismatch is pid reuse, and a stranger's process deserves no signal at all.
   To stop your OWN run: kill the recorded background job via the harness `process`
   tool (per-pid; it stamps `termination_source` so forensics can name the issuer), or
   `kill <pid>` on the specific pid from `pgrep -fl "<your full worktree path>"`. If a
   suite log ends `rc=143` with a `RECEIVED SIGTERM` note, an external kill happened —
   that is not a test failure; find the sender (session DB `tool_calls LIKE '%pkill%'`,
-  process-results `termination_source`) before re-running or escalating.
+  process-results `termination_source`, and the `.gate-lifecycle` files' timestamps)
+  before re-running or escalating.
 
 ## Pitfalls
 

@@ -416,6 +416,26 @@ def queue_root():
     return os.path.join(_hscc_root(), "merge-queue")
 
 
+def gate_lifecycle_file(project, root=None):
+    """Where ``project``'s gate runner publishes its lifecycle (t_2ae3ae18).
+
+    ``<queue root>/.gate-lifecycle/<project>.json`` — a DOTTED SIBLING of
+    the per-project worktrees, never inside one (a file in a worktree is a
+    dirty tree to the queue's own ``git status``). Written by the gate's
+    ``scripts/run_tests.sh`` (``scripts/gate_lifecycle.sh``), at runner
+    start/finish and at every leg start/finish; this module only decides
+    the path and hands it down via ``GATE_LIFECYCLE_FILE``, so computing
+    it is inert in a sealed test — no directory is ever created here.
+
+    The reader this exists for is a WORKER about to kill a pid it did not
+    record: a pid listed here (or a child of one) is not its own. A
+    queue gate had to die rc=143 under a worker's wildcard-shaped kill
+    sweep before the fleet gave it a file to say who it was.
+    """
+    return os.path.join(root or queue_root(), ".gate-lifecycle",
+                        f"{str(project).replace('/', '-')}.json")
+
+
 def worktree_path(project):
     """The queue worktree for ``project`` (never the operator's checkout)."""
     safe = str(project).strip()
@@ -2773,7 +2793,8 @@ class _OverlapCiWatch:
 
 
 def _run_gate(command, worktree, timeout_s, cancel_check=None,
-              *, cancel_poll_s=None, on_start=None, raw_tail_sink=None):
+              *, cancel_poll_s=None, on_start=None, raw_tail_sink=None,
+              lifecycle_file=None):
     """Run one shell gate; returns ``(verdict, output)``.
 
     ``verdict`` is one of ``"pass"``, ``"fail"``, ``"timeout"`` or
@@ -2837,11 +2858,21 @@ def _run_gate(command, worktree, timeout_s, cancel_check=None,
     # some paths, and reading an unbound name there would replace the timeout
     # verdict with a NameError.
     stdout = stderr = ""
+    env = None
+    if lifecycle_file:
+        # The gate's runner publishes its runner + live-leg pids at this
+        # path (scripts/gate_lifecycle.sh, sourced by run_tests.sh) so a
+        # worker about to kill anything can CHECK the file first — the
+        # queue gate that died rc=143 under a wildcard-shaped kill sweep
+        # was invisible in exactly this way (t_2ae3ae18). Env-only: an
+        # unset pin keeps today's plain inheritance, byte for byte.
+        env = dict(os.environ)
+        env["GATE_LIFECYCLE_FILE"] = str(lifecycle_file)
     try:
         proc = subprocess.Popen(argv, shell=False, cwd=worktree,
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
-                                start_new_session=True)
+                                start_new_session=True, env=env)
         if on_start is not None:
             # The pgid exists only once Popen ran, and a gate that later
             # outlives the daemon can only be found through the ledger.  A
@@ -3480,6 +3511,40 @@ def _update_flight(state_path, project, pr, **fields):
         _stream_stamp(project=project, pr=pr, stage=stage)
 
 
+#: Fields that belong to an in-flight CLAIM and to nothing else: how far the
+#: grade got, which SHA was pushed and validated, what CI is being waited on
+#: and for how long, which gate process owns the checkout.
+#:
+#: They are a snapshot of ONE attempt on ONE head. An entry that leaves the
+#: claim slot has no live validation any more — the SHA these describe may
+#: have moved — so carrying them onto a queue or wait-list row means the next
+#: reader still believes that attempt is in progress. It is not a cosmetic
+#: field leak: the tick decides whether a claim is a live pushed head by
+#: reading ``stage`` alone, and the claim step promotes an entry verbatim, so
+#: a released entry that still reports ``stage="ci-pending"`` plus an old
+#: ``pushed_sha`` gets resumed on that stale SHA instead of re-graded
+#: (AUDIT t_a104d8ee F3).
+#:
+#: Deliberately NOT here: ``enqueued_at``, the 24 h expiry budget, which must
+#: survive every round precisely because it measures TOTAL queue time, and
+#: ``attempts`` / ``last_error``, which count retries across rounds.
+CLAIM_ONLY_FIELDS = ("stage", "pushed_sha", "ci_since", "ci_base",
+                     "pre_push_sha", "capacity_reruns", "pgid", "gate")
+
+
+def _entry_without_flight(entry):
+    """Return ``entry`` as a plain queue/wait-list row (AUDIT t_a104d8ee F3).
+
+    A COPY, so a caller may keep using its own dict for the rest of the tick.
+    Every writer that moves a claim back into ``queue`` / ``waiting`` runs the
+    entry through here, and so does the claim step on the way the other way:
+    the poison can reach a fresh round either from this daemon's own release,
+    or from a ledger an older daemon already wrote.
+    """
+    return {k: v for k, v in (entry or {}).items()
+            if k not in CLAIM_ONLY_FIELDS}
+
+
 def _handback(entry, cfg, body, handback, gh_runner, log=None, *,
               reason=None, create=True, state_path=None, project=None,
               kanban_runner=None):
@@ -3630,7 +3695,7 @@ def _stop_cancelled(state_path, project, entry, reason):
             ps["in_flight"] = None
             if (reason != "removed"
                     and _find_entry(ps["queue"], entry.get("pr")) is None):
-                ps["queue"].insert(0, entry)
+                ps["queue"].insert(0, _entry_without_flight(entry))
         save_state(doc, state_path)
     return {"pr": entry.get("pr"), "result": reason}
 
@@ -3823,7 +3888,8 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
                     command, worktree, timeout_s,
                     cancel_check=_gate_cancel_check,
                     on_start=_record_gate_pgid,
-                    raw_tail_sink=raw_tails.append)
+                    raw_tail_sink=raw_tails.append,
+                    lifecycle_file=gate_lifecycle_file(project))
         finally:
             if gate_pgids:
                 try:
@@ -4011,7 +4077,9 @@ def _requeue_waiting(state_path, project, entry):
             ps["in_flight"] = None
             if (_find_entry(ps["queue"], entry.get("pr")) is None
                     and _find_entry(ps["waiting"], entry.get("pr")) is None):
-                ps["waiting"].append(entry)
+                # The claim dies with this write: its stage, its pushed SHA and
+                # its CI budget belong to an attempt that is over (F3).
+                ps["waiting"].append(_entry_without_flight(entry))
         save_state(doc, state_path)
 
 
@@ -4030,7 +4098,7 @@ def _release_to_head(state_path, project, entry):
             ps["in_flight"] = None
             if (_find_entry(ps["queue"], entry.get("pr")) is None
                     and _find_entry(ps["waiting"], entry.get("pr")) is None):
-                ps["queue"].insert(0, entry)
+                ps["queue"].insert(0, _entry_without_flight(entry))
         save_state(doc, state_path)
 
 
@@ -4555,7 +4623,16 @@ def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
 # releasing a PR that can land now beats dropping one the operator asked for.
 
 def waiting_budget_s(cfg):
-    """Seconds an entry may stay in ``project``'s wait list (default 24 h).
+    """Seconds an entry may stay in ``project``'s queue at all (default 24 h).
+
+    TOTAL queue time, not a wait-list stay: ``enqueued_at`` is stamped by
+    ``add_to_queue`` (and the auto-enqueue writer) and NOTHING re-stamps it
+    when an entry round-trips through the wait list and back, so an entry that
+    waits, drains green, then goes back to waiting again keeps spending the
+    same budget. That is deliberate — a re-stamp on every round would let a
+    PR that never gets green sit in the queue indefinitely — and it is what
+    the expiry line says out loud ("it entered the queue at ...").
+    Pinned by ``test_a_requeued_entry_keeps_its_enqueue_stamp_...``.
 
     ``waiting_max_age_s`` in the registry's ``merge_queue`` block overrides it,
     so a project with slow CI can wait it out. A value that is not a positive
@@ -4615,7 +4692,27 @@ def _expiry_body(project, pr, base, info, entry, age_s, budget_s):
 
     Same shape as the hand-back body — the fact first, the queue's own effort
     next, the action last — but the action here is one command, not a rebase.
+
+    A DRAFT gets its own story (AUDIT-merge-queue F2): the ordinary one below
+    asserts "its checks never went green" and prescribes a re-add, and both are
+    false for a draft — ``_pr_ready`` refuses drafts, so a draft's checks are
+    never scheduled and a re-added draft re-enters the wait list only to
+    re-expire on the same budget.
     """
+    if info.get("isDraft"):
+        return (
+            f"Merge queue: dropped from the merge queue after "
+            f"{_age_span(age_s)} waiting.\n\n"
+            f"This PR is a DRAFT — the queue does not gate or land a draft, "
+            f"so this entry was never waited on for a check result. It "
+            f"entered the queue at {entry.get('enqueued_at')} and outlived "
+            f"this project's {_age_span(budget_s)} wait-list budget. It is "
+            f"OUT of the queue now: the queue will not re-add it and will "
+            f"not gate it.\n\n"
+            "Nothing here says the code is wrong. A reviewer readies a PR, "
+            "the queue never does — once this one is out of draft it can be "
+            "queued again; re-adding it as a draft would just re-enter the "
+            "wait list and re-expire on the same budget.\n")
     checks = _failing_check_names(info)
     failed = f"\nStill red: {', '.join(checks)}\n" if checks else ""
     if entry.get("handed_back_main_sha"):
@@ -4851,7 +4948,7 @@ def _drain_waiting(project, cfg, *, state_path, git_runner=None,
             # A CLI `add` may already have returned it to the queue; either way
             # it is no longer waiting, and must not be duplicated.
             if _find_entry(ps["queue"], pr) is None:
-                ps["queue"].append(entry)
+                ps["queue"].append(_entry_without_flight(entry))
             moved.append(pr)
         ps["waiting"] = remaining
         save_state(doc, state_path)
@@ -5064,7 +5161,7 @@ def _retry_or_drop(doc, state_path, project, entry, error):
             ps["in_flight"] = None
             if entry["attempts"] < MAX_ERROR_ATTEMPTS:
                 if _find_entry(ps["queue"], entry.get("pr")) is None:
-                    ps["queue"].insert(0, entry)
+                    ps["queue"].insert(0, _entry_without_flight(entry))
                 result = "retry"
             else:
                 ps["last"] = {
@@ -5688,11 +5785,17 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                                               runner=gh_runner)
     if not guard_ok:
         if final_info is None:
+            # AUDIT-merge-queue F1: the lag sha is THIS function's parameter,
+            # not an entry field. The direct caller (`process_entry` after the
+            # push) passes a FIFO entry that never has the field, so reading it
+            # off `entry` dropped the one value `_pushed_head_read_state` needs
+            # to call a lagging re-read "stale" — a held claim then false-
+            # released as a foreign push. On the resume path the entry IS the
+            # claim, where the parameter already carries the same value.
             _hold_ci_pending(state_path, project, entry, head_sha=head_sha,
                              base=base, since=ci_since or _now_iso(),
                              log=log,
-                             pre_push_sha=str(entry.get("pre_push_sha")
-                                              or ""))
+                             pre_push_sha=pre_push_sha)
             log(f"merge-queue {project}: PR #{pr} draft state unreadable at "
                 "the merge step; merge withheld — holding the claim", "WARN")
             return {"pr": pr, "result": CI_PENDING_STAGE,
@@ -5898,11 +6001,11 @@ def _take_batch_member(state_path, project, pr, *, return_to=None):
         if return_to == "waiting":
             if (_find_entry(ps["waiting"], pr) is None
                     and _find_entry(ps["queue"], pr) is None):
-                ps["waiting"].append(entry)
+                ps["waiting"].append(_entry_without_flight(entry))
         elif return_to == "queue":
             if (_find_entry(ps["queue"], pr) is None
                     and _find_entry(ps["waiting"], pr) is None):
-                ps["queue"].insert(0, entry)
+                ps["queue"].insert(0, _entry_without_flight(entry))
         save_state(doc, state_path)
         return entry
 
@@ -5946,7 +6049,7 @@ def _release_batch(state_path, project, *, entries=None, waiting=False):
                 if (_find_entry(ps["waiting"], pr) is not None
                         or _find_entry(ps["queue"], pr) is not None):
                     continue
-                ps["waiting"].append(entry)
+                ps["waiting"].append(_entry_without_flight(entry))
         else:
             # Reversed insertion keeps the batch's FIFO order at the head.
             for entry in reversed(members):
@@ -5956,7 +6059,7 @@ def _release_batch(state_path, project, *, entries=None, waiting=False):
                 if (_find_entry(ps["queue"], pr) is not None
                         or _find_entry(ps["waiting"], pr) is not None):
                     continue
-                ps["queue"].insert(0, entry)
+                ps["queue"].insert(0, _entry_without_flight(entry))
         save_state(doc, state_path)
         return members
 
@@ -5971,6 +6074,7 @@ def _claim_entry(state_path, project, entry):
             found = _find_entry(ps[source], pr)
             if found is not None:
                 ps[source].remove(found)
+                found = _entry_without_flight(found)
                 ps["in_flight"] = found
                 save_state(doc, state_path)
                 return found
@@ -6125,7 +6229,8 @@ def _process_batch(project, cfg, batch, *, state_path, root=None,
                     command, worktree, timeout_s,
                     cancel_check=lambda: _cancel_reason(
                         state_path, project, pseudo, cfg),
-                    on_start=_record)
+                    on_start=_record,
+                    lifecycle_file=gate_lifecycle_file(project))
         finally:
             if gate_pgids:
                 try:
@@ -6367,7 +6472,8 @@ def tick(*, state_path=None, root=None, registry_path=None,
                                 int(e.get("pr", 0))
                                 == int(member.get("pr", 0))
                                 for e in ps["queue"]):
-                            ps["queue"].insert(0, member)
+                            ps["queue"].insert(
+                                0, _entry_without_flight(member))
                     recovered.append(name)
                     continue
                 ps["in_flight"] = None
@@ -6385,7 +6491,11 @@ def tick(*, state_path=None, root=None, registry_path=None,
                     if not any(int(e.get("pr", 0))
                                == int(flight.get("pr", 0))
                                for e in ps["queue"]):
-                        ps["queue"].insert(0, flight)
+                        # The run that owned this claim is gone; the row that
+                        # goes back to the FIFO is a plain entry again, and
+                        # NOT the stage / pushed_sha / gate bookkeeping that a
+                        # reader would mistake for a live claim (F3).
+                        ps["queue"].insert(0, _entry_without_flight(flight))
                     recovered.append(name)
         if recovered or settled:
             save_state(doc, state_path)
@@ -6657,12 +6767,17 @@ def tick(*, state_path=None, root=None, registry_path=None,
                                 "batch": True,
                                 "stage": "claimed",
                                 "pr": candidates[0]["pr"],
-                                "prs": candidates,
+                                "prs": [_entry_without_flight(e)
+                                        for e in candidates],
                                 "started_at": _now_iso(),
                             }
                             ps["in_flight"] = batch
                     if batch is None:
-                        entry = ps["queue"].pop(pos)
+                        # A fresh claim is a fresh attempt: whatever the row
+                        # carried from an earlier round is dropped here too,
+                        # so a ledger an older daemon poisoned cannot be
+                        # re-claimed as a live pushed-head claim (F3).
+                        entry = _entry_without_flight(ps["queue"].pop(pos))
                         ps["in_flight"] = entry
                     save_state(doc, state_path)
             # Outside the file lock: a log write must not extend how long the
