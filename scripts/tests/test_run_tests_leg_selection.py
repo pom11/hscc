@@ -177,7 +177,7 @@ def test_every_leg_in_the_roster_has_a_tests_dir():
     text = RUNNER.read_text(encoding="utf-8")
     start = text.index("DIRS=(") + len("DIRS=(")
     legs = text[start : text.index(")", start)].split()
-    assert len(legs) == 12, legs
+    assert len(legs) == 13, legs
     for leg in legs:
         assert (REPO / leg / "tests").is_dir(), f"{leg} is in DIRS but has no tests/ dir"
 

@@ -253,6 +253,22 @@ The orchestrator-node guard is the one refusal `--force` unlocks, and it refuses
 
 And the promise: the templates, `serving.json`, the applied-template record, kanban caps, autodown and proxy config stay byte-identical while a node is parked. A pause is a separate durable overlay (`~/.hscc/node_pauses.json`) the repair paths consult, never an edit to what the cluster is built from — which is why resume can rebuild the exact launch command. Full reference: [docs/ops/node-pause.md](docs/ops/node-pause.md).
 
+## The gateway leak guard
+
+The Hermes gateway leaks threads and memory per served profile (an open upstream defect). The daemon's `gateway_leak` stream watches the gateway's thread count and footprint and, when a reading is *clearly* leaked, restarts it — **drained**: ready cards are held, running workers get a bounded grace, and the restart only fires once the running-count reads a positive 0 (a timeout or an unreadable board REFUSES it). One `hscc gateway-leak` command is the whole operator surface — you never edit the JSON by hand:
+
+```
+hscc gateway-leak status [--json]     # read-only: footprint/threads/uptime, every
+                                      # limit with value + source, last restart /
+                                      # last refusal, when a next attempt is allowed
+hscc gateway-leak set <key> <value>   # write one limit (validated: an unknown key
+                                      # or a value under the floor is REFUSED with
+                                      # the allowed range)
+hscc gateway-leak unset <key>         # back to the default
+```
+
+Changes reach the guard on its **next tick — no daemon restart**. A refused kickstart (workers held the floor) is NOT a restart: it retries after `refused_retry_s` (default 30 min), while a real restart keeps the 6 h rate window. When the host itself is out of swap but the gateway is not a material contributor, the guard says so (`WARN` host-pressure) and restarts nothing. Audit trail: `docs/audit/2026-12/AUDIT-gateway-leak.md`.
+
 ## The fleet
 
 Work flows through native Hermes kanban: the main orchestrator (or a project's own orchestrator) decomposes an idea into a dependency-ordered task graph; role-specialized workers run in their own git worktrees (31 role specs today — `ls hscc-roles/roles/`); a reviewer agent gates code onto an integration branch (main stays human-gated); an escalation watcher reassigns repeatedly-failing tasks and only then pings you. The autonomy flag (`~/.hscc/autonomy`) governs hands-off runs. Roles, SOUL layering, review loop, escalation detail: [docs/FLEET.md](docs/FLEET.md).

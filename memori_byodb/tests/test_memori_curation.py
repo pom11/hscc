@@ -10,8 +10,9 @@ dry-run paths write nothing, every mutating apply leaves a timestamped
 sibling backup made through sqlite3's online backup() API (a full readable
 snapshot of the pre-apply rows, integrity-checked), and a backup that
 would NOT verify aborts the mutation with the DB untouched. The compact
-pairwise scan is pure Python with a 2000-fact cap — guarded against
-ever gaining a faiss dependency.
+pairwise scan is pure Python, bounded to 2000 facts PER WINDOW — guarded
+against ever gaining a faiss dependency. Since 1057-F4 a store larger
+than the cap is swept in `after_id`-paginated windows, never refused.
 """
 
 from __future__ import annotations
@@ -381,10 +382,12 @@ def test_backup_goes_through_the_sqlite_backup_api_not_a_file_copy(tmp_path, mon
     assert "shutil" not in _top_level_imports(_curation_file())
 
 
-def test_compact_refuses_over_cap_and_never_imports_faiss(tmp_path):
-    """Review item 1: the near-dupe grouping stays pure Python — NO faiss
-    import or dependency line anywhere in the package — and compact refuses
-    past the documented cap instead of scanning unbounded."""
+def test_compact_windows_over_cap_and_never_imports_faiss(tmp_path):
+    """Review item 1 + 1057-F4: the near-dupe grouping stays pure Python — NO
+    faiss import or dependency line anywhere in the package — and a store
+    BIGGER than the cap is never REFUSED (1057-F4 verdict, 'bounded windows
+    per run'): the cap bounds ONE window, and the run pages forward via
+    next_cursor instead of making the sweep permanently unrunnable."""
     pkg = _curation_file().parent
     for py in sorted(pkg.glob("*.py")):
         assert "faiss" not in _top_level_imports(py), f"faiss import in {py.name}"
@@ -396,26 +399,23 @@ def test_compact_refuses_over_cap_and_never_imports_faiss(tmp_path):
     db = _seed_dupes(tmp_path)  # 5 facts
     pre = db.read_bytes()
 
-    over = cur.compact_facts(db, threshold=0.92, max_facts=4)
-    assert over["over_cap"] is True
-    assert over["facts"] == 5 and over["max_facts"] == 4
-    assert "error" in over and "over cap" in over["error"]
-    assert "plan" not in over and "groups" not in over  # refused, not scanned
-    assert db.read_bytes() == pre and _backups(db) == []
+    win = cur.compact_facts(db, threshold=0.92, max_facts=4)
+    assert "over_cap" not in win and "error" not in win   # no refusal, ever
+    assert win["scanned"] == 4 and win["has_more"] is True
+    assert win["next_cursor"] == 4                        # resume the sweep here
+    assert win["groups"] == 1 and win["plan"][0]["members"] == [1, 2, 3]
+    assert db.read_bytes() == pre and _backups(db) == []  # dry-run stays a pure read
 
-    # apply=True past the cap still refuses: no backup, nothing dropped.
-    over_apply = cur.compact_facts(db, threshold=0.92, max_facts=4, apply=True)
-    assert over_apply["over_cap"] is True and "backup" not in over_apply
-    assert _fact_ids(db) == [1, 2, 3, 4, 5]
-    assert _backups(db) == []
+    # apply=True on an over-cap store now RUNS — one window: facts 1,2 dropped
+    # (both inside the window), the contractual backup taken, nothing beyond
+    # the window touched.
+    applied = cur.compact_facts(db, threshold=0.92, max_facts=4, apply=True)
+    assert applied["dropped"] == 2 and applied["backup"]
+    assert _fact_ids(db) == [3, 4, 5]
 
-    # Exactly at the cap the scan runs normally.
-    ok = cur.compact_facts(db, threshold=0.92, max_facts=5)
-    assert ok["groups"] == 1 and "over_cap" not in ok
-
-    # The knob reaches the tool surface (client glue forwards max_facts).
-    client = _bare_client(db)
-    assert client.curation_compact({"max_facts": 4})["over_cap"] is True
+    # Everything fitting ONE window needs no cursor at all.
+    ok = cur.compact_facts(db, threshold=0.92)
+    assert ok["groups"] == 0 and ok["has_more"] is False and ok["next_cursor"] is None
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ COMPACT ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -502,6 +502,60 @@ def test_compact_dry_run_is_read_only_even_with_zero_groups(tmp_path):
     assert _backups(db) == []
 
 
+# ━━━━━━━━━━━━━━━━━━━━━━━━ COMPACT — WINDOWED SWEEP (1057-F4) ━━━━━━━━━━━━━━━
+
+def test_compact_after_id_pages_the_whole_store(tmp_path):
+    """The cursor contract: repeated calls at a small cap cover the store in
+    id-ordered windows and terminate — has_more/next_cursor walk forward and
+    the final window reports done."""
+    db = _seed_dupes(tmp_path)  # ids 1..5
+
+    w1 = cur.compact_facts(db, threshold=0.92, max_facts=2)
+    assert w1["scanned"] == 2 and w1["has_more"] is True and w1["next_cursor"] == 2
+
+    w2 = cur.compact_facts(db, threshold=0.92, max_facts=2, after_id=2)
+    assert w2["scanned"] == 2 and w2["has_more"] is True and w2["next_cursor"] == 4
+
+    w3 = cur.compact_facts(db, threshold=0.92, max_facts=2, after_id=4)
+    assert w3["scanned"] == 1 and w3["has_more"] is False and w3["next_cursor"] is None
+
+    # A cursor past the end is a clean empty window, not an error.
+    tail = cur.compact_facts(db, threshold=0.92, max_facts=2, after_id=99)
+    assert tail["scanned"] == 0 and tail["groups"] == 0
+    assert tail["has_more"] is False and tail["next_cursor"] is None
+    assert _backups(db) == []  # every call above was a dry-run
+
+
+def test_compact_apply_per_window_drops_only_inside_the_window(tmp_path):
+    """apply=True on a windowed sweep mutates ONLY the current window and
+    takes the one contractual backup per applying run."""
+    db = _seed_dupes(tmp_path)
+
+    out = cur.compact_facts(db, threshold=0.92, max_facts=2, apply=True)
+    assert out["dropped"] == 1                     # f1~f2 = 0.98 -> f1 drops
+    assert _fact_ids(db) == [2, 3, 4, 5]
+    assert len(_backups(db)) == 1
+
+    out2 = cur.compact_facts(db, threshold=0.92, max_facts=2, after_id=2, apply=True)
+    assert out2["droppable"] == 0 and "dropped" not in out2 and "backup" not in out2
+    assert len(_backups(db)) == 1   # nothing to drop -> no write, no backup
+
+
+def test_compact_window_boundary_pair_is_a_named_limit(tmp_path):
+    """The limit the 1057-F4 ruling accepts, pinned as law so it can never
+    go unnoticed: facts on OPPOSITE sides of a window boundary are never
+    compared in the same pass. f2~f3 = 0.968 straddles the 2|3 boundary at
+    max_facts=2; the same threshold finds them in one unwindowed run."""
+    db = _seed_dupes(tmp_path)
+
+    w1 = cur.compact_facts(db, threshold=0.95, max_facts=2)
+    assert w1["plan"][0]["members"] == [1, 2]        # f1~f2 = 0.98, same window
+    w2 = cur.compact_facts(db, threshold=0.95, max_facts=2, after_id=2)
+    assert w2["groups"] == 0                         # f3's partner f2 stays behind
+    full = cur.compact_facts(db, threshold=0.95)     # one window covers all 5
+    assert full["plan"][0]["members"] == [1, 2, 3]   # the pair exists, unwindowed
+
+
 # ━━━━━━━━━━━━━━━━━━━━━━ CLIENT GLUE + TOOL DISPATCH ━━━━━━━━━━━━━━━━━━━━━━━━
 
 def _bare_client(db):
@@ -522,6 +576,14 @@ def test_client_glue_routes_to_curation(tmp_path):
     assert out["total"] == 2 and out["count"] == 1
     assert client.curation_forget({"ids": [1]})["matched"] == 1
     assert client.curation_compact({"threshold": 0.99})["groups"] == 0
+    # 1057-F4: the windowed-sweep surface reaches the glue both ways —
+    # has_more/next_cursor out, after_id in (no refusal at a small cap;
+    # this fixture has 4 facts, so a 3-fact window must report more).
+    win = client.curation_compact({"threshold": 0.92, "max_facts": 3})
+    assert win["has_more"] is True and win["next_cursor"] == 3
+    assert client.curation_compact(
+        {"threshold": 0.92, "max_facts": 3, "after_id": 3}
+    )["scanned"] == 1
     # Missing id degrades to curation's typed error, not a raw TypeError.
     assert "error" in client.curation_edit({"id": None, "content": ""})
 
