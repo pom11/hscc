@@ -1574,5 +1574,184 @@ def test_cli_blocks_an_identity_finding_now_that_identity_is_enforced(tmp_path):
     assert run().returncode == 1
 
 
-# keep pytest import light: imported late so the module-under-test load order is explicit
-import pytest  # noqa: E402
+# ── the normal-word exemption (t_e107ae88, the 2.24.1 review of PR 1198) ─────
+#
+# The reviewer's failure, in the reviewer's words: an account called mark,
+# parker or python turns every use of that word in the tree into an offender.
+# These tests drive the shipped CLI with the account derived through the
+# runtime environment (USER/LOGNAME/HOME of a subprocess), so the guard under
+# test is deriving a REAL identity in a REAL tree — the exemption is a
+# runtime fact of the account, so no test can fake it by calling a filter.
+# The three names are the reviewer's own example accounts; `git grep` proves
+# the fixture trees, never this file's prose.
+
+_ORDINARY_ACCOUNTS = ("mark", "parker", "python")
+
+
+def _account_tree(repo, word, uses, notes_word=None):
+    """Commit `uses` files containing ``notes_word or word`` plus one
+    identity-shaped occurrence of ``word`` (the 2.24.0 baseline's own
+    published shape, assembled — a test fixture is no excuse for an
+    offender on a machine whose account happens to be one of these words)."""
+    notes = notes_word if notes_word is not None else word
+    for i in range(uses):
+        (repo / f"note{i}.md").write_text(
+            f"The {notes} of the paragraph is ordinary prose.\n",
+            encoding="utf-8")
+    (repo / "audit.md").write_text(
+        f"`crontab -l` → no crontab for {word}\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    assert _git(repo, "commit", "-q", "-m", "fixture").returncode == 0
+
+
+def _account_env(tmp_path, word, **extra):
+    """Env for a guard subprocess whose account IS ``word``.
+
+    HOME's basename is the word itself so all three derivation routes
+    (USER, LOGNAME, the home dir name) agree — an extra `home-mark`
+    identity from a prefixed dir would be a second, unrelated name.
+    The identity knob is exported empty ON PURPOSE: a host that runs the
+    suite with the switch on must not read these passes as the exemption
+    working when it was actually the full-class enforcement.
+    """
+    import os
+    home = tmp_path / word
+    home.mkdir(exist_ok=True)
+    return {**os.environ, "USER": word, "LOGNAME": word, "HOME": str(home),
+            address_guard.OPERATOR_IDENTITIES_ENFORCE_ENV: "", **extra}
+
+
+def _account_cli(tmp_path, repo, word, extra_env=None, cwd=None, args=None):
+    return subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "address_guard.py")]
+        + (args or ["--tracked", "--repo", str(repo)]),
+        capture_output=True, env=_account_env(tmp_path, word, **(extra_env or {})),
+        cwd=str(cwd) if cwd else None)
+
+
+@pytest.mark.parametrize("word", _ORDINARY_ACCOUNTS)
+def test_an_account_name_the_tree_uses_normally_offends_nothing(tmp_path, word):
+    """THE reviewer test: an ordinary account named after an ordinary word.
+
+    Six committed files use the word (more than NORMAL_WORD_FILE_LIMIT) and
+    one carries the identity shape; the shipped CLI, deriving the account
+    from its own environment, must exit 0 and report nothing. Before
+    t_e107ae88 this exact shape was rc 1 on such a machine — that is the
+    `mark`-account contributor the 2.24.1 review refused to ship.
+    """
+    r = _repo(tmp_path)
+    _account_tree(r, word, 6)
+    out = _account_cli(tmp_path, r, word)
+    err = out.stderr.decode()
+    assert out.returncode == 0, f"a normal-word account was blocked: {err}"
+    assert "OPERATOR IDENTITY" not in err, err
+
+
+def test_a_name_the_tree_does_not_use_still_blocks_through_the_cli(tmp_path):
+    """Anti-vacuity: the passes above are the exemption, not a dead branch.
+
+    Same fixture shape, a name the tree never uses (one file contains it —
+    the occurrence itself). The identical CLI, the identical derivation
+    route, must still exit 1 and report an identity offender without
+    echoing the name.
+    """
+    name = "quor" + "vath"                       # assembled: not a fixture word
+    r = _repo(tmp_path)
+    _account_tree(r, name, 6, notes_word="weather")   # 6 files of UNRELATED
+    out = _account_cli(tmp_path, r, name)              # prose, 0 of them it
+    err = out.stderr.decode()
+    assert out.returncode == 1, f"a private name escaped: {err}"
+    assert "OPERATOR IDENTITY" in err and "the commit is blocked" in err, err
+    assert name not in err, "the report echoed the name"
+
+
+def test_the_env_switch_commands_the_full_class_exemption_off(tmp_path):
+    """`HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE=1` re-blocks even a normal word.
+
+    The reviewer's 'or only when the environment switch asks for it' — and
+    the only-ever-strengthening posture the class documents: the switch can
+    turn the exemption off, never the enforcement on for someone it dislikes
+    less.
+    """
+    word = _ORDINARY_ACCOUNTS[0]
+    r = _repo(tmp_path)
+    _account_tree(r, word, 6)
+    forced = _account_cli(tmp_path, r, word, {"HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE": "1"})
+    assert forced.returncode == 1, (
+        "the env switch stopped commanding the full class")
+    assert "OPERATOR IDENTITY" in forced.stderr.decode()
+    off = _account_cli(tmp_path, r, word)
+    assert off.returncode == 0, "the pass was not the exemption's doing"
+
+
+def test_a_message_from_a_normal_word_account_passes_the_commit_msg_gate(tmp_path):
+    """The third gate: the commit-msg hook's --message-file mode.
+
+    'the hook refuses every commit on that machine' is that hook, not just
+    the tree hook — so the exemption must reach message mode too, measured
+    against the repo the message is committed into.
+    """
+    word = _ORDINARY_ACCOUNTS[1]
+    r = _repo(tmp_path)
+    _account_tree(r, word, 6)
+    msg = tmp_path / "msg.txt"
+    msg.write_text(f"docs: no crontab for {word} was the reproduced line\n",
+                   encoding="utf-8")
+    out = _account_cli(tmp_path, r, word,
+                       cwd=r, args=["--message-file", str(msg)])
+    assert out.returncode == 0, out.stderr.decode()
+
+
+def test_a_message_with_a_private_name_is_reported_as_identity_not_address(tmp_path):
+    """The message scan's identity arm, which used to fall through to the
+    ADDRESS class — fix text pointing an IP placeholder at a name."""
+    name = "quor" + "vath"
+    r = _repo(tmp_path)
+    _account_tree(r, name, 0)                    # tree never uses it
+    msg = tmp_path / "m2.txt"
+    msg.write_text(f"repro: no crontab for {name}\n", encoding="utf-8")
+    out = _account_cli(tmp_path, r, name, cwd=r,
+                       args=["--message-file", str(msg)])
+    err = out.stderr.decode()
+    assert out.returncode == 1, err
+    assert "operator identity — scrub to" in err, err
+    assert "real operator address" not in err, err
+    assert name not in err, "the message report echoed the name"
+
+
+def test_the_normal_word_limit_is_a_file_count_over_the_scanned_tree(tmp_path):
+    """The threshold is exactly 'more than a handful', measured at scan time."""
+    word = _ORDINARY_ACCOUNTS[2]
+    # audit.md carries the word too (the occurrence contains it), so the
+    # `uses` count is one file SHORT of the files that contain the word.
+    at_parent = tmp_path / "at-limit"
+    at_parent.mkdir()
+    at_limit = _repo(at_parent)
+    _account_tree(at_limit, word, address_guard.NORMAL_WORD_FILE_LIMIT - 1)
+    assert word not in address_guard.normal_word_names({word}, at_limit), (
+        "the limit became a >= when the prose says >")
+    over_parent = tmp_path / "over"
+    over_parent.mkdir()
+    over = _repo(over_parent)
+    _account_tree(over, word, address_guard.NORMAL_WORD_FILE_LIMIT)
+    assert word in address_guard.normal_word_names({word}, over)
+
+
+def test_a_measurement_that_cannot_run_raises_never_exempts(tmp_path):
+    """No repo, no grep, no exemption — fail closed like every git failure."""
+    with pytest.raises(address_guard.GuardError):
+        address_guard.normal_word_names({"mark"}, tmp_path / "not-a-repo")
+
+
+def test_the_normal_word_exemption_is_scoped_to_the_identity_class(tmp_path):
+    """A home-path offender is untouched by an unlucky ordinary word.
+
+    The exemption is applied after the classifier and only to identity
+    hits; the same word wearing a home shape must still offend.
+    """
+    word = "mark"
+    home = "/Users/" + word                      # assembled, the file's own rule
+    assert address_guard.is_home_offender(
+        address_guard.scan_blob("d.md", (home + "\n").encode(),
+                                {word})[0]), (
+        "the exemption widened past the identity class")
