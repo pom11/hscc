@@ -139,7 +139,9 @@ def test_busy_send_emits_handoff_pending_and_denied_on_timeout(monkeypatch):
     monkeypatch.setattr(routes_ws, "coordinator_factory",
                         lambda profile, session_id: fake)
     routes_ws._handle_busy_send("hscc", "drive me")
-    _wait_for("hscc", lambda evs: "handoff_pending" in _system_kinds("hscc"))
+    # Wait for the LAST frame: the two are appended one after the other on a
+    # background thread, so seeing the first says nothing about the second.
+    _wait_for("hscc", lambda evs: "session_busy" in _system_kinds("hscc"))
     assert "handoff_pending" in _system_kinds("hscc")
     assert "session_busy" in _system_kinds("hscc")
 
