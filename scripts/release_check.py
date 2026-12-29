@@ -337,7 +337,14 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
     binp = root / "bin"
     (hermes / "hermes-agent").mkdir(parents=True, exist_ok=True)
     hscc.mkdir(exist_ok=True)
-    (home / "flightdeck").mkdir(parents=True, exist_ok=True)
+    # 2.24.0 defect (release-check rows 7/8): this was $HOME/flightdeck — a
+    # path NO product code reads. The released commands resolve the registry
+    # from flightdeck.core.registry.DEFAULT_REGISTRY (~/.flightdeck/), which
+    # does NOT consult HSCC_REGISTRY, so those rows ran `project tree` /
+    # `sync-hermes` against a registry that did not exist. The hidden
+    # spelling IS the product location; scripts/tests/test_release_check.py
+    # goes red if this ever drifts from DEFAULT_REGISTRY again.
+    (home / ".flightdeck").mkdir(parents=True, exist_ok=True)
     (home / "recipes").mkdir(parents=True, exist_ok=True)
     (root / "tmp").mkdir(exist_ok=True)
     # Pre-seed a config.yaml so bootstrap's gateway-liveness stage does not
@@ -393,7 +400,7 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
                        f"echo '{net}: sealed (row 9 — no network)' >&2\n"
                        "exit 7\n")
 
-    registry = home / "flightdeck" / "registry.yaml"
+    registry = home / ".flightdeck" / "registry.yaml"
     registry.write_text(FAKE_REGISTRY.format(home=home), encoding="utf-8")
 
     env = {
@@ -668,7 +675,7 @@ def row_1(ctx):
 #: ever fail — and would have hidden a real session regression in 1524
 #: expected files.
 IMMUTABLE_SURFACES = (
-    "flightdeck/registry.yaml",   # registry
+    ".flightdeck/registry.yaml",   # registry (the product's DEFAULT_REGISTRY dir)
     ".hermes/kanban",             # boards + cards
     "worktrees",                  # in-flight card work
 )

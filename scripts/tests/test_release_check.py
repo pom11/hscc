@@ -152,3 +152,76 @@ def test_a_row_that_did_not_pass_keeps_the_folder(monkeypatch, tmp_path,
 def test_keep_flag_keeps_a_green_run(monkeypatch, tmp_path):
     rc, left = _main_with_rows(monkeypatch, tmp_path, ["PASS"], "--keep")
     assert rc == 0 and len(left) == 1
+
+
+# ── sandbox files live WHERE THE PRODUCT READS THEM (t_4d99f345) ─────────────
+#
+# 2.24.0's release check failed rows 7 and 8 although the product was right:
+# make_sandbox planted registry.yaml (and row 7's tree.yaml, written via
+# sb.registry.parent) under $HOME/flightdeck, while the released commands
+# resolve both files from flightdeck's own defaults —
+# ~/.flightdeck/registry.yaml, and tree.yaml next to it. HSCC_REGISTRY is read
+# by hscc-roles/orchestrators.py only, NEVER by flightdeck, so the env override
+# never rescued the rows: they drove `project tree` / `sync-hermes` against a
+# registry that did not exist. These tests pin the sandbox to the product's
+# constants, so the two can never drift apart again.
+
+def _product_flightdeck_constants():
+    """The two DEFAULT_* the released commands resolve file paths from.
+
+    Imported from the real product source (hscc-project is a payload dir, not
+    on the scripts leg's path — inserted here, removed after, so no sibling
+    test inherits it). Both modules are stdlib + yaml at import time: pure
+    constants, no product code runs.
+    """
+    import sys as _sys
+    p = str(REPO / "hscc-project")
+    saved = list(_sys.path)
+    _sys.path.insert(0, p)
+    try:
+        from flightdeck.core import registry, tree
+        return registry, tree
+    finally:
+        _sys.path[:] = saved
+
+
+def test_sandbox_registry_lands_on_the_product_default(tmp_path, monkeypatch):
+    """Red the moment the sandbox path and DEFAULT_REGISTRY differ."""
+    registry_mod, tree_mod = _product_flightdeck_constants()
+    # Cross-check the two product defaults name the same directory before
+    # trusting either as the oracle.
+    from pathlib import PurePosixPath
+    assert (PurePosixPath(tree_mod.DEFAULT_TREE).parent
+            == PurePosixPath(registry_mod.DEFAULT_REGISTRY).parent)
+    # A child of a row runs with HOME=<sandbox home>, so os.path.expanduser
+    # THERE resolves ~ to the sandbox home. Redirect it for the oracle's
+    # _expand too — the comparison then asks exactly the product's question:
+    # is the planted path the one DEFAULT_REGISTRY points at under this HOME?
+    # If make_sandbox ever drifts back to `flightdeck/` (or anywhere else),
+    # sb.registry != expected and this goes red.
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    # The shebang guard is a path-LENGTH check for stages that really install
+    # a console script; this test only judges path strings, and pytest's
+    # tmp_path is far past the 127-byte limit. Lift it HERE, not globally.
+    monkeypatch.setattr(release_check, "SHEBANG_LIMIT", 10_000)
+    workdir = tmp_path / "sb"
+    workdir.mkdir()
+    sb = release_check.make_sandbox(workdir, "t", venv, with_gh=False)
+    monkeypatch.setenv("HOME", str(sb.home))
+    # The file exists exactly where the product's own resolver points, under
+    # the sandbox HOME (which the sandbox's child processes run with).
+    expected = Path(registry_mod._expand(registry_mod.DEFAULT_REGISTRY))
+    assert sb.registry == expected
+    assert expected.name == "registry.yaml"
+    assert sb.registry.is_file()
+    # Row 7 writes its tree via sb.registry.parent — same directory the
+    # product reads DEFAULT_TREE from.
+    tree = sb.registry.parent / "tree.yaml"
+    tree.write_text("version: 1\n", encoding="utf-8")
+    assert tree == tree_mod.resolve_tree_path()
+    # The env pointer agrees with the file (hscc-roles reads HSCC_REGISTRY;
+    # it must name the same file, not a second copy).
+    assert sb.env["HSCC_REGISTRY"] == str(sb.registry)
+    # Nothing was left at the OLD, never-read spelling.
+    assert not (sb.home / "flightdeck").exists()
