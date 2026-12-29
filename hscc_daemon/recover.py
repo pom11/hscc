@@ -398,16 +398,39 @@ def recover_engine_wedge(stream_state=None, resolve_container=None,
     wedged = stream.get("wedged") or []
     wedged_keys = {_unit_key(u) for u in wedged}
 
-    # Update the in-memory N-consecutive streak: increment every wedged unit;
-    # reset every unit the probe reported in ANY other status this tick.
-    for key in wedged_keys:
-        _recover_units.setdefault(key, {"wedge_streak": 0})["wedge_streak"] += 1
+    # -- Consume-on-new-stamp: the streak counts fresh probe DETECTIONS,
+    # never recovery TICKS (AUDIT t_c8abf13d F1). A check is a PROBE check
+    # (:17, 49-54) and the loop interval only "must match the probe cadence"
+    # (:63-65) — the two 60 s loops are independent threads, so a stream
+    # frozen by a probe that never completed its write would otherwise be
+    # consumed once per recovery tick and fire a stop off ONE verdict. Only
+    # a stream whose last_check stamp is newer than the last stamp consumed
+    # for that unit (recorded on the same _recover_units record, so a daemon
+    # restart / fixture clear resets it with the streaks) may advance or
+    # reset a streak. A stream carrying no stamp cannot be deduped and is
+    # treated as fresh — a missing stamp must never silently block recovery.
+    stamp = stream.get("last_check")
     reported_other = set()
     for lst in ("ok_units", "loading", "down"):
         for u in (stream.get(lst) or []):
             reported_other.add(_unit_key(u))
+
+    def _fresh(rec):
+        return stamp is None or rec.get("last_stamp") != stamp
+
+    # Increment every wedged unit on a fresh stamp; reset every unit the
+    # probe reported in ANY other status (reset wins on a contradictory
+    # stream, as before).
+    for key in wedged_keys - reported_other:
+        rec = _recover_units.setdefault(key, {"wedge_streak": 0})
+        if _fresh(rec):
+            rec["wedge_streak"] += 1
+            rec["last_stamp"] = stamp
     for key in reported_other:
-        _recover_units.setdefault(key, {"wedge_streak": 0})["wedge_streak"] = 0
+        rec = _recover_units.setdefault(key, {"wedge_streak": 0})
+        if _fresh(rec):
+            rec["wedge_streak"] = 0
+            rec["last_stamp"] = stamp
 
     # Candidate units that crossed the N-consecutive threshold THIS tick.
     candidates = []

@@ -1,0 +1,6 @@
+# Intentionally EMPTY patch set — every sparkrun carrier patch landed upstream.
+# Tracked so the directory exists in every checkout: git cannot record an empty
+# directory, and an untracked one reads to apply_patches.py as a MISSING patch set
+# (its environment-fault branch, AUDIT t_e154cfd7 BD-1). Deleting this file makes
+# every bootstrap of every machine with a sparkrun checkout print
+# "sparkrun patch apply reported issues" for a state the repo documents as correct.
