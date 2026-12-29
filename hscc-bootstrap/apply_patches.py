@@ -49,6 +49,26 @@ SPARKRUN_DIR = Path(os.path.expanduser("~/sparkrun"))
 #: "already patched".
 OPTIONAL_CHECK_TARGETS = frozenset({"sparkrun"})
 
+#: Fallback identity of the 0021 dispatch-gate carrier COMMIT, for the one
+#: situation the patch FILE cannot answer: an installed payload (the
+#: `~/.hermes/plugins` fan-out) ships no `patches/` folder, so
+#: `_repo_root()/patches/hermes` is empty and a doctor row that reads only
+#: files used to claim the gate "is not shipped here" on a machine whose
+#: runtime carried it (MEASURED t_4d99f345 on the 2.24.0 brew install:
+#: `no 0021-* carrier patch file in ~/.hermes/plugins/patches/hermes`).
+#: The row falls back to the RUNNING Hermes checkout's own history and says
+#: "one-writer lock NOT active" or active — never a shipping claim.
+#:
+#: Drift law: the shipped patch FILE is still the source of truth; only a
+#: payload without one ever uses this. The suite pins this literal against
+#: `patch_subject(patches/hermes/0021-*.patch)` (tests/test_apply_patches.py),
+#: so a subject reword fails the suite instead of silently blinding a
+#: doctor row. The prefix stops before the em-dash on purpose: `_already_applied`
+#: matches by prefix, and a prefix with no non-ASCII byte cannot diverge
+#: between this literal and a checkout's `git log --format=%s` rendering.
+#: (0020's subject is exactly the folded/encoded shape that warning names.)
+CARRIER_0021_SUBJECT = "feat(kanban): generic dispatch gate"
+
 
 def list_patches(set_name: str) -> list[Path]:
     d = SETS.get(set_name)

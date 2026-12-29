@@ -317,3 +317,66 @@ def test_refusal_hooks_name_their_seams():
         assert res["name"] == const
         assert res["ok"] is False and res["fatal"] is False
         assert res["fix"]
+
+
+# ── installed payload: no patches/ folder — the CHECKOUT decides (t_4d99f345) ─
+#
+# 2.24.0 measured on the operator's brew install: the doctor rows run from the
+# ~/.hermes/plugins fan-out, which ships NO patches/ directory, so the lock row
+# printed "no 0021-* carrier patch file in
+# <plugins-payload>/patches/hermes — the dispatch gate is not shipped here" on a
+# runtime whose checkout DID carry the carrier. A missing
+# file in the payload is a fact about the payload, never about the gate — the
+# row now reads the running checkout and says NOT active / active.
+# `_brew_env` below is the real brew layout: an empty payload dir stands in for
+# the plugins fan-out, a separate fake checkout stands in for the runtime.
+
+def _brew_env(tmp_path):
+    payload = tmp_path / "plugins-payload" / "patches" / "hermes"
+    payload.mkdir(parents=True)          # exists, and EMPTY — the fan-out
+    hermes = tmp_path / "hermes-agent"
+    hermes.mkdir()
+    return hermes, payload
+
+
+def test_lock_installed_payload_with_carrier_is_green_from_checkout(tmp_path):
+    hermes, payload = _brew_env(tmp_path)
+    carried = ["feat(kanban): generic dispatch gate — the veto hook before "
+               "claim"]
+    res = doctor_nested.check_lock_state(
+        hermes_root=str(hermes), patches_dir=str(payload),
+        _history=lambda root: list(carried))
+    assert res["ok"] is True, res
+    assert "not shipped" not in res["detail"], (
+        "the 2.24.0 claim must never come back: a payload without patches/ "
+        "says nothing about the runtime")
+    # Honest about WHICH surface it read.
+    assert str(hermes) in res["detail"] and "no patches/" in res["detail"]
+
+
+def test_lock_installed_payload_without_carrier_says_not_active(tmp_path):
+    hermes, payload = _brew_env(tmp_path)
+    res = doctor_nested.check_lock_state(
+        hermes_root=str(hermes), patches_dir=str(payload),
+        _history=lambda root: ["feat(kanban): something else entirely"])
+    assert res["ok"] is False and res["fatal"] is False
+    assert "one-writer lock NOT active" in res["detail"], \
+        "the design's law: the lock state is NAMED, never implied"
+    assert "not shipped" not in res["detail"]
+
+
+def test_lock_fallback_prefix_matches_the_em_dash_subject(tmp_path):
+    """The checkout's REAL subject carries an em-dash; the fallback literal
+    stops before it. A prefix match is what proves the two agree — equality
+    would not be stable across `git am`'s subject re-flow anyway."""
+    hermes, payload = _brew_env(tmp_path)
+    res = doctor_nested.check_lock_state(
+        hermes_root=str(hermes), patches_dir=str(payload),
+        _history=lambda root: ["feat(kanban): generic dispatch gate — the "
+                               "veto hook before claim"])
+    assert res["ok"] is True, res
+    # And the re-flowed (wrapped) rendering of the same subject still counts.
+    res2 = doctor_nested.check_lock_state(
+        hermes_root=str(hermes), patches_dir=str(payload),
+        _history=lambda root: ["feat(kanban): generic dispatch gate"])
+    assert res2["ok"] is True, res2

@@ -166,10 +166,20 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     f"Restore the pinned tag in {rv_path} (the release bumps "
                     "it there; it is the single source for this row).")
     subjects = _patch_subjects(pdir)
-    if not subjects:
-        return fail(f"no carrier patches found under {pdir}",
-                    "Re-checkout the hscc repo — patches/hermes/*.patch is the "
-                    "carrier manifest this row verifies against.")
+    #: 2.24.0 defect (t_4d99f345), the doctor_nested lock row's same wrong
+    #: folder: an INSTALLED payload (the ~/.hermes/plugins fan-out) ships no
+    #: patches/ directory, so the carrier MANIFEST is unreadable and this row
+    #: failed with "Re-checkout the hscc repo" on a runtime that carried the
+    #: carrier. The checkout-side checks (git describe, git log) need no
+    #: manifest, so the row keeps verifying what it CAN read — the pin, and
+    #: the named 0021 dispatch-gate carrier — and SAYS which surface it read.
+    #: The other carriers stay named-but-unverified rather than silently
+    #: counted, because a row that cannot see the manifest cannot honestly
+    #: claim they landed.
+    manifest_missing = not subjects
+    if manifest_missing:
+        import apply_patches  # noqa: PLC0415 — sibling module, same leg
+        subjects = [apply_patches.CARRIER_0021_SUBJECT]
 
     def git(*args):
         return run(["git", "-C", str(root)] + list(args))
@@ -215,6 +225,14 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     + (f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""),
                     "`hscc-bootstrap/apply_patches.py --target "
                     f"{root} --set hermes` re-applies patches/hermes/.")
+    if manifest_missing:
+        return {"name": CHECK_NAME_PIN, "ok": True, "fatal": False,
+                "detail": f"{described} is on the pin {tag} and carries the "
+                          "0021 dispatch-gate carrier; the other carriers are "
+                          f"UNVERIFIED here — the manifest {pdir} is not part "
+                          "of this installed payload (the checkout at "
+                          f"{root} was the only readable surface)",
+                "fix": ""}
     return {"name": CHECK_NAME_PIN, "ok": True, "fatal": False,
             "detail": f"{described} carries all {len(subjects)} carrier "
                       f"patch(es) above {tag}", "fix": ""}
