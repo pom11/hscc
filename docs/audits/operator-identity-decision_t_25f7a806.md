@@ -220,3 +220,47 @@ scanner over diffs), not a wider `FORBIDDEN`.
   names was necessary, not sufficient — whoever lands the second of the two should
   expect a manual pass over the branch constants, the offender dispatcher and `report()`'s
   header ladder, in that order.
+
+## The 2.24.1 exemption (t_e107ae88, the review of PR 1198)
+
+The review caught what the flip's own measurement could not see from an operator
+host: the class derives its name from the ACCOUNT that runs it, and accounts have
+ordinary words as names. On a machine owned by `mark` — an account the 2.24.0
+baseline never imagined, because this host has never had one — every ordinary
+`mark` in the tree is an identity occurrence: the suite red on first checkout,
+`commit-msg` refusing every message that mentions the word. The flip's teeth and
+that machine's productivity are the same mechanism, pointed the wrong way.
+
+The fix is the review's, kept MEASURED rather than a dictionary — no word list
+can pre-name the ordinary words of every language and every machine, and a
+dictionary would itself become a published enumeration of names, the thing this
+card rejects above:
+
+* a name is exempt for a scan iff the scanned repo's tracked contents carry it
+  (case-insensitive substring, `git grep -z -l -i -F`) in MORE THAN
+  `NORMAL_WORD_FILE_LIMIT` (= 5, "more than a handful" — the review's own yardstick)
+  tracked files;
+* the exemption reaches all three blocking gates: `scan_tracked` (the suite),
+  `scan_staged` (the pre-commit hook), and `--message-file` (the commit-msg hook,
+  measured against the repo the message is committed into; outside a repo there is
+  no measurement and no exemption — fail closed);
+* `HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE=1` commands the FULL class, exemption off —
+  the reviewer's "or only when the environment switch asks for it", and consistent
+  with the knob's only-ever-strengthening posture;
+* a measurement that cannot run raises `GuardError` (CLI rc 2) — a broken
+  measurement never exempts anything.
+
+The private case keeps its teeth by construction: the tree that ships the flip
+measured 0 identity occurrences, so on this machine a private name counts 0
+files, is never exempted, and blocks. What the exemption costs, said where a
+reader will find it: a leak already spread over 6+ tracked files becomes
+indistinguishable from an ordinary word and the class goes quiet on it — a
+wide-spread private name on a machine would have to be a word that machine
+chose, and at that width the address and home classes still catch the source.
+
+Tests are end-to-end on purpose (the exemption is a runtime fact of the
+account, so an in-process filter call would prove only the filter runs): the
+shipped CLI, a fixture tree per word, the identity derived through the
+subprocess environment, three ordinary accounts from the review —
+`mark`, `parker`, `python` — passing; a name the tree never uses, the same
+route, still exiting 1.
