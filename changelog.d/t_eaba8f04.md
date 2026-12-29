@@ -1,4 +1,4 @@
-## Added
+kind: Added
 
 - `hscc template apply <name> --confirm --take-node <node>` — one command to
   switch a single node out of its current unit and into the new layout
