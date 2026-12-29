@@ -2889,7 +2889,7 @@ def _handle_escalate():
                 table.add_row(f"[{colour}]{theme.esc(task_id)}[/]",
                               theme.esc(action), theme.esc(to))
             console.print(table)
-        else:
+        elif not fails:
             console.print("[dim]no escalations pending[/dim]")
     # Finding 13 (card t_90f3e980): an empty list from a DEAD board used to
     # print "no escalations pending" and exit 0. The watcher now names the
