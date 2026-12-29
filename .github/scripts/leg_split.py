@@ -74,6 +74,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_commit_identity.py",
                 "hscc_daemon/tests/test_daemon_process_type_standard_t_ae87b783.py",
                 "hscc_daemon/tests/test_daemon_singleton.py",
+                "hscc_daemon/tests/test_daemon_verb_rc_t_90f3e980.py",
                 "hscc_daemon/tests/test_dep_bump_guard.py",
                 "hscc_daemon/tests/test_desktop.py",
                 "hscc_daemon/tests/test_dgx_single_caller_c8_3.py",
