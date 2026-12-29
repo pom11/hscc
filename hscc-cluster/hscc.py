@@ -108,13 +108,17 @@ def _sparkrun_argv_or_error(*args):
         return [SPARKRUN, *args], None
     cli = mod.sparkrun_cli()
     if cli is None:
+        # Round-1 review (PR #1189): name HSCC_SPARKRUN_BIN only when the
+        # operator actually set it — with the var unset the old unconditional
+        # clause ended the message in an empty "(... names an unusable path: )".
+        override = os.environ.get("HSCC_SPARKRUN_BIN", "").strip()
+        error = "sparkrun not found — no CLI on PATH or at a known install location"
+        if override:
+            error += f" (HSCC_SPARKRUN_BIN names an unusable path: {override})"
         return None, {
             "success": False,
             "returncode": None,
-            "error": ("sparkrun not found — no CLI on PATH or at a known "
-                      "install location"
-                      + (" (HSCC_SPARKRUN_BIN names an unusable path: "
-                         + os.environ.get("HSCC_SPARKRUN_BIN", "") + ")")),
+            "error": error,
         }
     return mod.argv(*args), None
 

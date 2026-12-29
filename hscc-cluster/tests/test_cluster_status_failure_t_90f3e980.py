@@ -108,6 +108,38 @@ def test_engine_missing_binary_reports_error(tmp_path, monkeypatch):
     assert result["workloads"] == [] and result["total_hosts"] == 0
 
 
+# ── the absent text blames only what the operator actually set ────────────
+
+def test_absent_error_text_quiet_about_unset_override(tmp_path, monkeypatch):
+    """PR #1189 round 1, blocker 2: with ``HSCC_SPARKRUN_BIN`` UNSET the
+    absent message used to end in an empty
+    ``(HSCC_SPARKRUN_BIN names an unusable path: )`` — blaming a variable the
+    operator never set, on both the unified panel and the standalone
+    ``--json`` error field."""
+    monkeypatch.delenv("HSCC_SPARKRUN_BIN", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")          # no sparkrun on PATH
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))                # no home candidates
+    argv, err = hscc._sparkrun_argv_or_error("status")
+    assert argv is None and err is not None
+    assert "HSCC_SPARKRUN_BIN" not in err["error"], \
+        f"unset posture names the var: {err['error']!r}"
+    assert not err["error"].endswith(": )")
+
+
+def test_absent_error_text_names_the_override_when_set(tmp_path, monkeypatch):
+    """The counterpart: a SET-but-unusable override IS named, path included —
+    the law that an override pointing at garbage means ABSENT, never a
+    silent fall back to production sparkrun."""
+    bad = tmp_path / "not-sparkrun"
+    monkeypatch.setenv("HSCC_SPARKRUN_BIN", str(bad))
+    argv, err = hscc._sparkrun_argv_or_error("status")
+    assert argv is None and err is not None
+    assert err["error"].endswith(
+        f"(HSCC_SPARKRUN_BIN names an unusable path: {bad})")
+
+
 # ── the sibling verbs stay honest ──────────────────────────────────────────
 
 def test_cmd_jobs_still_propagates_failure(tmp_path, monkeypatch):
