@@ -201,7 +201,7 @@ def test_purge_apply_retires_everything_in_order(tmp_path, monkeypatch):
     run = FakeRun(profiles=["zeta-orch", "other"])
     seen = []
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: seen.append("waker") or "dropped")
+                        lambda board, path, state=None: seen.append("waker") or "dropped")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: seen.append("queue") or "nothing")
 
@@ -223,7 +223,7 @@ def test_purge_apply_retires_everything_in_order(tmp_path, monkeypatch):
 def test_purge_is_idempotent_a_second_run_reports_gone(tmp_path, monkeypatch):
     reg, _ = _seed(tmp_path)
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "nothing")
+                        lambda board, path, state=None: "nothing")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")
     first = project_lifecycle.purge_project(
@@ -251,7 +251,7 @@ def test_a_failing_step_is_reported_and_blocks_the_registry_step(tmp_path, monke
             raise boom
 
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "nothing")
+                        lambda board, path, state=None: "nothing")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")
     steps = project_lifecycle.purge_project(
@@ -273,7 +273,7 @@ def test_registry_entry_survives_a_failed_board(tmp_path, monkeypatch):
     still-registered (therefore repairable) project, never an orphan board."""
     reg, _ = _seed(tmp_path)
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "dropped")
+                        lambda board, path, state=None: "dropped")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "dropped")
 
@@ -302,7 +302,7 @@ def test_purge_uses_hermes_archive_not_a_delete(tmp_path, monkeypatch):
 
     kb = RecordingKB(["zeta"])
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "nothing")
+                        lambda board, path, state=None: "nothing")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")
     steps = project_lifecycle.purge_project(
@@ -327,7 +327,7 @@ def test_a_tombstone_board_is_not_archived_twice(tmp_path, monkeypatch):
 
     kb = TombstoneKB(["zeta"])          # board_exists is True — a tombstone
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "nothing")
+                        lambda board, path, state=None: "nothing")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")
     steps = project_lifecycle.purge_project(
@@ -351,7 +351,7 @@ def test_a_live_board_is_still_archived_next_to_a_metadata_reader(
 
     kb = LiveKB(["zeta"])
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "nothing")
+                        lambda board, path, state=None: "nothing")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")
     steps = project_lifecycle.purge_project(
@@ -363,7 +363,7 @@ def test_a_live_board_is_still_archived_next_to_a_metadata_reader(
 def test_cli_reports_each_step_and_exits_zero(tmp_path, capsys, monkeypatch):
     reg, _ = _seed(tmp_path)
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "nothing")
+                        lambda board, path, state=None: "nothing")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")
     rc = project_cmd.cmd_remove(_ns_purge(registry=reg,
@@ -400,7 +400,7 @@ class RemovedButFailedRun(FakeRun):
 
 def _purge_steps(reg, run, monkeypatch):
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: "dropped")
+                        lambda board, path, state=None: "dropped")
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "dropped")
     return project_lifecycle.purge_project(
@@ -480,7 +480,7 @@ def test_failed_delete_with_unverifiable_liveness_stays_a_failure(tmp_path,
 def test_cli_exits_one_when_a_step_failed(tmp_path, capsys, monkeypatch):
     reg, _ = _seed(tmp_path)
     monkeypatch.setattr(project_lifecycle, "_drop_waker_entry",
-                        lambda board, path: (_ for _ in ()).throw(
+                        lambda board, path, state=None: (_ for _ in ()).throw(
                             OSError("waker config unreadable")))
     monkeypatch.setattr(project_lifecycle, "_drop_queue_entry",
                         lambda name, path: "nothing")

@@ -38,6 +38,18 @@ SETS = {"hermes": PATCH_DIR / "hermes", "sparkrun": PATCH_DIR / "sparkrun"}
 SPARKRUN_DIR = Path(os.path.expanduser("~/sparkrun"))
 
 
+#: Checkouts a set may legitimately have NO target for. `bootstrap.sh` only
+#: applies the sparkrun set when `~/sparkrun` exists, so an absent sparkrun
+#: checkout is a normal machine state, not a fault — the fleet-wide `--check`
+#: must not be structurally red on it (AUDIT t_e154cfd7 BD-2: a gate that can
+#: never go green gets greenlit, which is worse than no gate).
+#: The hermes set is NOT optional by construction: `bootstrap.sh:808` fails the
+#: whole stage when the homes ladder finds no checkout, and t_8579fba4 is
+#: precisely the incident where "no runtime here" was allowed to read as
+#: "already patched".
+OPTIONAL_CHECK_TARGETS = frozenset({"sparkrun"})
+
+
 def list_patches(set_name: str) -> list[Path]:
     d = SETS.get(set_name)
     if not d or not d.is_dir():
@@ -185,8 +197,15 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
                 "error": f"patch directory not found: {patch_dir}"}
     patches = list_patches(set_name)
     if not patches:
-        # Intentionally empty patch set (patches landed upstream) — quiet success.
-        return {"ok": True, "set": set_name, "mode": "check", "patches": []}
+        # Intentionally empty patch set (patches landed upstream) — quiet
+        # success, and a NAMED one: an apply run of an empty set applied
+        # nothing, and saying so is what stops a caller rendering it
+        # "applied" (BD-3). Reachable only because an intentionally-empty
+        # set carries a tracked marker — see patches/sparkrun/.gitkeep (BD-1).
+        return {"ok": True, "set": set_name,
+                "mode": "check" if check else "apply",
+                "status": "empty set — nothing to apply (patches landed upstream)",
+                "patches": []}
     # A normal checkout has a .git dir; a worktree/submodule has a .git file.
     if not (target / ".git").exists():
         return {"ok": False, "set": set_name, "error": f"{target} is not a git checkout"}
@@ -227,6 +246,13 @@ def apply_set(set_name: str, target: Path, *, check: bool) -> dict:
         applied_count += 1
         results.append({"patch": p.name, "applied": True})
     return {"ok": True, "set": set_name, "mode": "apply",
+            # The no-op must be REPORTED, not merely inferable from a count a
+            # caller that discards this JSON never reads: bootstrap.sh used to
+            # print 'applied' over a zero-apply re-install, erasing the only
+            # visible signal that the carrier was ALREADY there — the exact
+            # hiding place the 0014 incident used (BD-3).
+            "status": ("applied" if applied_count
+                       else "already applied (skipped)"),
             "applied_count": applied_count, "patches": results}
 
 
@@ -370,8 +396,19 @@ def main(argv=None) -> int:
                 out[name] = {"ok": False,
                              "error": f"hermes-agent checkout not found (looked: {searched})"}
                 continue
-            res = apply_set(name, tgt, check=True) if tgt.is_dir() \
-                else {"ok": False, "error": f"{tgt} not found"}
+            if not tgt.is_dir():
+                # An absent checkout is only a no-op for an OPTIONAL set (see
+                # OPTIONAL_CHECK_TARGETS); anything else stays the named fault
+                # that keeps a target-less apply from reading as success.
+                if name in OPTIONAL_CHECK_TARGETS:
+                    out[name] = {"ok": True, "set": name, "mode": "check",
+                                 "patches": [], "target": str(tgt),
+                                 "skipped": f"{tgt} not present — optional checkout"}
+                else:
+                    out[name] = {"ok": False, "target": str(tgt),
+                                 "error": f"{tgt} not found"}
+                continue
+            res = apply_set(name, tgt, check=True)
             res["target"] = str(tgt)
             out[name] = res
         print(json.dumps(out, indent=2))

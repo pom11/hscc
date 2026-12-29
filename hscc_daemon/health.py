@@ -3364,14 +3364,16 @@ def _proxy_clear_stale_state_before_replay(runner=None, tracked_fn=None,
 
 def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
                              sleep_fn=None, popen=None, time_fn=None,
-                             deadlock_fn=None):
+                             ppid_fn=None, deadlock_fn=None):
     """Replay the recorded argv detached, then OBSERVE the port again.
 
     Success is only ``verified`` when a listener is visible on :4000 after the
-    spawn. A child that was merely issued is ``pending`` — never reported as a
-    live proxy. The wait is bounded and polls only while the port is unowned;
-    the spawned process is already in its own session, so a parent that dies
-    during the wait cannot cancel the restart.
+    spawn AND its parent chain proves it is the replay child or one of its
+    bounded descendants (F1 — presence without identity is the orphan's
+    signature, not recovery). A child that was merely issued is ``pending`` —
+    never reported as a live proxy. The wait is bounded and polls only while
+    the port is unowned; the spawned process is already in its own session, so
+    a parent that dies during the wait cannot cancel the restart.
 
     THE BOUND IS PROXY_REPLAY_BIND_WAIT_S (t_352abf50), the fleet-measured
     40-60 s start with a generous envelope — NOT the 20 s command-verify wait.
@@ -3406,23 +3408,50 @@ def _proxy_replay_and_verify(argv, wait_s=None, listener_fn=None,
     deadline = clock() + wait
     listen = listener_fn or _proxy_listener
     sleep = sleep_fn or time.sleep
-    owner, _cmd = listen()
+    owner, owner_cmd = listen()
     while owner is None and clock() < deadline:
         sleep(1.0)
-        owner, _cmd = listen()
+        owner, owner_cmd = listen()
     result["port_owner"] = owner
-    result["verified"] = owner is not None
-    result["healthy"] = owner is not None
+    # PRESENCE IS NOT IDENTITY (AUDIT-proxy-watchdog F1). Every other repair
+    # path verifies WHO owns :4000, not merely THAT someone does: the orphan
+    # repair proves the owner via the same tri-state upward walk
+    # (:func:`_pid_ancestry_walk`), the adopt accepts only
+    # PROXY_TRUSTED_KINDS, the reap refuses on an unreadable chain. This
+    # verifier used to stop at ``owner is not None``, which let an UNTRACKED
+    # foreign listener resolve the replay VERIFIED — clearing the durable
+    # failed-replay streak and reporting a tick OK while the replayed child
+    # bound some other port (the 2026-10-15 orphan shape). An owner whose
+    # chain does not reach this replay's spawn PID is not recovery: leave
+    # the row unverified so the streak survives and the next tick re-observes.
+    verified = False
+    if owner is not None:
+        ours, _depth = _pid_ancestry_walk(owner, spawn.get("pid"),
+                                          ppid_fn=ppid_fn)
+        verified = ours is True
+        if ours is None:
+            result["identity"] = "unverified"
+        elif not verified:
+            result["identity"] = "foreign"
+    result["verified"] = verified
+    result["healthy"] = verified
     result["proxy_down"] = owner is None
-    result["ok"] = owner is not None
+    result["ok"] = verified
     if owner is None:
         result["output"] = (f"detached replay PID {spawn.get('pid')} did not "
                             f"bind :{PROXY_PORT} within {wait:g}s "
                             f"(replay bind deadline exceeded; "
                             f"log: {spawn.get('log')})")
-    else:
+    elif verified:
         result["output"] = (f"detached replay PID {spawn.get('pid')} is "
                             f"listening on :{PROXY_PORT} (owner PID {owner})")
+    else:
+        result["output"] = (
+            f"detached replay PID {spawn.get('pid')} is NOT PROVEN to own "
+            f":{PROXY_PORT} — the port owner PID {owner} ({owner_cmd!r}) has "
+            "a parent chain that does not reach the replay child, so the "
+            "replay is not verified (the orphan posture: a foreign listener "
+            "is never trusted)")
     return result
 
 
@@ -4886,6 +4915,16 @@ def check_proxy(pause_directory=None):
     # alarm path instead (the bounded half of t_e2f9a9ad review).
     capped = False
     attempted = False
+    # AUDIT-proxy-watchdog F3: a SCOPED, HANDLED drift-repair tick is neither
+    # a relaunch attempt nor a failure — the gateway is not restarted and the
+    # row says ok. It must not feed relaunch_streak, whose only jobs are to
+    # bound the detached-REPLAY loop, arm escalation, and raise the stall
+    # alarm ("Consecutive FAILED RELAUNCH attempts", :1873-1879). Before this
+    # flag a drift episode riding its per-unit cooldown pushed the GLOBAL
+    # streak to the cap with `not ok` never true, and the NEXT genuine
+    # dead-:4000 tick was replay_capped from its very first attempt — the
+    # watchdog paging instead of replaying.
+    scoped_handled = False
     replay = None
     replay_issued_at = None
     # A CONFIRMED DEAD PROXY DOES NOT WAIT OUT A COOLDOWN. The 300 s window
@@ -4954,12 +4993,26 @@ def check_proxy(pause_directory=None):
             replay_argv = list(inflight.get("argv") or [])
             replay_pid = inflight.get("pid")
             owner, owner_cmd = _proxy_listener()
-            verified = owner is not None
+            # IDENTITY, NOT PRESENCE (AUDIT-proxy-watchdog F2 — the same law
+            # as the replay branch, this tick's other half): the invariant at
+            # :4534-4535 is "observing THE RECORDED CHILD on the port is
+            # recovery". A foreign PID that binds :4000 during the replay
+            # window used to resolve this row verified AND print a line
+            # attributing another process's socket to the replay child. One
+            # walk, same tri-state as every other identity verdict.
+            verified = False
+            identity = None
+            if owner is not None:
+                ours, _depth = _pid_ancestry_walk(owner, replay_pid)
+                verified = ours is True
+                identity = ("verified" if verified else
+                            "unverified" if ours is None else "foreign")
             replay = {
                 "ok": verified, "healthy": verified, "verified": verified,
-                "proxy_down": not verified, "argv": replay_argv,
+                "proxy_down": owner is None, "argv": replay_argv,
                 "port_owner": owner, "spawn_pid": replay_pid,
-                "log": inflight.get("log"), "output": ""}
+                "log": inflight.get("log"), "output": "",
+                "identity": identity}
             r = replay
             if verified:
                 replay["output"] = (
@@ -4967,6 +5020,16 @@ def check_proxy(pause_directory=None):
                     f":{PROXY_PORT} (owner PID {owner})")
                 message = (f"replay PID {replay_pid} now listening on "
                            f":{PROXY_PORT} — verified without another spawn")
+            elif owner is not None:
+                replay["output"] = (
+                    f"in-flight replay PID {replay_pid} does NOT own "
+                    f":{PROXY_PORT} — the port owner PID {owner} "
+                    f"({owner_cmd!r}) has a parent chain that does not reach "
+                    "the replay child, so this tick verifies nothing and "
+                    "spawns nothing (no second proxy over a foreign socket)")
+                message = ("in-flight replay NOT verified — a port owner "
+                           f"{identity} against the recorded child "
+                           f"{replay_pid}; observing only, no second spawn")
             else:
                 replay["output"] = (
                     f"in-flight replay PID {replay_pid} still has not bound "
@@ -5160,6 +5223,7 @@ def check_proxy(pause_directory=None):
                         if dead_only_drift:
                             handled, why = _repair_drifted_backends(dead_hp)
                             if handled:
+                                scoped_handled = True
                                 log(f"repairing proxy backend drift on :{PROXY_PORT}"
                                     f" — SCOPED to the drifted backend(s), the "
                                     f"gateway is NOT restarted: {why}", "WARN")
@@ -5368,6 +5432,13 @@ def check_proxy(pause_directory=None):
     # keeps its escalation armament (the pin in test_proxy_repair_pid_identity).
     if r.get("verified") and ok:
         new_streak = 0
+    elif scoped_handled:
+        # F3 (design call made here, minimal half): a handled scoped tick
+        # leaves the GLOBAL streak EXACTLY as it found it — not incremented
+        # (it is not a failed relaunch), not cleared (the gateway was never
+        # proven restored, so a prior replay failure keeps its escalation
+        # armament, the same honesty as the suppressed/deferred carry rule).
+        new_streak = prev_streak
     else:
         new_streak = prev_streak + (1 if attempted else 0)
     # REPAIR NEVER LEAVES :4000 DOWN (t_90958eb8, fix 2). `proxy_down` is the

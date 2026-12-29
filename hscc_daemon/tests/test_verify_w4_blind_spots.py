@@ -198,6 +198,21 @@ class TestCheckProxyWatchdog:
         assert r["ok"] is False
         assert "nothing listening on :4000" in r["detail"]
 
+    def test_next_step_names_where_the_replay_log_ACTUALLY_lives(
+            self, monkeypatch):
+        """AUDIT-proxy-watchdog F4: the replay log's writer is
+        health._proxy_spawn_detached -> STATE_DIR/proxy-replay.log
+        (~/.hscc/state/...), but this row's next_step named ~/.hscc/logs/...
+        — a path measured NOT to exist — so an operator following it mid-
+        :4000-outage was sent to a nonexistent file."""
+        monkeypatch.setattr("hscc_daemon.verify._intentional_window_verdict",
+                            lambda: None, raising=False)
+        monkeypatch.setattr("hscc_daemon.verify._stay_down_probe_verdict",
+                            lambda w: None, raising=False)
+        r = self._run({"relaunch_streak": 0}, False)
+        assert "~/.hscc/state/proxy-replay.log" in r["next_step"]
+        assert "~/.hscc/logs/proxy-replay.log" not in r["next_step"]
+
     def test_garbage_streak_reads_as_at_cap(self, monkeypatch):
         monkeypatch.setattr("hscc_daemon.verify._intentional_window_verdict",
                             lambda: None, raising=False)

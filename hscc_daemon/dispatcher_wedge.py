@@ -926,10 +926,19 @@ def evaluate_stall_tick(capture, detector_state, now, hold_info=None):
     worker actually got spawned (dispatcher is working).
     """
     stall_ticks = detector_state.get("stall_ticks", 0)
-    was_declared = detector_state.get("declared", False)
+    was_declared = detector_state.setdefault("declared", False)
     last_running = detector_state.get("last_running_total")
 
-    roomy = bool(capture.get("roomy_spawnable"))
+    roomy = bool(capture.get("roomy_spawnable")) and not capture.get("errors")
+    # A per-board READ ERROR makes the fleet's running total UNKNOWN — the
+    # errored board's tasks silently left the sum, and hermes enforces
+    # max_in_progress FLEET-wide (A1). Judging such a tick roomy asserts
+    # "the fleet has free slots" from missing data and declares a false
+    # GENUINE STALL while the fleet is (possibly) legitimately at capacity.
+    # An unknowable tick is never roomy: it does not count toward the
+    # streak and it CLEARS a declared stall, matching the wholesale-
+    # unreachable fail-SAFE posture above (AUDIT t_ceda8908 F1). The errors
+    # still ride the capture into the stream — named, never swallowed.
     spawned = False
     if last_running is not None:
         spawned = capture.get("total_running", 0) > last_running
