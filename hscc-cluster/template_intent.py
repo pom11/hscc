@@ -493,6 +493,75 @@ class ResolvedPlan:
         return u
 
 
+# ── per-node GPU reservation-fraction cap (docs/design/media-serving.md §5) ──
+
+# §5 rule 1 / §8 Q6 ruling: free co-tenancy is legal and the ONE hard
+# placement rule that replaces exclusivity is the per-node sum of declared
+# gpu_memory_utilization staying <= 0.8. 0.8 is the operator's bound, not a
+# warning threshold (t_eb231482 ruling 2): exceeding it fails resolve(), it
+# does not annotate.
+PER_NODE_FRACTION_SUM_MAX = 0.8
+
+# 0.25 + 0.55 is 0.8000000000000002 in binary floats; an author who states an
+# exactly-0.8 budget (the templates/README co-location example, the
+# 4node-colocated-dual 0.4 + 0.4 pair) must not lose to representation noise.
+# No authoring value ever sits between +0.8 and +0.8 + 1e-9.
+_FRACTION_SUM_EPS = 1e-9
+
+
+def _fraction_unit_label(unit: "ResolvedUnit") -> str:
+    """Unit identity inside fraction-sum errors: family name for a worker,
+    role for the orchestrator, plus the served model — enough to find the
+    offending row in the template without re-reading every recipe path."""
+    return f"{unit.family or unit.role}:{unit.model}"
+
+
+def check_node_fraction_sums(plan: "ResolvedPlan") -> None:
+    """Hard-fail when units sharing a node declare more than 0.8 together.
+
+    Semantics this pins (docs/design/media-serving.md §5, t_e44b9e68):
+
+    * A unit credits its fraction to EVERY node of its span — a tp=2 unit at
+      0.70 reserves 0.70 on each of the two cards, matching how ``--gpu-mem``
+      reaches the engine per GPU.
+    * A unit with NO declared fraction contributes nothing: None means the
+      recipe's own default wins, and a number never stated cannot be summed.
+      (Templates that rely on recipe defaults keep resolving byte-identically;
+      this is the same "declared intent only" posture as every other check in
+      resolve().)
+    * A unit ALONE on its node is not bound: the rule is about units that
+      share a card, and 0.85 to 0.9 for a single model is a normal setting
+      that keeps working after an upgrade.
+    * Cross-family and cross-role co-tenancy is NOT the problem being caught —
+      a node holding image 0.25 + chat 0.55 is legal (§8 Q6). Only the SUM
+      over the declared fractions binds.
+
+    The error names the node, the summed total, the cap, and every
+    contributing unit (``family:``-prefixed), so an operator can fix the
+    template row without a debugger: the whole point of t_e44b9e68 over a
+    silent pass.
+    """
+    per_node: Dict[str, List["ResolvedUnit"]] = {}
+    for u in plan.all_units:
+        if u.gpu_memory_utilization is None:
+            continue
+        for node_ip in u.nodes:
+            per_node.setdefault(node_ip, []).append(u)
+    for node_ip in sorted(per_node):
+        contribs = per_node[node_ip]
+        if len(contribs) < 2:
+            continue
+        total = sum(u.gpu_memory_utilization for u in contribs)
+        if total > PER_NODE_FRACTION_SUM_MAX + _FRACTION_SUM_EPS:
+            detail = ", ".join(
+                f"{_fraction_unit_label(u)}={u.gpu_memory_utilization:g}"
+                for u in contribs)
+            raise TemplateIntentError(
+                f"node {node_ip}: gpu_memory_utilization sum {total:.2f} "
+                f"exceeds the {PER_NODE_FRACTION_SUM_MAX:g} per-node cap "
+                f"(docs/design/media-serving.md §5 rule 1): {detail}")
+
+
 def _select_workers(spec: Union[str, int], pool: List[str]) -> List[str]:
     """Map workers: all|N|remaining onto the available worker-ip pool."""
     if spec == "all":
@@ -744,6 +813,15 @@ def resolve(tpl: ClusterTemplate, topology: Any, *, _coster=None,
                         families=resolved_families,
                         uniform_pool=tpl.uniform_pool,
                         endpoints=getattr(tpl, "endpoints", None))
+
+    # t_e44b9e68: the documented 0.8 per-node fraction-sum bound, enforced.
+    # It runs ONLY here — after every placement the fam_pool double-provision
+    # guard and the VRAM checks above have already permitted (binding ruling,
+    # DECISION-t_eb231482: that guard may never be weakened or reordered; the
+    # 'no available worker nodes' failure class must stay the first word on an
+    # occupied fleet). media-serving.md §8 Q6: co-tenancy itself stays legal —
+    # the fractions, not family exclusivity, are what bound a node.
+    check_node_fraction_sums(plan)
 
     if tpl.uniform_pool:
         # DISTINCT port per unit, assigned here rather than in the three
