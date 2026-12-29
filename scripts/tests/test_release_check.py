@@ -225,3 +225,48 @@ def test_sandbox_registry_lands_on_the_product_default(tmp_path, monkeypatch):
     assert sb.env["HSCC_REGISTRY"] == str(sb.registry)
     # Nothing was left at the OLD, never-read spelling.
     assert not (sb.home / "flightdeck").exists()
+
+
+def test_sandbox_checkout_ships_the_hermes_cli_the_product_imports(tmp_path,
+                                                                  monkeypatch):
+    """The other half of the same class of bug, measured on the v2.24.0
+    artifact: EVERY row that installs the current tag died in its first
+    bootstrap with
+
+        HermesSyncError: could not import hermes_cli.projects_db from
+        <sandbox>/.hermes/hermes-agent: No module named 'hermes_cli'
+
+    because 2.24.0 fabricated a checkout of README.md + venv, while
+    flightdeck.core.hermes_sync._load_projects_db puts HERMES_AGENT_PATH on
+    sys.path and imports hermes_cli — a path the doctor's nested-sync row
+    walks DURING install. Rows 1-3 stayed green only because they install a
+    PRIOR tag, whose doctor has no such row. A real Hermes checkout always
+    ships hermes_cli, so the row's fabrication was incomplete.
+
+    This pins the stand-in to the five public calls hermes_sync actually
+    makes (grep of the released core/hermes_sync.py: connect,
+    find_by_primary_path, set_project_agents, create_project,
+    profiles.profile_exists), so it can never rot into a package that imports
+    but cannot answer."""
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    monkeypatch.setattr(release_check, "SHEBANG_LIMIT", 10_000)
+    workdir = tmp_path / "sb"
+    workdir.mkdir()
+    sb = release_check.make_sandbox(workdir, "t", venv, with_gh=False)
+    pkg = sb.hermes / "hermes-agent" / "hermes_cli"
+    assert (pkg / "__init__.py").is_file()
+
+    def _surface(name):
+        src = (pkg / name).read_text(encoding="utf-8")
+        ns = {}
+        exec(compile(src, name, "exec"), ns)   # fixture source: stdlib only
+        return ns
+
+    db = _surface("projects_db.py")
+    for fn in ("connect", "find_by_primary_path", "set_project_agents",
+               "create_project"):
+        assert callable(db.get(fn)), f"hermes_cli.projects_db.{fn} missing"
+    profiles = _surface("profiles.py")
+    assert callable(profiles.get("profile_exists")), \
+        "hermes_cli.profile_exists missing"

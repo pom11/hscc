@@ -402,6 +402,19 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
 
     registry = home / ".flightdeck" / "registry.yaml"
     registry.write_text(FAKE_REGISTRY.format(home=home), encoding="utf-8")
+    # A fabricated Hermes checkout must ship the one Hermes module the
+    # RELEASED code imports. MEASURED on the v2.24.0 artifact (the 12-row
+    # run): every row that installs the CURRENT tag died in its first
+    # bootstrap with
+    #   HermesSyncError: could not import hermes_cli.projects_db from
+    #     <sandbox>/.hermes/hermes-agent: No module named 'hermes_cli'
+    # — flightdeck.core.hermes_sync._load_projects_db puts HERMES_AGENT_PATH on
+    # sys.path and imports hermes_cli, and the doctor's nested-sync row calls
+    # it during install. Rows 1-3 passed only because they install a PRIOR
+    # tag, whose doctor has no such row. A real Hermes checkout always ships
+    # hermes_cli, so its absence is a gap in this fabrication, not a product
+    # state; the stand-in is the same one row 8 already needed.
+    _plant_fake_hermes_cli(hermes / "hermes-agent")
 
     env = {
         "HOME": str(home),
@@ -1018,15 +1031,8 @@ def row_7(ctx):
     # _pinned_tag's file read. The artifact root is the argument's contract
     # (row 6 passes it correctly).
     _fake_hermes_checkout(agent, "local", art)   # at pin + a commit
-    # The fabricated checkout must carry the one Hermes module the RELEASED
-    # code actually imports. MEASURED (row 7 on v2.24.0, baseline install
-    # rc=1): the install reaches flightdeck.core.hermes_sync._load_projects_db,
-    # which does `from hermes_cli import projects_db` off HERMES_AGENT_PATH —
-    # and a real Hermes checkout always ships hermes_cli, so an absent one is
-    # a fabrication gap, not a product state. Without it the row dies in its
-    # FIRST bootstrap with ModuleNotFoundError: No module named 'hermes_cli'
-    # and never gets near the patch warning or the lock report it asserts on.
-    _plant_fake_hermes_cli(sb)
+    # (make_sandbox already gave this checkout its hermes_cli stand-in — the
+    # released install needs it; see the note there.)
     # Real patches against a fabricated upstream: they cannot apply —
     # exactly the user state the row names.
     boot = art / BOOTSTRAP_REL
@@ -1178,8 +1184,16 @@ def create_project(db, name, folders, primary_path, agents, profile=None):
 '''
 
 
-def _plant_fake_hermes_cli(sb: Sandbox):
-    pkg = sb.hermes / "hermes-agent" / "hermes_cli"
+def _plant_fake_hermes_cli(agent: Path):
+    """Stand in for the `hermes_cli` package a real Hermes checkout ships.
+
+    Called from make_sandbox, so EVERY row's checkout carries it — the
+    released flightdeck.core.hermes_sync imports it off HERMES_AGENT_PATH and
+    the doctor's nested-sync row reaches it during install. Fixture-only:
+    implements exactly the five public calls hermes_sync makes, over one JSON
+    file inside the sandbox; never shipped, never a product module.
+    """
+    pkg = agent / "hermes_cli"
     pkg.mkdir(parents=True, exist_ok=True)
     for name, src in (("__init__.py", _ROW8_PACKAGES_PY),
                       ("profiles.py", _ROW8_PROFILES_PY),
@@ -1219,7 +1233,6 @@ def row_8(ctx):
     ev = []
     art = ctx.artifact("current")
     sb = make_sandbox(ctx.workdir, "r8", ctx.venv)
-    _plant_fake_hermes_cli(sb)
     store = _row8_store(sb)
     foreign = _row8_foreign(sb)
     store.write_text(json.dumps({"projects": [dict(p) for p in foreign]},
