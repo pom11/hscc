@@ -93,16 +93,17 @@ def test_engine_uses_hscc_sparkrun_bin_for_good_case(tmp_path, monkeypatch):
 
 
 def test_engine_missing_binary_reports_error(tmp_path, monkeypatch):
-    """HSCC_SPARKRUN_BIN naming nothing + a PATH without sparkrun (the audit's
-    stripped-PATH repro) -> error result, not 'no running workloads'."""
+    """HSCC_SPARKRUN_BIN naming nothing is PROVEN-absent: the verb errors
+    WITHOUT exec'ing anything (no bare-sparkrun fallback to a production
+    CLI — that fallback was the second half of the finding-12 bug)."""
     missing = str(tmp_path / "no-such-sparkrun")
     assert not os.path.exists(missing)
     monkeypatch.setenv("HSCC_SPARKRUN_BIN", missing)
-    monkeypatch.setenv("PATH", str(tmp_path / "empty-path-dir"))
 
     result = hscc.cmd_cluster_status()
 
     assert result.get("error"), "a missing sparkrun must be an error, not an empty fleet"
+    assert "HSCC_SPARKRUN_BIN" in result["error"]
     assert result.get("success") is False
     assert result["workloads"] == [] and result["total_hosts"] == 0
 

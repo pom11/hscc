@@ -22,6 +22,7 @@ Commands:
 
 import sys
 import json
+import shlex
 import subprocess
 import os
 import argparse
@@ -37,8 +38,85 @@ def cmd_cluster_template():
 
 # ── Constants ─────────────────────────────────────────────────────────────
 
-SPARKRUN = "sparkrun"
+SPARKRUN = "sparkrun"  # logical name / last-resort fallback — never exec argv[0] directly; use _sparkrun_argv()
 CLUSTER_JSON = os.path.expanduser("~/.hscc/cluster.json")
+
+
+def _load_daemon_sparkrun_bin():
+    """Import the daemon's ``sparkrun_bin`` module (hscc_daemon/sparkrun_bin.py).
+
+    Sibling-plugin import, the exact rule of :func:`_load_daemon_serving`:
+    try ``hscc_daemon`` as an importable package first (the unified CLI has
+    it on ``sys.path`` when it drives this engine as a library), then add
+    the repo root for the standalone ``hscc-cluster`` entry. Returns the
+    module, or None when the daemon plugin is not deployed next to this one.
+    """
+    try:
+        from hscc_daemon import sparkrun_bin
+        return sparkrun_bin
+    except Exception:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        try:
+            from hscc_daemon import sparkrun_bin
+            return sparkrun_bin
+        except Exception:
+            return None
+
+
+def _sparkrun_argv(*args):
+    """Build a sparkrun argv whose argv[0] is resolvable right now.
+
+    Finding 12 (card t_90f3e980): this engine shipped the literal
+    ``["sparkrun", ...]`` everywhere while the daemon had long since moved to
+    ``hscc_daemon/sparkrun_bin.py`` — so an operator's ``HSCC_SPARKRUN_BIN``
+    override and a service-managed PATH that omits ``~/.local/bin`` were both
+    silently ignored here: a "neutralizing" override still got production
+    sparkrun. One resolver, both surfaces — the daemon's. When the daemon
+    plugin cannot be imported, or resolution finds nothing, the bare name is
+    kept and the subprocess fails the same loud ``[Errno 2]`` way it does
+    today (never a silent no-op).
+
+    Verbs that must answer with a dict (not raise) use
+    :func:`_sparkrun_argv_or_error` instead — it short-circuits the
+    resolvably-absent case to an error payload WITHOUT exec'ing anything,
+    which is the other half of the override law: ``HSCC_SPARKRUN_BIN`` set
+    but unusable means sparkrun is ABSENT, never "fall back to PATH and get
+    production sparkrun".
+    """
+    mod = _load_daemon_sparkrun_bin()
+    if mod is None:
+        return [SPARKRUN, *args]
+    return mod.argv(*args)
+
+
+def _sparkrun_argv_or_error(*args):
+    """``(argv, None)`` when sparkrun resolves, ``(None, error_dict)`` when
+    the resolver can PROVE it is absent — no exec attempted either way.
+
+    The error dict carries run_cmd's failure keys (``success`` False,
+    ``returncode`` None, ``error`` text), so every caller-side rule — the
+    renderers' ``error`` key, the API's ``_is_error_dict`` — rules it exactly
+    like a failed subprocess. When the daemon plugin is not importable
+    (standalone deploy of this plugin alone) the resolver cannot judge
+    absence, so the bare-name argv passes through and exec fails loudly as
+    before.
+    """
+    mod = _load_daemon_sparkrun_bin()
+    if mod is None:
+        return [SPARKRUN, *args], None
+    cli = mod.sparkrun_cli()
+    if cli is None:
+        return None, {
+            "success": False,
+            "returncode": None,
+            "error": ("sparkrun not found — no CLI on PATH or at a known "
+                      "install location"
+                      + (" (HSCC_SPARKRUN_BIN names an unusable path: "
+                         + os.environ.get("HSCC_SPARKRUN_BIN", "") + ")")),
+        }
+    return mod.argv(*args), None
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
@@ -111,7 +189,29 @@ def _job_host_ip(stripped):
 
 def cmd_cluster_status():
     """Show running workloads and idle hosts on the DGX Spark cluster."""
-    result = run_cmd([SPARKRUN, "status"], timeout=15)
+    argv, absent = _sparkrun_argv_or_error("status")
+    result = run_cmd(argv, timeout=15) if absent is None else absent
+    if not result.get("success"):
+        # Finding 4 (card t_90f3e980). This used to read ONLY ``output`` and
+        # parse it — a failed or missing sparkrun yielded an empty parse, and
+        # the operator got "no running workloads" with exit 0: the one verb
+        # they actually run was the lying one, while jobs/monitor were honest.
+        # The failure case may only ADD keys (the apps and
+        # hscc-api/routes_cluster.py decode the success shape; the API's
+        # ``_is_error_dict`` promotes an ``error`` payload to its failure
+        # envelope); every renderer already turns an ``error`` key into a red
+        # panel + rc 1.
+        rc = result.get("returncode")
+        return {
+            "error": result.get("error")
+            or (f"sparkrun exited {rc}" if rc is not None else "sparkrun failed"),
+            "success": False,
+            "returncode": rc,
+            "workloads": [],
+            "idle_hosts": [],
+            "total_hosts": 0,
+            "raw_output": result.get("output", ""),
+        }
     output = result.get("output", "")
     
     workloads = []
@@ -203,8 +303,10 @@ def cmd_cluster_status():
 
 def cmd_hosts():
     """List all cluster hosts, saved clusters, and live status."""
-    cluster_list = run_cmd([SPARKRUN, "cluster", "list"])
-    status = run_cmd([SPARKRUN, "status"])
+    argv, absent = _sparkrun_argv_or_error("cluster", "list")
+    cluster_list = run_cmd(argv) if absent is None else absent
+    argv, absent = _sparkrun_argv_or_error("status")
+    status = run_cmd(argv) if absent is None else absent
 
     hosts = []
     cluster_data = read_json_file(CLUSTER_JSON)
@@ -235,18 +337,41 @@ def cmd_hosts():
                 "ssh_user": nas.get("sshUser"),
             })
 
-    return {
+    out = {
         "saved_clusters": cluster_list,
         "live_status": status,
         "hosts": hosts,
     }
+    # Finding 13 (card t_90f3e980). This verb used to exit 0 with BOTH sparkrun
+    # reads failed — the raw failed run_cmd dicts printed green, so "nothing
+    # collected" was indistinguishable from a healthy listing for automation.
+    # A total failure (neither read succeeded) is marked with an ``error`` key
+    # — the one key every surface here already rules on: the unified renderer
+    # (cluster_render.render_hosts) and the standalone ``_emit_result`` both
+    # print an error panel + rc 1, and the API's ``_is_error_dict`` promotes it
+    # to the degraded envelope. The hosts from cluster.json stay in the payload
+    # (additive only); a PARTIAL failure (one read good) stays green — one
+    # honest source still answered.
+    if not cluster_list.get("success") and not status.get("success"):
+        reasons = [d.get("error") or f"sparkrun exited {d.get('returncode')}"
+                   for d in (cluster_list, status)]
+        out["error"] = "both sparkrun reads failed: " + "; ".join(
+            str(r) for r in reasons)
+    return out
 
 
 def cmd_monitor():
     """Single snapshot of CPU/RAM/GPU metrics across all nodes."""
     try:
+        # Shell=True string: shlex-quote every token of the RESOLVED argv so
+        # an override path with spaces stays one token.
+        argv, absent = _sparkrun_argv_or_error("cluster", "monitor",
+                                              "--simple", "--json")
+        if absent is not None:
+            return {"success": False, "error": absent["error"]}
+        shell_cmd = "timeout 3 " + " ".join(shlex.quote(t) for t in argv)
         result = subprocess.run(
-            "timeout 3 " + SPARKRUN + " cluster monitor --simple --json",
+            shell_cmd,
             shell=True, capture_output=True, text=True, timeout=10
         )
         output = result.stdout.strip()
@@ -265,7 +390,8 @@ def cmd_monitor():
 
 def cmd_jobs():
     """List all sparkrun jobs currently running on the cluster."""
-    return run_cmd([SPARKRUN, "cluster", "status"])
+    argv, absent = _sparkrun_argv_or_error("cluster", "status")
+    return run_cmd(argv) if absent is None else absent
 
 
 def cmd_stop(container_id):
@@ -290,7 +416,10 @@ def cmd_stop(container_id):
             "usage": "hscc cluster stop <container-id> "
                      "(ids: hscc cluster status)",
         }
-    return run_cmd([SPARKRUN, "stop", cid], timeout=30)
+    argv, absent = _sparkrun_argv_or_error("stop", cid)
+    if absent is not None:
+        return absent
+    return run_cmd(argv, timeout=30)
 
 
 def _load_daemon_serving():
@@ -1019,8 +1148,10 @@ def cmd_cluster_up(dry_run=False, nodes=None):
 def cmd_info():
     """Show detailed cluster configuration."""
     cluster_data = read_json_file(CLUSTER_JSON)
-    cluster_list = run_cmd([SPARKRUN, "cluster", "list"])
-    default_cluster = run_cmd([SPARKRUN, "cluster", "show", "hscc"])
+    argv, absent = _sparkrun_argv_or_error("cluster", "list")
+    cluster_list = run_cmd(argv) if absent is None else absent
+    argv, absent = _sparkrun_argv_or_error("cluster", "show", "hscc")
+    default_cluster = run_cmd(argv) if absent is None else absent
 
     cluster_files = {}
     clusters_dir = os.path.expanduser("~/.config/sparkrun/clusters")
@@ -1250,7 +1381,7 @@ COMMANDS = {
 
 # ── Themed human rendering (back-compat standalone entry) ─────────────────
 
-def _emit_result(cmd: str, result, as_json: bool = False) -> None:
+def _emit_result(cmd: str, result, as_json: bool = False) -> int:
     """Render a command result the way the standalone ``hscc-cluster`` entry.
 
     When ``as_json`` is set (machine path — ``--json`` flag) the result is
@@ -1258,10 +1389,16 @@ def _emit_result(cmd: str, result, as_json: bool = False) -> None:
     iOS console parse it). Otherwise a themed human view is rendered through the
     shared ``_theme`` layer (guard: when ``hscc_daemon.cli_theme`` is absent the
     ``_theme`` helper falls back to a plain Console, so output stays plain).
+
+    Returns the process exit code (finding 13, card t_90f3e980): a result
+    carrying a non-empty ``error`` key is a failed command — the same contract
+    the unified CLI's renderers and ``hscc_daemon.hscc._emit`` already apply.
+    This entry used to print the failure and exit 0 regardless.
     """
     if as_json:
         print(json.dumps(result, indent=2, default=str))
-        return
+        return 1 if (isinstance(result, dict)
+                     and result.get("error")) else 0
     console = _theme.make_console()
     emit_err = getattr(result, "error", None) if isinstance(result, dict) else None
     if emit_err is not None:
@@ -1270,9 +1407,14 @@ def _emit_result(cmd: str, result, as_json: bool = False) -> None:
         if usage:
             body = f"{body}\n\nusage: {_theme.escape(str(usage))}"
         console.print(_theme.status_panel(body, status="error", title=cmd))
-    else:
-        lines = _human_lines(cmd, result)
-        console.print(_theme.panel(cmd, "\n".join(lines)))
+        # NON-EMPTY error => rc 1, matching the ``_fleet_op_verdict``
+        # doctrine: ``_run_or_print`` always sets ``error`` (captured stderr,
+        # ``""`` when clean), and an empty string has never meant "error".
+        # The panel above keeps its pre-existing rendering rule unchanged.
+        return 1 if emit_err else 0
+    lines = _human_lines(cmd, result)
+    console.print(_theme.panel(cmd, "\n".join(lines)))
+    return 0
 
 
 def _human_lines(cmd: str, result) -> list:
@@ -1472,7 +1614,11 @@ Commands:
         else:
             result = fn()
 
-        _emit_result(cmd, result, as_json=as_json)
+        # Finding 13 (card t_90f3e980): the failure verdict must reach the
+        # exit code — this entry used to print the error panel and exit 0.
+        sys.exit(_emit_result(cmd, result, as_json=as_json))
+    except SystemExit:
+        raise
     except Exception as e:
         # Exception path: the machine ``--json`` contract is a raw error JSON
         # dump; otherwise a themed error panel (non-TTY stays plain).
