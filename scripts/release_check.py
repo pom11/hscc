@@ -1568,7 +1568,29 @@ def build_parser():
                          "past the 127-byte shebang limit, where uv writes a "
                          "trampoline the released installer refuses — see "
                          "SHEBANG_LIMIT.")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the run's folder also when every row passed "
+                         "(default: a green run removes it, any other result "
+                         "keeps it and prints where it is)")
     return ap
+
+
+def clean_up(ctx, results, keep=False) -> bool:
+    """Remove the folder THIS run made (``ctx.tmp``, fresh from mkdtemp).
+
+    Only after a run where every row passed: a red or skipped row needs its
+    sandbox to be looked at. A cache given with ``--cache`` lies outside this
+    folder and stays. Returns True when the folder is gone.
+    """
+    if keep or not results or any(r.verdict != "PASS" for r in results):
+        print(f"kept for a look: {ctx.tmp} (about 1 GB, remove it by hand)")
+        return False
+    shutil.rmtree(ctx.tmp, ignore_errors=True)
+    if ctx.tmp.exists():
+        print(f"could not remove all of {ctx.tmp}, remove it by hand")
+        return False
+    print(f"removed the run's folder {ctx.tmp}")
+    return True
 
 
 def main(argv=None):
@@ -1596,7 +1618,9 @@ def main(argv=None):
         for r in rows:
             results.append(RowResult(r, ROWS[r].name, "SKIP",
                                      [f"fabricated venv unavailable: {exc}"]))
-        return report(results, args)
+        rc = report(results, args)
+        clean_up(ctx, results, args.keep)
+        return rc
 
     for r in rows:
         fn = ROWS[r]
@@ -1612,7 +1636,9 @@ def main(argv=None):
         for line in evidence:
             print(f"  {line}", flush=True)
         print(f"  -> {verdict} ({res.duration:.0f}s)", flush=True)
-    return report(results, args)
+    rc = report(results, args)
+    clean_up(ctx, results, args.keep)
+    return rc
 
 
 def report(results, args):
