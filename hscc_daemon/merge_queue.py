@@ -4692,7 +4692,27 @@ def _expiry_body(project, pr, base, info, entry, age_s, budget_s):
 
     Same shape as the hand-back body — the fact first, the queue's own effort
     next, the action last — but the action here is one command, not a rebase.
+
+    A DRAFT gets its own story (AUDIT-merge-queue F2): the ordinary one below
+    asserts "its checks never went green" and prescribes a re-add, and both are
+    false for a draft — ``_pr_ready`` refuses drafts, so a draft's checks are
+    never scheduled and a re-added draft re-enters the wait list only to
+    re-expire on the same budget.
     """
+    if info.get("isDraft"):
+        return (
+            f"Merge queue: dropped from the merge queue after "
+            f"{_age_span(age_s)} waiting.\n\n"
+            f"This PR is a DRAFT — the queue does not gate or land a draft, "
+            f"so this entry was never waited on for a check result. It "
+            f"entered the queue at {entry.get('enqueued_at')} and outlived "
+            f"this project's {_age_span(budget_s)} wait-list budget. It is "
+            f"OUT of the queue now: the queue will not re-add it and will "
+            f"not gate it.\n\n"
+            "Nothing here says the code is wrong. A reviewer readies a PR, "
+            "the queue never does — once this one is out of draft it can be "
+            "queued again; re-adding it as a draft would just re-enter the "
+            "wait list and re-expire on the same budget.\n")
     checks = _failing_check_names(info)
     failed = f"\nStill red: {', '.join(checks)}\n" if checks else ""
     if entry.get("handed_back_main_sha"):
@@ -5765,11 +5785,17 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
                                               runner=gh_runner)
     if not guard_ok:
         if final_info is None:
+            # AUDIT-merge-queue F1: the lag sha is THIS function's parameter,
+            # not an entry field. The direct caller (`process_entry` after the
+            # push) passes a FIFO entry that never has the field, so reading it
+            # off `entry` dropped the one value `_pushed_head_read_state` needs
+            # to call a lagging re-read "stale" — a held claim then false-
+            # released as a foreign push. On the resume path the entry IS the
+            # claim, where the parameter already carries the same value.
             _hold_ci_pending(state_path, project, entry, head_sha=head_sha,
                              base=base, since=ci_since or _now_iso(),
                              log=log,
-                             pre_push_sha=str(entry.get("pre_push_sha")
-                                              or ""))
+                             pre_push_sha=pre_push_sha)
             log(f"merge-queue {project}: PR #{pr} draft state unreadable at "
                 "the merge step; merge withheld — holding the claim", "WARN")
             return {"pr": pr, "result": CI_PENDING_STAGE,
