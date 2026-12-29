@@ -372,6 +372,7 @@ def cmd_stop():
     console.print(f"Stopping hscc_daemon (PID {pid})...")
     log("Daemon stop requested")
 
+    rc = 0
     try:
         os.kill(pid, signal.SIGTERM)
         for i in range(10):
@@ -399,7 +400,7 @@ def cmd_stop():
         rc = 1
     finally:
         write_stopped()
-    return locals().get("rc", 0)
+    return rc
 
 
 # Streams shown in `hscc status`, in a stable order. Only streams with state on
