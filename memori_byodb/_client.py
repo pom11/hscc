@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,8 +51,6 @@ class MemoriBYODBClient:
     extraction instead of the Memori cloud API.
     """
 
-    SYNC_JOIN_TIMEOUT_SECS: int = 30
-
     def __init__(
         self,
         *,
@@ -72,7 +69,6 @@ class MemoriBYODBClient:
         # if you want the memory DB shared across machines.
         self.db_path = db_path or os.environ.get("HSCC_MEMORI_DB_PATH") or str(
             Path.home() / ".hermes" / "memori_byodb.db")
-        self._sync_thread: threading.Thread | None = None
         self._last_user_content: str = ""
         self._last_assistant_content: str = ""
         self._last_session_id: str = ""
@@ -276,6 +272,7 @@ class MemoriBYODBClient:
     def curation_compact(self, params: dict[str, Any]) -> dict[str, Any]:
         from . import curation
 
+        after_id = params.get("after_id")
         return curation.compact_facts(
             self.db_path,
             threshold=float(
@@ -285,6 +282,7 @@ class MemoriBYODBClient:
             apply=bool(params.get("apply")),
             keep=params.get("keep", "newest"),
             max_facts=int(params.get("max_facts", curation.MAX_PAIRWISE_FACTS)),
+            after_id=None if after_id is None else int(after_id),
         )
 
     def shutdown(self) -> None:
