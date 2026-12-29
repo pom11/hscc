@@ -125,9 +125,11 @@ def _point_profile_db_at(monkeypatch, state_path: Path):
 def clean_state():
     reset_stores()
     gd.reset_backfill_state()
-    yield
+    gd.reset_tail_state()   # F3 fix (t_dc2cb205): backfill now reads the
+    yield                   # shared tail watermark — it must be reset too
     reset_stores()
     gd.reset_backfill_state()
+    gd.reset_tail_state()
 
 
 def _known_history():
@@ -245,9 +247,11 @@ def test_backfill_is_idempotent_same_session_same_highwater(tmp_path,
 
 def test_backfill_reruns_when_store_advanced(tmp_path, monkeypatch, hs_state):
     """A reconnect AFTER the store advanced (new live frames since the last
-    backfill) is NOT the unchanged-high-water skip — it reruns and appends the
-    full history. (This is the retry pathway; in production a reconnect usually
-    comes with a fresh store, so the realistic no-dup case is the one above.)"""
+    backfill) is NOT the unchanged-high-water skip — it reruns, but (F3 fix,
+    t_dc2cb205) INCREMENTALLY: rows the store already holds are never
+    re-translated. The 2 s tail poller advancing the store is the ordinary
+    case, so the old full-history re-append was a guaranteed duplicate
+    transcript on every such remount."""
     reg = _write_registry(tmp_path, [
         {"name": "hscc", "repo": "/tmp/hscc", "board": "hscc"},
     ])
@@ -264,10 +268,22 @@ def test_backfill_reruns_when_store_advanced(tmp_path, monkeypatch, hs_state):
     get_store("hscc").append(TYPE_MESSAGE, MessagePayload(
         role="assistant", delta="live", done=True))
 
-    # Store high-water no longer matches the recorded backfill point -> reruns.
+    # Store high-water no longer matches the recorded backfill point ->
+    # reruns. LAW (F3): the rerun seeds ONLY rows above the shared
+    # watermark — the seeded 4 are already in the store, so it adds
+    # NOTHING:
     result = backfill_named_session("hscc", registry_path=reg)
-    assert result["backfilled"] == 4
+    assert result["backfilled"] == 0
     assert result.get("skipped") is None
+    # And the store holds each seeded row exactly once, plus the live frame:
+    store = get_store("hscc")
+    deltas = [e["payload"].get("delta") for e in store.history()["events"]
+              if e["type"] == TYPE_MESSAGE]
+    assert sum(d == "live" for d in deltas) == 1
+    for seed in messages:
+        body = seed["content"]
+        if isinstance(body, str):
+            assert sum(d == body for d in deltas) <= 1
 
 
 # --------------------------------------------------------------------------- #
@@ -334,7 +350,8 @@ def test_backfill_read_failure_continues_and_retries_after(tmp_path,
         # backfill's ``get_messages`` read fails (the transient DB lock).
         def resolve_session_by_title(self, title):
             return sid
-        def get_messages(self, session_id):
+        def get_messages(self, session_id, after_id=None, latest=False,
+                         limit=None):
             raise RuntimeError("database is locked")
         def close(self):
             pass

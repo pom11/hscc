@@ -18,7 +18,43 @@ Contract pinned here:
     change is additive only, old clients keep decoding.
 """
 
+import stat
+
+import pytest
+
 import hscc
+
+
+@pytest.fixture(autouse=True)
+def _resolver_resolves_a_fake_sparkrun(tmp_path, monkeypatch):
+    """Point the engine's resolver gate at a fixture-owned fake, so this
+    family is posture-independent (PR #1189 round 1, card t_90f3e980).
+
+    These tests drive ``cmd_cluster_status`` through a patched ``run_cmd``,
+    but the engine now first asks ``_sparkrun_argv_or_error`` whether
+    sparkrun resolves — and on a host WITHOUT a resolvable sparkrun (every
+    CI runner) it answers with the absent-error payload and the patched
+    ``run_cmd`` is never called, so the parser receives the error dict
+    instead of the fixture blob (11 reds, leg hscc-cluster, run
+    52446678646). The fix lives HERE, not in the resolver (the gate is
+    finding 4's whole point): a fake binary under ``tmp_path`` satisfies
+    ``HSCC_SPARKRUN_BIN`` and is never exec'd — ``run_cmd`` stays patched,
+    so the fake only needs to exist and be executable.
+    """
+    fake = tmp_path / "sparkrun"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    monkeypatch.setenv("HSCC_SPARKRUN_BIN", str(fake))
+    # Same fail-soft load the engine itself uses: with the daemon plugin
+    # unimportable the gate passes the bare argv through and the patched
+    # run_cmd answers regardless of posture — nothing to reset either.
+    mod = hscc._load_daemon_sparkrun_bin()
+    if mod is not None:
+        mod.reset_cache()
+    yield
+    if mod is not None:
+        mod.reset_cache()
+
 
 # Real sparkrun capture shape (live_captures/20260927_001306), addresses
 # replaced with RFC 5737 documentation ranges like the rest of the suite.

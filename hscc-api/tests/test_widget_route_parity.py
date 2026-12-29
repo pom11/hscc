@@ -92,7 +92,34 @@ def _request(running, token, path):
     return running.request(token=token, path=path)
 
 
-def test_cluster_status_api_matches_cli(engine, running, token, monkeypatch):
+@pytest.fixture
+def resolved_sparkrun(tmp_path, monkeypatch):
+    """Point the engine's resolver gate at a fixture-owned fake (PR #1189
+    round 1, card t_90f3e980).
+
+    Both cluster parity tests drive the engine through patched
+    ``run_cmd``/``subprocess``, but ``cmd_cluster_status``/``cmd_monitor``
+    first ask ``_sparkrun_argv_or_error`` whether sparkrun resolves — on a
+    host WITHOUT a resolvable sparkrun (every CI runner) that gate answers
+    the absent-error payload and the patch is never reached, so the CLI side
+    returned an error dict / rc where the fixture demanded parsed rows
+    (``assert 0 == 2``, ``assert 503 == 200`` — leg hscc-api, run
+    52446678646). A fake binary named by ``HSCC_SPARKRUN_BIN`` satisfies the
+    resolver and is never exec'd; the gate itself stays intact (finding 4's
+    point). The reset covers the non-override cache branch for siblings.
+    """
+    fake = tmp_path / "sparkrun"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("HSCC_SPARKRUN_BIN", str(fake))
+    from hscc_daemon import sparkrun_bin
+    sparkrun_bin.reset_cache()
+    yield
+    sparkrun_bin.reset_cache()
+
+
+def test_cluster_status_api_matches_cli(engine, running, token, monkeypatch,
+                                        resolved_sparkrun):
     monkeypatch.setattr(
         engine, "run_cmd",
         lambda args, timeout=30, as_json=False: {
@@ -110,7 +137,8 @@ def test_cluster_status_api_matches_cli(engine, running, token, monkeypatch):
         [["192.0.2.10"], ["192.0.2.11"]]
 
 
-def test_cluster_monitor_api_matches_cli(engine, running, token, monkeypatch):
+def test_cluster_monitor_api_matches_cli(engine, running, token, monkeypatch,
+                                         resolved_sparkrun):
     line = json.dumps(MONITOR_FRAME)
     fake_subprocess = types.SimpleNamespace(
         run=lambda *a, **k: types.SimpleNamespace(

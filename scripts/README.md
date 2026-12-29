@@ -389,8 +389,10 @@ dependencies (hermes-agent, sparkrun) current, gated by human review:
 2. **`dep_pr_watcher.py`** (Hermes cron, daily) polls for those PRs and creates
    one idempotent kanban card per PR (`idempotency_key = dep-check-pr-<n>`), so a
    worker verifies the bump end-to-end. Silent when nothing is pending.
-3. A worker upgrades the runtime, re-bootstraps, runs the suites, and reports on
-   the card. The human reviewer merges the PR (bumping the lock) once satisfied.
+3. A worker tests the new version in a separate folder and reports on the card,
+   with the steps for the upgrade. It never upgrades the running system: the card
+   runs inside it. A person does the upgrade in a maintenance window, works
+   through the checklist in the PR, and merges it (bumping the lock).
 
 Install the cluster side (idempotently). It does **not** copy the poller: it
 generates `<$HERMES_HOME>/scripts/hscc-dep-watcher.py`, a stub with this

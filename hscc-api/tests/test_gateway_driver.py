@@ -282,7 +282,8 @@ def test_client_answers_ping_with_pong(socket_pair):
 # --------------------------------------------------------------------------- #
 
 def test_driver_installs_and_removes_relay_hook(monkeypatch):
-    """start() wires routes_ws.relay_user_message; stop() restores the default.
+    """start() registers routes_ws hooks for the driver's OWN project; stop()
+    removes them (t_dc2cb205 F1 registry).
 
     Asserts hook IDENTITY, not a return value. This used to call the default
     hook and assert it returned False — which pinned a no-op as correct and is
@@ -301,19 +302,20 @@ def test_driver_installs_and_removes_relay_hook(monkeypatch):
     monkeypatch.setattr(drv, "_run_events_loop", lambda: None)
     monkeypatch.setattr(drv, "_run_pty_loop", lambda: None)
 
-    assert routes_ws.relay_user_message is routes_ws._default_relay  # default before
-    assert routes_ws.interrupt_user_turn is routes_ws._interrupt_relay  # default before
+    assert routes_ws._relay_hooks.get("hscc") is None       # none before
+    assert routes_ws._interrupt_hooks.get("hscc") is None   # none before
     drv.start()
     try:
-        assert routes_ws.relay_user_message is drv._relay_hook
-        # The hook narrows to the driver's project; other projects fall through.
-        # (Calling send_user_message would hit the fake unconnected socket, so
-        # we assert the hook identity rather than a live call.)
-        assert routes_ws.interrupt_user_turn is drv._interrupt_hook  # t_68432c2d
+        assert routes_ws._relay_hooks["hscc"] is drv._relay_hook
+        # The registry keys the hook to the driver's project — a send for a
+        # DIFFERENT project can never land on this driver (F1). (Calling
+        # send_user_message would hit the fake unconnected socket, so we
+        # assert the hook identity rather than a live call.)
+        assert routes_ws._interrupt_hooks["hscc"] is drv._interrupt_hook  # t_68432c2d
     finally:
         drv.stop()
-    assert routes_ws.relay_user_message is routes_ws._default_relay  # restored
-    assert routes_ws.interrupt_user_turn is routes_ws._interrupt_relay  # restored
+    assert routes_ws._relay_hooks.get("hscc") is None       # removed
+    assert routes_ws._interrupt_hooks.get("hscc") is None   # removed
 
 
 def test_send_user_message_types_into_pty(send_pty):

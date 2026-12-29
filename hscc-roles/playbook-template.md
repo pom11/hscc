@@ -57,6 +57,14 @@ are not, with the tell and the fix.
 
 fill in
 
+## Easy to miss here
+
+What this project has already lost once: a kind of work that got built and
+then not released, documented, permitted or connected. One line each: what was
+missed, and the question that would have caught it. Ask it on every new card.
+
+fill in
+
 ## What every card must say
 
 The clauses every card body on this board must carry (branch, budget,
