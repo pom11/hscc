@@ -11,6 +11,7 @@ cover the detector's own contract, which both triggers share:
   * the failure text carries offending ``file:line`` AND both placeholders
 """
 
+import os
 import subprocess
 import re
 import shutil
@@ -1278,6 +1279,17 @@ _IDENTITY_PROBE_NAME = address_guard.FIXTURE_HOME_USER
 _PROBE_PATTERN = re.compile(address_guard.forbidden_pattern([_IDENTITY_PROBE_NAME]))
 _PROBE_LOOKUP = address_guard.identity_lookup([_IDENTITY_PROBE_NAME])
 _LIVE_NAME = next(iter(address_guard.IDENTITY_NAMES), None)
+# The name THE TESTS plant must be the identity the CLI subprocess will
+# derive from the SAME environment, deterministically. Under the suite
+# runner HOME is a sealed $HOME whose directory name (`hscc-suite-home-
+# XXXXXX` → the random tail) joins IDENTITY_NAMES as a second name, and
+# `next(iter(...))` can pick it. That pick is what made a t_d42e6d48 flip
+# test flake once the 2.24.1 normal-word exemption landed: a random tail
+# planted into a 5-file tree is a word the tree uses >5 times — exempt,
+# rc 0 — while the real account name, the one `USER`/`LOGNAME` keep even
+# under a sealed HOME, is never that word. So identity-pinning tests
+# plant USER's name, and they say why.
+_PLANT_NAME = os.environ.get("USER") or os.environ.get("LOGNAME")
 _NO_LIVE_IDENTITY = ("this host's account names nobody (a service account, or a "
                      "sanctioned CI user), so the identity branch is inert here")
 
@@ -1535,12 +1547,12 @@ def test_cli_blocks_an_identity_finding_now_that_identity_is_enforced(tmp_path):
     Skipped where the branch is inert, because there the CLI has nothing to bite on;
     the in-process tests above cover the mechanism on every host.
     """
-    if not _LIVE_NAME:
+    if _PLANT_NAME not in address_guard.IDENTITY_NAMES:
         pytest.skip(_NO_LIVE_IDENTITY)
     assert address_guard.OPERATOR_IDENTITIES_ENFORCE is True, (
         "the flip is gone from the constant while this test still expects rc 1")
     r = _repo(tmp_path)
-    (r / "audit.md").write_text(f"`crontab -l` → no crontab for {_LIVE_NAME}\n",
+    (r / "audit.md").write_text(f"`crontab -l` → no crontab for {_PLANT_NAME}\n",
                                 encoding="utf-8")
     _git(r, "add", "audit.md")
 
@@ -1559,7 +1571,7 @@ def test_cli_blocks_an_identity_finding_now_that_identity_is_enforced(tmp_path):
     err = default.stderr.decode()
     assert "audit.md:1" in err and "OPERATOR IDENTITY" in err, err   # reported, not silent
     assert "the commit is blocked" in err and "ADVISORY" not in err, err
-    assert _LIVE_NAME not in err, "the report echoed the name into the terminal/log"
+    assert _PLANT_NAME not in err, "the report echoed the name into the terminal/log"
 
     # the env knob can still only strengthen: a truthy value changes nothing...
     assert run(**{address_guard.OPERATOR_IDENTITIES_ENFORCE_ENV: "1"}).returncode == 1
