@@ -317,7 +317,7 @@ Also: [changelog.d/](changelog.d/README.md) — per-card changelog fragments (ne
 - State is read from live sources (`sparkrun status`, `serving.json`), never stale caches.
 - "Strip/archive" means move to `_archive/<date>/`, never delete.
 - Restart the gateway after prompt/plugin/config edits — command in [docs/FLEET.md](docs/FLEET.md).
-- Daemon guard behaviour is tunable via `HSCC_*` env vars, documented per-guard at their definitions in `hscc_daemon/`; the full list, until docs/ops/daemon-config.md lands, is `grep -rhoE 'HSCC_[A-Z0-9_]+' hscc_daemon/ | sort -u`.
+- Daemon guard behaviour is tunable via `HSCC_*` env vars, documented next to their definitions in `hscc_daemon/`. There is no settings page yet; `grep -rhoE 'HSCC_[A-Z0-9_]+' hscc_daemon/ | sort -u` lists them all.
 
 ## License
 
