@@ -163,7 +163,9 @@ def test_stats_no_activity_log_exits_1(monkeypatch, tmp_path):
     monkeypatch.setattr(stats_mod.os.path, "expanduser",
                         lambda p: str(tmp_path) + "/.hscc" if p == "~/.hscc" else p)
     monkeypatch.setattr(stats_mod, "compute_stats",
-                        lambda since_days=7: {"since_days": since_days})
+                        lambda since_days=7: {"since_days": since_days,
+                                              "completions": {"total": 0},
+                                              "activity": {}})
     monkeypatch.setattr(sys, "argv", ["hscc", "stats"])
     out = io.StringIO()
     with redirect_stdout(out), pytest.raises(SystemExit) as exc:
@@ -180,7 +182,9 @@ def test_stats_with_activity_log_exits_0(monkeypatch, tmp_path):
     monkeypatch.setattr(stats_mod.os.path, "expanduser",
                         lambda p: str(home) if p == "~/.hscc" else p)
     monkeypatch.setattr(stats_mod, "compute_stats",
-                        lambda since_days=7: {"since_days": since_days})
+                        lambda since_days=7: {"since_days": since_days,
+                                              "completions": {"total": 0},
+                                              "activity": {}})
     monkeypatch.setattr(sys, "argv", ["hscc", "stats"])
     out = io.StringIO()
     with redirect_stdout(out), pytest.raises(SystemExit) as exc:

@@ -146,7 +146,11 @@ def cmd_start():
                     status="warn", title="start",
                 )
             )
-            return
+            # An idempotent end state — the daemon runs, which is what a
+            # start asked for (finding 11, card t_90f3e980). bootstrap and
+            # restart_daemon.sh lean on THIS staying 0: only a REFUSED or
+            # FAILED verb turns red.
+            return 0
         except OSError:
             write_stopped()
 
@@ -193,7 +197,9 @@ def cmd_start():
                     status="error", title="start",
                 )
             )
-            return
+            # Finding 11 (card t_90f3e980): a printed error used to exit 0 —
+            # every script/chainer downstream saw a successful start.
+            return 1
         started_pid = pid
         if verdict and verdict.startswith("ok"):
             _rest = verdict.split(None, 1)
@@ -213,7 +219,7 @@ def cmd_start():
                     status="ok", title="start",
                 )
             )
-        return
+        return 0
 
     # Child — become daemon
     os.setsid()
@@ -358,7 +364,10 @@ def cmd_stop():
             )
         )
         write_stopped()
-        return
+        # Finding 11 (card t_90f3e980): 0 on purpose — a stop against a
+        # stopped daemon is the end state requested; restart scripts chain
+        # on it staying green.
+        return 0
 
     console.print(f"Stopping hscc_daemon (PID {pid})...")
     log("Daemon stop requested")
@@ -376,7 +385,7 @@ def cmd_stop():
                         status="ok", title="stop",
                     )
                 )
-                return
+                return 0
         os.kill(pid, signal.SIGKILL)
         console.print(f"hscc_daemon force-killed (PID {pid})")
     except ProcessLookupError:
@@ -385,8 +394,12 @@ def cmd_stop():
         # Exception text is DATA (an OSError message can carry a path with
         # arbitrary brackets) — escape before it reaches Rich markup.
         console.print(f"Error stopping daemon: {esc(e)}")
+        # Finding 11 (card t_90f3e980): this printed error used to exit 0 —
+        # a FAILED stop must be red for every caller.
+        rc = 1
     finally:
         write_stopped()
+    return locals().get("rc", 0)
 
 
 # Streams shown in `hscc status`, in a stable order. Only streams with state on
