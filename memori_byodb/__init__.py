@@ -29,6 +29,19 @@ Setting any of the first three to 0 (or below) disables prefetch entirely —
 ``prefetch`` returns ``''``. (``RECENCY=0`` is different: it disables only
 the re-rank, never the block.)
 
+Two more knobs bound how the turn text becomes the query (the engine
+truncates at ~2000 chars and converges on shared template prefixes, so
+a verbatim card-shaped turn is queried by its scaffolding, not its
+ask):
+
+* ``HSCC_MEMORI_PREFETCH_QUERY_WINDOW`` — Law B: after stripping, a
+  longer query is kept as head + tail within this many characters
+  (the middle of a long turn is boilerplate by construction).
+  Default 2000 — the measured engine edge; 0 queries the full text.
+* ``HSCC_MEMORI_PREFETCH_SANITIZE`` — Law A: 0 restores the verbatim
+  turn text (no stripping of card preamble / routing wrapper /
+  waker envelope). Default 1.
+
 Fail-open contract (absolute): an exception, a timeout, an empty or
 blank query, or an uninitialized SDK all yield ``''``. A turn is never
 blocked or failed by prefetch; a timed-out recall is a daemon thread
@@ -46,7 +59,10 @@ import json
 import logging
 import math
 import os
+import queue
+import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -59,7 +75,7 @@ from typing import Any
 # docs/audits/fastembed-cache-dir-t_317a0f30.md). Pinned by
 # tests/test_cache_env.py, which asserts this call site precedes the `._client`
 # import rather than trusting the comment.
-from ._cache_env import ensure_shared_cache_env  # noqa: E402
+from ._cache_env import ensure_shared_cache_env, model_cache_status  # noqa: E402
 
 ensure_shared_cache_env()
 
@@ -68,19 +84,75 @@ from ._client import MemoriBYODBClient  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
+#: How long ``shutdown()`` waits for accepted captures to finish before it
+#: stops waiting and NAMES what it left behind (``SYNC_STATE_DRAIN_TIMEOUT``).
 SYNC_JOIN_TIMEOUT_SECS = 5.0
 HERMES_PLATFORM = "hermes"
+
+# ── sync-capture pool (F6 — docs/audit/2026-12/AUDIT-memori-plugin.md) ──
+#: Capture worker threads per provider. A turn never waits for capture, so a
+#: backlog is only honest while it is bounded. Read at call time, like the
+#: prefetch knobs.
+SYNC_WORKERS_ENV = "HSCC_MEMORI_SYNC_WORKERS"
+#: Turns allowed to WAIT behind the workers. Past the cap a turn is DROPPED and
+#: counted — an unbounded queue would be the same thread pile the pool
+#: replaces, just one layer down.
+SYNC_QUEUE_ENV = "HSCC_MEMORI_SYNC_QUEUE"
+
+SYNC_WORKERS_DEFAULT = 2
+SYNC_QUEUE_DEFAULT = 32
+
+#: The pool's states, spelled out so a log line is greppable and a drop can
+#: never again be an absence. ``sync_capture_stats()["state"]`` always carries
+#: one of these, and a drop WARNING carries the same string verbatim.
+SYNC_STATE_HEALTHY = "memori sync-capture healthy"
+SYNC_STATE_BACKLOG = "memori sync-capture backlog (turn dropped)"
+SYNC_STATE_DRAIN_TIMEOUT = "memori sync-capture drain timeout (capture still running)"
+
+#: Every drop is counted; only the log is throttled, because a drop is a
+#: per-turn event on a saturated pool and a WARNING per turn is a flood that
+#: buries the very signal it reports.
+SYNC_DROP_LOG_EVERY = 10
+
+#: A worker polls its queue this often instead of blocking on it forever, so
+#: a shutdown can reach a worker that has nothing to do.
+SYNC_WORKER_POLL_SECS = 0.25
+
+#: ``shutdown()`` looks this often whether the accepted captures are done.
+SYNC_DRAIN_POLL_SECS = 0.02
+
+
+@dataclass
+class _SyncPool:
+    """One generation of the capture pool.
+
+    Workers keep a reference to the pair they were started with, so a straggler
+    from a retired generation can neither eat the next generation's work nor
+    outlive its own stop signal.
+    """
+
+    queue: "queue.Queue[Any]"
+    stop: threading.Event
+    workers: list[threading.Thread] = field(default_factory=list)
 
 # ── prefetch knobs (semantics documented in the module docstring) ──
 PREFETCH_K_ENV = "HSCC_MEMORI_PREFETCH_K"
 PREFETCH_MAX_CHARS_ENV = "HSCC_MEMORI_PREFETCH_MAX_CHARS"
 PREFETCH_TIMEOUT_S_ENV = "HSCC_MEMORI_PREFETCH_TIMEOUT_S"
 PREFETCH_RECENCY_ENV = "HSCC_MEMORI_PREFETCH_RECENCY"
+PREFETCH_QUERY_WINDOW_ENV = "HSCC_MEMORI_PREFETCH_QUERY_WINDOW"
+PREFETCH_SANITIZE_ENV = "HSCC_MEMORI_PREFETCH_SANITIZE"
 
 PREFETCH_K_DEFAULT = 5
 PREFETCH_MAX_CHARS_DEFAULT = 1500
 PREFETCH_TIMEOUT_S_DEFAULT = 1.5
 PREFETCH_RECENCY_DEFAULT = 1.0
+#: The measured query-edge truncation of the recall engine (MT-3
+#: diagnosis): content past ~2000 chars of the query is invisible.
+#: Law B keeps a longer query INSIDE it by taking head + tail instead
+#: of a plain truncation.
+PREFETCH_QUERY_WINDOW_DEFAULT = 2000.0
+PREFETCH_SANITIZE_DEFAULT = 1.0
 
 #: Recency re-rank constants (t_7f3acbcb). Mild by design: the measured
 #: harm was a STALE health-check cluster ranking above fresh state, so the
@@ -124,7 +196,24 @@ class MemoriBYODBMProvider:
         self._session_id = ""
         self._project_id = ""
         self._agent_identity = ""
-        self._sync_thread: threading.Thread | None = None
+        #: Non-empty when the offline-start gate declined to build the SDK
+        #  client this session (t_f28a2f97) — names WHY memory is off.
+        self._memory_off_reason = ""
+        # ── sync-capture pool (F6) ──
+        # Pre-fix, every turn spawned its own capture thread: nothing bounded
+        # the pile, and once a turn stopped waiting for capture the loss was
+        # invisible. The pool bounds the workers AND the turns waiting behind
+        # them, and counts everything it refuses. Guarded by ``_pool_lock``.
+        self._pool_lock = threading.Lock()
+        self._pool_prefix = f"memori-sync-{id(self):x}-"
+        self._sync_pool: _SyncPool | None = None
+        self._sync_worker_seq = 0
+        self._sync_workers_cap = 0
+        self._sync_queue_cap = 0
+        self._sync_accepted = 0
+        self._sync_dropped = 0
+        self._sync_outstanding = 0
+        self._sync_drain_timeouts = 0
 
     @property
     def name(self) -> str:
@@ -148,12 +237,39 @@ class MemoriBYODBMProvider:
         project_id = config.project_id or self._project_id_from_agent(kwargs)
         self._project_id = project_id
 
-        self._client = self._client or MemoriBYODBClient(
-            entity_id=config.entity_id,
-            process_id=config.process_id,
-            project_id=project_id,
-            db_path=config.db_path,
-        )
+        # Offline-start gate (t_f28a2f97). memori 3.3.6 builds its embedder
+        # inside ``EngineHandle.__new__`` and re-requests a file the hub
+        # never had; with the hub unreachable that connect hangs for
+        # minutes while the library holds the Python lock — 2026-12-28,
+        # every worker on this host died ~5 min after start with the turn
+        # lease refresh frozen. So the SDK is only reachable when the
+        # shared model cache is COMPLETE (an incident-posture cache is
+        # repaired first, see ``_cache_env``). Anything less: memory OFF
+        # for this session, ONE warning, the worker goes on — the first
+        # download belongs to bootstrap's time-limited ``warm_model_cache``
+        # (hscc-bootstrap/ensure_memori_sdk.py), never to a turn path.
+        if self._client is None:
+            status = model_cache_status()
+            if not status["ready"]:
+                self._memory_off_reason = (
+                    f"{status['reason']} (shared fastembed cache "
+                    f"{status['cache_dir']})")
+                logger.warning(
+                    "Memori BYODB is OFF for this session: %s. Building the "
+                    "SDK now would re-request a file huggingface.co does not "
+                    "have and can block the whole process without network "
+                    "(t_f28a2f97). Warm the model once with "
+                    "hscc-bootstrap/ensure_memori_sdk.py --warm-model; this "
+                    "session continues without long-term memory.",
+                    self._memory_off_reason,
+                )
+                return
+            self._client = MemoriBYODBClient(
+                entity_id=config.entity_id,
+                process_id=config.process_id,
+                project_id=project_id,
+                db_path=config.db_path,
+            )
 
     def system_prompt_block(self) -> str:
         return """Memori BYODB is active as this Hermes profile's long-term memory provider.
@@ -218,6 +334,14 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
             query[-60:] if len(query) > 120 else "",
         )
 
+        # The turn text is a QUERY, not a quote: recognised injected
+        # scaffolding comes off, and a too-long remainder is kept as
+        # head + tail — the engine truncates at ~2000 chars and shared
+        # template prefixes pull recall toward the template, not the ask.
+        query = _recall_query(query)
+        if not query:
+            return ""
+
         params = self._with_project_defaults({"query": query, "limit": recall_limit})
 
         # The recall runs on an abandoned daemon thread so a slow SDK can
@@ -266,11 +390,20 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         session_id: str = "",
         messages: list[dict[str, Any]] | None = None,
     ) -> None:
+        """Hand this turn to the capture pool. Never blocks, never raises.
+
+        Pre-fix this joined the still-running previous capture for up to
+        ``SYNC_JOIN_TIMEOUT_SECS`` — so a slow augmentation put a multi-second
+        stall on the turn — and then spawned a new capture anyway, stacking
+        one live thread per turn with no ceiling. Both halves of that are
+        gone: submission is a ``put_nowait`` into a bounded queue, and work
+        that cannot fit is refused out loud (counted, and named as
+        ``SYNC_STATE_BACKLOG`` on the first occurrence and every
+        ``SYNC_DROP_LOG_EVERY`` after it). See
+        ``docs/audit/2026-12/AUDIT-memori-plugin.md`` F6.
+        """
         if self._client is None:
             return
-
-        if self._sync_thread and self._sync_thread.is_alive():
-            self._sync_thread.join(timeout=SYNC_JOIN_TIMEOUT_SECS)
 
         active_session = session_id or self._session_id
         trace = _derive_trace_from_messages(
@@ -278,12 +411,144 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
             user_content=user_content,
             assistant_content=assistant_content,
         )
-        self._sync_thread = threading.Thread(
-            target=self._sync_turn_background,
-            args=(user_content, assistant_content, active_session, trace),
-            daemon=True,
+        self._submit_capture(
+            (user_content, assistant_content, active_session, trace)
         )
-        self._sync_thread.start()
+
+    def _submit_capture(self, job: tuple[Any, ...]) -> None:
+        """Queue one capture, or count the refusal. Bounded by construction.
+
+        A capture is a background nicety: a turn must never fail because the
+        pool behind it could not be built, so the whole thing is fail-open
+        with a WARNING.
+        """
+        try:
+            with self._pool_lock:
+                self._ensure_pool_locked()
+                pool = self._sync_pool
+                assert pool is not None  # _ensure_pool_locked guarantees it
+                try:
+                    pool.queue.put_nowait(job)
+                except queue.Full:
+                    self._sync_dropped += 1
+                    self._warn_backlog_locked()
+                    return
+                self._sync_accepted += 1
+                self._sync_outstanding += 1
+                self._ensure_capacity_locked(pool)
+        except Exception as exc:  # noqa: BLE001 — a capture never breaks a turn
+            logger.warning("memori sync-capture submit skipped: %s", exc)
+
+    def _ensure_pool_locked(self) -> None:
+        """Build the pool on first use, or re-open it after a shutdown.
+
+        Knobs are read at call time (same convention as the prefetch knobs).
+        A knob below 1 clamps to 1 rather than disabling capture — "0 workers"
+        is unreadable intent, and silently never remembering is a worse
+        outcome than a pool of one.
+        """
+        if self._sync_pool is not None and not self._sync_pool.stop.is_set():
+            return
+        workers = int(_prefetch_knob(SYNC_WORKERS_ENV, SYNC_WORKERS_DEFAULT))
+        depth = int(_prefetch_knob(SYNC_QUEUE_ENV, SYNC_QUEUE_DEFAULT))
+        self._sync_workers_cap = max(workers, 1)
+        self._sync_queue_cap = max(depth, 1)
+        self._sync_pool = _SyncPool(
+            queue=queue.Queue(maxsize=self._sync_queue_cap),
+            stop=threading.Event(),
+        )
+
+    def _ensure_capacity_locked(self, pool: _SyncPool) -> None:
+        """Start workers up to the cap, one per queued job."""
+        pool.workers = [t for t in pool.workers if t.is_alive()]
+        pending = min(
+            self._sync_workers_cap - len(pool.workers), pool.queue.qsize()
+        )
+        for _ in range(max(pending, 0)):
+            self._sync_worker_seq += 1
+            worker = threading.Thread(
+                target=self._capture_worker,
+                args=(pool.queue, pool.stop),
+                name=f"{self._pool_prefix}w{self._sync_worker_seq}",
+                daemon=True,
+            )
+            pool.workers.append(worker)
+            worker.start()
+
+    def _capture_worker(
+        self,
+        job_queue: "queue.Queue[Any]",
+        stop: threading.Event,
+    ) -> None:
+        """One pool worker: capture queued turns until told to stop.
+
+        The queue is polled (``queue.Empty`` every
+        ``SYNC_WORKER_POLL_SECS``) rather than blocked on forever so a worker
+        cannot sleep through its own shutdown, and a worker holds only its
+        generation's queue/stop pair — an old worker can never eat a new
+        generation's work.
+        """
+        while not stop.is_set():
+            try:
+                job = job_queue.get(timeout=SYNC_WORKER_POLL_SECS)
+            except queue.Empty:
+                continue
+            try:
+                self._sync_turn_background(*job)
+            except Exception as exc:  # noqa: BLE001 — a worker never dies quietly
+                logger.warning("memori sync-capture worker failed: %s", exc)
+            finally:
+                with self._pool_lock:
+                    self._sync_outstanding = max(0, self._sync_outstanding - 1)
+
+    def _warn_backlog_locked(self) -> None:
+        """Say the backlog out loud — the first time, then on every 10th drop.
+
+        Every drop is still counted in ``sync_capture_stats()``; only the log
+        line is throttled.
+        """
+        dropped = self._sync_dropped
+        if dropped != 1 and dropped % SYNC_DROP_LOG_EVERY:
+            return
+        pool = self._sync_pool
+        logger.warning(
+            "%s: workers=%d queue_cap=%d queued=%d dropped=%d — "
+            "this turn was NOT captured",
+            SYNC_STATE_BACKLOG,
+            self._sync_workers_cap,
+            self._sync_queue_cap,
+            pool.queue.qsize() if pool is not None else 0,
+            dropped,
+        )
+
+    def sync_capture_stats(self) -> dict[str, Any]:
+        """The pool's own accounting — the surface that makes a backlog visible.
+
+        ``state`` is always one of the named states; ``dropped`` is the
+        cumulative count of turns refused for want of a free slot, i.e. the
+        lost writes the pre-fix pool could only have silently.
+        """
+        with self._pool_lock:
+            pool = self._sync_pool
+            queued = pool.queue.qsize() if pool is not None else 0
+            live = (
+                sum(1 for t in pool.workers if t.is_alive())
+                if pool is not None
+                else 0
+            )
+            return {
+                "workers": self._sync_workers_cap,
+                "live_workers": live,
+                "queued": queued,
+                "in_flight": max(0, self._sync_outstanding - queued),
+                "queue_cap": self._sync_queue_cap,
+                "accepted": self._sync_accepted,
+                "dropped": self._sync_dropped,
+                "drain_timeouts": self._sync_drain_timeouts,
+                "state": (
+                    SYNC_STATE_BACKLOG if self._sync_dropped else SYNC_STATE_HEALTHY
+                ),
+            }
 
     def _sync_turn_background(
         self,
@@ -332,7 +597,10 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
     ) -> str:
         del kwargs
         if self._client is None:
-            return json.dumps({"error": "Memori BYODB is not initialized"})
+            return json.dumps({
+                "error": "Memori BYODB is not initialized"
+                + (f" — memory is OFF this session: {self._memory_off_reason}"
+                   if self._memory_off_reason else "")})
 
         try:
             if tool_name == "memori_byodb_recall":
@@ -370,8 +638,83 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
         return json.dumps({"error": f"Unknown Memori BYODB tool: {tool_name}"})
 
     def shutdown(self) -> None:
-        if self._sync_thread and self._sync_thread.is_alive():
-            self._sync_thread.join(timeout=SYNC_JOIN_TIMEOUT_SECS)
+        """Give accepted captures a bounded drain, then stop the pool.
+
+        Pre-fix this joined one capture thread and returned — with whatever
+        pile had stacked behind it uncounted and unnamed. The budget is
+        ``SYNC_JOIN_TIMEOUT_SECS`` for the whole call; anything still running
+        when it expires is NAMED in a WARNING and counted in
+        ``sync_capture_stats()["drain_timeouts"]``, never swallowed. (They are
+        daemon threads, so a straggler may still finish writing after the
+        pool is gone — that is the residual this warning exists to state.)
+
+        A later ``sync_turn`` re-opens the pool, so an instance that outlives
+        a session-end — ``on_session_end`` calls this — keeps working.
+        """
+        with self._pool_lock:
+            pool = self._sync_pool
+            if pool is None:
+                return
+
+        # Drain FIRST, stop second: a worker told to stop takes nothing more
+        # from its queue, so stopping first would lose the session's last turn.
+        deadline = time.monotonic() + SYNC_JOIN_TIMEOUT_SECS
+        outstanding = self._wait_until_drained(deadline)
+        with self._pool_lock:
+            pool.stop.set()
+            self._abandon_queued_locked(pool)
+            workers = [t for t in pool.workers if t.is_alive()]
+        stragglers = 0
+        if outstanding:
+            stragglers = self._join_until(workers, deadline)
+        with self._pool_lock:
+            if self._sync_pool is pool:
+                self._sync_pool = None
+            if outstanding or stragglers:
+                self._sync_drain_timeouts += 1
+        if outstanding or stragglers:
+            logger.warning(
+                "%s: budget=%.1fs queued_or_running=%d workers_still_running=%d "
+                "— pool stopped",
+                SYNC_STATE_DRAIN_TIMEOUT,
+                SYNC_JOIN_TIMEOUT_SECS,
+                outstanding,
+                stragglers,
+            )
+
+    def _abandon_queued_locked(self, pool: _SyncPool) -> None:
+        """Count turns still queued at the deadline as dropped.
+
+        No worker will take them any more. Left in ``_sync_outstanding`` they
+        would make every later shutdown wait its full budget for nothing.
+        """
+        while True:
+            try:
+                pool.queue.get_nowait()
+            except queue.Empty:
+                return
+            self._sync_dropped += 1
+            self._sync_accepted -= 1
+            self._sync_outstanding = max(0, self._sync_outstanding - 1)
+
+    def _wait_until_drained(self, deadline: float) -> int:
+        """Poll the outstanding count to 0 or the deadline; return what is left."""
+        while True:
+            with self._pool_lock:
+                outstanding = self._sync_outstanding
+            if outstanding <= 0 or time.monotonic() >= deadline:
+                return outstanding
+            time.sleep(SYNC_DRAIN_POLL_SECS)
+
+    def _join_until(
+        self, workers: list[threading.Thread], deadline: float
+    ) -> int:
+        """Join workers against one shared deadline; count the stragglers."""
+        for worker in workers:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                worker.join(timeout=remaining)
+        return sum(1 for worker in workers if worker.is_alive())
 
     def get_config_schema(self) -> list[dict[str, Any]]:
         return [
@@ -516,6 +859,156 @@ def _prefetch_knob(name: str, default: float) -> float:
     except ValueError:
         return default
     return max(value, 0.0)
+
+
+def _turn_source(text: str) -> str:
+    """Which injected-scaffolding family this turn came from, by its first line.
+
+    Three shapes reach a session with fixed, machine-generated framing, and
+    each puts its own boilerplate in front of the actual ask:
+
+    * ``waker``  — the daemon board nudge (``hscc_daemon/orch_waker.py``
+      ``build_message``), ``[orch-waker] board <b>: <events> … carry on.``;
+    * ``routing`` — an orch-to-orch nudge (``hscc-cluster/orch_message.py``),
+      auto-signed ``[from <sender>] [re: t_xxxx ] <body>``;
+    * ``card`` — a kanban worker's task context, a titled card body followed
+      by a recent-work list and a trailer.
+
+    Everything else is a human turn and stays verbatim: a heuristic that
+    edits a human's words would be a worse recall bug than the one this
+    fixes. Deliberately narrow — see the ``_SCRUB_*`` tables below; an
+    unrecognised shape is left alone, never guessed at.
+    """
+    head = text.lstrip()
+    if head.startswith("[orch-waker]"):
+        return "waker"
+    if head.startswith("[from "):
+        return "routing"
+    if re.match(r"^#\s+Kanban task\b", head):
+        return "card"
+    return ""
+
+
+def _scrub_waker(text: str) -> str:
+    """Drop the nudge's framing, keep its event lines."""
+    text = re.sub(r"^\s*\[orch-waker\]\s*board\s+\S+:\s*", "", text)
+    text = re.sub(
+        r"\s*—\s*review/merge/unblock as needed, then carry on\.?\s*$", "", text
+    )
+    return text.strip()
+
+
+def _scrub_routing(text: str) -> str:
+    """Drop the auto-signature and the card ref, keep the body."""
+    return re.sub(
+        r"^\s*(?:\[from[^\]]*\]\s*)+(?:re:\s+t_[0-9a-f]{6,}[:\s]*)?", "", text
+    ).strip()
+
+
+def _scrub_card(text: str) -> str:
+    """Keep the card's title and body; drop the rest of the context.
+
+    Dropped: the redundant title prefix (``# Kanban task <id>:`` — the title
+    itself is kept), the metadata keys, every section heading, and the whole
+    recent-work block, which is one summary per prior card and the single
+    largest source of same-template overlap.
+    """
+    lines = text.split("\n")
+    out: list[str] = []
+    in_recent = False
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^#\s+Kanban task\b", stripped):
+            title = re.sub(
+                r"^#\s+Kanban task\b[:\s]*(?:t_[0-9a-f]{6,}\s*[:\s]*)?",
+                "",
+                stripped,
+            ).strip()
+            if title:
+                out.append(title)
+            continue
+        if in_recent:
+            # The recent-work block runs to the next card section (the
+            # trailer line included) — every line in it is a prior card.
+            if re.match(r"^##\s", stripped) or re.match(
+                r"^work kanban task\b", stripped
+            ):
+                in_recent = False
+            else:
+                continue
+        if re.match(r"^##\s", stripped):
+            # Headings are framing; a "Body"/"Description" heading adds no
+            # topic words to the query, and its content is already kept.
+            # The recent-work heading opens a block dropped WHOLE: its
+            # bullets summarize PRIOR cards, so every card of one profile
+            # shares them — the template dominance the MT-3b fix is for.
+            if re.search(r"recent\s+work\b", stripped, re.IGNORECASE):
+                in_recent = True
+            continue
+        if re.match(r"^work kanban task\b", stripped):
+            continue
+        if re.match(r"^(Assignee|Status|Workspace):", stripped):
+            # Fixed-value context keys of the card preamble — no ask in them.
+            continue
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+_SCRUB_BY_SOURCE = {
+    "waker": _scrub_waker,
+    "routing": _scrub_routing,
+    "card": _scrub_card,
+}
+
+
+def _scrub_turn(text: str) -> str:
+    """Strip a recognised turn's known framing; verbatim otherwise.
+
+    Fail-open by construction: an unrecognised shape is returned
+    unchanged, and a scrub that erases the whole turn returns the
+    original rather than an empty query — a recall on weakly-worded
+    scaffolding beats no recall at all.
+    """
+    source = _turn_source(text)
+    if not source:
+        return text
+    scrubbed = _SCRUB_BY_SOURCE[source](text)
+    return scrubbed or text
+
+
+def _fit_query_window(text: str, window: int) -> str:
+    """Head + tail within ``window`` chars: a long turn's middle is its
+    boilerplate, and the engine only reads the first ~2000 chars anyway.
+
+    The seam is marked with a Unicode ``…`` so a reader of an excerpt log
+    can tell an elided query from a short one.
+    """
+    if window <= 0 or len(text) <= window:
+        return text
+    # Tail gets the smaller share: a turn states its ask before it
+    # elaborates. 1/4 of the non-seam budget (min 1 char) goes to the tail.
+    seam = "\n…\n"
+    tail = max((window - len(seam)) // 4, 1)
+    head = window - len(seam) - tail
+    return text[:head] + seam + text[-tail:]
+
+
+def _recall_query(turn_text: str) -> str:
+    """One turn's text -> the string the recall engine should be asked with.
+
+    The turn text is NOT dropped as-is once it carries machine framing:
+    measured, two turns sharing a long card-template prefix converge on
+    one result set regardless of their asks, and everything past ~2000
+    chars never reaches the engine at all. So: strip the recognised
+    framing (Law A), then keep head + tail within the window (Law B).
+    Knobs, read at call time like the other prefetch knobs.
+    """
+    window = int(
+        _prefetch_knob(PREFETCH_QUERY_WINDOW_ENV, PREFETCH_QUERY_WINDOW_DEFAULT)
+    )
+    sanitize = _prefetch_knob(PREFETCH_SANITIZE_ENV, PREFETCH_SANITIZE_DEFAULT) > 0
+    text = _scrub_turn(turn_text) if sanitize else turn_text
+    return _fit_query_window(text, window)
 
 
 def _recall_entry_text(item: Any) -> str:
@@ -961,9 +1454,12 @@ TOOL_SCHEMAS = [
             "keeps the NEWEST of each group (keep=oldest to flip) and drops "
             "the rest, behind a verified timestamped backup. Facts are only "
             "ever merged within one entity. The pure-Python pairwise scan is "
-            "capped at max_facts selected facts per run (default 2000, no "
-            "vector-index dependency); over the cap the run refuses — "
-            "narrow with entity= or raise max_facts."
+            "bounded to max_facts facts PER RUN WINDOW (default 2000, no "
+            "vector-index dependency). A bigger store is NOT refused: the run "
+            "does the first window and reports has_more plus next_cursor — "
+            "re-call with after_id=next_cursor until has_more is false to "
+            "sweep the whole store. Near-dupes on opposite sides of a window "
+            "boundary are not compared in the same pass."
         ),
         "parameters": {
             "type": "object",
@@ -988,9 +1484,17 @@ TOOL_SCHEMAS = [
                 "max_facts": {
                     "type": "integer",
                     "description": (
-                        "Cap on facts the pairwise scan may process per run "
-                        "(default 2000); over-cap refuses rather than "
-                        "scanning unbounded."
+                        "Facts processed per run window (default 2000); "
+                        "bounds the O(n^2) pairwise scan of ONE call, not "
+                        "the size of the store it can sweep."
+                    ),
+                },
+                "after_id": {
+                    "type": "integer",
+                    "description": (
+                        "Window cursor: process only facts with id > "
+                        "after_id (pass the previous run's next_cursor to "
+                        "continue a sweep)."
                     ),
                 },
             },

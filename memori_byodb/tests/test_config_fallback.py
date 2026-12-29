@@ -81,6 +81,9 @@ def test_initialize_succeeds_for_profile_home(tmp_path, monkeypatch):
             captured.update(kwargs)
 
     monkeypatch.setattr("memori_byodb.MemoriBYODBClient", _FakeClient)
+    # Not the subject here: a machine without the model keeps memory off.
+    monkeypatch.setattr("memori_byodb.model_cache_status",
+                        lambda: {"ready": True})
 
     provider = MemoriBYODBMProvider()
     provider.initialize("sess-1", hermes_home=str(default_home / "profiles" / "hscc-orch"))

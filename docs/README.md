@@ -46,7 +46,11 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/WHY.md` — why HSCC exists: the gaps stock Hermes leaves open (cluster control, role roster, review dispatch, autonomy, bootstrap) against what HSCC adds, plus a worked end-to-end example. Linked from the root README. **live**
 - `docs/COMPAT-7.30.md` — compat audit of hermes-agent upstream v2026.7.30 (v0.19.1) vs the HSCC fork+patches (patches 0001–0006). **superseded** by `docs/audits/NOTES_t_507108a7.md` (patches re-carried onto v2026.9.11); the live pins live in `hscc-bootstrap/runtime-versions.json`. **record**
 - `docs/hermes-017-new-features.md` — feature digest of hermes-agent 0.17.0 (kanban lifecycle hooks etc.) as adopted by HSCC. **superseded** by later runtime bumps (pin is v2026.9.24 per `hscc-bootstrap/runtime-versions.json`). **record**
+- `docs/hermes-features-01-evidence.md` — HERMES FEATURES 01 (t_d33fa357): what each decided Hermes v1.1.1 switch ships as (goals 20, helper queue off, background summaries on, LSP off), the evidence per row and the trials still open. **live**
+- `docs/hermes-features-01-tool-permissions.md` — HERMES FEATURES 01 (t_173988a7): whether Hermes v1.1.1 per-tool `approvals.tools` allow/ask/deny rules can enforce fleet rules without relying on agent memory — rule grammar and invariants, the four fleet-rule recipes (BC env, cluster-tools-for-two-profiles, no-mail/Teams, sandbox-publish), kanban-worker refusal behaviour (instant `BLOCKED:`, no hang), the terminal walk-around ceiling, and a scratch-HERMES_HOME proof. **live**
+- `docs/hermes-plugins-v1.3.0-readiness.md` — register of every Hermes-internal import in the shipped plugins vs the `hermes_sdk` surface at the v1.1.1 pin (live-probed), which patches could become plugins, and one proposed card per plugin. Pinned by `hscc_daemon/tests/test_plugin_internals_register.py`. **active**
 - `docs/UPSTREAM-kanban-wake-once-gate.md` — upstream proposal (t_f26d89c0): make one kanban event wake its recipient once across the two emitters — the hermes root cause (`uuid4` wake identity), the board-DB wake claim, and what `orch_waker` retires when it lands. **live** (pending upstream decision)
+- `docs/UPSTREAM-memori-offline-startup-t_f28a2f97.md` — draft for the memori maintainers, a start without internet hangs (not posted)
 - `docs/RELEASE-PLAN-hermes-1.0-deps.md` — release plan (review artifact, not executed): cut the shared runtime from `v0.23.0` + the seven-commit HSCC patch set onto upstream `v1.0.2` (the 2026-12-04 MCP registration-drift reconcile), safe pattern — venv moved ASIDE with `mv`, never `rm`; `apply_patches`; `ensure_memori_sdk.py --apply` on every env; dispatch caps 10/3 re-checked live; autodown stays disabled. Carries the exact inverse rollback, the cold-MCP acceptance check, and the six memori-line PRs (#932–#937) in scope. **live** (t_2fca5602)
 
 ## Roadmap & handoffs
@@ -87,7 +91,10 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/design/2026-11-19-main-orchestrator-design.md` — design for the ONE main orchestrator (named at bootstrap, default `general`): its own board is the kanban default, cluster authority except LIVE publish, daemon-owned wake-ups, `hscc orch inject` to project orchestrators, `hscc notify` alert feed (`list`/`ack`; push dropped 2026-11-19). **live** (built as cards M1–M10).
 - `docs/design/2026-11-19-merge-queue-design.md` — design for the daemon-owned local merge queue (MQ1): per-repo FIFO of green PRs in its own worktree, atomic ledger, rebase → gates → force-with-lease → squash merge, conflicts/red gates handed back to the card's worker. **live**
 - `docs/design/2026-10-15-template-declarations.md` — spec: template-declared `endpoints:`, `proxy:` and caps ("the template is the declaration, apply is the writer"). **live** — and the doc's own **2026-10-19 addendum** supersedes its §2.3/§6.2 details (nested `gateways.litellm.router_settings` read order, engine file moved to `src/sparkrun/plugins/litellm/engine.py`, blessed defaults).
-- `docs/design/media-serving.md` — media workstream M0 design: image/video model servers on the Sparks behind the `:4000` proxy (runtime per model, OpenAI facade contract, LiteLLM registration, template `kind`, VRAM co-tenancy, NAS staging, LAN-only boundary). **proposed** — depends on the support matrix of PR #117 (`docs/design/media-serving-support-matrix.md`, branch `wt/t_165c208f`).
+- `docs/design/media-serving.md` — media workstream M0 design: image/video model servers on the Sparks behind the `:4000` proxy (runtime per model, OpenAI facade contract, LiteLLM registration, template `kind`, VRAM co-tenancy, NAS staging, LAN-only boundary). **proposed** — the support matrix has since landed and grown (see next row).
+- `docs/design/media-serving-support-matrix.md` — media serving support matrix: candidate image models × servers × quant formats on GB10 (2026-10-30 pass, PR #117 lineage), plus the **MEDIA 09 addendum (2026-12-27)**: the five video tasks (T2V/I2V/FLF2V/extend/V2V) × SGLang Diffusion `/v1/videos` task enum × per-model licence × the Hermes `video_generate` surface vs our `video_gen/openai_compat` plugin. **live** research record — every unmeasured-on-GB10 row is flagged UNVERIFIED inside.
+- `docs/design/video-input-capability-spec.md` — the MEDIA-09b contract: the `video_input` capability entry (fields, registry placement beside `_MODEL_CAPS`), the SGLang Diffusion `task_type` wire enum (`V2V`/`F2V` canonical spellings, case rule, 400 text), the tool-input → wire-field mapping (`video_url`/`video_reference`, `source_request_id` consumed client-side — never a server field), and the MiniMax-H3 territory-block licence note. **contract** — spec only; the implementation card (t_53172652) follows it, no code lives here.
+- `docs/design/media-4node-layouts.md` — media M8: the two PREPARED (never applied) 4node layouts — 3 text nodes + one image-or-video node. Root cause of the live `3node-flux2-media` validate failure (occupied nodes, not a kind defect), the deliberate 4/2 cap lowering and its restore, the operator way there and back, and how the proxy lists the media name without touching the 3 text aliases. **prepared** (fakes-tested only).
 - `docs/design/2026-09-30-project-session-continuity.md` — design: project session continuity across surfaces (Approach 1); verified live in `docs/audits/session-continuity-verify-2026-09-30.md`. **live**
 - `docs/design/2026-10-02-session-ownership-handoff.md` — design: session-ownership handoff between app and CLI ("remote-control" continuity); consumed by `docs/TASK_t_7cc2e7d5_handoff-consume.md`. **record**
 - `docs/design/idle-autodown.md` — design for the serving-layer idle autodown/autoup (the autodown feature's authoritative design; operator-facing summaries also live in the root README and `hscc_daemon/README.md`). **live**
@@ -129,6 +136,12 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   with the post-boot, recovery and API paths that call it), why there is no
   `--include-paused`, the span rules, the orchestrator-model refusal, and how the
   daemon keeps a past `--until` as a timer. **live**
+- `docs/orchestrator-playbook.md` — the per-orchestrator `PLAYBOOK.md`: where it
+  lives (the profile home, never the repo), the create-once law (a later run
+  answers `kept` and leaves an edited file byte-identical), the
+  `created`/`kept`/`failed:<why>` report token on the profile step, the
+  `hscc-roles/playbook-template.md` seed with its 11 headings, and why the
+  Branch line ships as `fill in`. **live** (t_35bb94b4)
 - `docs/ops/orch-waker.md` — the built-in orchestrator waker: the eight wake-worthy
   events, batch/debounce/rate rules, skip rules, `~/.hscc/orch_waker.json` config,
   `hscc orch waker status|enable|disable` verbs, state + audit schemas, the doctor
@@ -170,6 +183,21 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   plugin-copy assert's blind spot, curation `.bak-*` accumulation, the
   compact-over-cap dead path at 47k facts, the dead cloud-fallback branch,
   unbounded sync-capture threads. Read-only; live DB via mode=ro only. **record**
+- `docs/audit/2026-12/AUDIT-gateway-leak.md` — 2026-12 read-only audit of the
+  gateway_leak guard (PR 1033 as merged, plus fix-in-flight PR 1035): F1 a
+  host with NO swap configured reads as swap-exhausted → no-drain restart of a
+  healthy gateway every rate window; F2 the host-pressure stamp puts the
+  string "WARN" in a boolean-contract field and 2 of 3 consumers then report
+  that episode HEALTHY; F3 a no-swap host still indicts a 4–8 GB gateway into
+  a no-drain restart; F4 a second episode's plan-persist clobbers a KEPT
+  (unreleased) trail — a daemon kill mid-episode-2 strands episode-1 cards
+  forever; F5 a legitimate full drain overshoots verify's 600 s staleness
+  limit, so the guard reports itself STALE while performing its one designed
+  action; F6 the drain's "no new dispatch" promise misses cards that become
+  READY during the ≤600 s grace; F7 a future `last_restart_at` (clock
+  step-back) stretches the rate-limit lockout. 7 findings + 3 observations,
+  6 reproduced (fenced HOME-sealed rigs, zero argv reaching real binaries).
+  No fixes made. **record** (t_f73d5f21)
 - `docs/audit/2026-12/AUDIT-hscc-api.md` — 2026-12 read-only audit of the
   hscc-api surface + `repl_inject` (auth boundaries re-verified green,
   injection paths, error propagation): 5 findings, none critical, each with

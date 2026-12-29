@@ -53,6 +53,12 @@ PERIODIC_INTERVALS = {
     # post-crash recovery tolerates minutes, not seconds (fast per-repair
     # healing stays with engine-wedge recovery / check_workers).
     "post_boot": 180,
+    # NESTED 11b (points 3+6, t_84d79606): the nested-projects watch — the
+    # 6 h gate-hold alert (hold_alerts finally HAS a caller) and the brief
+    # sweep for cards that entered an effort. 60 s matches the tick's own
+    # HOLD_MIN_S throttle floor; each pass is a handful of read-only board
+    # queries and a watermark skip on top.
+    "project_watch": 60,
     # t_2b34b5c7 (orch-waker W3): the built-in orchestrator waker tick
     # (check_orch_waker -> orch_waker.waker_tick -> run_tick). 30 s matches
     # the stopgap's POLL_S and orch_waker.CONFIG_DEFAULTS["poll_s"]; the
@@ -168,6 +174,10 @@ PERIODIC_INTERVALS = {
     # healthy, breach/restart outcomes), so verify's per-stream rule
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
     # guard, and a red row means "still leaking" — never "guard unwell".
+    # A MUTATION tick is a different bound than the idle one: the drain +
+    # kickstart + verify-green sequence legally spends ~690 s before the
+    # tail stamp, which is why this stream also appears in
+    # declared_worst_cases() below (AUDIT gateway-leak F5).
     "gateway_leak": 60,
     # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
     # detector tick (gpu_low_power_wedge.check_gpu_low_power_wedge). 60 s is
@@ -180,6 +190,34 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on it.
     "gpu_low_power_wedge": 60,
 }
+
+
+def declared_worst_cases():
+    """stream -> declared worst-case TICK DURATION (seconds), for streams
+    that declare one. AUDIT gateway-leak F5.
+
+    ``PERIODIC_INTERVALS`` answers how often a stream WAKES; nothing
+    today answered how long one legal tick may TAKE — so a stream whose
+    mutation path legitimately runs past the 600 s floor (gateway_leak:
+    drain 600 + kickstart 30 + restart-verify 60, all BEFORE the tail
+    stamp) read STALE while performing its one designed duty. The fix is
+    a second, orthogonal map: each stream DECLARES its own bound, next to
+    the code that spends it (``gateway_leak.worst_case_tick_s`` sums its
+    own CONFIG_DEFAULTS), and this registry is the one place consumers
+    (verify's sweep, report_audit's rows) ask.
+
+    Lazy and fail-open PER entry, mirroring verify's
+    ``_live_stream_intervals`` discipline: a stream that cannot be asked
+    declares nothing and keeps the plain cadence rule — the pre-F5
+    behaviour, never a crash and never a silently-wide tolerance.
+    """
+    cases = {}
+    try:
+        from . import gateway_leak
+        cases["gateway_leak"] = gateway_leak.worst_case_tick_s()
+    except Exception:  # noqa: BLE001 — a missing declaration is not a fault
+        pass
+    return cases
 
 
 # ── Durable liveness heartbeat ────────────────────────────────────────────
@@ -864,6 +902,7 @@ def run_daemon_loop():
     from . import orch_waker
     from . import main_wakeups
     from . import kanban_pause
+    from . import project_watch
     from . import env_republish
     from . import node_pause_exec
     from . import gateway_leak
@@ -971,6 +1010,11 @@ def run_daemon_loop():
         # thread machinery as every stream; the tick never raises and stamps
         # state/main_wakeups.json on every path (including all-disabled).
         "main_wakeups": main_wakeups.check_main_wakeups,
+        # NESTED 11b (t_84d79606): nested-projects watch (gate-hold alerts
+        # + effort briefs). Same supervised thread as every stream above;
+        # the tick never raises and stamps state/project_watch.json on
+        # every path, faults named inside it.
+        "project_watch": project_watch.check_project_watch,
         # GAP-F-4 (t_51931733): the paused-board enforcer's check body. Same
         # machinery as every stream above: its own supervised
         # _run_supervised_periodic thread (error isolation + respawn), and its

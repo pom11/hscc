@@ -35,6 +35,17 @@ works, so every environment that passes the import check is additionally
 smoked: one synthetic fact is written to a throwaway SQLite file in a temp
 directory and recalled back (t_0aba2428). A smoke failure is a warning, never
 an install failure: it does not move ``ok`` or the exit code.
+
+An empty sweep is the opposite of a smoke failure and of a full report, and
+it has two named shapes with opposite handling (t_20a3273d, split by
+t_5618ce8a). A MANAGED Hermes (published ``<checkout>/.hermes/bin/hermes``)
+whose environment does not resolve is a hard fail — it used to exit 0 with
+``environments: []``, a green indistinguishable from "every environment is
+covered", which is how a memori outage stayed silent
+(``NO_ENVS_ERROR``). No managed launcher anywhere on the ladder is a
+different fact: an older or hand-made install, where the memory provider is
+simply off and ``hscc bootstrap`` is a legitimate UPDATE run
+(``NOT_MANAGED_ERROR`` — the bootstrap stage warns and goes on).
 """
 
 from __future__ import annotations
@@ -69,12 +80,30 @@ MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3",
 #: update lost it and every orchestrator surface then died with no row
 #: noticing — the same class of loss as memori itself. The tag is owned by
 #: install_orchpad.PIN (a test pins the parity); a tag, never a branch.
-ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.0"
+ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.1"
 
 #: The named six-package ensure set.
 PINS = MEMORI_PINS + (ORCHPAD_PIN,)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+#: Name of the empty-sweep hard fail: a MANAGED Hermes (the launcher
+#: ``<checkout>/.hermes/bin/hermes`` pm publishes exists for the runtime
+#: checkout) whose environment does not resolve. The bootstrap stage greps
+#: for this token to tell "install layout wrong / nothing reachable"
+#: (fatal) from a per-environment install failure (warn). Keep the two
+#: spellings in sync — test_bootstrap_memori_stage.py pins the stage
+#: against THIS constant.
+NO_ENVS_ERROR = "no-environments-resolved"
+
+#: Name of the OTHER empty sweep (t_5618ce8a): no managed launcher on any
+#: homes-ladder candidate at all — an older or hand-made Hermes install.
+#: environments()=[] is legitimate for that user (there is no pm-managed
+#: runtime to carry the SDK; the memory provider is simply off), and they
+#: run ``hscc bootstrap`` to UPDATE hscc — dying here would strand every
+#: later stage of an update that has nothing to do with memori. The
+#: bootstrap stage greps this token too: it warns, loudly, and goes on.
+NOT_MANAGED_ERROR = "hermes-not-managed"
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
@@ -119,6 +148,20 @@ def _install_state_dir(hermes_home: Path, agent_dir: Path) -> Path:
     return hermes_home / "installs" / key
 
 
+def _managed_launcher(agent_dir: Path | None) -> Path | None:
+    """The published launcher of one checkout, or ``None``.
+
+    The ONE rule that splits the two empty-sweep classes (t_5618ce8a):
+    pm publishes ``<checkout>/.hermes/bin/hermes`` when it manages an
+    install; its absence means the checkout — however reached — is not a
+    managed Hermes, whatever else it contains.
+    """
+    if agent_dir is None:
+        return None
+    launcher = Path(agent_dir) / ".hermes" / "bin" / "hermes"
+    return launcher if launcher.is_file() else None
+
+
 def _launched_agent_dir(env: dict | None = None) -> Path | None:
     """The runtime checkout a published launcher exists for, via the shared
     homes ladder (same candidates as ``apply_patches.agent_dir_candidates``;
@@ -127,9 +170,42 @@ def _launched_agent_dir(env: dict | None = None) -> Path | None:
     import apply_patches
 
     for cand in apply_patches.agent_dir_candidates(env):
-        if (Path(cand) / ".hermes" / "bin" / "hermes").is_file():
+        if _managed_launcher(Path(cand)) is not None:
             return Path(cand)
     return None
+
+
+def empty_sweep_error(hermes_home: Path, *, agent_dir: Path | None = None,
+                      env: dict | None = None) -> str:
+    """The named message for an empty :func:`environments` result.
+
+    The empty list has two honest shapes with opposite meanings, and
+    bootstrap.sh routes on the name (t_5618ce8a): a MANAGED checkout whose
+    environment does not resolve is a broken install layout (fatal — it is
+    the silent-outage class of 1076), while NO managed launcher anywhere on
+    the ladder is an older or hand-made install: a legitimate posture whose
+    memory provider stays off by design, with the move-to-managed command
+    named so the user can tell why.
+    """
+    if agent_dir is not None:
+        managed = _managed_launcher(agent_dir) is not None
+        where = f"the named checkout {agent_dir}"
+    else:
+        managed = _launched_agent_dir(env) is not None
+        where = "any homes-ladder checkout"
+    if managed:
+        return (f"{NO_ENVS_ERROR}: the live launcher resolved no environment for the "
+                f"runtime checkout under {hermes_home} (1076 law: "
+                "<checkout>/.hermes/bin/hermes published, installs/<install_key>/"
+                "facts.json names a live venv) — nothing to check or install; an "
+                "empty sweep is a failure, not a pass")
+    return (f"{NOT_MANAGED_ERROR}: no managed Hermes launcher "
+            f"(<checkout>/.hermes/bin/hermes) at {where} — this Hermes is not "
+            "a managed install, so there is no managed environment to carry "
+            "the memori SDK and the memory provider stays OFF. Move to a "
+            "managed install with the official quick-install "
+            "(curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash), "
+            "then re-run hscc bootstrap to install the SDK")
 
 
 def environments(hermes_home: Path, *, agent_dir: Path | None = None,
@@ -148,11 +224,9 @@ def environments(hermes_home: Path, *, agent_dir: Path | None = None,
     """
     if agent_dir is None:
         agent_dir = _launched_agent_dir(env)
-    if agent_dir is None:
+    if _managed_launcher(agent_dir) is None:
         return []
     agent_dir = Path(agent_dir)
-    if not (agent_dir / ".hermes" / "bin" / "hermes").is_file():
-        return []
     venv = _launcher_venv(_install_state_dir(hermes_home, agent_dir))
     if venv is None:
         return []
@@ -254,6 +328,140 @@ def smoke_byodb(python: Path, run: Runner = _run,
         shutil.rmtree(base, ignore_errors=True)
 
 
+# ── model-cache warm (t_f28a2f97) ──────────────────────────────────────────
+#
+# A worker's FIRST start on a new machine has no embedding model. The memori
+# SDK would download it lazily inside ``EngineHandle.__new__`` — in the
+# worker's own process, holding the Python lock across hub connects that
+# never time out (2026-12-28: without network, every worker froze at start
+# and died at 5 min, exit 130). So the provider refuses to build the SDK on
+# an incomplete cache (memori_byodb provider gate) and the FIRST fetch is
+# THIS function's job: one subprocess with the live env's own interpreter,
+# a hard wall-clock limit, a clear warning when it cannot finish.
+#
+# The child embeds ONE sentence — the smallest action that forces the whole
+# model into the shared fastembed cache via fastembed's own downloader, so
+# the cache layout is exactly what a worker start expects. Afterwards the
+# parent writes the one file the hub can never supply (see the mirror note
+# on :data:`SENTENCE_BERT_TEXT`).
+
+MODEL_CACHE_DIRNAME = "models--Qdrant--all-MiniLM-L6-v2-onnx"
+
+#: Mirrors ``memori_byodb/_cache_env.SENTENCE_BERT_CONFIG_TEXT`` — bootstrap
+#  cannot import the plugin, so the value is copied and a drift pin in
+#  tests/test_warm_model_cache.py greps BOTH sources and fails on drift
+#  (the same mirror+pin idiom ``doctor_memori.py`` uses for log strings).
+SENTENCE_BERT_TEXT = '{"max_seq_length": 512, "do_lower_case": false}\n'
+SENTENCE_BERT_NAME = "sentence_bert_config.json"
+
+#: Wall-clock limit for the whole fetch (≈90 MB over a good line, minutes on
+#  a bad one). Past it the child is killed: a half-downloaded snapshot is
+#  left as-is — the provider gate reads it as NOT ready, so a worker still
+#  starts clean and the next bootstrap retries.
+MODEL_WARM_TIMEOUT_SECS = 600
+
+#: Run as ``python -I -c WARM_SOURCE <cache-dir>`` under the live env's own
+#  interpreter. cwd is a temp dir (``-c`` puts it on sys.path; nothing here
+#  must be importable from it). Exits non-zero on any embed failure.
+WARM_SOURCE = """\
+import os
+import sys
+
+os.environ['FASTEMBED_CACHE_DIR'] = sys.argv[1]
+from memori.embeddings import embed_texts
+embed_texts(['memori bootstrap model warm'],
+            model=os.environ.get('MEMORI_EMBEDDINGS_MODEL', 'all-MiniLM-L6-v2'))
+"""
+
+
+def _run_capped(argv: list[str],
+                timeout: float = MODEL_WARM_TIMEOUT_SECS,
+                ) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True,
+                          timeout=timeout)  # noqa: S603
+
+
+def repair_sentence_bert(cache_dir: Path) -> bool:
+    """Mirror of the provider's repair for a just-warmed snapshot.
+
+    Returns True when this call created the file; an existing file is never
+    touched, a fault is a warning and False. This is the ONLY state a warm
+    may write — the snapshot selection rule (refs/main, else newest) is the
+    same as ``_cache_env.pick_snapshot``.
+    """
+    base = cache_dir / MODEL_CACHE_DIRNAME / "snapshots"
+    try:
+        revisions = [p for p in base.iterdir() if p.is_dir()]
+        if not revisions:
+            return False
+        snap = None
+        try:
+            rev = (cache_dir / MODEL_CACHE_DIRNAME / "refs"
+                   / "main").read_text(encoding="utf-8").strip()
+        except OSError:
+            rev = ""
+        if rev and (base / rev).is_dir():
+            snap = base / rev
+        if snap is None:
+            snap = max(revisions, key=lambda p: p.stat().st_mtime)
+        target = snap / SENTENCE_BERT_NAME
+        if target.exists():
+            return False
+        tmp = target.with_name(f".{SENTENCE_BERT_NAME}.tmp.{os.getpid()}")
+        with tmp.open("x", encoding="utf-8") as handle:
+            handle.write(SENTENCE_BERT_TEXT)
+        os.replace(tmp, target)
+        return True
+    except OSError as exc:
+        print(f"WARN could not write {SENTENCE_BERT_NAME}: "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return False
+
+
+def default_fastembed_cache_dir() -> Path:
+    """The provider's rule, mirrored: explicit env wins, else
+    ``~/.cache/fastembed`` (``memori_byodb/_cache_env.shared_cache_dir``)."""
+    explicit = (os.environ.get("FASTEMBED_CACHE_DIR") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path.home() / ".cache" / "fastembed"
+
+
+def warm_model_cache(python: Path, run: Callable = _run_capped,
+                     cache_dir: Path | None = None,
+                     timeout: float = MODEL_WARM_TIMEOUT_SECS) -> dict:
+    """Fetch the embedding model ONCE, outside any worker. Never raises.
+
+    ``{"status": "warm" | "timeout" | "failed" | "skipped", ...}``. A
+    non-``warm`` status carries a ``warning`` — the one clear message the
+    operator sees; memory stays off for workers until a warm succeeds,
+    which is a DEGRADED state, not a broken one.
+    """
+    cache_dir = Path(cache_dir) if cache_dir else default_fastembed_cache_dir()
+    out: dict = {"status": "failed", "cache_dir": str(cache_dir)}
+    try:
+        res = run([str(python), "-I", "-c", WARM_SOURCE, str(cache_dir)],
+                  timeout=timeout)
+    except subprocess.TimeoutExpired:
+        out["status"] = "timeout"
+        out["warning"] = (
+            f"memori model warm killed after {timeout:g}s into "
+            f"{cache_dir} — no worker will block on the download; its memory "
+            "stays OFF until a warm finishes (retry when the line is good)")
+        return out
+    except OSError as exc:
+        out["warning"] = f"memori model warm could not start: {exc}"
+        return out
+    if getattr(res, "returncode", 1) != 0:
+        out["warning"] = (
+            "memori model warm failed (the worker path stays memory-off): "
+            + ((res.stderr or res.stdout or "").strip()[-300:]))
+        return out
+    out["status"] = "warm"
+    out["repaired"] = repair_sentence_bert(cache_dir)
+    return out
+
+
 def install(python: Path, run: Runner = _run, uv: str | None = None,
             pins: tuple[str, ...] = PINS) -> subprocess.CompletedProcess:
     uv = uv if uv is not None else shutil.which("uv")
@@ -278,7 +486,12 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
     report: dict = {"environments": [], "ok": True}
     if smoke:
         report["warnings"] = []
-    for python in environments(hermes_home, agent_dir=agent_dir):
+    envs = environments(hermes_home, agent_dir=agent_dir)
+    if not envs:
+        report["ok"] = False
+        report["error"] = empty_sweep_error(hermes_home, agent_dir=agent_dir)
+        return report
+    for python in envs:
         env = {"python": str(python)}
         missing: list[str] = []
         if not has_sdk(python, run):
@@ -328,9 +541,28 @@ def ensure(hermes_home: Path, *, apply: bool, run: Runner = _run, uv: str | None
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--apply", action="store_true", help="install where missing (default: report only)")
+    ap.add_argument("--warm-model", action="store_true",
+                    help="fetch the embedding model ONCE into the shared "
+                         "fastembed cache and write its "
+                         "sentence_bert_config.json (t_f28a2f97); workers "
+                         "never download — memory stays OFF until this runs")
     ap.add_argument("--hermes-home", default=os.environ.get("HERMES_HOME", str(Path.home() / ".hermes")))
     args = ap.parse_args(argv)
-    report = ensure(Path(args.hermes_home).expanduser(), apply=args.apply, smoke=True)
+    home = Path(args.hermes_home).expanduser()
+    if args.warm_model:
+        envs = environments(home)
+        if not envs:
+            print("WARN no live launcher environment found — nothing to "
+                  "warm the model from", file=sys.stderr)
+            print(json.dumps({"status": "skipped",
+                              "warning": "no live launcher environment"}))
+            return 1
+        result = warm_model_cache(envs[0])
+        if "warning" in result:
+            print(f"WARN {result['warning']}", file=sys.stderr)
+        print(json.dumps(result))
+        return 0 if result["status"] == "warm" else 1
+    report = ensure(home, apply=args.apply, smoke=True)
     for warning in report.get("warnings", []):
         print(f"WARN {warning}", file=sys.stderr)
     print(json.dumps(report))

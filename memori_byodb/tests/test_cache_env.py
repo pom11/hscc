@@ -299,13 +299,34 @@ def test_the_two_provider_copies_have_not_drifted():
     if not SIBLING.is_file():
         pytest.skip("not the repo layout — no sibling provider to compare")
 
+    #: The drift surface is the CACHE PIN only — these are the names the two
+    #: copies must keep identical. Since t_f28a2f97 the byodb copy carries an
+    #: extra offline-start section (model repair/status); the cloud provider
+    #: has no local embedder for it to protect, and forcing it to carry a
+    #: dead copy of that section would make the pin weaker, not stronger.
+    SHARED = {"FASTEMBED_CACHE_DIR_ENV", "DEFAULT_CACHE_SUBPATH",
+              "shared_cache_dir", "ensure_shared_cache_env"}
+
     def code(path: Path):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         if (tree.body and isinstance(tree.body[0], ast.Expr)
                 and isinstance(tree.body[0].value, ast.Constant)
                 and isinstance(tree.body[0].value.value, str)):
             tree.body.pop(0)  # the docstrings differ on purpose
-        return ast.dump(tree)
+        kept = []
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names = [node.name]
+            elif isinstance(node, ast.Assign):
+                names = [getattr(t, "id", "") for t in node.targets]
+            elif isinstance(node, ast.AnnAssign):
+                names = [getattr(node.target, "id", "")]
+            else:
+                names = []
+            if any(n in SHARED for n in names):
+                kept.append(node)
+        assert len(kept) == len(SHARED), f"{path}: shared surface incomplete"
+        return ast.dump(ast.Module(body=kept, type_ignores=[]))
 
     assert code(Path(_cache_env.__file__)) == code(SIBLING), (
         f"{SIBLING} has drifted from memori_byodb/_cache_env.py — the two "

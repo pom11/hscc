@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import sys
+from email.header import decode_header
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -45,13 +46,22 @@ def list_patches(set_name: str) -> list[Path]:
 
 
 def patch_subject(patch: Path) -> str | None:
-    """The ``Subject:`` line of one ``git format-patch`` artifact, prefix stripped.
+    """The ``Subject:`` line of one ``git format-patch`` artifact, prefix
+    stripped and RFC2047-decoded.
 
     ``git am`` keeps a patch's subject as the commit subject verbatim, so this
     string is what ``git log --format=%s`` must show once the patch is applied.
     Mail headers fold: a long subject continues on indented lines until the
     first non-indented one, so the continuation lines are joined before the
     optional ``[PATCH n/N]`` prefix is stripped.
+
+    Then encoded-words are decoded: ``git am`` (mailinfo) renders a
+    MIME-encoded Subject as its decoded text in the commit, so a non-ASCII
+    carrier subject — 0020's em-dash — must decode to the SAME string here or
+    ``_already_applied`` never matches and a second pass re-``git am``'s the
+    patch and dies (t_4868e44a). ``email.header.decode_header`` drops the
+    whitespace between adjacent encoded-words exactly like git's rfc2047.c,
+    so a subject split across folds decodes identically on both sides.
     """
     lines = patch.read_text(errors="replace").splitlines()
     try:
@@ -66,7 +76,32 @@ def patch_subject(patch: Path) -> str | None:
     subject = " ".join(p for p in parts if p)
     # strip() FIRST: the \s* of the prefix pattern has to eat the space
     # after "Subject:" before the optional [PATCH…] group can match.
-    return re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip()
+    subject = re.sub(r"^\[PATCH[^\]]*\]\s*", "", subject.strip()).strip()
+    return _decode_encoded_words(subject)
+
+
+def _decode_encoded_words(value: str) -> str:
+    """Decode RFC2047 encoded-words (``=?charset?Bb?…?=``) in a header value.
+
+    A plain ASCII subject passes through untouched (decode_header returns it
+    as one un-charset'd chunk). Anything the decoder itself cannot chew is
+    returned raw and un-decoded: a wrong-but-stable derivation degrades to
+    the pre-fix behaviour for that patch, it never crashes the pass.
+    """
+    try:
+        chunks = decode_header(value)
+    except Exception:
+        return value
+    out = []
+    for text, charset in chunks:
+        if isinstance(text, bytes):
+            try:
+                out.append(text.decode(charset or "ascii", errors="replace"))
+            except LookupError:  # unknown charset token
+                out.append(text.decode("utf-8", errors="replace"))
+        else:
+            out.append(text)
+    return "".join(out)
 
 
 def patch_subjects(patches_dir: Path) -> list[str]:

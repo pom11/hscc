@@ -243,3 +243,14 @@ def _doctor_seams_default_no_data():
     finally:
         doctor._run_cluster_status, doctor._run_cluster_list = saved
 # --- end RT-10 doctor bare-sparkrun seams -----------------------------------
+
+# t_598fae61: the caps DIRECTIVES (HSCC_MAX_IN_PROGRESS / _PER_PROFILE) are
+# read at CALL time by _ensure_kanban_routing's _caps_env_override — an
+# operator value inherited from a gateway-spawned shell would silently move
+# existing caps inside tests. Every test starts directive-free; tests that
+# pass a directive setenv it themselves (the reload-based cap-default pins
+# remain: a directive-free floor is exactly what they assume).
+@pytest.fixture(autouse=True)
+def _caps_directive_scrub(monkeypatch):
+    monkeypatch.delenv("HSCC_MAX_IN_PROGRESS", raising=False)
+    monkeypatch.delenv("HSCC_MAX_IN_PROGRESS_PER_PROFILE", raising=False)

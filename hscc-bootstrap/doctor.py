@@ -333,19 +333,20 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
 
     Finding (i) — duplicate skill NAMES — runs over EVERY home (root + every
     named profile): a duplicated name is a resolver landmine whatever the
-    profile. Finding (ii) — reviewer readiness — runs over the REVIEWER-ROLE
-    SET only (``skill_guard.is_reviewer_capable``: the ``*-orch`` set + the
-    reviewer role profile; the root home counts as ``default (root)``,
-    which a spawn CAN target): the dispatcher force-injects ``sdlc-review``
-    for review-lane spawns for ANY assignee, so every profile that can
-    review must resolve it EXACTLY ONCE — using the FULL resolver rule,
-    including the same-root rank gate (identical copies resolve only when
-    their ranks differ; identical equal-rank copies refuse) and
-    ``skills.disabled`` (a disabled name is MISSING for a preload spawn).
-    A non-reviewer profile missing the skill is not listed at all — the card
-    forbids nagging profiles that never review. A reviewer-capable home that
-    carries ``.no-bundled-skills`` and cannot resolve the name is listed like
-    any other broken home, annotated with the marker (never silent).
+    profile. Since card t_3f8b2c29 finding (ii) — review readiness — runs over
+    EVERY home TOO (root + every named profile, reviewer-capable or not): the
+    dispatcher force-injects ``sdlc-review`` for review-lane spawns for ANY
+    assignee, and the December crashes (bc-ai-connector t_b03cd861,
+    t_eb0acf86: reviews dispatched to ``general``, ``hscc-orch``,
+    ``marketing``) proved the REVIEWER-ROLE SET filter under-reported — a
+    profile nobody thinks of as a reviewer still dies on the injected name.
+    Readiness therefore demands EVERY profile resolve it EXACTLY ONCE — using
+    the FULL resolver rule, including the same-root rank gate (identical
+    copies resolve only when their ranks differ; identical equal-rank copies
+    refuse) and ``skills.disabled`` (a disabled name is MISSING for a preload
+    spawn). A home that carries ``.no-bundled-skills`` and cannot resolve the
+    name is listed like any other broken home, annotated with the marker
+    (never silent) — the installer now seeds the review skill there too.
 
     Global-vs-profile duplication is deliberately NOT reported: a profile
     session scans ONLY ``<profile>/skills`` + that profile's
@@ -373,9 +374,9 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
                 dups.setdefault(name, []).extend(paths)
         for name in sorted(dups):
             dup_lines.append(f"{label}: {name} -> " + "; ".join(dups[name]))
-        reviewer = label == "default (root)" or skill_guard.is_reviewer_capable(label)
-        if not reviewer:
-            continue
+        # t_3f8b2c29: NO reviewer-capability filter here — every home is a
+        # home a review spawn can target (dispatcher force-injection, any
+        # assignee), so every home missing the name is a finding.
         res = skill_guard.resolution(
             roots, skill_guard.REVIEW_SKILL,
             disabled=skill_guard.disabled_skills_for_home(path))
@@ -387,7 +388,8 @@ def _skill_findings(hermes_home) -> tuple[list, list]:
         # guard deliberately writes nothing and only the operator can fix it.
         has_marker = skill_guard.bundled_seeding_opted_out(path)
         marker_note = (" (home carries .no-bundled-skills; hscc still seeds "
-                       "this reviewer-capable home on bootstrap)"
+                       "this home on bootstrap — the review skill is seeded "
+                       "everywhere)"
                        if has_marker else "")
         marker_note_guarded = (" (home carries .no-bundled-skills)"
                                if has_marker else "")
@@ -451,8 +453,10 @@ def _skills_duplicates_ok(hermes_home, *, _scan=None) -> "Check":
 
 
 def _reviewer_readiness_ok(hermes_home, *, _scan=None) -> "Check":
-    """Doctor finding (ii): every reviewer-capable profile resolves
-    ``sdlc-review`` exactly once (the skill the dispatcher force-injects).
+    """Doctor finding (ii): EVERY profile (root included) resolves
+    ``sdlc-review`` exactly once — the skill the dispatcher force-injects for
+    a review-lane spawn to ANY assignee (card t_3f8b2c29 widened this from the
+    REVIEWER-ROLE SET after general/hscc-orch/marketing crashed reviews).
 
     Same seam and same ruling as :func:`_skills_duplicates_ok` above — they are two
     renderings of one scan (t_0d991e1d).
@@ -474,7 +478,7 @@ def _reviewer_readiness_ok(hermes_home, *, _scan=None) -> "Check":
                      detail=f"scan skipped ({type(exc).__name__}: {exc})")
     if not rev_lines:
         return Check("reviewer readiness (sdlc-review)", True, fatal=False,
-                     detail="every reviewer-capable profile resolves it once")
+                     detail="every profile resolves sdlc-review exactly once")
     shown = rev_lines[:6]
     more = f"; ... (+{len(rev_lines) - len(shown)} more)" if len(rev_lines) > len(shown) else ""
     return Check(
@@ -2502,6 +2506,10 @@ _GATEWAY_SERVICE_IDENTITY_CHECK_NAME = (
 #: _PROCESS_POSTURE_CHECK_NAME).
 _MEMORI_CHECK_NAME = "memori (capture, augmentation, prefetch, last 24h)"
 
+#: Fallback name for the model-cache row (t_f28a2f97), equal to
+#  ``doctor_memori_model.CHECK_NAME`` (pinned by its own suite).
+_MEMORI_MODEL_CACHE_CHECK_NAME = "memori model cache (offline-start complete)"
+
 
 def _load_doctor_memori():
     """Import the memori-truth row module (t_b4d646e7).
@@ -2540,6 +2548,36 @@ def _refused_memori_check() -> dict:
                    "doctor_memori.doctor_check(root=<tmp fixture>) against a "
                    "fixture home; a suite must never open the operator's "
                    "live state.db, memori DB or gateway log."}
+
+
+def _load_doctor_memori_model():
+    """Import the model-cache row module (t_f28a2f97).
+
+    Same loader idiom as :func:`_load_doctor_memori`: not-deployed is an
+    UNVERIFIABLE row, never a vanished one.
+    """
+    try:
+        import doctor_memori_model
+        return doctor_memori_model
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        return None
+
+
+def _refused_memori_model_check() -> dict:
+    mod = _load_doctor_memori_model()
+    refused_hook = getattr(mod, "refused", None)
+    if callable(refused_hook):
+        verdict = refused_hook()
+        if isinstance(verdict, dict):
+            return verdict
+    return {"name": _MEMORI_MODEL_CACHE_CHECK_NAME, "ok": False,
+            "fatal": False,
+            "detail": "memori model-cache row refused inside a pytest "
+                      "process — inject _memori_model_cache_check",
+            "fix": "Pass _memori_model_cache_check=lambda: {...}, or call "
+                   "doctor_memori_model.doctor_check(cache_dir=<tmp "
+                   "fixture>); a suite must never read the operator's "
+                   "~/.cache/fastembed."}
 
 
 def _load_doctor_kanban_caps():
@@ -2658,6 +2696,59 @@ def _refused_gateway_service_identity_check() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# NESTED 13 (t_7aa1591d): the three nested-project rows. Names must stay
+# byte-identical to doctor_nested.CHECK_NAME_* (pinned in
+# tests/test_doctor_nested_t_7aa1591d.py) so a row prints the same name
+# either way — the _KANBAN_CAPS_CHECK_NAME convention.
+# ---------------------------------------------------------------------------
+
+_NESTED_TREE_CHECK_NAME = "nested tree health (tree.yaml)"
+_NESTED_LOCK_CHECK_NAME = ("one-writer lock (0021 dispatch gate in the "
+                           "Hermes checkout)")
+_NESTED_SYNC_CHECK_NAME = ("nested sync drift (registry entries vs the "
+                           "Hermes projects store)")
+
+
+def _load_doctor_nested():
+    """Import ``hscc-bootstrap/doctor_nested.py`` for the NESTED 13 rows."""
+    try:
+        import doctor_nested
+    except ImportError:
+        return None
+    return doctor_nested
+
+
+def _refused_nested_tree_check() -> dict:
+    return {"name": _NESTED_TREE_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "nested tree-health check refused inside a pytest "
+                      "process — inject _nested_tree_check",
+            "fix": "Call doctor_nested.check_tree_health(_load_flightdeck="
+                   "<fake>, tree_path=<tmp>) on a fixture, or pass "
+                   "_nested_tree_check=lambda: {...}; a suite must never "
+                   "read the operator's ~/.flightdeck."}
+
+
+def _refused_nested_lock_check() -> dict:
+    return {"name": _NESTED_LOCK_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "one-writer lock check refused inside a pytest "
+                      "process — inject _nested_lock_check",
+            "fix": "Call doctor_nested.check_lock_state(hermes_root=<fake>,"
+                   " patches_dir=<fake>, _history=lambda root: [...]), or "
+                   "pass _nested_lock_check=lambda: {...}; a suite must "
+                   "never read the live Hermes checkout."}
+
+
+def _refused_nested_sync_check() -> dict:
+    return {"name": _NESTED_SYNC_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "nested sync-drift check refused inside a pytest "
+                      "process — inject _nested_sync_check",
+            "fix": "Call doctor_nested.check_sync_drift(entries=[...], "
+                   "_load_sync=<fake hermes_sync>), or pass "
+                   "_nested_sync_check=lambda: {...}; a suite must never "
+                   "open the shared projects.db."}
+
+
+# ---------------------------------------------------------------------------
 # FEATURE ROW REGISTRY (t_32a06db9)
 #
 # The five rows above used to be wired into run_doctor() by hand: one call plus
@@ -2695,6 +2786,76 @@ def _refused_gateway_service_identity_check() -> dict:
 # ledger it reads is written by processes that never see HSCC_DIR (t_adb66608,
 # note on that entry).
 # ---------------------------------------------------------------------------
+def _load_playbook_status():
+    """Import ``hscc-roles/playbook_status.py`` for the project-playbooks row.
+
+    The verdict and the ONE wording live with the feature (t_c9c9addf): which
+    facts make a playbook stale, the 8 KB ceiling, the fill-in token, the
+    staleness budget. Doctor only quotes them. Returns None when the tree has
+    no hscc-roles next to it (the row reports UNVERIFIABLE, never silence).
+    """
+    try:
+        import playbook_status
+        return playbook_status
+    except Exception:  # noqa: BLE001 — any import failure means "not deployed"
+        pass
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    roles = os.path.join(repo_root, "hscc-roles")
+    if roles not in sys.path:
+        sys.path.insert(0, roles)
+    try:
+        import playbook_status
+        return playbook_status
+    except Exception:
+        return None
+
+
+#: Must stay byte-identical to playbook_status.CHECK_NAME (pinned in
+#: tests/test_doctor_playbooks.py) so the row prints the same name either way.
+_PLAYBOOKS_CHECK_NAME = "project playbooks (PLAYBOOK.md)"
+
+
+def _refused_playbooks_check() -> dict:
+    """In-suite stand-in when no seam was injected (same fence as the waker's):
+    an ERROR naming the seam, never a silent pass, never a real read of the
+    operator's homes and registry."""
+    return {"name": _PLAYBOOKS_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "project-playbooks check refused inside a pytest "
+                      "process — inject _playbooks_check",
+            "fix": "Pass _playbooks_check=lambda: {...} built from tmp "
+                   "hermes-home/registry fixtures."}
+
+
+def _load_fl2va_smoke():
+    """Import ``hscc-bootstrap/fl2va_smoke.py`` for the t_56a587d0 row.
+
+    The record store and its verdict share one module on purpose: the store's
+    shape is the verdict's only input, and splitting them lets the two drift.
+    """
+    try:
+        import fl2va_smoke
+    except ImportError:
+        return None
+    return fl2va_smoke
+
+
+#: Must stay byte-identical to ``fl2va_smoke.CHECK_NAME`` (pinned by
+#: tests/test_fl2va_smoke.py) so the row prints one name either way.
+_FL2VA_SMOKE_CHECK_NAME = "fl2va smokes (proven last-frame models)"
+
+
+def _refused_fl2va_smoke_check() -> dict:
+    """In-suite stand-in when no seam was injected: the real read is the
+    operator's ``~/.hscc/video_gen_fl2va_smoke.json``. An ERROR naming the
+    seam, never a silent pass, never a real read."""
+    return {"name": _FL2VA_SMOKE_CHECK_NAME, "ok": False, "fatal": False,
+            "detail": "fl2va smoke check refused inside a pytest process — "
+                      "inject _fl2va_smoke_check",
+            "fix": "Pass _fl2va_smoke_check=lambda: {...}, or call "
+                   "fl2va_smoke.doctor_check(root=<tmp home>); a suite must "
+                   "never read the operator's ~/.hscc."}
+
+
 FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
     # orch-waker W3 (t_2b34b5c7): is the daemon-resident orchestrator waker
     # enabled and ticking? Its own check (hscc_daemon/orch_waker.py) owns the
@@ -3071,6 +3232,25 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
                        "producing cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
+    # t_f28a2f97 (the offline worker-death window): is the shared fastembed
+    # model cache COMPLETE, i.e. can a worker load the embedder without ever
+    # reaching huggingface.co? Half-warm = every worker runs memory-off
+    # (the provider gate), no warm at all = ditto until
+    # ``ensure_memori_sdk.py --warm-model`` succeeds. row_kwargs=() : the
+    # cache dir resolves from HOME / FASTEMBED_CACHE_DIR exactly as the
+    # provider itself resolves it — a handed HSCC_DIR root would be a
+    # directory no writer can reach (t_be690204 rule).
+    doctor_rows.FeatureCheckRow(
+        key="memori_model_cache", seam_kwarg="_memori_model_cache_check",
+        row_kwargs=(),
+        loader="_load_doctor_memori_model",
+        refusal="_refused_memori_model_check",
+        fallback_name="_MEMORI_MODEL_CACHE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_memori_model.py not importable "
+                       "— whether the embedding model cache can start a "
+                       "worker offline cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
     # t_100699c2: the 2026-12-25 incident class — a profile config without
     # kanban.max_in_progress* is a dispatch entry with NO cap, config-legal
     # and silent. Root's caps are the fleet's only dispatch gate; this row is
@@ -3088,6 +3268,96 @@ FEATURE_CHECK_ROWS: List["doctor_rows.FeatureCheckRow"] = [
         missing_detail="hscc-bootstrap/doctor_kanban_caps.py not importable — "
                        "whether every profile carries root's dispatch caps "
                        "cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # PLAYBOOK 03 (t_c9c9addf): is each orchestrator's PLAYBOOK.md present,
+    # under 8 KB, filled, and touched this month? A playbook is the operator's
+    # calendar, never an install blocker — the verdict is WARN-only by
+    # construction (playbook_status.doctor_check never returns fatal=True, and
+    # every unverifiable path keeps fatal False). NO row_kwargs, the orch_waker
+    # rule (t_be690204): its readers resolve the profile homes, the registry
+    # and the main identity from HOME/HSCC_REGISTRY at call time; a HSCC_DIR
+    # root would be a directory none of those writers reaches.
+    doctor_rows.FeatureCheckRow(
+        key="project_playbooks", seam_kwarg="_playbooks_check",
+        row_kwargs=(),
+        loader="_load_playbook_status",
+        refusal="_refused_playbooks_check",
+        fallback_name="_PLAYBOOKS_CHECK_NAME",
+        missing_detail="hscc-roles/playbook_status.py not importable — the "
+                       "fleet's playbooks cannot be verified",
+        missing_fix="Deploy hscc-roles next to hscc-bootstrap (re-run "
+                    "bootstrap)."),
+    # t_56a587d0 (replaces the closed PR 1140): one INFO line over the local
+    # fl2va smoke store — the records that unlock the use-time refusal of
+    # believed-but-unproven last-frame requests. Information only by the
+    # card's ruling: absent records, green records, even an unreadable store
+    # stay fatal=False — an unproven feature is a fact about one call path,
+    # never a reason to stop a bootstrap (that gate-at-install shape is
+    # exactly what this card retires).
+    # NO row_kwargs (t_be690204): the record file lives at HOME's ~/.hscc
+    # root and its only writer is scripts/gb10_fl2va_smoke.py, a human-run
+    # script that resolves from HOME and never sees HSCC_DIR — a handed root
+    # would be a directory no writer reaches. The feature module keeps a
+    # ``root=`` caller seam for tests.
+    doctor_rows.FeatureCheckRow(
+        key="fl2va_smoke", seam_kwarg="_fl2va_smoke_check",
+        row_kwargs=(),
+        loader="_load_fl2va_smoke",
+        refusal="_refused_fl2va_smoke_check",
+        fallback_name="_FL2VA_SMOKE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/fl2va_smoke.py not importable — the "
+                       "local fl2va smoke records cannot be reported",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # NESTED 13 (t_7aa1591d, design Upgrading section): the three facts a
+    # half-done nested upgrade turns on, none of which any other row reads.
+    # Tree health: is tree.yaml loadable (a broken file must be REPORTED —
+    # core/tree.py never rewrites it, so doctor is the only surface that
+    # tells the operator it exists and is unusable). Lock state: is the 0021
+    # dispatch-gate carrier patch actually applied — design law: "the lock
+    # says whether it is real ... It is never implied". Sync drift: does the
+    # shared Hermes store match the registry (a green row means
+    # `hscc project sync-hermes` would write nothing; "nothing changes until
+    # they opt in" means drift is WARN, never a blocker).
+    # All three WARN-only (fatal=False): doctor is bootstrap's Stage-1 gate
+    # and the half-done-upgrade law forbids nested drift from hard-stopping
+    # an install. Row_kwargs carry ONLY the row's dispatch name (the doctor
+    # CHECK_NAME constant run_doctor supplies) — never a root
+    # (t_be690204 reasoning): ~/.flightdeck, the runtime checkout and the
+    # shared store all have HOME-bound writers; the feature module keeps
+    # per-check caller seams instead.
+    doctor_rows.FeatureCheckRow(
+        key="nested_tree_health", seam_kwarg="_nested_tree_check",
+        row_kwargs=("tree_row",),
+        loader="_load_doctor_nested",
+        refusal="_refused_nested_tree_check",
+        fallback_name="_NESTED_TREE_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_nested.py not importable — "
+                       "whether tree.yaml is loadable cannot be verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # (same feature module; see the block comment above the tree row)
+    doctor_rows.FeatureCheckRow(
+        key="nested_lock_state", seam_kwarg="_nested_lock_check",
+        row_kwargs=("lock_row",),
+        loader="_load_doctor_nested",
+        refusal="_refused_nested_lock_check",
+        fallback_name="_NESTED_LOCK_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_nested.py not importable — "
+                       "whether the 0021 dispatch gate is applied cannot be "
+                       "verified",
+        missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
+                    "(re-run bootstrap)."),
+    # (same feature module; see the block comment above the tree row)
+    doctor_rows.FeatureCheckRow(
+        key="nested_sync_drift", seam_kwarg="_nested_sync_check",
+        row_kwargs=("sync_row",),
+        loader="_load_doctor_nested",
+        refusal="_refused_nested_sync_check",
+        fallback_name="_NESTED_SYNC_CHECK_NAME",
+        missing_detail="hscc-bootstrap/doctor_nested.py not importable — "
+                       "registry-vs-store sync drift cannot be verified",
         missing_fix="Deploy the hscc-bootstrap plugin next to the doctor "
                     "(re-run bootstrap)."),
 ]
@@ -3202,7 +3472,12 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
         pin_row=_HERMES_RUNTIME_PIN_CHECK_NAME,
         memori_row=_MEMORI_ENVS_CHECK_NAME,
         plist_row=_GATEWAY_PLIST_ENV_CHECK_NAME,
-        identity_row=_GATEWAY_SERVICE_IDENTITY_CHECK_NAME)
+        identity_row=_GATEWAY_SERVICE_IDENTITY_CHECK_NAME,
+        # NESTED 13: the three doctor_nested rows dispatch on these same
+        # constants (t_ca46414d pattern, no new string vocabulary).
+        tree_row=_NESTED_TREE_CHECK_NAME,
+        lock_row=_NESTED_LOCK_CHECK_NAME,
+        sync_row=_NESTED_SYNC_CHECK_NAME)
     if fleet_checks:
         # A pytest process must never acquire sparkrun's production ssh
         # transport, even when a test forces fleet_checks=True: the transport
@@ -3331,6 +3606,26 @@ def run_doctor(hermes_home: Optional[str] = None, *, _cluster_runner=None,
                                 fix=gc["fix"], fatal=gc["fatal"]))
         else:
             checks.append(Check(install_gpu_clock_cap.CHECK_NAME, True,
+                                detail="skipped (fleet checks off)", fatal=False))
+    # node clock guard — same self-contained shape as the notifier / GPU-clock
+    # blocks: own module, own check, the transport refuses to exist inside
+    # pytest (inject via install_node_clock_guard.doctor_check(ssh_factory=...)).
+    try:
+        import install_node_clock_guard
+    except ImportError:
+        checks.append(Check("node clock guard (node-recovery)", not fleet_checks,
+                            detail=("install_node_clock_guard.py missing — the guard cannot "
+                                    "be verified" if fleet_checks
+                                    else "skipped (fleet checks off)"),
+                            fix="Restore hscc-bootstrap/install_node_clock_guard.py (re-run bootstrap).",
+                            fatal=False))
+    else:
+        if fleet_checks:
+            cg = install_node_clock_guard.doctor_check(_node_hosts(_cluster_runner))
+            checks.append(Check(name=cg["name"], ok=cg["ok"], detail=cg["detail"],
+                                fix=cg["fix"], fatal=cg["fatal"]))
+        else:
+            checks.append(Check(install_node_clock_guard.CHECK_NAME, True,
                                 detail="skipped (fleet checks off)", fatal=False))
     # sparkrun execution reservations (t_7dd19947, t_5f419e01, t_1df8accd) —
     # same self-contained shape as the notifier / GPU-clock blocks: own

@@ -535,3 +535,15 @@ def _hermetic_kanban_home(tmp_path_factory):
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+
+# t_598fae61: the apply-side caps DIRECTIVES (HSCC_MAX_IN_PROGRESS /
+# _PER_PROFILE) are read at CALL time by cluster_template
+# ._caps_directives_from_env — an operator value inherited from a
+# gateway-spawned shell would silently move existing caps inside tests.
+# Every test starts directive-free; the tests that pass a directive setenv
+# it themselves.
+@pytest.fixture(autouse=True)
+def _caps_directive_scrub(monkeypatch):
+    monkeypatch.delenv("HSCC_MAX_IN_PROGRESS", raising=False)
+    monkeypatch.delenv("HSCC_MAX_IN_PROGRESS_PER_PROFILE", raising=False)

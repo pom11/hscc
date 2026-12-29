@@ -70,8 +70,12 @@ STREAM = "gateway_leak"
 #
 # Operator knobs live in ``~/.hscc/gateway-leak.json`` — the same
 # one-JSON-file-per-feature convention as orch-waker.json /
-# main-wakeups.json. Absent/corrupt file => defaults (fail-open to the
-# guard ENABLED: a broken config must not silently disable leak
+# main-wakeups.json. The COMMAND is the operator surface for that file:
+# ``hscc gateway-leak status`` shows every limit with its value and
+# source, ``hscc gateway-leak set <key> <value>`` / ``unset <key>`` write
+# it (validated, atomic; no daemon restart — the tick re-reads it).
+# Absent/corrupt file => defaults (fail-open to the guard ENABLED: a
+# broken config must not silently disable leak
 # protection — the opposite of autodown, whose default is OFF because
 # its actions are destructive to fleet capacity; a kickstart of a
 # 34 GB gateway is not).
@@ -101,6 +105,11 @@ CONFIG_DEFAULTS = {
     # How long to wait for the gateway liveness check to go GREEN
     # after kickstart before declaring the restart failed.
     "restart_verify_timeout_s": 60.0,
+    # A REFUSED kickstart (workers held the floor) retries after this,
+    # not after the full rate_limit_s window: a refusal is not a
+    # restart, and burning 6 h of blindness on one left the guard
+    # silent while the gateway kept growing (t_3b31491c).
+    "refused_retry_s": 1800.0,
 }
 
 #: Floors: a zero/negative threshold would make every tick a breach; a
@@ -118,6 +127,9 @@ _KNOB_FLOOR = {
     # and re-open the 2.22.1 misfire the gate exists to close.
     "swap_materiality_ratio": 0.05,
     "restart_verify_timeout_s": 5.0,
+    # A sub-minute retry cadence on a refusal re-opens the drain-thrash
+    # class (every tick would re-hold the ready cards for a fresh grace).
+    "refused_retry_s": 300.0,
 }
 
 
@@ -177,6 +189,90 @@ def load_config(path=None):
             continue
         cfg[key] = _coerce_knob(key, doc.get(key, CONFIG_DEFAULTS[key]))
     return cfg
+
+
+# --------------------------------------------------------------------------
+# Config provenance — the reader behind `hscc gateway-leak status`
+# --------------------------------------------------------------------------
+
+def load_config_with_sources(path=None):
+    """``(cfg, sources)`` — load_config plus WHERE each value came from.
+
+    ``sources[key]`` is one of:
+      * ``"default"``      — the file does not carry the key,
+      * ``"file"``         — the file value survived coercion as written,
+      * ``"file-invalid"`` — the file CARRIES the key but the value is
+        wrong (bad type, NaN/inf, or under the floor), so the value in
+        force is the DEFAULT. "A bad value silently becomes the
+        default" was the operator trap; the CLI refuses such values at
+        the door, and status names the ones a hand-edit already left
+        behind.
+    """
+    cfg = load_config(path)
+    sources = {key: "default" for key in CONFIG_DEFAULTS}
+    file = config_path(path)
+    try:
+        with open(file) as f:
+            doc = json.load(f)
+    except (FileNotFoundError, OSError, ValueError):
+        doc = None
+    if isinstance(doc, dict):
+        for key in CONFIG_DEFAULTS:
+            if key not in doc:
+                continue
+            value = doc[key]
+            if key == "enabled":
+                sources[key] = "file"
+                continue
+            bad = (isinstance(value, bool)
+                   or not isinstance(value, (int, float))
+                   or value != value
+                   or value in (float("inf"), float("-inf"))
+                   or value < _KNOB_FLOOR[key])
+            sources[key] = "file-invalid" if bad else "file"
+    return cfg, sources
+
+
+# --------------------------------------------------------------------------
+# Declared worst-case tick duration (AUDIT gateway-leak F5)
+# --------------------------------------------------------------------------
+#: The kickstart subprocess call's own ceiling: ``_default_kickstart`` runs
+#: through ``_run_argv``, whose default ``timeout=30`` is the most that
+#: step can spend. Named here, next to the code that spends it.
+_KICKSTART_BUDGET_S = 30.0
+
+
+def worst_case_tick_s(cfg=None):
+    """The config-bounded worst case of one legal tick, in seconds.
+
+    A mutation tick spends, ALL of it before the tail stamp lands
+    (``_tick`` -> ``run_restart``): ``drain_timeout_s`` waiting for
+    RUNNING workers to reach 0, up to ``_KICKSTART_BUDGET_S`` for the
+    kickstart subprocess, and ``restart_verify_timeout_s`` polling for
+    green (``_await_green``). With CONFIG_DEFAULTS that is
+    600 + 30 + 60 = 690 s — past verify's flat 600 s floor, which is how
+    a guard performing its one designed duty read STALE mid-sequence
+    (AUDIT t_f73d5f21 F5).
+
+    What is deliberately NOT declared: the hold/release gate
+    bookkeeping — one ``hermes kanban`` CLI call per held card, bounded
+    only by the fleet's card count. verify's per-stream jitter margin
+    is its allowance; a gate-heavy tick that exceeds this sum PLUS that
+    margin reads stale on purpose — a bound that quietly absorbed
+    unbounded work would hide the one stall class this guard must keep
+    visible. The default config declares the bound: a hand-boosted
+    ``drain_timeout_s`` is an operator choice whose staleness consequence
+    stays visible rather than silently widening a consumer's tolerance.
+
+    Consumers (``daemon_ops.declared_worst_cases`` ->
+    ``verify.check_daemon_streams`` / ``report_audit.rows_from_states``)
+    read a duration, never a cadence: a cadence says how often a stream
+    WAKES; this says how long one legal run may TAKE.
+    """
+    if cfg is None:
+        cfg = CONFIG_DEFAULTS
+    return (float(cfg["drain_timeout_s"]) + _KICKSTART_BUDGET_S
+            + float(cfg["restart_verify_timeout_s"]))
 
 
 # --------------------------------------------------------------------------
@@ -266,6 +362,19 @@ def _parse_size(token):
         return None
 
 
+def _parse_swapusage_mac_total(text):
+    """``sysctl -n vm.swapusage`` -> TOTAL swap bytes, or None (UNKNOWN).
+
+    The capacity reading is what separates "swap is exhausted" from "this
+    host has no swap configured" — see :func:`_default_swap_free_mb`
+    (AUDIT F1/F3). Same unit-required law as the free field.
+    """
+    if not text:
+        return None
+    m = re.search(r"total\s*=\s*([0-9.]+[KMGTB])", text, re.IGNORECASE)
+    return _parse_size(m.group(1)) if m else None
+
+
 def _parse_swapusage_mac(text):
     """``sysctl -n vm.swapusage`` -> free-swap bytes, or None.
 
@@ -287,6 +396,18 @@ def _parse_meminfo_swapfree(text):
     if not text:
         return None
     m = re.search(r"^SwapFree:\s+([0-9]+)\s*kB", text, re.MULTILINE)
+    return int(m.group(1)) * 1024.0 if m else None
+
+
+def _parse_meminfo_swarptotal(text):
+    """``/proc/meminfo`` -> SwapTotal bytes, or None (UNKNOWN).
+
+    A zero-swap host prints ``SwapTotal: 0 kB``; that is CAPACITY, not
+    an exhausted pool (AUDIT F1/F3, see :func:`_default_swap_free_mb`).
+    """
+    if not text:
+        return None
+    m = re.search(r"^SwapTotal:\s+([0-9]+)\s*kB", text, re.MULTILINE)
     return int(m.group(1)) * 1024.0 if m else None
 
 
@@ -396,18 +517,67 @@ def _default_footprint_gb(pid):
 
 
 def _default_swap_free_mb():
-    """Free swap in MB: macOS ``sysctl vm.swapusage``; Linux /proc/meminfo."""
+    """Free swap in MB: macOS ``sysctl vm.swapusage``; Linux /proc/meminfo.
+
+    A host with NO swap configured is UNKNOWN (None), never 0.0
+    (AUDIT t_f73d5f21 F1/F3). "Free swap" describes a pool that exists;
+    ``total = 0.00M used = 0.00M free = 0.00M`` and ``SwapTotal: 0 kB /
+    SwapFree: 0 kB`` are CAPACITY readings, and reading them as an
+    exhausted pool makes the swap arm permanently true — on main that
+    kickstarted a healthy gateway WITHOUT the drain every rate window,
+    and under the materiality gate it still indicts a 4-8 GB gateway.
+    UNKNOWN is this module's own "acts on nothing" answer, so the arms
+    simply do not exist on a zero-swap host.
+    """
     if sys.platform == "darwin":
-        free = _parse_swapusage_mac(_probe_argv(["sysctl", "-n",
-                                                 "vm.swapusage"]))
+        text = _probe_argv(["sysctl", "-n", "vm.swapusage"])
+        free = _parse_swapusage_mac(text)
+        total = _parse_swapusage_mac_total(text)
     else:
-        free = None
+        free = total = None
         try:
             with open("/proc/meminfo") as f:
-                free = _parse_meminfo_swapfree(f.read())
+                text = f.read()
         except OSError:
-            pass
+            text = None
+        if text:
+            free = _parse_meminfo_swapfree(text)
+            total = _parse_meminfo_swarptotal(text)
+    if total is not None and total <= 0:
+        return None               # no swap configured, not swap exhausted
     return free / 1024.0 ** 2 if free is not None else None
+
+
+# --------------------------------------------------------------------------
+# Uptime — read-only, for `hscc gateway-leak status`
+# --------------------------------------------------------------------------
+
+def _parse_etime(text):
+    """``ps -o etime=`` -> whole seconds, or None (UNKNOWN).
+
+    Shapes (BSD and GNU agree): ``MM:SS``, ``HH:MM:SS``, ``DD-HH:MM:SS``.
+    A bare number or anything unparseable is None — status prints
+    "unknown" rather than a guessed uptime.
+    """
+    if not text:
+        return None
+    m = re.fullmatch(r"(?:(\d+)-)?(\d+):(\d+)(?::(\d+))?",
+                     text.strip())
+    if not m:
+        return None
+    days, a, b, c = m.groups()
+    if c is None:                       # MM:SS
+        return int(a) * 60 + int(b)
+    return (int(days or 0) * 86400 + int(a) * 3600 + int(b) * 60
+            + int(c))
+
+
+def _default_uptime_s(pid):
+    """Elapsed time of ``pid`` in seconds, or None (UNKNOWN)."""
+    if pid is None:
+        return None
+    out = _probe_argv(["ps", "-o", "etime=", "-p", str(int(pid))])
+    return _parse_etime(out.strip() if out else None)
 
 
 # --------------------------------------------------------------------------
@@ -502,6 +672,46 @@ def _holds_doc(reason, plan):
             "boards": {b: sorted(ids) for b, ids in plan.items() if ids}}
 
 
+def _merge_holds_doc(existing, doc):
+    """Union a new plan with a KEPT (unreleased) trail — AUDIT F4.
+
+    ``_default_hold_dispatch`` used to overwrite ``record["holds"]``
+    outright, which destroyed exactly what the release path promises when
+    a release FAILS: "the holds entry is KEPT, so the next daemon start
+    retries the same list". Episode 2's plan-persist plus a daemon kill
+    before its tail save therefore stranded episode 1's cards forever —
+    blocked on a reason that ends "resumes automatically", with no trail
+    left to replay (and the replay then CLEARS the entry, because
+    nothing it could see had failed).
+
+    An episode may never drop names from a trail it does not own, so the
+    boards UNION. Keeping the trail's own ``reason``/``armed_at`` keeps
+    its identity (the release path only ever touches cards still carrying
+    the DRAIN prefix, and a third-party block is KEPT, so a merged trail
+    stays safe to replay).
+
+    Returns None when the existing entry is not ours to merge with — a
+    foreign or malformed entry is never rewritten, and an un-persistable
+    plan blocks NOTHING (the forever-block class again, see the caller).
+    """
+    if existing is None:
+        return doc
+    if not isinstance(existing, dict) or not isinstance(
+            existing.get("boards"), dict):
+        return None                                # malformed: not ours
+    if not str(existing.get("reason") or "").startswith(HOLD_REASON_PREFIX):
+        return None                                # foreign: not ours
+    merged = dict(doc)
+    merged["reason"] = existing.get("reason") or doc["reason"]
+    merged["armed_at"] = existing.get("armed_at") or doc["armed_at"]
+    boards = {b: sorted(set(ids) | set(doc["boards"].get(b, [])))
+              for b, ids in existing["boards"].items()}
+    for b, ids in doc["boards"].items():
+        boards.setdefault(b, sorted(ids))
+    merged["boards"] = {b: ids for b, ids in boards.items() if ids}
+    return merged
+
+
 def _clear_holds(path=None):
     """Drop the holds entry from the record (leave every other key)."""
     record = _load_record(path)
@@ -552,7 +762,14 @@ def _default_hold_dispatch(reason, *, run_hermes=None, record_path=None,
         return {}
     try:
         record = load_fn(record_path)
-        record[HOLDS_KEY] = _holds_doc(reason, plan)
+        merged = _merge_holds_doc(record.get(HOLDS_KEY),
+                                 _holds_doc(reason, plan))
+        if merged is None:
+            log("gateway-leak: an existing holds entry is on record and is "
+                "not ours to merge with — NO cards blocked (rewriting a "
+                "trail we do not own is the forever-block class)", "ERROR")
+            return {}
+        record[HOLDS_KEY] = merged
         save_fn(record, record_path)
     except OSError as e:
         log(f"gateway-leak: holds plan not persisted ({e}) — NO cards "
@@ -890,13 +1107,39 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         emit_fn = emit_event
 
     last = record.get("last_restart_at") or 0.0
+    waits = []
     try:
-        since = now - float(last) if last else None
+        if last:
+            since = now - float(last)
+            if since < cfg["rate_limit_s"]:
+                # The window bounds the LOCKOUT too, not just re-entry
+                # (AUDIT t_f73d5f21 F7): a clock step-back makes `since`
+                # negative, and an unclamped wait would then be
+                # rate_limit_s + skew — a 1 h step stretching the
+                # guard's blind period to 7 h. The promise is "at most
+                # one restart per 6 h", so 6 h is also the most it can
+                # ever ask nobody to wait.
+                waits.append(min(cfg["rate_limit_s"] - since,
+                                 cfg["rate_limit_s"]))
     except (TypeError, ValueError):
-        since = None  # garbage timestamp: treat as "never", fail open to acting
-    if since is not None and since < cfg["rate_limit_s"]:
-        wait = cfg["rate_limit_s"] - since
-        return {"action": "rate-limited", "seconds_until_next": round(wait, 1)}
+        pass  # garbage timestamp: treat as "never", fail open to acting
+    refused_at = record.get("last_refused_at") or 0.0
+    try:
+        if refused_at:
+            since_r = now - float(refused_at)
+            # t_3b31491c: a REFUSAL is its own, much shorter gate. The
+            # 6 h window is spent only by a real restart attempt that
+            # reached the kickstart; a drain that concluded
+            # "workers-still-running" retries after refused_retry_s.
+            # Same F7 clamp shape as the restart gate.
+            if since_r < cfg["refused_retry_s"]:
+                waits.append(min(cfg["refused_retry_s"] - since_r,
+                                 cfg["refused_retry_s"]))
+    except (TypeError, ValueError):
+        pass  # garbage: that gate reads as "never refused"
+    if waits:
+        return {"action": "rate-limited",
+                "seconds_until_next": round(max(waits), 1)}
 
     hold_reason = (f"{HOLD_REASON_PREFIX} ({reason}) — do not "
                    "dispatch; resumes automatically")
@@ -908,6 +1151,8 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         # rate-limit next time is exactly the loop class this guard exists
         # to prevent, so a failed save aborts the sequence, no kickstart.
         record = dict(record)
+        previous = {k: record[k] for k in
+                    ("last_restart_at", "last_restart_reason") if k in record}
         record["last_restart_at"] = now
         record["last_restart_reason"] = reason
         try:
@@ -965,7 +1210,35 @@ def run_restart(cfg, record, reason, *, now, ceiling,
                     f"running-count {n!r} past the "
                     f"{cfg['drain_timeout_s']} s grace — NOT restarting "
                     "(workers hold the floor; the leak stays actionable "
-                    "next rate window)", "ERROR")
+                    "after the refusal-retry window)", "ERROR")
+                # t_3b31491c: retire the claim. A refusal is NOT a
+                # restart, so it must not spend the 6 h promise — the
+                # durable record of this episode is last_refused_at,
+                # retried after refused_retry_s (default 30 min, floor
+                # 5 min). The claim stays on disk only until THIS save
+                # lands, which is exactly the crash marker
+                # claim-before-action exists to leave behind: a daemon
+                # killed between the claim save and this one keeps the
+                # full window (never a double restart). Read the FRESH
+                # disk record — the holds trail written during this
+                # episode is not in our in-memory copy, and clobbering
+                # it here is the forever-block class (t_e97a0f2e).
+                record = _load_record(record_path)
+                record["last_refused_at"] = now
+                record["last_refused_reason"] = reason
+                record["last_refused_kind"] = refused
+                record.pop("last_restart_at", None)
+                record.pop("last_restart_reason", None)
+                # The last REAL restart stays on record: status shows it.
+                record.update(previous)
+                try:
+                    save_fn(record, record_path)
+                except OSError as e:
+                    log(f"gateway-leak: refusal state not persisted ({e}) "
+                        "— the restart CLAIM stays on record, so the next "
+                        "attempt waits the full rate window (the old "
+                        "blindness, chosen over an unpersisted retry)",
+                        "WARN")
                 return {"action": "kickstart-refused", "drain": drain,
                         "refused": refused, "running": n, "held": held}
 
@@ -1152,22 +1425,33 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
 
     if not (ev["breach"] or ev["ceiling"]):
         if ev["host_pressure"]:
-            # NAMED host-pressure WARN (2.22.1): swap is under the
-            # floor but the gateway is not a material contributor —
-            # restarting it cannot restore host swap (macOS never gives
-            # it back) and would bounce a HEALTHY small gateway every
-            # rate window. The row names itself WARN/host-pressure so
-            # operators can tell it apart from a guard breach; the
-            # event row is named host_swap_pressure; NO executor is
-            # reached, so no restart and no rate-limit claim.
+            # NAMED host-pressure WARN (2.22.1, WARN-shape fixed for
+            # AUDIT t_f73d5f21 F2): swap is under the floor but the
+            # gateway is not a material contributor — restarting it
+            # cannot restore host swap (macOS never gives it back) and
+            # would bounce a HEALTHY small gateway every rate window.
+            # The row names itself WARN/host-pressure so operators can
+            # tell it apart from a guard breach; the event row is named
+            # host_swap_pressure; NO executor is reached, so no restart
+            # and no rate-limit claim.
+            #
+            # `ok` is a BOOLEAN contract (F2): verify's `ok is False`
+            # sweep and trigger.py's `not ok` truth test both read a
+            # string in `ok` as HEALTHY, so a "WARN" here used to make
+            # the episode invisible on two of three surfaces. The WARN
+            # now rides the established warn shape — ok stays True and
+            # the detail field carries the "WARN:" prefix (same law as
+            # the cron_watchers / proxy_router verify rows); the
+            # daemon-streams sweep and `hscc status` surface such
+            # "WARN:"-prefixed details by name.
             bar = (cfg["swap_materiality_ratio"]
                    * cfg["footprint_gb_threshold"])
             fp_txt = ("unknown" if footprint_gb is None
                       else f"{stamp['footprint_gb']} GB")
-            stamp["ok"] = "WARN"
+            stamp["ok"] = True
             stamp["status"] = "host-pressure-swap-low"
             stamp["host_pressure"] = (
-                f"swap free {stamp['swap_free_mb']} MB < "
+                f"WARN: swap free {stamp['swap_free_mb']} MB < "
                 f"{cfg['swap_free_floor_mb']} MB floor; gateway footprint "
                 f"{fp_txt} is below the {bar:.1f} GB materiality bar — "
                 "host pressure, not a gateway leak; no restart")

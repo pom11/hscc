@@ -323,12 +323,29 @@ hdr "Install: memori SDK in Hermes environments (memory provider)"
 # never carry the memori SDK, so the memori_byodb memory provider failed to start
 # in every profile (t_4b0e7956). ensure_memori_sdk.py installs it, --no-deps and
 # pinned, wherever it is missing; a Hermes update that rebuilds an environment is
-# repaired by the next bootstrap. A failure only warns: memory is degraded, the
-# rest of the install is not.
+# repaired by the next bootstrap. Failures are split by class (t_20a3273d,
+# split further by t_5618ce8a): a per-environment install failure only warns
+# (memory is degraded there, the rest of the install is not); an empty sweep
+# behind a MANAGED launcher — zero environments resolved — is a hard fail
+# (it used to exit 0 with environments=[] and pass, so a broken or relocated
+# install layout printed a green "SDK present in every Hermes environment"
+# while no environment was ever checked: the silent memori outage); and an
+# empty sweep with NO managed launcher at all (hermes-not-managed) warns
+# loudly and goes on — that user has no managed runtime by design and runs
+# bootstrap to UPDATE hscc, which must not abort for memori.
 if $DRY_RUN; then
   plan "memori SDK + orchpad: $PYBIN $BOOT_DIR/ensure_memori_sdk.py --apply (uv pip install --no-deps of the named five-package set into each $HERMES_HOME/installs/*/environments/*/venv missing any of it)"
 elif MEM_JSON=$(HERMES_HOME="$HERMES_HOME" "$PYBIN" "$BOOT_DIR/ensure_memori_sdk.py" --apply 2>&1); then
   ok "memori SDK present in every Hermes environment"
+elif [[ "$MEM_JSON" == *"no-environments-resolved"* ]]; then
+  die "memori SDK: no-environments-resolved — a MANAGED Hermes launcher exists under $HERMES_HOME yet NO environment resolved, the sweep checked nothing at all. A 0-environment pass is exactly the silent memori outage this stage exists to abort on; repair the install (re-run the Hermes installer, or pm doctor) and re-run. Details: $MEM_JSON"
+elif [[ "$MEM_JSON" == *"hermes-not-managed"* ]]; then
+  # t_5618ce8a: no managed launcher at all = an older or hand-made Hermes,
+  # not a broken layout. These users run this script to UPDATE hscc —
+  # the 1075 posture aborted the whole run here, killing every later
+  # stage for a memory provider they never had. Loud warn, memory OFF, GO ON.
+  warn "memori SDK: hermes-not-managed — Hermes under $HERMES_HOME is NOT a managed install (no <checkout>/.hermes/bin/hermes launcher) — MEMORY IS OFF: no managed environment exists to carry the memori SDK, the memori_byodb memory provider will not start."
+  warn "memori SDK: hermes-not-managed — bootstrap CONTINUES, everything else installs normally. To move to a managed install and turn memory on: install Hermes with the official quick-install (curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash), then re-run hscc bootstrap."
 else
   warn "memori SDK install failed in some Hermes environment — memory provider stays down there: $MEM_JSON"
 fi
@@ -586,13 +603,15 @@ else
   fi
 fi
 
-# Guarded review-skill fan-out (t_bc611809): the dispatcher force-injects
-# sdlc-review for review-lane spawns for ANY assignee, so every reviewer-capable
-# profile must resolve it exactly once. install_review_skill.py is collision-
-# guarded (skips wherever the name already resolves elsewhere), idempotent,
-# never deletes and never overwrites a resolving copy, and --dry-run plans
-# without writing. Warn-not-die: a residual collision is operator data to
-# adjudicate (the doctor's two skill findings report it with every path).
+# Guarded review-skill fan-out (t_bc611809, widened by t_3f8b2c29): the
+# dispatcher force-injects sdlc-review for review-lane spawns for ANY
+# assignee, so EVERY profile present — reviewer-capable or not, orch
+# profiles included — must resolve it exactly once. install_review_skill.py
+# is collision-guarded (skips wherever the name already resolves elsewhere),
+# idempotent, never deletes and never overwrites a resolving copy, and
+# --dry-run plans without writing. Warn-not-quit: a residual collision is
+# operator data to adjudicate (the doctor's two skill findings report it
+# with every path).
 #
 # STAGE ORDER IS LOAD-BEARING (B1, round-2 review): this stage MUST run AFTER
 # both profile-provisioning stages above. `generate` and `orch-all` CREATE the
@@ -749,6 +768,43 @@ else
   [ "$GC_RC" -ne 0 ] && warn "GPU clock cap NOT verified on every node (rc=$GC_RC); see the doctor check 'GPU clock cap (node-recovery)'"
 fi
 
+hdr "Install: node clock guard (rtcsync off on GB10 — RTC writes may hang the power controller)"
+# Applies ONLY on GB10: the node script checks its GPU name (nvidia-smi) and
+# reports not-needed on any other name — hscc is public and other machines are
+# not this defect class; nothing is touched on them. On a GB10 node the stage
+# keeps the node clock source deterministic: chrony owns system time
+# (installed/enabled/active), systemd-timesyncd is disabled AND masked (a
+# merely-disabled timesyncd is D-Bus-activatable), and no ACTIVE rtcsync
+# directive survives in the chrony conf — a kernel write to the hardware
+# clock may hang the GB10 power controller and leave the GPU stuck at
+# 500-850 MHz (NVIDIA has not published the cause). Detection is a scan, not
+# a byte-compare: a node guarded by hand scans clean and is a zero-write
+# no-op. sudo -n on the node;
+# transport = the sparkrun bridge. Non-fatal, never silently green: the
+# doctor check 'node clock guard (node-recovery)' stays red until every
+# node reads back guarded (or honestly not-needed on a non-GB10 GPU name).
+# Opt-out: node_recovery.clock_guard=false in ~/.hscc/cluster.json (does NOT
+# undo an applied guard). Rollback: install_node_clock_guard.py --uninstall
+# --apply --hosts ... (drop-in removed, timesyncd restored, chrony disabled;
+# rtcsync comment lines stay commented by design).
+if $SKIP_NODE_RECOVERY || [ -n "${HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY:-}" ]; then
+  warn "skipped (--skip-node-recovery${HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY:+ / HSCC_BOOTSTRAP_SKIP_NODE_RECOVERY})"
+elif $DRY_RUN; then
+  plan "node clock guard: install_node_clock_guard.py --apply --hosts $HOSTS_CSV (chrony enable+start, timesyncd disable+mask, active rtcsync directives commented, managed conf.d drop-in; the live run needs --apply, without it the module only plans)"
+elif [ ! -f "$BOOT_DIR/install_node_clock_guard.py" ]; then
+  warn "install_node_clock_guard.py missing from $BOOT_DIR — rtcsync stays wherever it is"
+else
+  CG_RC=0; CG_OUT=$("$PYBIN" "$BOOT_DIR/install_node_clock_guard.py" --apply --hosts "$HOSTS_CSV" --bootstrap-lines 2>&1) || CG_RC=$?
+  while IFS= read -r CG_LINE; do
+    case "$CG_LINE" in
+      OK\|*)   ok "${CG_LINE#OK|}" ;;
+      WARN\|*) warn "${CG_LINE#WARN|}" ;;
+      *)       warn "$CG_LINE" ;;
+    esac
+  done <<< "$CG_OUT"
+  [ "$CG_RC" -ne 0 ] && warn "node clock guard NOT verified on every node (rc=$CG_RC); see the doctor check 'node clock guard (node-recovery)'"
+fi
+
 # ── the hermes-agent CHECKOUT (t_8579fba4) ──────────────────────────────────
 # The same trap as $PYBIN above, one level up. This stage used to open with
 # `HERMES_DIR="$HERMES_HOME/hermes-agent"`, and Hermes exports HERMES_HOME as
@@ -876,12 +932,25 @@ hdr "Install: pin Hermes settings (v1.1.0 changed defaults)"
 # display.prompt_suggestions=false (a model call per reply),
 # plugins.auto_apply=false (our plugins are pinned by hscc),
 # cron.proactive=false (cron runs only what we ask),
-# goals.max_turns=250 (named value; matches the v1.1.0 default, pinned so an
-# upstream default change can never move it silently).
+# goals.max_turns=20 (HF-01 row 4, 2.24.0: the fleet KEEPS the 20-turn budget;
+# upstream raised its default to 250, so the value is pinned EXPLICITLY — a
+# 60-turn trial runs only as an explicit per-operator override, never here),
+# delegation.max_tasks_per_call=0 (HF-01 row 5: the many-helper-agents queue
+# ships OFF — not proven against the 10/3 dispatch caps; an operator trial
+# sets it per home),
+# goals.max_turns: a value of EXACTLY 250 is the 2.23.0 stamp (that release
+# wrote its then-default into every home that had none) — it converts to 20
+# ONCE, named on the stage line, file backed up as today; any other number,
+# 60 from a trial included, is an operator statement and stays.
+# compression.prepare_ahead=true (HF-01 row 2: background long-chat summaries
+# are a fleet decision — named so an upstream flip cannot silence them),
+# lsp.enabled=false (HF-01 row 7: language servers ship OFF; the Dart/Python
+# worker trial with Mac memory measured runs per operator home, never as a
+# fleet-wide flip).
 # Same deferral posture as config wiring: a home without config.yaml is
 # Hermes' to create — the stage prints NOT WIRED, not a false ok.
 if $DRY_RUN; then
-  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=250 where absent ($HERMES_HOME resolved up; --home for one profile)"
+  plan "settings pin: pin_settings.py writes display.prompt_suggestions=false, plugins.auto_apply=false, cron.proactive=false, goals.max_turns=20 (a 250 stamp from 2.23.0 converts once), delegation.max_tasks_per_call=0, compression.prepare_ahead=true, lsp.enabled=false where absent ($HERMES_HOME resolved up; --home for one profile)"
 elif PIN_OUT=$("$PYBIN" "$BOOT_DIR/pin_settings.py" 2>&1); then
   case "$PIN_OUT" in
     *"NOT WIRED"*) warn "$PIN_OUT" ;;
@@ -904,10 +973,15 @@ hdr "Assert: memori fleet posture per orch profile (MEMORI-TRUTH 4/6)"
 # hard failure is one named "[ASSERT-FAIL] profile=… assert=…" line. Like
 # the memori SDK step, a failure only warns: memory degraded must not abort
 # the rest of the install.
+# AUDIT-memori-plugin F1/F2: the plugin-copy assert also compares the
+# DEPLOYED root tree against $REPO_ROOT/memori_byodb — the payload THIS
+# bootstrap is deploying from — so fleet-wide stale copies (the Dec-16
+# 66/66 drift) can no longer pass profile-vs-root parity green.
 if $DRY_RUN; then
-  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME"
+  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME --payload-source $REPO_ROOT/memori_byodb"
 elif ASSERT_OUT=$("$PYBIN" "$BOOT_DIR/assert_memori_fleet.py" \
-                    --hermes-home "$HERMES_HOME" 2>&1); then
+                    --hermes-home "$HERMES_HOME" \
+                    --payload-source "$REPO_ROOT/memori_byodb" 2>&1); then
   ok "memori fleet posture holds on every orch profile"
 else
   warn "memori assert failures:"

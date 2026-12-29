@@ -2267,7 +2267,20 @@ def _conflicted_files(worktree, git_runner):
 
 
 def _rebase_onto(worktree, base, git_runner):
-    """Real ``git rebase origin/<base>``; returns (ok, conflicted, output)."""
+    """Real ``git rebase origin/<base>``; returns (ok, conflicted, output).
+
+    Nothing-to-rebase is detected BEFORE invoking rebase (t_075ed406): when
+    ``origin/<base>`` is already an ANCESTOR of HEAD, the head contains the
+    base, and a rebase there only replays commits — flattening any merge
+    commit the branch carries (``git rebase`` drops merges by default),
+    which reports a conflict for a branch GitHub calls CLEAN. The caller
+    then merges that exact head after the SAME gates: the legs run on this
+    head either way, so no gate gets weaker.
+    """
+    anc = _git(["merge-base", "--is-ancestor", f"origin/{base}", "HEAD"],
+               worktree, git_runner)
+    if anc is not None and anc.returncode == 0:
+        return True, [], ""
     proc = _git(["rebase", f"origin/{base}"], worktree, git_runner,
                 timeout=DEFAULT_GATE_TIMEOUT_S)
     if proc is not None and proc.returncode == 0:
@@ -3641,7 +3654,19 @@ def process_entry(project, cfg, entry, *, doc=None, state_path=None,
     base = expected_base(cfg, git_runner) or "main"
     info = pr_view_settled(cfg["repo"], entry["pr"], runner=gh_runner)
     if info is None:
-        return _retry_or_drop(doc, state_path, project, entry, "gh pr view failed")
+        # A GitHub read that could not be answered is NOT a verdict and
+        # NOT an attempt (t_9e80430b: during an internet outage this path
+        # was `_retry_or_drop`, which spent MAX_ERROR_ATTEMPTS ticks a
+        # few minutes apart and then DROPPED the entry from the ledger —
+        # entries vanished while GitHub was simply unreachable). The PR
+        # keeps its FIFO slot, `attempts` stays unspent, and the next
+        # tick asks again.
+        _release_to_head(state_path, project, entry)
+        log(f"merge-queue {project}: PR #{entry['pr']} gh pr view could "
+            "not be read (network or gh) — not a verdict; the entry "
+            "stays queued, no attempt spent", "WARN")
+        return {"pr": entry["pr"], "result": "read-failed",
+                "error": "gh pr view failed"}
     if info.get("headRefName"):
         entry["branch"] = info["headRefName"]
     state = str(info.get("state", "")).upper()
@@ -4452,15 +4477,31 @@ def _hand_back_own_red(project, cfg, base, candidates, *, state_path, base_sha,
             continue
         head_sha = str(info.get("headRefOid") or "")
         tries = _waiting_capacity_tries(entry, head_sha) if head_sha else 0
-        if reason == "red-after-refresh" and head_sha and \
-                tries < CAPACITY_RERUN_MAX_TRIES:
+        if reason == "red-after-refresh" and head_sha:
             victims = _capacity_kill_job_ids(cfg["repo"], head_sha,
                                              runner=gh_runner)
+            if victims and tries >= CAPACITY_RERUN_MAX_TRIES:
+                # t_9e80430b: a PURE no-runner red gets NO fix card,
+                # however many tries passed. One key-deduped hscc-notify
+                # alert, and the entry keeps waiting — the required leg
+                # still has to go green, nothing is bypassed.
+                _norunner_alert(project, pr, head_sha, log)
+                log(f"merge-queue {project}: PR #{pr} no-runner red after "
+                    f"{CAPACITY_RERUN_MAX_TRIES} re-run tries — alerted "
+                    "once, still waiting, no hand-back", "WARN")
+                continue
             if victims:
+                if not _capacity_rerun_paced(entry, head_sha):
+                    log(f"merge-queue {project}: PR #{pr} no-runner "
+                        f"re-run try {tries + 1} held: less than "
+                        f"{CAPACITY_RERUN_MIN_GAP_S}s since the last one",
+                        "INFO")
+                    continue
                 _rerun_capacity_kills(project, cfg, entry, victims, None,
                                       gh_runner, log, repo=cfg["repo"])
                 reruns[pr] = {CAPACITY_RERUN_KEY: tries + 1,
-                              "capacity_rerun_sha": head_sha}
+                              "capacity_rerun_sha": head_sha,
+                              CAPACITY_RERUN_AT_KEY: _now_iso()}
                 log(f"merge-queue {project}: PR #{pr} wait-list red is a "
                     f"pure 0-step capacity kill ({len(victims)} job(s)); "
                     f"re-ran them, try {tries + 1}/"
@@ -5160,8 +5201,14 @@ def _head_check_run_state(repo, head_sha, runner=None):
     """
     if not head_sha:
         return None
-    proc = _gh(["api", f"repos/{repo}/commits/{head_sha}/check-runs",
-                "--per-page", "100"], None, runner)
+    # Pagination travels IN THE ENDPOINT: the real gh answers
+    # `gh api <endpoint> --per-page 100` with "unknown flag" and rc=1
+    # (measured, gh 2.106.0 — 2026-12-28). The flag form never answered,
+    # so this read sat fail-closed ALL DAY and every rollup red was
+    # "confirmed" without a confirmation.
+    proc = _gh(["api",
+                f"repos/{repo}/commits/{head_sha}/check-runs?per_page=100"],
+               None, runner)
     if proc is None or proc.returncode != 0:
         return None
     try:
@@ -5210,6 +5257,61 @@ CAPACITY_RERUN_MAX_TRIES = 3
 #: before the ``red-after-refresh`` hand-back, keyed to the head it was
 #: tried against via ``capacity_rerun_sha`` — a head move re-arms it.
 CAPACITY_RERUN_KEY = "capacity_reruns"
+
+#: Minimum seconds between two re-run tries against the same head
+#: (reviewer card t_9e80430b, 2026-12-28): a runner-acquisition backlog
+#: does not clear between ticks, and a tick every few minutes re-issuing
+#: reruns is noise to GitHub and a burn of the 3-try budget for nothing.
+CAPACITY_RERUN_MIN_GAP_S = 1200
+
+#: When the last capacity re-run was issued — the pacer's stamp. Lives on
+#: the same two hosts as CAPACITY_RERUN_KEY (claim / waiting entry), so a
+#: daemon restart does not forget the gap.
+CAPACITY_RERUN_AT_KEY = "capacity_rerun_at"
+
+
+def _capacity_rerun_paced(entry, head_sha=None):
+    """True when a capacity re-run may be issued for ``entry``.
+
+    No prior stamp (or one this ledger cannot parse) is PACED — nothing
+    has been tried yet. A stamp belonging to a DIFFERENT head is PACED
+    too: the gap belongs to the head it was earned on, exactly like the
+    try counter on the waiting side.
+    """
+    if (head_sha is not None
+            and "capacity_rerun_sha" in entry
+            and str(entry.get("capacity_rerun_sha") or "")
+            != str(head_sha or "")):
+        return True
+    age_s = _age_seconds(entry.get(CAPACITY_RERUN_AT_KEY), _epoch(_now_iso()))
+    return age_s is None or age_s >= CAPACITY_RERUN_MIN_GAP_S
+
+
+def _norunner_alert(project, pr, head_sha, log):
+    """ONE hscc-notify alert for a no-runner red the queue cannot clear.
+
+    Posts through the shared alert feed (``hscc notify`` / ``/v1/alerts``);
+    the key dedupes, so a PR that keeps failing to get a runner is ONE
+    alert until an operator acknowledges it — not one per tick. Never
+    raises: a lost alert is a WARN line, a raised one would abort the
+    tick that is trying to report it.
+    """
+    try:
+        from .alerts import post_alert
+        post_alert(
+            f"merge-queue {project}: PR #{pr} cannot get a runner",
+            f"CI on head {str(head_sha)[:12]} is a 0-step "
+            "'not acquired by Runner' cancel; the queue re-ran it "
+            f"{CAPACITY_RERUN_MAX_TRIES} times and GitHub still has no "
+            "runner for it. Nothing about the PR is red — there is "
+            "nothing for a worker to fix. The PR stays in the merge "
+            "queue's wait list.\n\n"
+            f"Acknowledge with: hscc notify list / hscc notify ack <id>",
+            level="action",
+            key=f"merge-queue-norunner-{project}-{pr}")
+    except Exception as exc:
+        log(f"merge-queue {project}: PR #{pr} no-runner alert could not "
+            f"be posted: {exc}", "WARN")
 
 
 def _run_job_slug(html_url):
@@ -5261,8 +5363,8 @@ def _capacity_kill_job_ids(repo, head_sha, runner=None):
     """
     if not head_sha:
         return None
-    body = _gh_json(["api", f"repos/{repo}/commits/{head_sha}/check-runs",
-                     "--per-page", "100"], runner)
+    body = _gh_json(["api", f"repos/{repo}/commits/{head_sha}/check-runs"
+                               "?per_page=100"], runner)
     rows = body.get("check_runs") if isinstance(body, dict) else None
     if not isinstance(rows, list):
         return None
@@ -5278,8 +5380,9 @@ def _capacity_kill_job_ids(repo, head_sha, runner=None):
         return []              # nothing non-green on this head to attribute
     victims = []
     for run_id in sorted(involved):
-        jobs = _gh_json(["api", f"repos/{repo}/actions/runs/{run_id}/jobs",
-                         "--per-page", "100"], runner)
+        jobs = _gh_json(["api",
+                         f"repos/{repo}/actions/runs/{run_id}/jobs"
+                         "?per_page=100"], runner)
         items = jobs.get("jobs") if isinstance(jobs, dict) else None
         if not isinstance(items, list):
             return None        # the run's own jobs ARE the verdict — unreadable
@@ -5453,11 +5556,41 @@ def _settle_pushed_head(project, cfg, entry, info, head_sha, *, base,
         tries = int(entry.get(CAPACITY_RERUN_KEY) or 0)
         candidates = _capacity_kill_job_ids(cfg["repo"], head_sha,
                                             runner=gh_runner) or []
-        if candidates and tries < CAPACITY_RERUN_MAX_TRIES:
+        if candidates and tries >= CAPACITY_RERUN_MAX_TRIES:
+            # The 1073 law REPLIED a fix card once the tries were spent.
+            # The reviewer card t_9e80430b replaced that for a PURE
+            # no-runner red: a worker cannot fix a runner GitHub never
+            # acquired. One hscc-notify alert (key-deduped), and the PR
+            # waits like every other not-green PR — nothing is bypassed,
+            # the required leg still has to go green to land.
+            _norunner_alert(project, pr, head_sha, log)
+            _requeue_waiting(state_path, project, entry)
+            log(f"merge-queue {project}: PR #{pr} never got a runner "
+                f"after {CAPACITY_RERUN_MAX_TRIES} re-run tries; alerted "
+                "once through hscc notify and released to the wait "
+                "list — no fix card", "WARN")
+            return {"pr": pr, "result": "waiting",
+                    "norunner_exhausted": True}
+        if candidates:
+            if not _capacity_rerun_paced(entry):
+                # The gap between two tries is 20 minutes (t_9e80430b):
+                # a backlog does not clear tick-to-tick. Hold the claim;
+                # `since` is NOT re-stamped, so a backlog older than the
+                # CI budget still releases to the wait list.
+                log(f"merge-queue {project}: PR #{pr} no-runner re-run try "
+                    f"{tries + 1} held: less than "
+                    f"{CAPACITY_RERUN_MIN_GAP_S}s since the last one",
+                    "INFO")
+                _hold_ci_pending(state_path, project, entry,
+                                 head_sha=head_sha, base=base, since=since,
+                                 log=log, pre_push_sha=pre_push_sha)
+                return {"pr": pr, "result": CI_PENDING_STAGE,
+                        "capacity_pace": True}
             _rerun_capacity_kills(project, cfg, entry, candidates, cwd,
                                   gh_runner, log)
             _update_flight(state_path, project, pr,
-                           **{CAPACITY_RERUN_KEY: tries + 1})
+                           **{CAPACITY_RERUN_KEY: tries + 1,
+                              CAPACITY_RERUN_AT_KEY: _now_iso()})
             log(f"merge-queue {project}: PR #{pr} red on the pushed head is a "
                 f"pure 0-step capacity kill ({len(candidates)} job(s)); "
                 f"re-ran them, try {tries + 1}/"

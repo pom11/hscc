@@ -385,6 +385,12 @@ def _get_help_text():
                 "Clear one node's heal-breaker strikes (mutates; not /heal)"),
         *_entry("heal-status",
                 "List heal-breaker strikes per node (read-only; not /heal)"),
+        # gateway-leak group (t_3b31491c): dispatched, in COMMAND_HELP and
+        # in TOP_LEVEL_COMMANDS, so the primary banner names it too (the
+        # F5 surface-honesty rule). status is read-only; set mutates only
+        # the guard's own limits file.
+        *_entry("gateway-leak <cmd>",
+                "Leak guard limits: status set unset"),
     ])
 
     cluster = _section("Cluster & templates", [
@@ -638,6 +644,7 @@ COMMAND_HELP = {
            "               stop  status  install-service  uninstall-service\n"
            "  Usage: hscc api <subcommand> [args]",
     "autodown": "Idle autodown/autoup for the GPU serving layer.\n  Subcommands: status enable [--idle-minutes <n>] [--force] disable wake cancel\n  Usage: hscc autodown <subcommand> [args]",
+    "gateway-leak": "Gateway leak guard limits (on by default).\n  Subcommands: status [--json] | set <key> <value> | unset <key>\n  Changes reach the guard on its next tick — no daemon restart.\n  Usage: hscc gateway-leak <subcommand> [args]",
     # Multi-line value, same 76-col authored budget as project/cluster above
     # (F5 card t_fc307a51: the base blocked/stale sentences measured 121 and
     # 111 cols — (B) overflow at width 80 and, for blocked, at width 120.
@@ -844,7 +851,8 @@ TOP_LEVEL_COMMANDS = (
     "start", "stop", "status", "check", "watch", "triggers", "notify",
     "plist", "install", "uninstall", "log", "bootstrap", "doctor", "update",
     "cluster", "template", "profiles", "project", "api", "autodown",
-    "kanban", "cards", "orchpad", "orch", "main", "node", "verify", "stats",
+    "kanban", "cards", "orchpad", "orch", "main", "node", "gateway-leak",
+    "verify", "stats",
     "throughput", "autoscale", "escalate", "start-daemon", "heal-clear",
     "heal-status", "merge-queue", "clean",
 )
@@ -2951,8 +2959,8 @@ def _handle_profiles():
 # table (the doubled form always works); adding it here upgrades that verb to
 # the short form.
 _PROJECT_SUBGROUP_VERBS = frozenset(
-    {"chat", "digest", "link", "list", "new", "pull", "push", "remove",
-     "repair", "sessions", "sync", "unlink"})
+    {"chat", "digest", "link", "list", "new", "pull", "playbook", "push",
+     "remove", "repair", "sessions", "sync", "unlink"})
 
 
 def _handle_project():
@@ -3481,6 +3489,16 @@ def main():
     # intercept below: TOP_LEVEL_COMMANDS lists `node` in dispatch order.
     if cmd == "node":
         rc = _handle_node(args[1:])
+        sys.exit(rc)
+
+    # 'gateway-leak' group (t_3b31491c) — the operator surface for the
+    # gateway leak guard's limits (status / set / unset over
+    # ~/.hscc/gateway-leak.json). Help is intercepted INSIDE
+    # cmd_gateway_leak, before any config/state read or write, like the
+    # autodown/api groups: a help token can never mutate a limit.
+    if cmd == "gateway-leak":
+        from hscc_daemon.gateway_leak_cli import cmd_gateway_leak
+        rc = cmd_gateway_leak(args[1:])
         sys.exit(rc)
 
     # Per-command help for the daemon verbs (t_5132deb3: the branch used to

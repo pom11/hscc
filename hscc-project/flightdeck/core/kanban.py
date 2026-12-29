@@ -1122,6 +1122,28 @@ def add_card_comment(card_id: str, body: str, author: Optional[str] = None, *, _
         conn.close()
 
 
+def list_card_comments(card_id: str, *, _kdb=None) -> list[dict]:
+    """The comments on ``card_id``, in posting order, as plain dicts.
+
+    The read twin of :func:`add_card_comment`: resolve the owning board via
+    :func:`find_card`, open that board's DB, and map hermes' ``Comment``
+    rows to ``{id, author, body, created_at}`` — the reader shape the
+    NESTED 10 brief-comment law parses (it decides on ``body`` alone).
+    """
+    card = find_card(card_id, _kdb=_kdb)
+    if card is None:
+        raise KeyError(f"card {card_id!r} not found")
+    kdb = _kdb if _kdb is not None else _load_kanban_db()
+    db_path = card.get("_board_path")
+    conn = kdb.connect(db_path=db_path) if db_path else kdb.connect(board=card.get("board"))
+    try:
+        return [{"id": c.id, "author": c.author, "body": c.body,
+                 "created_at": c.created_at}
+                for c in kdb.list_comments(conn, card_id)]
+    finally:
+        conn.close()
+
+
 def block_card(card_id: str, reason: str, kind: Optional[str] = None, *, _kdb=None) -> bool:
     """Block ``card_id``; returns True when the block landed.
 
