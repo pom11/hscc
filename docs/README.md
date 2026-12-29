@@ -165,11 +165,27 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
 
 ## audit/
 
+- `docs/audit/2026-12/AUDIT-bootstrap-doctor.md` — HSCC-AUDIT-2026-12
+  (t_e154cfd7): bootstrap stage ordering/idempotence, apply_patches
+  coverage (the documented-empty sparkrun set as a guaranteed-WARN branch +
+  never-green bare `--check`), doctor row truth beyond REPORTING-TRUTH 2-4
+  (pin-row describe prefix collision, gateway-reload misattribution).
+  BD-1..BD-7, 4 hermetic repros pinned. **record**
+- `docs/audit/2026-12/AUDIT-node-recovery.md` — AUDIT t_c8abf13d: node recovery
+  paths (recovery streak counts ticks, not fresh probe verdicts — reproduced),
+  `install_gpu_clock_cap` empty-hosts fix (holds), node pause route-sync PR 1026
+  (holds). **record**
 - `docs/audit/hermes-home-joins.md` — the HERMES_HOME join classification: every
   path join on `$HERMES_HOME` in the tree, marked ROOT-intent / PROFILE-intent /
   AMBIGUOUS with the decision rule (Hermes exports `HERMES_HOME=<root>/profiles/<name>`
   under a profile session) and a severity-ranked list of the unfixed members.
   Report-only companion to the `hscc_daemon.hermes_python` venv ladder. **live**
+- `docs/audit/2026-12/AUDIT-project-provisioning.md` — AUDIT t_6bd1b1b1: project
+  new/remove/purge + orch profile rendering (F1 failed ROADMAP commit reports ok
+  yet blocks the purge guard — fixed; F2 W2-5 purge leaves board-keyed waker
+  fail state behind — reproduced, LEFT for a design card; F3 create_project
+  rollback still trusts the delete rc the way #1022 proved it can't be trusted —
+  fixed). **record**
 - `docs/audit/2026-12/AUDIT-daemon-streams.md` — 2026-12 read-only audit of the
   daemon periodic streams / health-verdict machinery (`PERIODIC_INTERVALS` SOT,
   daemon.log producers, verdict correctness, stream liveness): F1
@@ -211,6 +227,26 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   command truth (dispatch tables vs `COMMAND_HELP` vs reality), hand-rolled
   arg handling + the `flightdeck.cli` argparse lane, exit codes vs reality.
   Read-only; repros live under `tests/` with subprocess stubs. **record**
+- `docs/audit/2026-12/AUDIT-kanban-dispatch.md` — read-only audit of the
+  dispatcher slot math, claim/reclaim, crash/GIVE-UP handling, waker emission
+  and pause/resume: one CONFIRMED finding (a per-board kanban read error
+  silently drops that board from the fleet total, so an at-capacity healthy
+  fleet DECLARES a GENUINE STALL — the residual door into the
+  triple-saturation class, fenced repro at
+  `hscc_daemon/tests/test_dispatcher_wedge_error_masks_capacity_t_ceda8908.py`),
+  plus the verified-clean cap/wake seams. **live** (t_ceda8908)
+- `docs/audit/2026-12/AUDIT-proxy-watchdog.md` — 2026-12 read-only audit of the
+  :4000 worker-proxy watchdog / repair / replay seam (`check_proxy` and the
+  whole proxy path): F1 replay "verification" is port-presence only — an
+  untracked foreign listener resolves the replay VERIFIED and clears the
+  durable failed-replay streak (HIGH); F2 the in-flight branch repeats the
+  presence rule and prints a false identity claim (MEDIUM); F3 successful
+  scoped-drift ticks inflate the global `relaunch_streak` and thereby cap
+  detached replays of a genuinely dead proxy (MEDIUM); F4 operator remediation
+  names a path where the replay log is NOT (LOW); F5 recorded live-effect —
+  this audit's own unfenced repro restarted the live :4000 proxy. Repro rigs
+  are pytest-driven but not committed (fix cards own the pins). No fixes made.
+  **record** (t_c55dd0fd)
 
 ## template-examples/
 
@@ -381,6 +417,7 @@ docs/audits/`) rather than reading them blind.
 - `docs/audits/readme-review-t_d90de5b6.md` — README review (root + hscc-cli + install), 2026-09-25. **superseded** by `docs/audits/README_REVIEW_2026-10-15.md`.
 - `docs/audits/audit-ux-pass-2026-09-24.md` — full audit + UX pass epic decomposition.
 - `docs/audits/dead-code-audit-t_58f21007.md` — dead-code & dangling-reference audit.
+- `docs/audits/verdict-api-autodown-status-read_t_85875291.md` — verdict on the question the parent read-surface audit left open: may a server route append to the daemon's log? `GET /v1/autodown/status` shares `hscc autodown status`'s payload builder, so one un-cached GET appended the kanban interlock WARN to `$HSCC_HOME/daemon.log` from the API process. VIOLATION, with the three readings that fail to keep the write, the repo's own-log convention (`api_cli.py`'s `log_file=API_LOG_FILE`, the rename-rotating handler), and the shipped shape — `autodown.silent_read()` around the one borrowed call, kanban leaf only, WARN budget deferred not spent. **live**
 - `docs/audits/confirm-gate-audit-t_c77f243f.md` — confirm-gate audit: iOS client ↔ hscc-api.
 
 ### iOS / Phase-1 reconciliation & screen audits (record)
@@ -478,4 +515,5 @@ Audit notes (`*_audit.md`) ship with their e2e verify scripts (`*_verify_e2e.py`
 
 ### HSCC-AUDIT-2026-12 — sparkrun contract (draft)
 
+- `docs/audit/2026-12/AUDIT-merge-queue.md` — read-only audit of the merge queue grading/rebase/re-queue lifecycle (24 h drop rule, `waiting:draft` handling, grade-attempt branch moves): findings per `file:line` with repros or verified-clean verdicts. **live** (t_a104d8ee)
 - `docs/audit/2026-12/AUDIT-sparkrun-contract.md` — static diff of every hscc consumption of sparkrun against the **0.4.2 runtime** (editable install resolved exactly as `sparkrun_bin` resolves it): the `_SPARKRUN_STATUS_SCRIPT` symbol chain, job-meta keys and every CLI verb/flag verified **intact** (negative result stated), and the drift found — the fork's `bba61557` solo-entry rename (`cluster_id`→`workload_id`) half-ported: `node_pause_exec` reads both spellings but `health.py:629` (`?`-ids in the fleet view) and `launch_guard.py:160` (unnamed refusals) don't, masked by a green guard-suite whose fixtures still encode the pre-rename key; plus `sparkrun_bridge` still carrying the pre-t_b543e530 PATH-dependent venv resolution. Three strict-xfail repros pin the drift. **draft** (t_4ceebcce)

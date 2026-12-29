@@ -39,7 +39,7 @@ hscc api :8787/8788 (bearer token, tailnet) ── iOS app (QR pair)
 - A control host for the daemon — macOS (launchd) or Linux (systemd --user); Python 3
 - [Homebrew](https://brew.sh/) on that host, for the install path above (a source checkout needs none of it)
 - Python deps: the packages pinned in `requirements.txt` — the brew formula builds them into the keg's own venv; from source, bootstrap installs them
-- tmux — REQUIRED for the iOS chat path: the app delivers chat by typing into the project's REPL pane; a REPL outside tmux is invisible to it. Delivery matrix: [hscc-api/README.md](hscc-api/README.md)
+- tmux — REQUIRED for the chat path: `POST /v1/orchestrator/chat` delivers by typing into the project's REPL pane; a REPL outside tmux is invisible to it. Delivery matrix: [hscc-api/README.md](hscc-api/README.md)
 
 ## Quick start
 
@@ -63,7 +63,7 @@ Then, in order:
 
 ```
 hscc status                                 # daemon health + all streams at a glance
-hscc template list                          # declared fleet layouts for 1–8 nodes (22 today)
+hscc template list                          # declared fleet layouts for 1–8 nodes
 hscc template preview 4node-coding          # dry-run against the live cluster
 hscc template apply 4node-coding --confirm  # bring up the serving layer
 hscc project standup                        # fleet digest: NEEDS YOU / FAILING / STALE / RUNNING
@@ -129,7 +129,10 @@ orchestrator, card any board, review and merge PRs, change settings and ship
 releases. A production/LIVE deploy asks you first.
 
 **How it reaches you.** When something needs you, the main orchestrator records
-it with `hscc notify <title> <body>`, which writes the durable alert feed. You
+it with `hscc notify <title> <body>`, which posts to the API and writes the
+durable alert feed — so it needs a running API and the `~/.hscc/api-token` that
+`hscc api start` creates (the quick start above already runs it; before that
+first start, notify fails closed and says so). You
 see it with `hscc notify list` (newest first; `--since <id>`, `--json`) or by
 asking it in the pane. `hscc notify ack <id>` marks one seen. When you are in
 the conversation it tells you directly. Alerts are deduplicated and
@@ -219,7 +222,7 @@ Anything else — no cache, a cache older than 24 h, a cached "up to date" — p
 
 ## Cluster templates
 
-Instead of provisioning by hand, apply a template that declares intent (which recipes, how many workers) and resolves against the live cluster at apply — auto-assigning nodes + ports and refusing layouts that don't fit (checked against `sparkrun show` VRAM). The library ships for 1–8 nodes — 22 templates as of 2026-10-19 (`hscc template list`) — and is topology-free by default (no IPs, no ports); a template may state placement/routing explicitly, but **omission means do-not-touch**: apply never silently re-routes something tuned by hand. `hscc template validate <name> --structural-only` runs offline (CI-friendly).
+Instead of provisioning by hand, apply a template that declares intent (which recipes, how many workers) and resolves against the live cluster at apply — auto-assigning nodes + ports and refusing layouts that don't fit (checked against `sparkrun show` VRAM). The library ships for 1–8 nodes (the set: `hscc template list`) and is topology-free by default (no IPs, no ports); a template may state placement/routing explicitly, but **omission means do-not-touch**: apply never silently re-routes something tuned by hand. `hscc template validate <name> --structural-only` runs offline (CI-friendly).
 
 Deep reference: [hscc-cluster/templates/README.md](hscc-cluster/templates/README.md) · explicit-placement schema: [docs/DESIGN-template-explicit-placement.md](docs/DESIGN-template-explicit-placement.md)
 
@@ -273,7 +276,7 @@ Changes reach the guard on its **next tick — no daemon restart**. A refused ki
 
 ## The fleet
 
-Work flows through native Hermes kanban: the main orchestrator (or a project's own orchestrator) decomposes an idea into a dependency-ordered task graph; role-specialized workers run in their own git worktrees (31 role specs today — `ls hscc-roles/roles/`); a reviewer agent gates code onto an integration branch (main stays human-gated); an escalation watcher reassigns repeatedly-failing tasks and only then pings you. The autonomy flag (`~/.hscc/autonomy`) governs hands-off runs. Roles, SOUL layering, review loop, escalation detail: [docs/FLEET.md](docs/FLEET.md).
+Work flows through native Hermes kanban: the main orchestrator (or a project's own orchestrator) decomposes an idea into a dependency-ordered task graph; role-specialized workers run in their own git worktrees (the specs: `ls hscc-roles/roles/`); a reviewer agent gates code onto an integration branch (main stays human-gated); an escalation watcher reassigns repeatedly-failing tasks and only then pings you. The autonomy flag (`~/.hscc/autonomy`) governs hands-off runs. Roles, SOUL layering, review loop, escalation detail: [docs/FLEET.md](docs/FLEET.md).
 
 ## Components
 
@@ -316,6 +319,7 @@ Also: [changelog.d/](changelog.d/README.md) — per-card changelog fragments (ne
 - State is read from live sources (`sparkrun status`, `serving.json`), never stale caches.
 - "Strip/archive" means move to `_archive/<date>/`, never delete.
 - Restart the gateway after prompt/plugin/config edits — command in [docs/FLEET.md](docs/FLEET.md).
+- Daemon guard behaviour is tunable via `HSCC_*` env vars, documented next to their definitions in `hscc_daemon/`. There is no settings page yet; `grep -rhoE 'HSCC_[A-Z0-9_]+' hscc_daemon/ | sort -u` lists them all.
 
 ## License
 

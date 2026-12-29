@@ -8,10 +8,11 @@ to do and fails in ways that are invisible until production (t_17cdc637).
 
 We cannot ``import sparkrun`` in this process: hscc-cluster runs under the
 Hermes agent venv, and sparkrun lives (with its transitive deps) only in
-sparkrun's dedicated venv. So, exactly like hscc_daemon/health.py's
-``_sparkrun_venv_python``, we resolve sparkrun's own interpreter from the
-``sparkrun`` CLI binary's shebang and run a small script under it that drives
-sparkrun's sanctioned remote-execution API with sparkrun's OWN ssh kwargs.
+sparkrun's dedicated venv. So we resolve sparkrun's own interpreter through
+the daemon's ONE central resolver, ``hscc_daemon.sparkrun_bin`` (routed via
+the ``daemon_path`` peer-import seam, t_7e02a484), and run a small script
+under it that drives sparkrun's sanctioned remote-execution API with
+sparkrun's OWN ssh kwargs.
 
 The bridge surfaces ONE function, ``remote_cmd(host, command, timeout)``, that
 returns the same dict shape ``run_cmd``/``ssh_cmd`` historically produced
@@ -23,10 +24,13 @@ seam — and never ssh anywhere.
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
 from typing import Any, Dict, Optional
+
+try:
+    from . import daemon_path as dp  # package context (runtime)
+except ImportError:                  # direct import context (tests)
+    import daemon_path as dp
 
 # Inline script run under sparkrun's OWN venv python. It resolves sparkrun's
 # ssh kwargs (SparkrunConfig -> build_ssh_kwargs) and drives sparkrun's
@@ -48,23 +52,28 @@ _REMOTE_SCRIPT = (
 def _sparkrun_venv_python() -> Optional[str]:
     """Return the python interpreter that owns the ``sparkrun`` CLI.
 
-    Resolved from the ``sparkrun`` executable's shebang (``#!/path/to/python``)
-    so we reuse sparkrun's own venv — where the sparkrun package and its
-    transitive deps actually live. Returns None if ``sparkrun`` is not on PATH.
+    DELEGATED (F3, AUDIT-sparkrun-contract / t_0b513ec5) to the daemon's one
+    central resolver, ``hscc_daemon.sparkrun_bin.sparkrun_venv_python``, via
+    the ``daemon_path`` peer-import seam. This bridge used to carry its own
+    PATH-only ``which`` lookup + shebang read — the exact PATH-dependent
+    failure class t_b543e530 measured and fixed daemon-side (a
+    launchd-supervised PATH omits ``~/.local/bin``, where the CLI actually
+    lives, so PATH-only lookup returned None and every remote command
+    silently degraded to 'unreachable'). Delegating buys three things at
+    once: filesystem candidate-list resolution with PATH still winning,
+    correct ``#!/usr/bin/env python3`` handling (sibling-of-CLI before PATH —
+    the service PATH's ``python3`` is the Hermes/host python, which cannot
+    ``import sparkrun``), and the daemon's ``HSCC_SPARKRUN_BIN``
+    operator/test override now governs this bridge too. Resolution caching
+    lives daemon-side (``reset_cache()`` re-resolves).
+
+    Returns None only when sparkrun is genuinely unavailable. A
+    ``ModuleNotFoundError`` (no sibling ``hscc_daemon`` — a broken deploy,
+    not a missing sparkrun) is NOT swallowed here; the callers convert it
+    into their honest failure shape and name the cause.
     """
-    sparkrun_bin = shutil.which("sparkrun")
-    if not sparkrun_bin:
-        return None
-    try:
-        with open(sparkrun_bin, "rb") as f:
-            first = f.readline().decode("utf-8", "replace").strip()
-        if first.startswith("#!"):
-            interp = first[2:].strip()
-            if interp and (shutil.which(interp) is not None or os.path.exists(interp)):
-                return interp
-    except OSError:
-        pass
-    return None
+    sparkrun_bin = dp.daemon_module("sparkrun_bin")
+    return sparkrun_bin.sparkrun_venv_python()
 
 
 def remote_cmd(host: str, command: str, timeout: int = 30) -> Dict[str, Any]:
@@ -78,9 +87,14 @@ def remote_cmd(host: str, command: str, timeout: int = 30) -> Dict[str, Any]:
     failure) the call fails open to an unreachable result, exactly like the
     old transport failing — it never fabricates output.
     """
-    venv_py = _sparkrun_venv_python()
+    try:
+        venv_py = _sparkrun_venv_python()
+    except ModuleNotFoundError as e:  # broken deploy, not a missing sparkrun
+        return {"ok": False, "stdout": "", "stderr": f"sparkrun resolution unavailable: {e}",
+                "code": 127}
     if not venv_py:
-        return {"ok": False, "stdout": "", "stderr": "sparkrun not on PATH", "code": 127}
+        return {"ok": False, "stdout": "", "stderr": "sparkrun not resolvable (no CLI / no venv interpreter)",
+                "code": 127}
 
     script = (_REMOTE_SCRIPT
               .replace("__HOST__", json.dumps(host))
@@ -242,6 +256,6 @@ def _run_venv_script(payload: str, mode: str, timeout: int = 30):
     import subprocess
     venv_py = _sparkrun_venv_python()
     if not venv_py:
-        raise FileNotFoundError("sparkrun not on PATH")
+        raise FileNotFoundError("sparkrun not resolvable (no CLI / no venv interpreter)")
     return subprocess.run([venv_py, "-c", _PROXY_WRITE_SCRIPT, payload, mode],
                           capture_output=True, text=True, timeout=timeout)

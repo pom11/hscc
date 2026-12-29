@@ -173,6 +173,20 @@ class TestStatusSurface:
         return f.getvalue()
 
     @staticmethod
+    def _cycle():
+        """One DAEMON-CYCLE audit pass — the counting act.
+
+        SEND-BACK 1061 (RT-1c taken to its logical end): a status
+        render is an OBSERVER — it evaluates in memory and never
+        persists. The ledger's only writer is
+        ``report_audit.persist_pass``, which the daemon loop runs on a
+        cadence; a test that wants a COUNT to advance runs a cycle.
+        """
+        from hscc_daemon import report_audit as ra
+        from hscc_daemon import state as state_mod
+        assert ra.persist_pass(state_mod.read_all_states()) is True
+
+    @staticmethod
     def _seed(tmp_path, stream, doc):
         state_dir = tmp_path / "hscc" / "state"
         state_dir.mkdir(parents=True, exist_ok=True)
@@ -215,24 +229,33 @@ class TestStatusSurface:
     def test_three_quick_reads_of_one_stamp_never_name(self, monkeypatch,
                                                        tmp_path):
         self._seed_all_fresh_but_nas_blind(tmp_path, 30)
+        self._cycle()  # the ONE count is a daemon-cycle act (1061)
         for _ in range(3):
             out = self._run(monkeypatch, tmp_path)
             assert "has not verified anything" not in out
-        assert self._nas_misses() == 1  # three CALLS, ONE count
+        # Three READS after one cycle: still ONE count — a render
+        # neither advances nor persists (the pre-1061 per-call counting
+        # would show 3 here; a stray write inside the render, more).
+        assert self._nas_misses() == 1
 
     def test_three_blind_cycles_name_it(self, monkeypatch, tmp_path):
         # Each blind daemon cycle re-stamps nas with a fresh blind stamp.
+        # 1061: the COUNT is a cycle act (persist_pass); the render only
+        # reads the ledger and shows what has matured in it.
         self._seed_all_fresh_but_nas_blind(tmp_path, 30)
+        self._cycle()
         out = self._run(monkeypatch, tmp_path)
         assert "has not verified anything" not in out
         self._seed(tmp_path, "nas",
                    {"timestamp": self._wall(20), "ok": None,
                     "reason": "probe returned nothing"})
+        self._cycle()
         out = self._run(monkeypatch, tmp_path)
         assert "has not verified anything" not in out
         self._seed(tmp_path, "nas",
                    {"timestamp": self._wall(10), "ok": None,
                     "reason": "probe returned nothing"})
+        self._cycle()
         out = self._run(monkeypatch, tmp_path)
         assert "row nas has not verified anything" in out
         assert out.count("! row ") == 1
@@ -248,17 +271,18 @@ class TestStatusSurface:
             self._seed(tmp_path, name, {"timestamp": fresh, "ok": True})
         self._seed(tmp_path, "nas", {"timestamp": self._wall(48 * 3600),
                                      "ok": True})
-        out = self._run(monkeypatch, tmp_path)
-        assert "has not verified anything" not in out
+        self._cycle()                            # count 1 — a CYCLE act
         assert self._nas_misses() == 1
-        out = self._run(monkeypatch, tmp_path)  # same stamp, same moment
-        assert self._nas_misses() == 1         # no re-count
+        out = self._run(monkeypatch, tmp_path)   # a render: no re-count,
+        assert self._nas_misses() == 1           #   no write (1061)
         assert "has not verified anything" not in out
         self._backdate_last_counted()
+        self._cycle()                            # count 2 (spaced cycle)
         out = self._run(monkeypatch, tmp_path)
         assert self._nas_misses() == 2
         assert "has not verified anything" not in out
         self._backdate_last_counted()
+        self._cycle()                            # count 3 = N
         out = self._run(monkeypatch, tmp_path)
         assert self._nas_misses() == 3
         assert "row nas has not verified anything" in out
@@ -268,12 +292,14 @@ class TestStatusSurface:
         """Render-always at threshold: after 3 blind cycles name nas, a
         4th quick read neither re-counts nor hides the line."""
         self._seed_all_fresh_but_nas_blind(tmp_path, 30)
-        self._run(monkeypatch, tmp_path)
+        self._cycle()
         for secs in (20, 10):
             self._seed(tmp_path, "nas",
-                       {"timestamp": self._wall(secs), "ok": None,
-                        "reason": "probe returned nothing"})
-            self._run(monkeypatch, tmp_path)
+                       {
+                "timestamp": self._wall(secs), "ok": None,
+                "reason": "probe returned nothing"})
+            self._cycle()
+        assert self._nas_misses() == 3
         out = self._run(monkeypatch, tmp_path)  # no re-seed: quick reread
         assert "row nas has not verified anything" in out
-        assert self._nas_misses() == 3
+        assert self._nas_misses() == 3          # the reread wrote nothing

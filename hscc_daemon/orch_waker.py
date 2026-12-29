@@ -2356,13 +2356,96 @@ def load_config(path=None) -> dict:
     return cfg
 
 
-def drop_orch_map_entry(board, path=None) -> str:
-    """Drop ``board`` from the waker's ``orch_map`` (the W2-5 purge step).
+#: The state-document keys that carry PER-BOARD entries and belong to the
+#: waker: the stopgap scan keys plus its failure and pane-less bookkeeping.
+#: (``orch_map_fp`` is a whole-map fingerprint, not per-board, so it is NOT
+#: one of these.) These are exactly the keys a retired board must be dropped
+#: from — see :func:`drop_board_state`.
+_PER_BOARD_STATE_KEYS = _STATE_KEYS + (FAIL_STATE_KEY, PANELESS_STATE_KEY)
+
+
+def drop_board_state(board, state_path=None) -> str:
+    """Drop ``board`` from the waker's per-board entries in the STATE file.
+
+    The W2-5 purge's other half (t_6bd1b1b1 F2): the state document is keyed
+    by board slug, so a retired board's ``fail``/``paneless``/``last``/
+    ``pending``/``sent`` entries outlive the project, and a re-created board
+    reusing the slug reads the RETIRED project's consecutive-failure counter
+    on its first tick — at ``n >= fail_threshold`` its first delivery lands
+    inside the dead project's backoff window and is silently skipped. The
+    purge's own ``orch_map`` reasoning ("a stale entry would silently wake
+    the retired project's profile") applies verbatim here.
+
+    Write discipline is :func:`drop_orch_map_entry`'s, unchanged, because the
+    state file is SHARED (the daemon's stream stamp and the stopgap keys live
+    in it too): a missing file, an empty file, or a document with no entry
+    for ``board`` is ``"nothing"`` and NEVER creates or rewrites anything (a
+    purge must not stamp a state file that was not there); a non-object
+    document raises (the caller reports the failed step); foreign keys and
+    other boards' entries are carried through untouched, and only the
+    :data:`_PER_BOARD_STATE_KEYS` dicts are ever edited. Returns
+    ``"dropped"`` | ``"nothing"``.
+    """
+    file = _resolve(state_path or DEFAULT_STATE_PATH)
+    if not os.path.exists(file):
+        return "nothing"
+    with open(file) as f:
+        raw = f.read()
+    if not raw.strip():
+        return "nothing"
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise ValueError(f"{file} is not a JSON object — refusing to rewrite it")
+    changed = False
+    for key in _PER_BOARD_STATE_KEYS:
+        ent = doc.get(key)
+        if isinstance(ent, dict) and board in ent:
+            ent = dict(ent)
+            ent.pop(board)
+            doc[key] = ent
+            changed = True
+    if not changed:
+        return "nothing"
+    parent = os.path.dirname(file)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = file + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, file)
+    return "dropped"
+
+
+def drop_orch_map_entry(board, path=None, state_path=None) -> str:
+    """Drop ``board`` from BOTH waker artefacts (the W2-5 purge step).
 
     ``project remove --purge`` calls this so a retired project cannot leave a
     routing entry behind: a stale ``orch_map`` entry outranks the
     ``<board>-orch`` convention in :func:`resolve_orch`, so a NEW board that
-    reuses the slug would silently wake the retired project's profile.
+    reuses the slug would silently wake the retired project's profile. Since
+    t_6bd1b1b1 F2 it clears the per-board state entries too
+    (:func:`drop_board_state`) — the state document is keyed by the SAME slug,
+    and leaving the retired project's failure counter behind puts a
+    re-created board's first delivery inside a dead backoff window.
+
+    ``path`` resolves the CONFIG (default :data:`DEFAULT_CONFIG_PATH`) and
+    ``state_path`` the STATE document (default :data:`DEFAULT_STATE_PATH` —
+    the two files are NOT siblings; production never writes a config-sibling
+    state file, which is why the original repro could only green by clearing
+    a prod-dead path). Each half keeps its own write discipline (absent
+    file/entry -> never create or rewrite; non-object doc -> raise), each is
+    attempted independently of the other's result, and the verdict is
+    ``"dropped"`` when EITHER file was rewritten, else ``"nothing"``.
+    """
+    map_verdict = _drop_orch_map_config(board, path)
+    state_verdict = drop_board_state(board, state_path)
+    return ("dropped" if "dropped" in (map_verdict, state_verdict)
+            else "nothing")
+
+
+def _drop_orch_map_config(board, path=None) -> str:
+    """Drop ``board`` from the waker's ``orch_map`` config document ONLY.
 
     Same write discipline as :func:`set_enabled` — the ONLY writers of this
     file are this function, ``set_enabled``, and the operator's own editor:
