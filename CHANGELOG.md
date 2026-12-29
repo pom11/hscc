@@ -11,6 +11,227 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.24.1] - 2026-12-30
+
+### Added
+- **The commit guard can now see the operator's own name.** `FORBIDDEN` matched
+  addresses and home paths; a name written where no home root precedes it was
+  invisible to every path branch — `no crontab for <user>` in captured command output,
+  a database role `<user>_hermes` inside an identifier, and the sharpest spelling,
+  a path flattened into a slug (`-Users-<user>`), where the literal `/Users/` never
+  occurs so `git grep "/Users/"` and the guard agreed the line was clean. Measured
+  on `origin/main`: 21 tracked occurrences in 8 files, 0 of them findings. The
+  detector derives the name from the **runtime environment** (`Path.home().name`,
+  `USER`/`LOGNAME`), so the security control never holds the literal it exists to
+  protect — the objection t_3480956c raised against a username rule, answered rather
+  than re-litigated — and it declines itself for a service account, a sanctioned
+  fixture name or a token shorter than four characters. An identity offender is
+  reported as `rel:line: <operator>` **without the name**, because the CI redactor
+  can only mask what its own environment derives. Advisory at landing behind
+  `OPERATOR_IDENTITIES_ENFORCE` (the env knob may only strengthen), with the flip
+  proven through the CLI, and `ledger_scrub`'s placeholder mapping taught the
+  identity placeholder so a scrubber never rewrites a person into `10.0.0.x`.
+  Scrubbed: the 21 occurrences. Reasoning and rejected options:
+  `docs/audits/operator-identity-decision_t_25f7a806.md`.
+
+### Changed
+- **A packed leg the harness could not run now says so, instead of wearing the
+  shape of a red test.** `scripts/run_tests.sh`'s pack reaper already knew two
+  facts that separate the classes — the leg's own `.rc` record is missing, and
+  the leg's own log holds nothing — but reported both as the ordinary
+  `✗ <leg> (pytest exit N, Xs)`. That is why the `.github/scripts` log-path bug
+  (t_692814f5) hid for a release: a leg whose `> "$logf"` could not be opened,
+  which never spawned pytest, printed `✗ .github/scripts (pytest exit 1, 0s)`.
+  The pack now emits `✗ <leg> (no leg output — harness failure, pytest exit N,
+  Xs)` and marks the live `parallel: done` line `record=missing`. The row keeps
+  its `✗` anchor, its verbatim leg name and the literal `pytest exit N` token,
+  so `merge_queue._LEG_FAILURE_RES` and the serial/duration/parity pins are
+  untouched; the class is pack-only because the `.rc` record is a pack-only
+  artefact, and the serial row is unchanged byte-for-byte. The empty log is
+  load-bearing, not decoration: a leg that printed `FAILED path::test` before
+  its wrapper died has real evidence about a test and keeps the ordinary row.
+- **`.github/scripts/leg_verdict.sh` stops routing that class to the advisory
+  branch.** Its existing rule hard-reds `pytest exit` with any code but 1, so
+  the redirect instance — where `wait` leaves **1** — was reported as an
+  ordinary test failure: `::warning::` and a GREEN check while
+  `HSCC_TESTS_ENFORCE` is unset. A leg that never ran is now a hard red
+  regardless of that variable. The pattern is anchored on a summary row
+  (`✗ <leg> (no leg output`), so a real test failure whose own output merely
+  mentions the words stays advisory.
+
+### Fixed
+- **`scripts/release_check.py` rows 7 and 8 failed on a correct product.**
+  `make_sandbox` planted `registry.yaml` — and row 7's `tree.yaml`, written via
+  `sb.registry.parent` — under `$HOME/flightdeck`, a path no product code
+  reads: `hscc project tree` and `hscc project sync-hermes` resolve both files
+  from `flightdeck.core.registry.DEFAULT_REGISTRY` (`~/.flightdeck/`), which
+  never consults `HSCC_REGISTRY` (that env var is read by
+  `hscc-roles/orchestrators.py` only). Both rows drove the released verbs
+  against a registry that did not exist. The sandbox now plants both files at
+  the product's own location, and `IMMUTABLE_SURFACES` (rows 2/3) follows to
+  the same spelling.
+- **Row 7 could fail with nothing to show for it, and row 10 graded a file
+  nothing reads.** Two more of the same class, both in the release harness.
+  (a) A row that RAISES keeps only the exception string, so row 7's
+  FileNotFoundError on a missing console script printed a path and lost its
+  two bootstrap return codes plus every warning line it had gathered — a
+  5-second FAIL nobody could triage. The row now answers a failed baseline
+  install with its own rc and tail, and a missing console script with a named
+  MISSING line (the guard row 9 already ships), so a FAIL carries its own
+  evidence. (b) Row 10 planted its `tree.yaml` under `.hscc/` — the very path
+  row 1 documents as the 2.23.0 "path nothing writes" defect — so its
+  tree-survives-the-rollback assert graded a file the product never writes or
+  reads and stayed green whatever an upgrade or rollback did to the real
+  tree. It plants next to the registry now, like rows 1 and 7.
+  (c) The fabricated Hermes checkout shipped `README.md` + `venv` only, and
+  the RELEASED 2.24.0 install reaches
+  `flightdeck.core.hermes_sync._load_projects_db` → `from hermes_cli import
+  projects_db`: every row that installs the current tag died in its first
+  bootstrap with `HermesSyncError: could not import hermes_cli.projects_db
+  …No module named 'hermes_cli'` (rows 4, 5, 6, 7, 9, 10 and 11 on
+  v2.24.0 — rows 1-3 escaped only because they install a PRIOR tag, whose
+  doctor has no nested-sync row). A real Hermes checkout always ships
+  `hermes_cli`, so `make_sandbox` now plants the same fixture-only package
+  row 8 already needed, for every row (a stand-in for the shared store, never
+  a reimplementation of Hermes), pinned to the five calls the released
+  `hermes_sync` actually makes. That plant then needed the same checkout's
+  own `.gitignore`: a real hermes-agent ignores `__pycache__/`, and without
+  it row 6's "nothing modified" half counted the import's bytecode as
+  `dirty-lines 0->1` and failed a violation no real user can have.
+- **`doctor`'s `one-writer lock` row told an installed user the gate "is not
+  shipped here".** The row read the carrier patch FILES from
+  `<payload>/patches/hermes`, and the installed fan-out under
+  `~/.hermes/plugins` ships no `patches/` folder — so a runtime whose Hermes
+  checkout DID carry the 0021 dispatch gate read
+  `no 0021-* carrier patch file in ~/.hermes/plugins/patches/hermes — the
+  dispatch gate is not shipped here`, with a fix line telling the operator to
+  `brew upgrade`. A payload missing a folder is a fact about the payload,
+  never about the gate: when the patch file is absent the row now reads the
+  RUNNING Hermes checkout and says `one-writer lock NOT active` or active,
+  naming which surface it read. The `hermes runtime pin` row had the same
+  wrong folder and the same cure — it now verifies the pin and the 0021
+  carrier from the checkout and reports the other carriers as named-but-
+  UNVERIFIED rather than demanding a re-checkout.
+- **An untrapped `SIGPIPE` killed a leg pack and left the legs in flight burning
+  CPU on the host that runs the fleet control plane.** `t_b94a2b39` built the
+  fatal-signal trap family and deliberately left `SIGPIPE` out, on two claims: that
+  it "measured never to leak the dir", and that trapping it in a script that pipes
+  through `head`/`tr` changes error paths nobody had evidence for. Both are now
+  measured (`docs/audits/sigpipe-orphan-legs_t_5db4cbba.md`), and the first is
+  wrong: against the shipped runner, `kill -PIPE` orphaned **2.0 legs** on average
+  (3/3 trials) and left the leg-log dir behind in **1/3** trials of the
+  early-closing-reader posture. The enumeration the second claim needed turns out
+  to be small: every real pipe in `run_tests.sh` is a command substitution with
+  an EXTERNAL writer — **three** `$(ps … | tr …)` sites on the measured base, five
+  of the same class re-measured at the 2026-12-29 port —
+  no `| head`, no `| wc -l`, no `| grep`, and no pipe whose writer is a shell
+  builtin, which is the only way a closed reader can raise `SIGPIPE` in the shell
+  rather than in a child. So "a script that pipes through `head`/`tr`" describes the
+  *caller's* pipeline (`run_tests.sh | head -40`), not the script's interior.
+  **Ruling:** route `PIPE` through `_on_fatal_signal PIPE 141`, beside `HUP 129` and
+  `QUIT 131`. The regression that fear was guarding against does not exist: under
+  the shipped bash 3.2.57 every pipe shape that occurs in the runner is rc 0 with a
+  `PIPE` trap and rc 0 without it, a `| head` inside a command substitution never
+  reaches the parent shell in either posture, and the one shape that *does* change —
+  the runner's own stdout being a closed pipe — was **already** fatal at rc 141
+  before any leg launched. The trap cannot turn a benign truncation into a
+  teardown, because there was no benign truncation to turn; it only adds the reap
+  and the `$LEG_TMP` removal the pack was already owed. It re-raises with the
+  default disposition, so `128+N` stays byte-identical and a dispatcher or the
+  merge queue reads **141 exactly as before** — no rc assertion is relaxed, and the
+  129/131/141 codes are now pinned as a table rather than left to a re-raise nobody
+  re-checks. Measured after: **0.0** mean orphans in both postures (from 2.0 and
+  1.0). The handler's own banner — four `echo`s into the very pipe that closed — is
+  measured safe too: bash reports `echo: write error: Broken pipe` on stderr and
+  keeps going, so the reap and the cleanup still run.
+- **The address guard's operator-identity class no longer blocks a contributor
+  whose account name is an ordinary word.** The class derives its name from the
+  account that runs it, and an account called `mark`, `parker` or `python`
+  turned every ordinary use of that word in the tree into an offender — the
+  suite red on first run, the hook refusing every commit on that machine. The
+  exemption is measured, never a dictionary: while the scanned tree itself
+  contains the name (case-insensitively) in more than
+  `NORMAL_WORD_FILE_LIMIT` (5) tracked files, the identity class stays quiet
+  about it; a name the tree does not use — the private case, 0 files on a
+  scrubbed tree — keeps every tooth. `HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE=1`
+  commands the full class with the exemption off, only-ever-strengthening as
+  before. All three blocking gates carry the exemption (`scan_tracked`, the
+  pre-commit `--staged` scan, and the commit-msg `--message-file` scan);
+  message mode additionally stops reporting a name hit as a "real operator
+  address" and reports it as identity. The stated blind spot: a leak already
+  spread over more than 5 tracked files becomes indistinguishable from an
+  ordinary word, and the class goes quiet on it — the 2.24.1 review of
+  PR #1198 took that trade knowingly. Reasoning:
+  `docs/audits/operator-identity-decision_t_25f7a806.md`, "The 2.24.1
+  exemption".
+
+### Security
+- **The operator-identity rule now blocks.** `OPERATOR_IDENTITIES_ENFORCE` flips
+  `False` → `True`, taking the flip t_25f7a806 deliberately left unclaimed. It was
+  taken on a measurement, not on the parent's word that the tree was clean: the
+  parent measured its own branch, while the merge queue tests the merge, so
+  `scan_tracked` / `blocking()` were re-run on `origin/main` merged with that branch
+  (3321 tracked files, re-measured on the unioned tree at port time) on the host
+  whose identity the rule derives — **0 offenders**,
+  CLI exit 0 with an empty report, and still 0 with
+  `HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE=1`. Nothing needed scrubbing and nothing had to
+  be answered by tightening the branch, so the `pytest-of-*` case the flip was warned
+  about stayed where it belongs: in tmp paths that are never committed.
+  `len(FORBIDDEN.pattern)` is 325 here and 401 with #820's hostname branch merged too,
+  inside the same `4096 // 2` cap pin. The half that proves a flip is not cosmetic is
+  the assertion that changes with it: the CLI test asserted **rc 0** while the class
+  was advisory and now asserts **rc 1 by default**, rc 1 with a falsy env value (the
+  knob may still only strengthen), rc 1 for a real address whatever the knob says; the
+  report, knob and same-line-hazard tests were re-derived from the shipped posture, and
+  the report test gained the case the flip created — a home path and a name in one
+  report, where the name's fix still has to be its own. CI stays blind to this class by
+  design: a hosted runner derives `runner`, the class declines itself for it, and the
+  teeth are on the machine that commits. Reasoning:
+  `docs/audits/operator-identity-decision_t_25f7a806.md`, "Decision 3 taken".
+
+### Verified
+- `scripts/tests/test_release_check.py`: the sandbox registry path is now
+  pinned to the product's own constants
+  (`flightdeck.core.registry.DEFAULT_REGISTRY`,
+  `flightdeck.core.tree.resolve_tree_path()`), red on drift in either
+  direction — mutation-proven three ways (old spelling with and without the
+  directory, and a moved product default).
+- `scripts/tests/test_release_check_nested14.py` (+3): row 7's two evidence
+  guards and row 10's tree placement each go red with the fix taken out — the
+  baseline-install mutant loses its tail, the console-script mutant turns the
+  row back to a silent PASS, the placement mutant leaves the vacuously-green
+  `.hscc/tree.yaml` behind.
+- `hscc-bootstrap/tests/test_doctor_nested_t_7aa1591d.py` (+3),
+  `test_doctor_hermes_runtime_t_ca46414d.py` (+2),
+  `test_apply_patches.py` (+1): the brew layout is simulated as an existing
+  but EMPTY payload `patches/hermes` plus a separate fake checkout;
+  re-landed 2.24.0 behaviour turns all five red.
+- Measured on the operator's 2.24.0 brew install: before —
+  `LOCK ok=False | …not shipped here`, `PIN ok=False | no carrier patches
+  found under ~/.hermes/plugins/patches/hermes`; after, over the same real
+  paths — `LOCK ok=True` with the checkout named in the detail, and the pin
+  row reaching the real answer
+  (`runtime describes 'canary.20261224T205128Z-v1.1.1-15-g…', not the pinned
+  v1.1.1`).
+- Red-before is the orphan count, not a theory, and it needed a fix of its own to
+  be trustworthy: the first `head_live` run reported **0.0** orphans against the
+  unfixed runner, which would have "disproved" the card. It was a **vacuous zero** —
+  with every leg the same length the runner's next write to stdout falls exactly
+  when those legs have just finished, so nothing was in flight to orphan. Staggering
+  the plan (`SIGPROBE_PLAN='hscc-commands:2:0 sparkrun-hermes:30:0 memori_byodb:30:0'`)
+  makes the runner write to a closed pipe *while the other two are still running*
+  and yields the real **1.0**. Green-after: `external` 2.0 → 0.0, `head_live` 1.0 →
+  0.0, rc 141 unchanged, and the SIGPIPE banner printed in 3/3 trials.
+  `scripts/tests/test_run_tests_leg_tmp_lifecycle.py` **14 passed** (was 11): the
+  parametrised fatal-signal table gains `PIPE`/141 and asserts
+  `pack.orphaned_legs() == []`, plus two structural pins — the trap family with its
+  per-signal `128+N` codes, and the measured safety property itself (no pipe in the
+  runner may pair a shell writer with an early-closing consumer). Teeth, by mutation
+  with the tree re-verified after each: M0 no-op control `1 passed`; deleting the
+  `PIPE` trap, retargeting its fallback to 130, installing it for the wrong signal,
+  and inserting `echo x | head -1` into the runner each turn a **named** test red.
+  The last mutant is the one that keeps the safety pin from quietly stopping
+  existing.
 ## [2.24.0] - 2026-12-29
 
 ### Added
