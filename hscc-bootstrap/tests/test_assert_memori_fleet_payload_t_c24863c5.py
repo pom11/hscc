@@ -158,3 +158,13 @@ def test_main_passes_resolved_source(monkeypatch, tmp_path):
     assert rc == 0
     assert seen["payload_source"] == amf._default_payload_source()
     assert seen["payload_source"].name == amf.PLUGIN
+
+
+def test_bootstrap_hands_over_the_plugin_dir_not_the_repo_root():
+    """The assert hashes every .py under --payload-source. Given the repo root
+    it would report the whole repo as stale on every healthy install."""
+    text = (Path(__file__).resolve().parents[1] / "bootstrap.sh").read_text()
+    passed = [ln.split("--payload-source", 1)[1] for ln in text.splitlines()
+              if "--payload-source" in ln]
+    assert len(passed) == 2, passed
+    assert all("$REPO_ROOT/" + amf.PLUGIN in arg for arg in passed), passed

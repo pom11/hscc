@@ -48,6 +48,20 @@ plugin API — `register(ctx)` calls
 Hermes env (e.g. the gateway launchd plist) selects the provider:
 `memory.provider: memori_byodb` plus the `HSCC_MEMORI_AUGMENT_*` env vars.
 
+Optional settings, read on every call:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `HSCC_MEMORI_PREFETCH_QUERY_WINDOW` | 2000 | Longest question sent to recall, in characters. A longer turn keeps its start and its end. 0 sends all of it. |
+| `HSCC_MEMORI_PREFETCH_SANITIZE` | 1 | Removes the fixed text around a card, a routed message or a waker message before recall. 0 sends the turn as it is. |
+| `HSCC_MEMORI_SYNC_WORKERS` | 2 | How many turns are saved to memory at the same time. |
+| `HSCC_MEMORI_SYNC_QUEUE` | 32 | How many turns may wait to be saved. When it is full, a turn is not saved, and the log says so. |
+
+The two `SYNC` settings also apply to the `memori_cloud` plugin.
+
+Before a curation tool changes the database it keeps a snapshot beside it. The
+newest 10 of these are kept; a snapshot you named yourself is never removed.
+
 ## Sibling
 
 `memori_cloud/` is the Memori **Cloud** variant (API key + hosted service);

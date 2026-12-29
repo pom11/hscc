@@ -978,10 +978,10 @@ hdr "Assert: memori fleet posture per orch profile (MEMORI-TRUTH 4/6)"
 # bootstrap is deploying from — so fleet-wide stale copies (the Dec-16
 # 66/66 drift) can no longer pass profile-vs-root parity green.
 if $DRY_RUN; then
-  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME --payload-source $REPO_ROOT"
+  plan "memori asserts: $PYBIN $BOOT_DIR/assert_memori_fleet.py --hermes-home $HERMES_HOME --payload-source $REPO_ROOT/memori_byodb"
 elif ASSERT_OUT=$("$PYBIN" "$BOOT_DIR/assert_memori_fleet.py" \
                     --hermes-home "$HERMES_HOME" \
-                    --payload-source "$REPO_ROOT" 2>&1); then
+                    --payload-source "$REPO_ROOT/memori_byodb" 2>&1); then
   ok "memori fleet posture holds on every orch profile"
 else
   warn "memori assert failures:"

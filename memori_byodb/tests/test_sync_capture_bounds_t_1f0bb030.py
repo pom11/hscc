@@ -264,3 +264,41 @@ def test_shutdown_stops_within_budget_and_names_what_it_left(
     )
     assert provider.sync_capture_stats()["drain_timeouts"] == 1
     client.unblock()
+
+
+class _QuickClient:
+    """A capture that takes a moment and then finishes, like a healthy one."""
+
+    def __init__(self) -> None:
+        self.done = 0
+
+    def capture_turn(self, **kwargs) -> None:
+        time.sleep(0.05)
+        self.done += 1
+
+
+def test_shutdown_right_after_the_last_turn_loses_nothing(make_provider, monkeypatch):
+    """Turns still QUEUED when the session ends are captured, not dropped."""
+    client = _QuickClient()
+    client.unblock = lambda: None  # the fixture's teardown hook
+    provider = make_provider(monkeypatch, client, workers=1, queue_depth=10)
+    _burst(provider, 5)
+    provider.shutdown()
+    assert client.done == 5, f"only {client.done} of 5 accepted turns were captured"
+    assert provider.sync_capture_stats()["drain_timeouts"] == 0
+
+
+def test_turns_left_in_the_queue_at_the_deadline_are_counted_once(
+    make_provider, monkeypatch
+):
+    """An abandoned turn is a counted drop, and never slows a later shutdown."""
+    monkeypatch.setattr(mb, "SYNC_JOIN_TIMEOUT_SECS", 0.3)
+    client = _BlockingClient()
+    provider = make_provider(monkeypatch, client, workers=1, queue_depth=3)
+    provider.sync_turn("u1", "a1", session_id="s1")
+    client.wait_for_started(1)
+    provider.sync_turn("u2", "a2", session_id="s1")
+    provider.sync_turn("u3", "a3", session_id="s1")
+    provider.shutdown()
+    stats = provider.sync_capture_stats()
+    assert (stats["accepted"], stats["dropped"], stats["in_flight"]) == (1, 2, 1), stats

@@ -118,6 +118,9 @@ SYNC_DROP_LOG_EVERY = 10
 #: a shutdown can reach a worker that has nothing to do.
 SYNC_WORKER_POLL_SECS = 0.25
 
+#: ``shutdown()`` looks this often whether the accepted captures are done.
+SYNC_DRAIN_POLL_SECS = 0.02
+
 
 @dataclass
 class _SyncPool:
@@ -652,14 +655,21 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
             pool = self._sync_pool
             if pool is None:
                 return
-            pool.stop.set()
-            workers = [t for t in pool.workers if t.is_alive()]
 
+        # Drain FIRST, stop second: a worker told to stop takes nothing more
+        # from its queue, so stopping first would lose the session's last turn.
         deadline = time.monotonic() + SYNC_JOIN_TIMEOUT_SECS
         outstanding = self._wait_until_drained(deadline)
-        stragglers = self._join_until(workers, deadline)
         with self._pool_lock:
-            self._sync_pool = None
+            pool.stop.set()
+            self._abandon_queued_locked(pool)
+            workers = [t for t in pool.workers if t.is_alive()]
+        stragglers = 0
+        if outstanding:
+            stragglers = self._join_until(workers, deadline)
+        with self._pool_lock:
+            if self._sync_pool is pool:
+                self._sync_pool = None
             if outstanding or stragglers:
                 self._sync_drain_timeouts += 1
         if outstanding or stragglers:
@@ -672,6 +682,21 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
                 stragglers,
             )
 
+    def _abandon_queued_locked(self, pool: _SyncPool) -> None:
+        """Count turns still queued at the deadline as dropped.
+
+        No worker will take them any more. Left in ``_sync_outstanding`` they
+        would make every later shutdown wait its full budget for nothing.
+        """
+        while True:
+            try:
+                pool.queue.get_nowait()
+            except queue.Empty:
+                return
+            self._sync_dropped += 1
+            self._sync_accepted -= 1
+            self._sync_outstanding = max(0, self._sync_outstanding - 1)
+
     def _wait_until_drained(self, deadline: float) -> int:
         """Poll the outstanding count to 0 or the deadline; return what is left."""
         while True:
@@ -679,7 +704,7 @@ Use `memori_byodb_feedback` when recall is irrelevant or missing important conte
                 outstanding = self._sync_outstanding
             if outstanding <= 0 or time.monotonic() >= deadline:
                 return outstanding
-            time.sleep(SYNC_WORKER_POLL_SECS)
+            time.sleep(SYNC_DRAIN_POLL_SECS)
 
     def _join_until(
         self, workers: list[threading.Thread], deadline: float

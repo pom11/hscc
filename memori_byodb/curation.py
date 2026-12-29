@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 import sqlite3
 import struct
 from contextlib import contextmanager
@@ -120,6 +121,9 @@ def _backup_is_intact(backup: Path) -> str:
 
 
 MAX_BACKUP_SIBLINGS = 10
+# The two names our own code writes. A snapshot a person named by hand
+# ("…-prejunk", "pre-upgrade-…") never matches and is never pruned.
+_AUTO_BACKUP_RE = re.compile(r"\.bak-\d{8}(?:T\d{6}(?:\.?\d{6})?|-\d{6})$")
 
 
 def _prune_backups(db: Path, keep: int = MAX_BACKUP_SIBLINGS) -> list[str]:
@@ -134,7 +138,10 @@ def _prune_backups(db: Path, keep: int = MAX_BACKUP_SIBLINGS) -> list[str]:
     them. Only siblings of THIS db are ever touched; a deletion error
     propagates — silent retention failure is how the pile grew. Returns
     the removed names for the caller's report."""
-    siblings = sorted(db.parent.glob(f"{db.name}.bak-*"), reverse=True)
+    siblings = sorted(
+        (p for p in db.parent.glob(f"{db.name}.bak-*")
+         if _AUTO_BACKUP_RE.fullmatch(p.name[len(db.name):])),
+        reverse=True)
     removed: list[str] = []
     for old in siblings[keep:]:
         old.unlink()

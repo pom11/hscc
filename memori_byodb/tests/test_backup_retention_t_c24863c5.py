@@ -53,14 +53,11 @@ def test_prune_keeps_newest_and_removes_the_rest(tmp_path):
 
 
 def test_prune_bounds_a_legacy_mixed_format_pile(tmp_path):
-    """The legacy dash format does NOT interleave chronologically with the
-    curation T format (dash-bearing names sort above T names of equal
-    year) — a known, unfixable-in-hindsight quirk of the SECOND format the
-    audit named, which the backfill unification ends for all NEW siblings.
-    What retention must still guarantee over such a pile: a hard cap."""
+    """Both names our code ever wrote (curation's T format, the old backfill
+    CLI's ``YYYYmmdd-HHMMSS``) count against one hard cap."""
     db = _db(tmp_path)
     stamps = [f"2024{m:02d}01T120000.000001" for m in range(1, 6)] \
-        + [f"2026-11-{m:02d}-120000" for m in range(1, 6)]
+        + [f"202611{m:02d}-120000" for m in range(1, 6)]
     for s in stamps:
         _touch_bak(db, s)
     cur._make_backup(db)
@@ -129,3 +126,15 @@ def test_backfill_cli_backs_up_through_the_single_source(tmp_path, monkeypatch):
     # The CLI seam the unification must route through, exercised directly:
     be._apply_backup(tmp_path / "memori_byodb.db")
     assert calls == [str(tmp_path / "memori_byodb.db")]
+
+
+def test_prune_never_touches_a_snapshot_named_by_hand(tmp_path):
+    db = tmp_path / "m.db"
+    db.write_bytes(b"x")
+    by_hand = ["20260101-000000-prejunk", "pre-upgrade-20260101-000000", "20260101-0000"]
+    auto = [f"202602{d:02d}T000000.000000" for d in range(1, 15)]
+    for stamp in by_hand + auto:
+        db.with_name(f"{db.name}.bak-{stamp}").write_bytes(b"b")
+    cur._prune_backups(db, keep=3)
+    left = {p.name.split(".bak-", 1)[1] for p in tmp_path.glob("m.db.bak-*")}
+    assert left == set(by_hand) | set(auto[-3:])
