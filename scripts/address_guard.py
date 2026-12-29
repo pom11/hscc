@@ -1342,7 +1342,7 @@ def message_findings(text, name_patterns=(), normal_words=()):
     return [(i, s) for i, s in sorted(findings, key=lambda f: f[0])]
 
 
-def message_offenders(text, name_patterns=(), normal_words=(), scope="message"):
+def message_offenders(text, name_patterns=(), scope="message", *, normal_words=()):
     """Formatted offenders ``<scope>:<line>: <class>`` — never the value."""
     return [f"{scope}:{line}: {suffix}"
             for line, suffix in message_findings(text, name_patterns,
@@ -1537,7 +1537,7 @@ def main(argv=None):
             # INSIDE the try: the scan lazily loads the AI-name authority, and
             # an unloadable authority is GuardError -> rc=2, never a traceback
             # and never a name-less pass (fail closed).
-            offenders = message_offenders(text, patterns, normal_words)
+            offenders = message_offenders(text, patterns, normal_words=normal_words)
         except GuardError as exc:
             print(f"address_guard: CANNOT RUN — {exc}", file=sys.stderr)
             return 2
