@@ -373,6 +373,7 @@ docs/audits/`) rather than reading them blind.
 - `docs/audits/architect-rewrite-card.md` — card spec: project digest (bounded archive digest).
 - `docs/audits/architect-rewrite-findings.md` — finding the second mechanism that rewrote card assignee to `architect`.
 - `docs/audits/NOTES_t_507108a7.md` — re-carriage of `patches/hermes/` onto hermes v2026.9.11 (supersedes `docs/COMPAT-7.30.md`'s patch ledger).
+- `docs/audits/2026-12-28-hermes-1.1.2-step1-patch-reroll-t_54280de9.md` — step 1 of the hermes v1.1.2 cutover (executes the `t_f964bb3f` study): the 15-patch carrier set re-rolled onto pristine v1.1.2 (`d8778557d3`) — 15/15 `git am` green on fresh checkouts of both tags — 0013/0014/0017 re-rolled, 0016 rides 0013, 0021 green unchanged, 0014 re-integrated beside the quota wall's structured reset fields; the quota-wall-vs-0021-gate NO-GAP ruling; the runner's new version dimension (`patches/hermes/<tag>/` selected by `git describe`, fail-safe to the base dir, v1.1.1 set byte-unchanged); the per-carrier red-without/green-with acceptance table and the cutover steps this card deliberately does NOT execute (pin stays at v1.1.1). **live** (t_54280de9)
 - `docs/audits/NOTES_t_5132deb3.md` — cli-help follow-up: `cluster up/down --help`, escalate/autoscale `-h`, CLI-wide `-h` gap.
 - `docs/audits/NOTES_t_fc307a51.md` — cli-help F5: top-level help surface.
 - `docs/audits/PR33-FOLLOWUPS-t_36580090.md` — PR #33 review follow-up decisions.

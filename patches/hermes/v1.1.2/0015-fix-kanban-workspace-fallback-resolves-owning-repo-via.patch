@@ -1,0 +1,311 @@
+From 91d296b0de4d8f7d09856fc870fa5109a46180da Mon Sep 17 00:00:00 2001
+From: HSCC Carrier <carrier@localhost>
+Date: Thu, 24 Dec 2026 01:10:39 +0200
+Subject: [PATCH] fix(kanban): workspace fallback resolves the owning repo via
+ git-common-dir and refuses branch mismatch, never reuses another task's
+ worktree
+
+The occupied-checkout fallback resolved the 'owning' repo by walking
+filesystem parents (--show-toplevel from path.parent). An out-of-tree
+worktree sits outside every repo tree, so the walk found nothing and the
+resolver fell through to a LEGACY reuse - handing the requesting task
+another task's directory AND branch. A worktree nested inside a foreign
+repo anchored the fallback on THAT repo - the wrong repository entirely.
+
+Resolve the owner of an existing checkout via
+'git rev-parse --path-format=absolute --git-common-dir' (verified against
+its .git parent; bare/custom layouts refuse rather than guess), remove the
+legacy-reuse fallthrough with a named refusal, and gate the
+_ensure_git_worktree idempotent early-return on the checked-out branch
+matching the task's branch. Hermetic tests: two temp repos plus worktrees
+prove correct-task attach, named cross-task refusal, per-task out-of-tree
+fallback, and owning-repo anchoring across a foreign neighbour.
+---
+ hermes_cli/kanban_db_workspace.py             |  52 ++++-
+ ...test_kanban_worktree_fallback_ownership.py | 194 ++++++++++++++++++
+ 2 files changed, 241 insertions(+), 5 deletions(-)
+ create mode 100644 tests/hermes_cli/test_kanban_worktree_fallback_ownership.py
+
+diff --git a/hermes_cli/kanban_db_workspace.py b/hermes_cli/kanban_db_workspace.py
+index 1ec7f31e2c5..a3cab45ba3b 100644
+--- a/hermes_cli/kanban_db_workspace.py
++++ b/hermes_cli/kanban_db_workspace.py
+@@ -679,11 +679,43 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
+         current = current.parent
+ 
+ 
++def _owning_repo_root(checkout_path: Path) -> Optional[Path]:
++    """The repo that OWNS the (possibly linked) checkout at ``checkout_path``.
++
++    ``git-common-dir`` is the owning repo's shared git dir: correct for a
++    linked worktree wherever it lives, including OUT of every repo tree (the
++    configurable out-of-tree anchor). The filesystem parent walk
++    (``_repo_root_for_worktree_target``) cannot answer this for an existing
++    checkout: outside every repo it finds nothing, and a worktree nested
++    inside a foreign repo wrongly resolves THAT repo — anchoring the task's
++    worktree on the wrong repository. The ``.git`` parent candidate is
++    verified to answer with the same common dir before it is trusted; a bare
++    or custom-git-dir layout returns ``None`` (callers refuse, never guess).
++    """
++    common = _git_common_dir(checkout_path)
++    if common is None:
++        return None
++    candidate = common.parent
++    if _path_key(_git_common_dir(candidate)) != _path_key(common):
++        return None
++    return candidate
++
++
+ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
+     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
+     target = target.expanduser()
+     repo_common = _git_common_dir(repo_root)
+     if target.exists() and repo_common is not None and _path_key(_git_common_dir(target)) == _path_key(repo_common):
++        # Idempotent re-dispatch: the target is already a checkout of THIS
++        # repo. It may only be reused while it sits on exactly this task's
++        # branch — a foreign branch here means another task's provenance, and
++        # running on it would book this task's work under that branch.
++        current = _git_current_branch(target)
++        if current != branch_name:
++            raise RuntimeError(
++                f"refusing to reuse existing worktree {target} of repo {repo_root}: "
++                f"it is checked out on {current!r}, not the task's branch {branch_name!r}"
++            )
+         return
+     target.parent.mkdir(parents=True, exist_ok=True)
+     if _git_branch_exists(repo_root, branch_name):
+@@ -777,16 +809,26 @@ def _resolve_worktree_workspace(task: Task, *, board: Optional[str] = None) -> t
+         # branch (decompose children inherit the root's workspace_path
+         # verbatim, so siblings all point here). Reusing it would run this task
+         # on the other task's branch — silent cross-task provenance corruption,
+-        # unsafe under concurrency — so fall back to our own worktree.
+-        fallback_root = _repo_root_for_worktree_target(requested.parent)
++        # unsafe under concurrency — so fall back to our own worktree, anchored
++        # on the repo that OWNS this checkout (git-common-dir: correct even
++        # when the worktree lives out of every repo tree, where a parent walk
++        # finds nothing or, worse, a foreign neighbour repo).
++        fallback_root = _owning_repo_root(requested)
+         if fallback_root is not None:
+             fallback = _worktree_anchor(fallback_root) / task.id
+             if _path_key(fallback.resolve(strict=False)) != _path_key(requested_resolved):
+                 _ensure_git_worktree(fallback_root, fallback, branch_name)
+                 return fallback.resolve(strict=False), branch_name
+-        # No repo to anchor a fallback on (or the occupied path IS this task's
+-        # own canonical worktree): keep the legacy reuse rather than fail dispatch.
+-        return requested_resolved, actual_branch or branch_name
++        # Either the occupied path IS this task's own canonical worktree, but
++        # checked out on someone else's branch, or no owning repo could be
++        # resolved to materialize a per-task worktree. Never hand this task the
++        # foreign-branch checkout (the legacy reuse): refuse, naming the
++        # mismatch, and let the operator resolve it.
++        raise RuntimeError(
++            f"task {task.id} refuses to reuse {requested_resolved}: it is checked "
++            f"out on {actual_branch!r}, not this task's branch {branch_name!r}"
++            + ("" if fallback_root is not None else "; its owning repo could not be resolved")
++        )
+ 
+     repo_root = _git_toplevel(requested)
+     if repo_root is not None and _path_key(requested_resolved) == _path_key(repo_root):
+diff --git a/tests/hermes_cli/test_kanban_worktree_fallback_ownership.py b/tests/hermes_cli/test_kanban_worktree_fallback_ownership.py
+new file mode 100644
+index 00000000000..c2289e75f83
+--- /dev/null
++++ b/tests/hermes_cli/test_kanban_worktree_fallback_ownership.py
+@@ -0,0 +1,194 @@
++"""Owning-repo resolution + named refusal in the worktree workspace fallback.
++
++Security finding (reviewer 2026-12-24): when the requested path is an existing
++linked worktree checked out on ANOTHER task's branch, the fallback resolved
++the "owning" repo by walking filesystem parents (``--show-toplevel`` from
++``path.parent``). An out-of-tree worktree (the 0012 anchor) sits outside every
++repo, so the walk found nothing and the resolver fell through to a LEGACY
++reuse — handing this task the other task's directory AND branch. A worktree
++nested next to a foreign repo resolved the fallback anchor onto THAT repo —
++materializing this task's worktree from the wrong repository entirely.
++
++Law under test: the owning repo of an existing checkout is resolved via
++``git rev-parse --path-format=absolute --git-common-dir``, which is correct
++wherever the worktree lives; and when the task's branch doesn't match the
++checkout's and no per-task worktree can be materialized, the resolver
++REFUSES, naming the task, both branches and the path — never silently reuses.
++"""
++
++from __future__ import annotations
++
++import subprocess
++from pathlib import Path
++
++import pytest
++
++from hermes_cli import kanban_db as kb
++from hermes_cli import kanban_db_connect as kbc
++from hermes_cli import kanban_db_workspace as kbw
++
++
++@pytest.fixture
++def kanban_home(tmp_path, monkeypatch):
++    """Isolated HERMES_HOME with an empty kanban DB."""
++    home = tmp_path / ".hermes"
++    home.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    monkeypatch.setattr(Path, "home", lambda: tmp_path)
++    kb.init_db()
++    return home
++
++
++def _git(cwd: Path, *args: str) -> None:
++    subprocess.run(
++        [
++            "git", "-C", str(cwd),
++            "-c", "user.name=Test User",
++            "-c", "user.email=test@example.com",
++            "-c", "commit.gpgsign=false",
++            *args,
++        ],
++        check=True, capture_output=True, text=True,
++    )
++
++
++def _make_repo(tmp_path: Path, name: str = "repo", marker: str = "base") -> Path:
++    repo = tmp_path / name
++    repo.mkdir()
++    subprocess.run(
++        ["git", "init", "-b", "main", str(repo)],
++        check=True, capture_output=True, text=True,
++    )
++    (repo / "README.md").write_text(marker + "\n", encoding="utf-8")
++    _git(repo, "add", "README.md")
++    _git(repo, "commit", "-m", "init")
++    return repo
++
++
++def _add_worktree(repo: Path, target: Path, branch: str) -> Path:
++    _git(repo, "worktree", "add", str(target), "-b", branch, "HEAD")
++    return target
++
++
++def _current_branch(path: Path) -> str:
++    return subprocess.run(
++        ["git", "-C", str(path), "branch", "--show-current"],
++        capture_output=True, text=True, check=True,
++    ).stdout.strip()
++
++
++def _request_path(conn, tid: str, workspace_path: Path):
++    """Point an existing task's row at ``workspace_path`` verbatim (what
++    decompose children used to inherit from a shared root)."""
++    conn.execute(
++        "UPDATE tasks SET workspace_path = ? WHERE id = ?",
++        (str(workspace_path), tid),
++    )
++    conn.commit()
++    return kb.get_task(conn, tid)
++
++
++def test_correct_task_attaches_its_own_worktree(kanban_home, tmp_path):
++    """The owning task's own branch at the requested path still attaches."""
++    repo = _make_repo(tmp_path)
++    with kbc.connect() as conn:
++        tid = kb.create_task(conn, title="owner", workspace_kind="worktree")
++    own = _add_worktree(repo, repo / ".worktrees" / tid, f"wt/{tid}")
++    with kbc.connect() as conn:
++        task = _request_path(conn, tid, own)
++
++    workspace, branch = kbw._resolve_worktree_workspace(task)
++    assert workspace == own.resolve()
++    assert branch == f"wt/{tid}"
++
++
++def test_cross_task_reuse_on_canonical_path_refuses_named(kanban_home, tmp_path):
++    """A foreign-branch checkout squatting THIS task's canonical worktree path
++    is refused by name — the old code's 'occupied path IS this task's own
++    canonical worktree' branch reused it on the squatter's branch."""
++    repo = _make_repo(tmp_path)
++    with kbc.connect() as conn:
++        tid = kb.create_task(conn, title="squatted", workspace_kind="worktree")
++    canonical = repo / ".worktrees" / tid
++    squatter = _add_worktree(repo, canonical, "wt/predecessor")
++
++    with kbc.connect() as conn:
++        task = _request_path(conn, tid, canonical)
++
++    with pytest.raises(RuntimeError) as exc:
++        kbw._resolve_worktree_workspace(task)
++    msg = str(exc.value)
++    assert tid in msg
++    assert "wt/predecessor" in msg
++    assert f"wt/{tid}" in msg
++    # The squatter's checkout is left untouched on its own branch.
++    assert _current_branch(squatter) == "wt/predecessor"
++
++
++def test_out_of_tree_occupied_path_gets_own_fallback(kanban_home, tmp_path, monkeypatch):
++    """0012 shape: the sibling worktree lives OUT of every repo tree, so the
++    old parent walk found no repo and LEGACY-REUSED the sibling's checkout.
++    The fix resolves the owner via git-common-dir and materializes this
++    task's own out-of-tree worktree instead."""
++    repo = _make_repo(tmp_path)
++    out_root = tmp_path / "out-of-tree"
++    monkeypatch.setattr(
++        "hermes_cli.config.load_config_readonly",
++        lambda: {
++            "kanban": {
++                "worktree": {
++                    "out_of_tree_repos": [str(repo)],
++                    "out_of_tree_root": str(out_root),
++                }
++            }
++        },
++    )
++    with kbc.connect() as conn:
++        a_id = kb.create_task(conn, title="sibling a", workspace_kind="worktree")
++    occupied = _add_worktree(repo, out_root / repo.name / a_id, f"wt/{a_id}")
++
++    with kbc.connect() as conn:
++        b_id = kb.create_task(conn, title="sibling b", workspace_kind="worktree")
++        task_b = _request_path(conn, b_id, occupied)
++
++    workspace, branch = kbw._resolve_worktree_workspace(task_b)
++    assert workspace == (out_root / repo.name / b_id).resolve()
++    assert branch == f"wt/{b_id}"
++    # The sibling's checkout is untouched.
++    assert _current_branch(occupied) == f"wt/{a_id}"
++
++
++def test_foreign_neighbour_repo_is_not_the_fallback_anchor(kanban_home, tmp_path):
++    """Two repos: a worktree of repo ``alpha`` placed INSIDE repo ``beta``'s
++    tree. The old parent walk resolved the fallback anchor onto beta — the
++    task would have been materialized from the wrong repository. The owning
++    repo is alpha (via git-common-dir), so the fallback worktree must carry
++    alpha's content, not beta's."""
++    alpha = _make_repo(tmp_path, name="alpha", marker="alpha")
++    beta = _make_repo(tmp_path, name="beta", marker="beta")
++    with kbc.connect() as conn:
++        a_id = kb.create_task(conn, title="alpha owner", workspace_kind="worktree")
++    occupied = _add_worktree(alpha, beta / "nest", f"wt/{a_id}")
++
++    with kbc.connect() as conn:
++        b_id = kb.create_task(conn, title="nest requester", workspace_kind="worktree")
++        task_b = _request_path(conn, b_id, occupied)
++
++    workspace, branch = kbw._resolve_worktree_workspace(task_b)
++    assert workspace == (alpha / ".worktrees" / b_id).resolve()
++    assert branch == f"wt/{b_id}"
++    assert (workspace / "README.md").read_text(encoding="utf-8") == "alpha\n"
++
++
++def test_ensure_git_worktree_refuses_foreign_branch_on_target(kanban_home, tmp_path):
++    """The idempotent early-return of ``_ensure_git_worktree`` may only reuse
++    a target checked out on exactly the task's branch; a foreign branch on
++    the same repo is a named refusal, not a silent reuse."""
++    repo = _make_repo(tmp_path)
++    target = _add_worktree(repo, repo / ".worktrees" / "task", "wt/predecessor")
++
++    with pytest.raises(RuntimeError) as exc:
++        kbw._ensure_git_worktree(repo, target, "wt/mine")
++    msg = str(exc.value)
++    assert "wt/predecessor" in msg
++    assert "wt/mine" in msg
+-- 
+2.54.0 (Apple Git-157)
+
