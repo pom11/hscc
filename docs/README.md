@@ -227,6 +227,18 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   command truth (dispatch tables vs `COMMAND_HELP` vs reality), hand-rolled
   arg handling + the `flightdeck.cli` argparse lane, exit codes vs reality.
   Read-only; repros live under `tests/` with subprocess stubs. **record**
+- `docs/audit/2026-12/AUDIT-proxy-watchdog.md` — 2026-12 read-only audit of the
+  :4000 worker-proxy watchdog / repair / replay seam (`check_proxy` and the
+  whole proxy path): F1 replay "verification" is port-presence only — an
+  untracked foreign listener resolves the replay VERIFIED and clears the
+  durable failed-replay streak (HIGH); F2 the in-flight branch repeats the
+  presence rule and prints a false identity claim (MEDIUM); F3 successful
+  scoped-drift ticks inflate the global `relaunch_streak` and thereby cap
+  detached replays of a genuinely dead proxy (MEDIUM); F4 operator remediation
+  names a path where the replay log is NOT (LOW); F5 recorded live-effect —
+  this audit's own unfenced repro restarted the live :4000 proxy. Repro rigs
+  are pytest-driven but not committed (fix cards own the pins). No fixes made.
+  **record** (t_c55dd0fd)
 
 ## template-examples/
 
