@@ -3,7 +3,7 @@
 Every project orchestrator profile owns a `PLAYBOOK.md` in **its own profile
 home** (`<hermes-home>/profiles/<project>-orch/PLAYBOOK.md`). It is the
 orchestrator's standing brief: mission, state, proof rules, release
-recipe, hard bans, operator rules, traps, card clauses, cluster notes,
+recipe, hard bans, operator rules, traps, what is easy to miss, card clauses, cluster notes,
 Hermes features, and a changelog of its own edits.
 
 ## Lifecycle

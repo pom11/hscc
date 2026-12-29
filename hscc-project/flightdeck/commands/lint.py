@@ -5,7 +5,7 @@ Presents `flightdeck lint-cards [board]` against :mod:`flightdeck.core.lint`
 
 Report-only: it never edits a card. It exits 1 when any card would run in a
 repo's MAIN TREE (so a script can gate a dispatch), and 0 otherwise. Advisory
-findings (missing VERIFY / acceptance / concrete references) are reported but
+findings (missing VERIFY / acceptance / README / concrete references) are reported but
 never make it exit non-zero.
 
 For the "large module" check, referenced ``.py`` modules in each card body
@@ -80,7 +80,7 @@ def cmd_lint(args: argparse.Namespace, cards: list[dict]) -> int:
             lines.append(f"    - {escape(issue)}")
 
     if advisory == 0:
-        lines.append("lint clean: every card has a VERIFY: line and an acceptance criterion.")
+        lines.append("lint clean: every card has a VERIFY: line, an acceptance criterion and a README: line.")
 
     # CRITICAL: a card that would run in a repo's MAIN TREE. This is the gate —
     # reported first and loudly, and any occurrence makes the command exit
@@ -112,7 +112,7 @@ def cmd_lint(args: argparse.Namespace, cards: list[dict]) -> int:
 def build_subparser(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "lint-cards",
-        help="flag cards missing VERIFY / acceptance / concrete references; "
+        help="flag cards missing VERIFY / acceptance / README / concrete references; "
         "exit non-zero if any card would run in a repo MAIN TREE (read-only)",
         epilog="example: hscc project lint-cards",
     )
