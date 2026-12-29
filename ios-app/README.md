@@ -18,7 +18,7 @@ Maintainers cut a release with
 > The XCUITest nav-graph lane was retired with the operator console
 > (t_0f3f70e6, `docs/CONSOLE_RETIREMENT.md` §5 S1); the two surviving screens
 > get a fresh, small UI-test lane as a separate card. Still **unverified at
-> runtime**: Siri App Intents, the Home Screen widget, and the Live Activities
+> runtime**: Siri App Intents, the Home Screen widget, and the one Live Activity
 > need a signed build on real hardware. See **"Honest limits"** below.
 
 ## Quickstart
@@ -76,7 +76,7 @@ file-by-file disposition of the remaining console files is
     diagnostics, and the app-lifecycle seeding `AppShell` used to own: client
     seeding for the deep-link router,
     `ConnectionMonitor.reset()` on a cluster switch, the cold-start Live
-    Activity sweeps, and the `onOpenURL` + Handoff intake with its honest
+    Activity sweep, and the `onOpenURL` + Handoff intake with its honest
     "Couldn't open that link" alert. `shared_store_check.sh` asserts THIS file
     is what renders `settings.appGroupUnavailable` — renaming it means
     re-pointing that check.
@@ -107,17 +107,11 @@ file-by-file disposition of the remaining console files is
     (`docs/CONSOLE_RETIREMENT.md` §5) and they are listed because they still
     compile and still gate (`build_check.sh`, `model_decode_check.sh`) until
     then.
-    - `Views/ProjectsView.swift` — the project list from `/v1/projects`
-      (14 projects in the registry as of 2026-10-19 — the app renders whatever
-      the endpoint returns), each opening a detail screen with segmented
-      sections **Overview · Chat · Board · Settings**.
+    - `Views/ProjectsView.swift` — the project list from `/v1/projects` (the
+      app renders whatever the endpoint returns). The detail screen is the
+      **Overview** hub; **Board · Settings** are pushed sub-screens (the old
+      4-segment sandwich is dissolved, spec §4/§8).
       - **Overview** — `GET /v1/projects/{name}`: board counts + git state.
-      - **Chat** — `StreamingChatView`, the live window onto the project's
-        session over the API's WebSocket stream (`/v1/projects/{name}/session/ws`,
-        `URLSessionWebSocketTask`). The old polling `OrchestratorChatView` was
-        retired in the redesign pass; the job-based endpoints survive behind the
-        Siri intents. **Sessions persist per project** on the server — each
-        project is a continuing conversation, not one-shots.
       - **Board** — `GET /v1/cards` filtered to the project's board, plus its
         blocked/stale cards (from `/v1/kanban/blocked` + `/v1/kanban/stale`) —
         with `CardDetailView` on `GET /v1/cards/{id}`.
@@ -141,9 +135,8 @@ file-by-file disposition of the remaining console files is
       up/down (the old FleetControl screen folded in here, t_2a29a7ab).
     - Autodown **& self-heal** retired with the console (t_0f3f70e6): the
       screen and its confirm-gated enable / disable / wake / cancel are gone
-      (rule 2). The `/v1/autodown/status` read survives for the widget, and
-      the wake **Live Activity** sweep still ends orphaned wake bubbles
-      started before the pivot.
+      (rule 2). The `/v1/autodown/status` read survives — the widget and the
+      **Cluster watch** activity both feed on it.
     - `Views/CronView.swift` · `Views/LogsView.swift` — cron jobs; daemon/log
       tail with redaction (`Views/LogRedactor.swift`).
     - `Views/ActivityFeedView.swift` — the fleet activity feed.
@@ -167,25 +160,26 @@ file-by-file disposition of the remaining console files is
     - `Views/LoadState.swift` — the generic async-load container (idle /
       loading / loaded / failed / **stale**) shared by every read surface,
       wired to the offline cache.
-  - `LiveActivityManager.swift` — the app side of the **fleet-wake Live
-    Activity**: starts it when a wake begins (autodown state → `waking`),
-    polls `/v1/autodown/status` + `/v1/cluster/status` for per-node readiness,
-    and **ends** it with an explicit success/failure message. Honest progress
-    only — elapsed time + per-unit readiness, never a fabricated percentage.
-  - `MonitorActivityDriver.swift` — drives the **HSCC Monitor** Live Activity
-    (per-node CPU/GPU/RAM while pinned), owns its orphan sweep and its
-    background-refresh task registration. The per-project **session activity**
-    and its `SessionActivityDriver` were retired with the chat they mirrored
-    (t_3b15b8c9).
-  - `ClusterHealthActivitySweep.swift` — the re-hydration half of the
-    **cluster-health Live Activity** (t_0120475a): ends the bubble a force-quit
-    stranded, on the pure rule its attributes file declares. It has no settings
-    key and no poll loop yet — the driver that feeds that surface is its own
-    slice, so the sweep is this activity's only app-side hook.
-  - `DeepLink.swift` — the `hscc://` scheme: open a project / card / session
-    directly; the single entry point for deep links and Handoff.
-  - `LaunchAppDelegate.swift` — the Live Activities' `BGTaskScheduler`
-    registration and one-time launch sweeps. The app carries no notifications
+  - `ClusterHealthActivityDriver.swift` — the app side of **Cluster watch**,
+    the ONE Live Activity (the 2026-11-20 picks left only this one). Operator-
+    started from the cluster surface, capped at eight hours, reading
+    `/v1/autodown/status` + `/v1/cluster/monitor` + `/v1/daemon/host` through
+    `WidgetData.read` (stale-while-error — a stale read keeps the snapshot's
+    real time). The wake / monitor / running-cards / session activities and
+    their drivers (`LiveActivityManager`, `MonitorActivityDriver`,
+    `SessionActivityDriver`) are gone with their extensions.
+  - `ClusterHealthActivitySweep.swift` — the re-hydration half of the same
+    activity: ends the bubble a force-quit stranded, on the pure rule
+    (`ClusterHealthOrphanRule.isOrphan`) declared in
+    `Sources/Shared/ClusterHealthActivity.swift` and executed by
+    `scripts/live_activity_rehydration_check.sh`.
+  - `DeepLink.swift` — the `hscc://` scheme: the router's project / card /
+    session vocabulary and the single entry point for deep links and Handoff.
+    The links have no console screen to land on any more (see above), so the
+    intake answers with the honest alert.
+  - `LaunchAppDelegate.swift` — the Live Activity's `BGTaskScheduler`
+    registration (sync, in `didFinishLaunching`), the idempotent orphan sweep,
+    and adoption of an operator-started watch. The app carries no notifications
     and no APNs device registration (operator decision 2026-11-19).
   - `Intents/` — Siri App Intents:
     - `ClusterStatusIntent` — speak the cluster-status `speak` one-liner.
@@ -196,36 +190,29 @@ file-by-file disposition of the remaining console files is
     - `AppShortcuts` — the `AppShortcutsProvider` with natural phrases.
     - `IntentClient` — builds the client from the same stored settings.
 - `Sources/Shared/` — cross-target glue compiled into all bundles:
-  `Speakable`, the shared endpoint models the widget / Live Activities also
+  `Speakable`, the shared endpoint models the widget / Live Activity also
   need (`AutodownStatusResponse`, `ClusterStatusResponse` / `ClusterWorkload`,
   `TopologyPair` / `TopologyNode`), the App Group `group.com.hscc.ios`,
   shared Keychain access, `APIConfig`, the last-known `SnapshotStore`, and
-  the two `ActivityKit` attribute types (`WakingActivity`,
-  `MonitorActivity`).
+  the one surviving `ActivityKit` attribute type,
+  `ClusterHealthActivityAttributes` (`ClusterHealthActivity.swift`).
 - `Sources/HSCCWidgets/` — the widget extension: the Cluster Home Screen
   widget (C1 Health line — state, throughput and hottest node at small,
   per-node util/temp at medium, the 2 h throughput chart and node table at
   large; stale/offline data is dimmed and labelled, never shown as fresh) and
   the board/running/needs-me/merge-queue surfaces.
-- `Sources/HSCCLiveActivity/` + `Sources/HSCCLiveActivityMonitor/` — the two
-  Live Activity extensions: fleet-wake progress, and the **monitor target**,
-  which carries THREE Live Activities — the cluster/daemon-host monitor, the
-  **running-cards** activity (board · card · worker · run time, the Island and
-  Lock Screen form of `hscc cards monitor --live`'s panel header), and the
-  **cluster-health** activity (serving state + the node tally up/down, with the
-  nodes that did not answer named, t_0120475a). An
-  extension's `@main` is a `WidgetBundle`, and one bundle may declare one
-  `ActivityConfiguration` per attributes type — so the "one Live Activity per
-  target" rule this file used to state is false, and the three monitor-family
-  activities share a target. Each activity still ends explicitly on success or
-  failure, and the cards and cluster-health activities are re-hydrated at launch
-  (`CardsRunningActivitySweep`, `ClusterHealthActivitySweep`) like the wake one.
-  The third extension that
-  used to sit here, `HSCCLiveActivitySession`, was deleted with the session it
-  mirrored (t_3b15b8c9).
-- `project.yml` — XcodeGen spec, listing every source file explicitly. Four
-  app-facing targets (app, widgets, two Live Activity extensions carrying
-  four Live Activities). The
+- `Sources/HSCCLiveActivityMonitor/` — the one Live Activity extension:
+  **Cluster watch**, reusing the cluster-health activity's plumbing and
+  attributes (`ClusterHealthActivityAttributes`). An extension's `@main` is a
+  `WidgetBundle`, and one bundle may declare one `ActivityConfiguration` per
+  attributes type — this one declares one. The 2026-11-20 picks removed the
+  other activities and their extensions (the former `HSCCLiveActivity` target,
+  and the wake / monitor / running-cards / session activities) at the source.
+  The activity still ends explicitly on success or failure and is re-hydrated
+  at launch (`ClusterHealthActivitySweep`).
+- `project.yml` — XcodeGen spec, listing every source file explicitly. Three
+  app-facing targets (app, widgets, one Live Activity extension carrying the
+  one activity). The
   `HSCCUITests` UI-test bundle was retired with the console (t_0f3f70e6).
 - `scripts/` — verification helpers:
   - `build_check.sh` — full per-target **compile** of every target with its
@@ -269,14 +256,14 @@ file-by-file disposition of the remaining console files is
     `done` is `.decoding`, never a zero); and `WidgetData.read` yields
     `.live`/`.stale`/`.failed`, never falling back to a snapshot when the real
     problem is that nothing was configured (t_5c554c5b). No network is touched.
-  - `live_activity_rehydration_check.sh` — the launch sweeps' decision tables.
-    The wake half transcribes `LiveActivityManager`'s predicate; the
-    running-cards half **slices** `CardsRunningOrphanRule` +
-    `CardsRunningReading` out of
-    `Sources/Shared/CardsRunningActivity.swift` between `GATE-SLICE` markers
+  - `live_activity_rehydration_check.sh` — the ONE activity's decision tables.
+    It **slices** `cluster-health-reading-rules`, `cluster-health-orphan-decision`
+    and `cluster-health-projection-rules` out of
+    `Sources/Shared/ClusterHealthActivity.swift` between `GATE-SLICE` markers
     and compiles them with the harness, so the gate executes the rules the app
-    sweep calls and the Island views draw. A moved marker fails the script by
-    name rather than shrinking the table (t_f9cc34e0).
+    sweep calls and the Island / Lock Screen views draw. A moved marker fails
+    the script by name rather than shrinking the table (t_f9cc34e0). The
+    wake / monitor / running-cards halves retired with their activities.
   - `cluster_widget_check.sh` — compiles the cluster widget's **real** data layer
     (`ClusterWidgetMetrics.swift`, split out of the provider/view pair because
     WidgetKit marks the `accessory*` families `@available(macOS, unavailable)`)
@@ -368,20 +355,14 @@ Be plain about what the gates have and have not seen:
 - **Siri intents cannot be validated without a signed build on hardware.**
   The AppEnum, parameter summaries, and confirm dialogs are written but
   unrun; a real device build is required to know they resolve and fire.
-- **The widget and the two Live Activities are unverified at runtime.**
+- **The widget and the Live Activity are unverified at runtime.**
   Their model shapes decode the live JSON and their targets compile, but the
   extension bundles have not been installed or run — widget refresh, Dynamic
   Island rendering, and Live Activity lifecycle are all untested.
 - **The decode gate is fixture-fed.** `model_decode_check.sh` runs against
-  the committed live captures, not a live fleet. Live-server behaviour
-  (WS streams, real wake timings) is covered only structurally. The former
+  the committed live captures, not a live fleet. Live-server behaviour is
+  covered only structurally. The former
   fixture-fed walk and screenshot lane is gone with the console (t_0f3f70e6).
-- **Per-project chat depends on session health.** A healthy session answers in
-  ~1.8 s; a **bloated session wedges chat** (measured: a 600 s timeout against
-  a fresh 1.8 s). The chat surface can only be as healthy as the orchestrator's
-  underlying session — the rotation work (auto-rotate bloated sessions) exists
-  precisely because of this, and the app does not and cannot fix a wedged
-  session by itself.
 
 Do not read these as "should work" — they are real, unexercised surfaces.
 
@@ -428,16 +409,12 @@ open HSCC.xcodeproj
 # Run on your device.
 ```
 
-**Use `scripts/generate.sh`, not bare `xcodegen generate`.** There are FOUR
-app-facing targets — the app plus three app extensions (`HSCCWidgets`,
-`HSCCLiveActivity`, `HSCCLiveActivityMonitor`) —
+**Use `scripts/generate.sh`, not bare `xcodegen generate`.** There are THREE
+app-facing targets — the app plus two app extensions (`HSCCWidgets`,
+`HSCCLiveActivityMonitor`) —
 and each needs its own `DEVELOPMENT_TEAM`. Setting the team on the app alone
-still fails with:
-
-```
-Signing for "HSCCWidgets" requires a development team.
-Signing for "HSCCLiveActivity" requires a development team.
-```
+still fails signing for the extensions (the `generate.sh` header names the
+errors).
 
 Picking a team in Xcode's Signing & Capabilities editor fixes it only until the
 next regenerate — `HSCC.xcodeproj` is a generated artifact and is overwritten.
@@ -446,11 +423,11 @@ The script auto-detects the team from your signing certificate (override with
 level (all targets inherit), also refuses to generate while a source file is
 missing from `project.yml` (`check_sources.sh`), then verifies with
 `xcodebuild -showBuildSettings` that the team actually landed on HSCC,
-HSCCWidgets, HSCCLiveActivity and HSCCLiveActivityMonitor.
+HSCCWidgets and HSCCLiveActivityMonitor.
 
 Bare `xcodegen generate` does none of that. `project.yml` reads
 `${HSCC_DEVELOPMENT_TEAM}` at the project level, so with the variable unset
-XcodeGen writes that literal string as the team on all four targets — an invalid
+XcodeGen writes that literal string as the team on all three targets — an invalid
 id that errors only much later, in Xcode. `generate.sh` is the only path that
 resolves it, and the per-target `HSCC -> <TEAMID>` lines it prints are the proof
 it did. The desktop side deliberately does NOT auto-detect:
@@ -495,8 +472,8 @@ Activities requires a **paid** Apple Developer team.
    exception allowing arbitrary loads, since the app talks to the cluster over
    plain HTTP on the tailnet. (XcodeGen's Path A sets this via
    `NSAppTransportSecurity.NSAllowsArbitraryLoads`.)
-8. Enable the extended capabilities the extras need: the widget + three Live
-   Activity extension targets, the App Group `group.com.hscc.ios`, the Keychain
+8. Enable the extended capabilities the extras need: the widget + the Live
+   Activity extension target, the App Group `group.com.hscc.ios`, the Keychain
    access group, and `NSSiriUsageDescription` for the App Intents.
 
 ## Running the gates
@@ -698,7 +675,6 @@ No tailnet IP, token, or API key is hardcoded anywhere in this repo.
 | App was working, now won't launch after ~a week | **7-day free-cert expiry** | Open in Xcode and **Run (⌘R)** again to re-sign/reinstall; re-trust the cert if prompted |
 | App opens but is blocked by iOS | Developer cert not yet trusted | Settings → General → VPN & Device Management → trust your Apple ID |
 | Widget / Siri show nothing though the app works | **Free team can't provision App Groups** | Paid developer team required for sharing; the app shows an "App Group unavailable" banner when this is the case |
-| A project's Chat hangs / times out | **Bloated orchestrator session** | The session needs rotation (auto-rotate / re-create it on the cluster). Healthy sessions answer in ~2 s; a bloated one can wedge to 600 s. |
 
 ## Further reading
 
@@ -709,8 +685,8 @@ No tailnet IP, token, or API key is hardcoded anywhere in this repo.
   with its historical rows marked.
 - [**Sideload · Tailscale · Security**](docs/SIDELOAD-TAILSCALE-SECURITY.md) —
   the same guidance above as a standalone reference you can keep handy.
-- [**Device smoke checklist**](docs/DEVICE-SMOKE-CHECKLIST.md) — five
-  on-device checks (QR pairing, chat, backgrounding, wrong/revoked token) that
+- [**Device smoke checklist**](docs/DEVICE-SMOKE-CHECKLIST.md) — the
+  on-device checks (pairing, backgrounding, wrong/revoked token) that
   can't be automated on the build host; run before handing a build to the
   operator for testing.
 - [**Nav-graph gate design**](docs/design/NAV_GRAPH_t_810ab152.md) — what the
