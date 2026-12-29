@@ -10,7 +10,8 @@ honestly — this file pins the fixes, law by law:
   1. GATE_ROWS is the full 12; a non-green row 12 (or 1/7/8/10) decides the
      exit code.
   2. Row 1 checks the tree file WHERE THE DESIGN PUT IT — next to the
-     registry (flightdeck/), not an ad-hoc .hscc/ path (the old check could
+     registry (`~/.flightdeck/`, the product's DEFAULT_REGISTRY dir), not an
+     ad-hoc .hscc/ path (the old check could
      only ever be vacuously true: nothing in 2.24.0 ever writes .hscc/).
   3. Row 7 hands _fake_hermes_checkout the ARTIFACT ROOT (the shipped call
      passed a Ctx — the row died in _pinned_tag), and demands the Upgrading
@@ -25,6 +26,12 @@ honestly — this file pins the fixes, law by law:
   6. Row 12 is the ACCEPTANCE LIST ITSELF: a named 6-item mapping onto the
      nested lane files, executed on the artifact; a missing lane file is a
      FAIL (release blocker), and a SKIP is not green.
+  7. 2.24.1 (same file, t_4d99f345): a row that cannot finish says so and
+     FAILs with its own evidence — row 7 reports a failed baseline install
+     (rc + tail) and a missing console script instead of raising, because the
+     runner's except-clause keeps ONLY the exception string and throws the
+     row's accumulated evidence away; and row 10 plants its tree where the
+     product reads it, next to the registry.
 
 All hermetic: the rows' subprocesses (`run`), sandboxes and checkouts are
 faked; the files the rows read/write are real files under tmp_path.
@@ -67,9 +74,12 @@ def _fake_sb(base: Path) -> "rc_mod.Sandbox":
     hscc = home / ".hscc"
     (hermes / "hermes-agent").mkdir(parents=True, exist_ok=True)
     hscc.mkdir(parents=True, exist_ok=True)
-    (home / "flightdeck").mkdir(parents=True, exist_ok=True)
-    registry = home / "flightdeck" / "registry.yaml"
+    (home / ".flightdeck").mkdir(parents=True, exist_ok=True)
+    registry = home / ".flightdeck" / "registry.yaml"
     registry.write_text(rc_mod.FAKE_REGISTRY.format(home=home))
+    # Mirrors make_sandbox, which plants the hermes_cli stand-in every row's
+    # checkout needs (the released install imports it).
+    rc_mod._plant_fake_hermes_cli(hermes / "hermes-agent")
     env = {"HOME": str(home), "HERMES_HOME": str(hermes), "PATH": "/usr/bin:/bin"}
     return rc_mod.Sandbox(root=root, home=home, hermes=hermes, hscc=hscc,
                           registry=registry, env=env)
@@ -165,6 +175,13 @@ def test_row1_clean_home_passes(tmp_path, monkeypatch):
 def _row7(tmp_path, monkeypatch, doctor_out):
     art = _fake_artifact(tmp_path)
     sb = _fake_sb(tmp_path)
+    # Row 7 runs the INSTALLED console script, and says so and FAILs when it
+    # is missing (the row-9 guard) rather than raising FileNotFoundError out
+    # of the runner — so the fixture has to install one.
+    script = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
     seen = []
     monkeypatch.setattr(rc_mod, "_fake_hermes_checkout",
                         lambda agent, kind, root: seen.append(root))
@@ -178,11 +195,11 @@ def _row7(tmp_path, monkeypatch, doctor_out):
     monkeypatch.setattr(rc_mod, "run", rec)
     monkeypatch.setattr(rc_mod, "make_sandbox", lambda *a, **k: sb)
     verdict, ev = rc_mod.row_7(_ctx(art, tmp_path))
-    return verdict, ev, rec, seen
+    return verdict, ev, rec, seen, sb
 
 
 def test_row7_passes_with_warning_and_lock_report(tmp_path, monkeypatch):
-    verdict, ev, rec, seen = _row7(
+    verdict, ev, rec, seen, _sb = _row7(
         tmp_path, monkeypatch,
         "○ one-writer lock NOT active — the 0021 dispatch-gate patch is "
         "not in the Hermes history")
@@ -191,14 +208,55 @@ def test_row7_passes_with_warning_and_lock_report(tmp_path, monkeypatch):
 
 
 def test_row7_fails_without_the_lock_report(tmp_path, monkeypatch):
-    verdict, ev, rec, seen = _row7(tmp_path, monkeypatch, "all rows green")
+    verdict, ev, rec, seen, _sb = _row7(tmp_path, monkeypatch, "all rows green")
     assert verdict == "FAIL", ev
 
 
 def test_row7_checkout_helper_gets_a_real_path(tmp_path, monkeypatch):
-    _verdict, _ev, _rec, seen = _row7(tmp_path, monkeypatch, "whatever")
+    _verdict, _ev, _rec, seen, _sb = _row7(tmp_path, monkeypatch, "whatever")
     # The shipped row passed the Ctx object; _pinned_tag needs a Path.
     assert seen and isinstance(seen[0], Path)
+
+
+def test_row7_missing_console_script_fails_with_evidence(tmp_path,
+                                                        monkeypatch):
+    """2.24.0 shape: no console script yet → FileNotFoundError rose OUT of
+    the row, and the runner keeps only `f"{type}: {exc}"` (release_check's
+    except-clause), so the row's two bootstrap rcs and every warning line it
+    had already gathered were discarded. A 5s FAIL that names a path and
+    nothing else cannot be triaged. The row now reports and FAILs locally."""
+    art = _fake_artifact(tmp_path)
+    sb = _fake_sb(tmp_path)          # no venv/bin/hscc planted
+    monkeypatch.setattr(rc_mod, "_fake_hermes_checkout", lambda *a: None)
+    monkeypatch.setattr(rc_mod, "run", Recorder(rules=[
+        (["bootstrap.sh", "--yes"],
+         ("0", "patch 0021 does NOT apply: FAILED", "")),
+    ]))
+    monkeypatch.setattr(rc_mod, "make_sandbox", lambda *a, **k: sb)
+    verdict, ev = rc_mod.row_7(_ctx(art, tmp_path))
+    assert verdict == "FAIL", ev
+    assert any("MISSING" in ln for ln in ev), ev
+    assert any("rc=0" in ln for ln in ev), \
+        f"the bootstrap history must survive the failure: {ev}"
+
+
+def test_row7_failing_baseline_install_reports_rc_and_tail(tmp_path,
+                                                          monkeypatch):
+    """Same law for the OTHER half: a baseline install that fails must name
+    its own rc and a tail, not die later on the missing script it never got
+    to install (the 2.24.0 shape)."""
+    art = _fake_artifact(tmp_path)
+    sb = _fake_sb(tmp_path)
+    monkeypatch.setattr(rc_mod, "_fake_hermes_checkout", lambda *a: None)
+    monkeypatch.setattr(rc_mod, "run", Recorder(rules=[
+        (["bootstrap.sh", "--yes"], ("1", "", "stage uv-venv: boom")),
+    ]))
+    monkeypatch.setattr(rc_mod, "make_sandbox", lambda *a, **k: sb)
+    verdict, ev = rc_mod.row_7(_ctx(art, tmp_path))
+    assert verdict == "FAIL", ev
+    assert any("rc=1" in ln for ln in ev), ev
+    assert any("boom" in ln for ln in ev), \
+        f"the failing stage tail must be in the evidence: {ev}"
 
 
 # ── 4 · row 8: sync-hermes twice, store laws enforced ────────────────────────
@@ -318,6 +376,28 @@ def test_row10_runs_old_version_after_rollback(tmp_path, monkeypatch):
 def test_row10_failing_old_version_fails_the_row(tmp_path, monkeypatch):
     verdict, _rec = _row10(tmp_path, monkeypatch, old_cmd_rc="1")
     assert verdict == "FAIL"
+
+
+def test_row10_tree_is_planted_where_the_product_reads_it(tmp_path,
+                                                          monkeypatch):
+    """2.24.0 planted row 10's tree at `.hscc/tree.yaml` — the exact path row
+    1 documents as the 2.23.0 "path nothing writes" bug. The survival assert
+    then graded a file the product never writes or reads: green no matter what
+    an upgrade or a rollback did to the real tree. The row must plant next to
+    the registry (flightdeck.core.tree.resolve_tree_path)."""
+    art = _fake_artifact(tmp_path)
+    sb = _fake_sb(tmp_path)
+    monkeypatch.setattr(rc_mod, "make_sandbox", lambda *a, **k: sb)
+    hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    monkeypatch.setattr(rc_mod, "run", Recorder(rules=[
+        ([str(hscc), "project", "list"], ("0", "alphaone\nbettwo", "")),
+    ]))
+    verdict, ev = rc_mod.row_10(_ctx(art, tmp_path))
+    assert (sb.registry.parent / "tree.yaml").is_file(), \
+        f"tree.yaml must sit next to the registry the product reads: {ev}"
+    assert not (sb.hscc / "tree.yaml").exists(), \
+        "row 10 still plants the .hscc/tree.yaml nothing reads — a " \
+        "vacuously-green survival assert"
 
 
 # ── 6 · row 12: the acceptance list, named, on the artifact ─────────────────

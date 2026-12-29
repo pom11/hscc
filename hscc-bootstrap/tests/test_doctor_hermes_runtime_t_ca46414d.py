@@ -443,3 +443,58 @@ def test_registry_entry_point_dispatches_per_row_and_refuses():
     assert res_m["name"] == dhr.CHECK_NAME_MEMORI
     assert res_p["name"] == dhr.CHECK_NAME_PLIST
     assert res_i["name"] == dhr.CHECK_NAME_IDENTITY
+
+
+# ── installed payload: no carrier manifest (t_4d99f345) ──────────────────────
+#
+# Measured on the brew 2.24.0 install: the rows run from ~/.hermes/plugins,
+# which ships no patches/ folder, and the row answered
+#   "no carrier patches found under ~/.hermes/plugins/patches/hermes"
+#   fix: "Re-checkout the hscc repo — patches/hermes/*.patch is the carrier
+#         manifest this row verifies against."
+# on a runtime that sat ON the pin and carried the 0021 gate. The checkout-side
+# checks need no manifest, so the row now reports from the checkout and names
+# what stayed unverified — it never tells a person to re-checkout a repo their
+# payload was never supposed to carry.
+
+def test_runtime_pin_installed_payload_reports_from_checkout(tmp_path):
+    rv = tmp_path / "runtime-versions.json"
+    rv.write_text(json.dumps(
+        {"dependencies": {"hermes-agent": {"repo": "x/y", "tag": TAG}}}))
+    pdir = tmp_path / "plugins-payload" / "patches" / "hermes"
+    pdir.mkdir(parents=True)                      # the fan-out: exists, empty
+    carried = "feat(kanban): generic dispatch gate — the veto hook before claim"
+
+    def runner(argv):
+        if "describe" in argv:
+            return _Res(0, f"{TAG}\n")
+        if "log" in argv:
+            return _Res(0, carried + "\n")
+        return _Res(128, "", "not a git repo")
+
+    res = dhr.check_runtime_pin(tmp_path / "checkout", _runner=runner,
+                                runtime_versions=rv, patches_dir=pdir)
+    assert res["ok"] is True, res
+    assert "UNVERIFIED" in res["detail"], \
+        "the carriers this payload cannot see must stay named-unverified"
+    assert "Re-checkout" not in res["detail"] and \
+           "Re-checkout" not in res["fix"], res
+
+
+def test_runtime_pin_installed_payload_still_red_when_gate_absent(tmp_path):
+    rv = tmp_path / "runtime-versions.json"
+    rv.write_text(json.dumps(
+        {"dependencies": {"hermes-agent": {"repo": "x/y", "tag": TAG}}}))
+    pdir = tmp_path / "plugins-payload2" / "patches" / "hermes"
+    pdir.mkdir(parents=True)
+
+    def runner(argv):
+        if "describe" in argv:
+            return _Res(0, f"{TAG}\n")
+        if "log" in argv:
+            return _Res(0, "feat(kanban): something else\n")
+        return _Res(128, "", "not a git repo")
+
+    res = dhr.check_runtime_pin(tmp_path / "checkout", _runner=runner,
+                                runtime_versions=rv, patches_dir=pdir)
+    assert res["ok"] is False and "missing" in res["detail"], res
