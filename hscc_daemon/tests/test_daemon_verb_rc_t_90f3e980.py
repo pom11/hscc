@@ -160,8 +160,7 @@ def test_autoscale_zero_nodes_exits_1(monkeypatch):
 
 def test_stats_no_activity_log_exits_1(monkeypatch, tmp_path):
     from hscc_daemon import stats as stats_mod
-    monkeypatch.setattr(stats_mod.os.path, "expanduser",
-                        lambda p: str(tmp_path) + "/.hscc" if p == "~/.hscc" else p)
+    monkeypatch.setattr(hscc_mod, "_activity_log_present", lambda: False)
     monkeypatch.setattr(stats_mod, "compute_stats",
                         lambda since_days=7: {"since_days": since_days,
                                               "completions": {"total": 0},
@@ -176,11 +175,7 @@ def test_stats_no_activity_log_exits_1(monkeypatch, tmp_path):
 
 def test_stats_with_activity_log_exits_0(monkeypatch, tmp_path):
     from hscc_daemon import stats as stats_mod
-    home = tmp_path / ".hscc"
-    (home).mkdir()
-    (home / "task_completions.jsonl").write_text("")
-    monkeypatch.setattr(stats_mod.os.path, "expanduser",
-                        lambda p: str(home) if p == "~/.hscc" else p)
+    monkeypatch.setattr(hscc_mod, "_activity_log_present", lambda: True)
     monkeypatch.setattr(stats_mod, "compute_stats",
                         lambda since_days=7: {"since_days": since_days,
                                               "completions": {"total": 0},

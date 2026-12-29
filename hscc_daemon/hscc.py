@@ -2698,9 +2698,9 @@ def _handle_stats():
     # just printed zeros and exited 0 — "nothing collected" was green to
     # automation. The data source being absent is a failed read: exit 1.
     # (Files present but empty in the window is a legitimate zero — 0.)
-    hscc_dir = os.path.expanduser("~/.hscc")
-    if not (os.path.exists(os.path.join(hscc_dir, "task_completions.jsonl"))
-            or os.path.exists(os.path.join(hscc_dir, "tool_events.jsonl"))):
+    # Module-level so the rendering pins (test_stats_throughput_no_ansi)
+    # stub it instead of inheriting whatever the live ~/.hscc holds.
+    if not _activity_log_present():
         print("no activity log yet (~/.hscc has neither "
               "task_completions.jsonl nor tool_events.jsonl)",
               file=sys.stderr)
@@ -2708,18 +2708,35 @@ def _handle_stats():
     sys.exit(0)
 
 
+def _activity_log_present() -> bool:
+    """True when at least one activity log file exists under ~/.hscc.
+
+    This is stats' ONLY data source (compute_stats reads exactly these two
+    files); with neither on disk there is nothing to compute and the printed
+    zeros are an empty read, not a measurement (finding 13, card t_90f3e980).
+    """
+    hscc_dir = os.path.expanduser("~/.hscc")
+    return (os.path.exists(os.path.join(hscc_dir, "task_completions.jsonl"))
+            or os.path.exists(os.path.join(hscc_dir, "tool_events.jsonl")))
+
+
 def _throughput_total_failure(tp) -> bool:
     """True when a throughput payload collected NOTHING from ANY node.
 
     Finding 13 (card t_90f3e980): ``throughput``/``autoscale`` printed a
     calm empty table and exited 0 with every endpoint unreachable —
-    "nothing collected" was green to automation. ``nodes_total > 0`` with
-    ``nodes_ok == 0`` is the total-failure shape: the fleet was asked, and
-    zero nodes answered. (A fleet with no endpoints at all is the no-units-
-    configured case, not a failed read — but zero-ok-with-asked is never 0.)
+    "nothing collected" was green to automation. ``nodes_ok == 0`` with
+    ``nodes_total > 0`` AND an empty ``by_node`` is the total-failure shape:
+    the fleet was asked, and zero nodes answered. A ``by_node`` that still
+    holds per-node rows is the by_node fallback — data WAS collected
+    (pinned by test_autoscale_fallback_to_by_node_len), so it stays green.
+    (A fleet with no endpoints at all is the no-units-configured case, not
+    a failed read — but zero-ok-with-asked-and-no-rows is never 0.)
     """
     fleet = tp.get("fleet", {}) if isinstance(tp, dict) else {}
-    return bool(fleet.get("nodes_total", 0)) and not fleet.get("nodes_ok", 0)
+    by_node = tp.get("by_node", {}) if isinstance(tp, dict) else {}
+    return (bool(fleet.get("nodes_total", 0)) and not fleet.get("nodes_ok", 0)
+            and not by_node)
 
 
 def _handle_throughput():
