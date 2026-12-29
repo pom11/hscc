@@ -56,6 +56,7 @@ PARTS: dict[str, tuple[tuple[str, ...], ...]] = {
                 "hscc_daemon/tests/test_api_launchd.py",
                 "hscc_daemon/tests/test_api_multibind.py",
                 "hscc_daemon/tests/test_api_route_sweep_standalone.py",
+                "hscc_daemon/tests/test_audit_waker_purge_residual_t_6bd1b1b1.py",
                 "hscc_daemon/tests/test_autodown_no_ansi.py",
                 "hscc_daemon/tests/test_autodown_paused_keepalive.py",
                 "hscc_daemon/tests/test_autodown_paused_wake.py",
