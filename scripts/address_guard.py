@@ -572,7 +572,8 @@ def is_hostname_offender(offender):
     return offender.endswith(HOSTNAME_OFFENDER_SUFFIX)
 
 
-# ── the operator-identity class: ENFORCED (t_25f7a806 → flipped by t_d42e6d48) ─
+# ── the operator-identity class: ENFORCED (t_25f7a806 → flipped by t_d42e6d48,
+#    normal-word exemption added by t_e107ae88 for 2.24.1) ─────────────────────
 #
 # Advisory at landing, enforced now, and the flip was taken on a measurement rather
 # than on a hope: `scan_tracked` / `blocking()` over every tracked file, run on the
@@ -584,6 +585,14 @@ def is_hostname_offender(offender):
 # turns the suite red the moment it lands freezes every merge, because the merge
 # queue runs this suite on the operator's own host where this class has teeth.
 #
+# What ENFORCED means since 2.24.1: an identity offender blocks UNLESS the scanned
+# tree itself uses that name as an ordinary word (more than
+# NORMAL_WORD_FILE_LIMIT tracked files contain it) — the normal-word exemption
+# below. Enforcement without that exemption punishes any contributor whose account
+# name is a common word, which freezes their every commit the same way a red suite
+# freezes a merge; the 2.24.1 review of PR 1198 chose the exemption and its stated
+# blind spot over that.
+#
 # The honest asymmetry that stays after the flip: the verdict is machine-dependent.
 # On a GitHub-hosted runner the derived name is `runner`, which is sanctioned, so CI
 # stays blind to this class — the teeth are on the machine that commits. And a name
@@ -594,7 +603,9 @@ def is_hostname_offender(offender):
 # The env knob may ONLY STRENGTHEN, exactly like the home knob: an exported variable
 # in CI must never be able to mute a class, and `test_the_identity_knob_may_only_
 # strengthen` pins the enforced-plus-falsy-env case, which is the one that would
-# quietly turn a hard rule off.
+# quietly turn a hard rule off. Since 2.24.1 the knob also has a second, stronger
+# reading: turned ON it commands enforcement of the FULL class — no normal-word
+# exemption (see `identity_forced`).
 OPERATOR_IDENTITIES_ENFORCE = True
 OPERATOR_IDENTITIES_ENFORCE_ENV = "HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE"
 
@@ -604,12 +615,97 @@ OPERATOR_IDENTITIES_ENFORCE_ENV = "HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE"
 IDENTITY_OFFENDER_SUFFIX = f"operator identity — scrub to {IDENTITY_PLACEHOLDER}"
 
 
+def identity_forced():
+    """True only when the ENV SWITCH asks for enforcement — never from config.
+
+    `identity_enforced()` asks "is the class on"; this asks "was the knob
+    turned", which is what licenses blocking a name the tree otherwise uses
+    as an ordinary word (see the normal-word section below). Read at call
+    time, like every other knob here.
+    """
+    return os.environ.get(OPERATOR_IDENTITIES_ENFORCE_ENV, "").strip().lower() in (
+            "1", "true", "yes", "on")
+
+
 def identity_enforced():
     """Whether identity offenders block. Read at call time, not import time."""
-    if os.environ.get(OPERATOR_IDENTITIES_ENFORCE_ENV, "").strip().lower() in (
-            "1", "true", "yes", "on"):
+    if identity_forced():
         return True
     return bool(OPERATOR_IDENTITIES_ENFORCE)
+
+
+# ── the normal-word exemption (t_e107ae88, the 2.24.1 review of PR 1198) ─────
+#
+# The class takes its name from the ACCOUNT that runs the guard — and an
+# account name can be an ordinary word. A contributor whose account is called
+# `mark` or `parker` would otherwise get every ordinary use of that word in
+# the tree as an offender: the suite goes red on their first run and the hook
+# refuses every commit on their machine. A rule that punishes a normal name
+# is a rule that trains its users to reach for `--no-verify` — the failure
+# mode the GENERIC_ACCOUNT_NAMES list above exists to avoid, except that no
+# list can pre-name the ordinary words of every language and every machine.
+#
+# So the exemption is MEASURED, never a dictionary: a name is a word this
+# tree already uses in a normal way iff its content (case-insensitive
+# substring — the reviewer's yardstick, "more than a handful of tracked
+# files contain it") is found in more than NORMAL_WORD_FILE_LIMIT tracked
+# files' contents, measured over the repo being scanned.
+#
+# The private case keeps its teeth by construction: a name that identifies a
+# person has no reason to sit inside other people's files, and the 2.24.0
+# tree measured 0 identity offenders, so on an operator host a private name
+# counts 0 files and is never exempted. The honest weakness, stated up
+# front: a leak already spread over >5 tracked files becomes indistinguish-
+# able from an ordinary word, and the class goes quiet on it. That is the
+# 2.24.1 review's decision, taken knowingly — the wide-leak blindness is the
+# price of not punishing every normal-name account on earth, and a name that
+# wide on a machine that runs this guard would surface at its source as the
+# address/home classes still do.
+#
+# A measurement that cannot run raises, like every other git failure here:
+# a broken measurement must never silently disarm the class.
+NORMAL_WORD_FILE_LIMIT = 5
+
+
+def normal_word_names(names, repo):
+    """The subset of ``names`` that ``repo`` uses as an ordinary word.
+
+    ONE ``git grep -z -l -i -F`` per name over the tracked working tree — the
+    same population `scan_tracked` reads, untracked files never vote. Returns
+    case-folded names; callers compare with ``matched.casefold()``. The error
+    text is value-free by the same rule as `identity_offender`: a failed
+    measurement must not print the name it was measuring.
+    """
+    normal = set()
+    for name in sorted(names):
+        proc = _git(repo, ["grep", "-z", "-l", "-i", "-F", "-e", name],
+                    check=False)
+        if proc.returncode == 1:            # no tracked file contains it
+            continue
+        if proc.returncode != 0:
+            raise GuardError(
+                f"cannot measure the identity name ({len(name)} chars): "
+                f"git grep failed with rc {proc.returncode}")
+        files = sum(1 for p in proc.stdout.split(b"\0") if p)
+        if files > NORMAL_WORD_FILE_LIMIT:
+            normal.add(name.casefold())
+    return frozenset(normal)
+
+
+def identity_normal_words(repo):
+    """Identity names this scan must not treat as identity at all.
+
+    Empty on a host where the class declined itself (no runtime names), and
+    empty when the env switch asks for FULL enforcement —
+    `HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE=1` blocks normal-word names too,
+    only-ever-strengthening exactly like every other knob in this module.
+    Suppressed hits produce NO offender: a report line telling someone to
+    "scrub" a word the whole tree uses is the dead end that gets the hook
+    bypassed, and the offender string could not name the word anyway.
+    """
+    if not IDENTITY_NAMES or identity_forced():
+        return frozenset()
+    return normal_word_names(IDENTITY_NAMES, repo)
 
 
 def identity_offender(rel, line):
@@ -717,8 +813,14 @@ def is_skipped_asset(rel):
     return rel not in ALLOWED_BINARY_PATHS and rel.endswith(SKIP_SUFFIXES)
 
 
-def scan_blob(rel, data):
+def scan_blob(rel, data, normal_words=()):
     """Scan one file's bytes; return offender strings ``rel:line: address``.
+
+    ``normal_words`` is the case-folded identity-name exemption of
+    ``identity_normal_words``: an identity hit whose name the tree already
+    uses as an ordinary word produces no offender. Every other class is
+    blind to it — the exemption is scoped to the identity class, by the
+    classifier, never by a path or a suffix.
 
     Bytes (not str) so the same function serves a working-tree read and a staged
     blob read. Four cases, in this order:
@@ -749,7 +851,13 @@ def scan_blob(rel, data):
         return []
     if not isinstance(data, str):
         data = data.decode("utf-8", errors="ignore")
-    return [_offender(rel, line, matched) for line, matched in all_hits(data)]
+    offenders = []
+    for line, matched in all_hits(data):
+        if normal_words and is_identity_occurrence(matched) \
+                and matched.casefold() in normal_words:
+            continue
+        offenders.append(_offender(rel, line, matched))
+    return offenders
 
 
 def _offender(rel, line, matched):
@@ -769,12 +877,13 @@ def _offender(rel, line, matched):
     return f"{rel}:{line}: {matched}"
 
 
-def scan_paths(root, rels, read=None):
+def scan_paths(root, rels, read=None, normal_words=()):
     """Scan ``rels`` (relative to ``root``) from disk. Missing/unreadable files
     are skipped, matching the pytest gate (a deleted-but-tracked path is not a
     leak, and an unreadable file cannot be judged) -- EXCEPT a build artefact,
     which is refused on its name alone: a path in HEAD's index is a tracked
-    artefact whether or not the working tree happens to carry the bytes."""
+    artefact whether or not the working tree happens to carry the bytes.
+    ``normal_words`` is the identity exemption — see ``scan_blob``."""
     root = Path(root)
     read = read or (lambda p: p.read_bytes())
     offenders = []
@@ -792,7 +901,7 @@ def scan_paths(root, rels, read=None):
             blob = read(p)
         except OSError:
             continue
-        offenders.extend(scan_blob(rel, blob))
+        offenders.extend(scan_blob(rel, blob, normal_words))
     return offenders
 
 
@@ -889,21 +998,27 @@ def scan_staged(repo):
     The artefact verdict is taken from `staged_paths` directly, not from the blob
     dict: `staged_blobs` legitimately has no entry for a spec git could not
     resolve, and a name-based refusal must not depend on having read the bytes.
+
+    The identity exemption is measured over the TRACKED tree, not the staged
+    files: a word the whole tree already uses is ordinary whatever this one
+    commit adds, and a name nobody has committed yet stays identity.
     """
+    normal_words = identity_normal_words(repo)
     rels = staged_paths(repo)
     offenders = [o for o in (artefact_offender(r) for r in rels) if o]
     offenders.extend(
         o
         for rel, blob in staged_blobs(repo, rels).items()
         if not is_build_artefact(rel)   # already refused by name above
-        for o in scan_blob(rel, blob)
+        for o in scan_blob(rel, blob, normal_words)
     )
     return offenders
 
 
 def scan_tracked(repo):
     """Offenders across every tracked file on disk (the pytest gate)."""
-    return scan_paths(repo, tracked_paths(repo))
+    return scan_paths(repo, tracked_paths(repo),
+                      normal_words=identity_normal_words(repo))
 
 
 def report(offenders, scope="staged tree"):
@@ -1189,15 +1304,21 @@ MSG_CLASS_PRIVATE_NAME = "private name — replace with a generic term (value wi
 MSG_CLASS_ADDRESS = "real operator address — use 10.0.0.x / 100.64.0.1 (value withheld)"
 MSG_CLASS_HOME_PATH = f"absolute home path — use {HOME_PLACEHOLDER} (value withheld)"
 MSG_CLASS_HOSTNAME = f"machine hostname — use {HOSTNAME_PLACEHOLDER} (value withheld)"
+# The identity arm of the message scan (t_e107ae88). Before this the identity
+# branch fell through to MSG_CLASS_ADDRESS — fix text pointing at an IP
+# placeholder for a name that has no address shape. Value-free like the rest,
+# and value-free by necessity: the name is the leak.
+MSG_CLASS_IDENTITY = f"operator identity — scrub to {IDENTITY_PLACEHOLDER} (value withheld)"
 
 
-def message_findings(text, name_patterns=()):
+def message_findings(text, name_patterns=(), normal_words=()):
     """Every offender in a message/body: [(line_no, class_suffix), ...].
 
     All four detectors run per line and EVERY hit on a line is reported —
     the same all-matches posture ``all_hits`` argues for: a first-match-wins
     scan of a line carrying a home path AND a banned name reports one and
-    hides the other.
+    hides the other. ``normal_words`` exempts identity hits the way
+    ``scan_blob`` does — see ``identity_normal_words``.
     """
     findings = []
     for i, line in enumerate(text.split("\n"), 1):
@@ -1213,15 +1334,19 @@ def message_findings(text, name_patterns=()):
                 findings.append((i, MSG_CLASS_HOME_PATH))
             elif is_hostname_occurrence(m.group(0)):
                 findings.append((i, MSG_CLASS_HOSTNAME))
+            elif is_identity_occurrence(m.group(0)):
+                if not (normal_words and m.group(0).casefold() in normal_words):
+                    findings.append((i, MSG_CLASS_IDENTITY))
             else:
                 findings.append((i, MSG_CLASS_ADDRESS))
     return [(i, s) for i, s in sorted(findings, key=lambda f: f[0])]
 
 
-def message_offenders(text, name_patterns=(), scope="message"):
+def message_offenders(text, name_patterns=(), normal_words=(), scope="message"):
     """Formatted offenders ``<scope>:<line>: <class>`` — never the value."""
     return [f"{scope}:{line}: {suffix}"
-            for line, suffix in message_findings(text, name_patterns)]
+            for line, suffix in message_findings(text, name_patterns,
+                                                 normal_words)]
 
 
 def message_report(offenders, scope="message"):
@@ -1251,7 +1376,7 @@ def scan_message_text(text, names_file=None, scope="message"):
     """One-call verdict for a caller holding the text (the CI driver)."""
     patterns = private_name_patterns(
         load_names_file(names_file) if names_file else ())
-    return message_offenders(text, patterns, scope)
+    return message_offenders(text, patterns, scope=scope)
 
 
 # ── tree-side private names (t_68aeb8b7) ─────────────────────────────────────
@@ -1401,10 +1526,18 @@ def main(argv=None):
             else:
                 text = Path(args.message_file).read_text(encoding="utf-8",
                                                          errors="replace")
+            # The identity exemption needs a tree to measure, and a message has
+            # none of its own: use the repo the command runs IN (the commit-msg
+            # hook runs from the toplevel, so this is the same tree the tree
+            # gates measure). Outside any repo there is nothing to measure and
+            # no exemption — fail-closed, the name stays identity.
+            top = _git(".", ["rev-parse", "--show-toplevel"], check=False)
+            normal_words = (identity_normal_words(Path(top.stdout.decode().strip()))
+                            if top.returncode == 0 else frozenset())
             # INSIDE the try: the scan lazily loads the AI-name authority, and
             # an unloadable authority is GuardError -> rc=2, never a traceback
             # and never a name-less pass (fail closed).
-            offenders = message_offenders(text, patterns)
+            offenders = message_offenders(text, patterns, normal_words)
         except GuardError as exc:
             print(f"address_guard: CANNOT RUN — {exc}", file=sys.stderr)
             return 2
