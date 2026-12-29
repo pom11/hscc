@@ -414,7 +414,8 @@ def _get_help_text():
                 "Validate a template: structural (offline) layer always; "
                 "placement (live) layer unless --structural-only. Exit "
                 "non-zero if either layer fails."),
-        *_entry("template apply <name> [--confirm] [--force-recreate]",
+        *_entry("template apply <name> [--confirm] [--force-recreate] "
+                "[--take-node <node>]",
                 "Apply a template (--confirm executes; --force-recreate "
                 "stops+reruns units so changed serve flags reach vLLM)"),
         *_entry("profiles", "Running kanban task counts per profile"),
@@ -623,7 +624,13 @@ COMMAND_HELP = {
                "  Subcommands: status  hosts  monitor  jobs  info  history\n"
                "               stop <id>  down [--dry-run]  up [--dry-run]\n"
                "  Usage: hscc cluster <subcommand> [args]",
-    "template": "Cluster template commands.\n  Subcommands: list status preview validate apply\n  preview/validate take <name>; validate also takes\n  [--structural-only] [--json]; apply also takes\n  [--confirm] [--force-recreate]. Try 'hscc template --help'.\n  Usage: hscc template <subcommand> [args]",
+    "template": "Cluster template commands.\n"
+                "  Subcommands: list status preview validate apply\n"
+                "  preview/validate take <name>; validate also takes\n"
+                "  [--structural-only] [--json]; apply also takes\n"
+                "  [--confirm] [--force-recreate] [--take-node <node>].\n"
+                "  Try 'hscc template --help'.\n"
+                "  Usage: hscc template <subcommand> [args]",
     "profiles": "Running kanban task counts per profile",
     # Multi-line value: _handle_help prints `  {value}`, so only the FIRST
     # line gets the 2-space prefix — every line is authored to stay <=76 so

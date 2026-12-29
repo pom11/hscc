@@ -138,7 +138,8 @@ class TestNoRenderedFlightdeck:
 TWO_LINE_ENTRIES = [
     ("  template validate <name> [--structural-only] [--json]",
      "      Validate a template: structural (offline) layer always; placement (live)"),
-    ("  template apply <name> [--confirm] [--force-recreate]",
+    ("  template apply <name> [--confirm] [--force-recreate] "
+     "[--take-node <node>]",
      "      Apply a template (--confirm executes; --force-recreate stops+reruns"),
 ]
 
