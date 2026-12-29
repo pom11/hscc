@@ -168,6 +168,8 @@ The background watcher that does the checking and the healing.
   mutates the ledger, and `--help` clears nothing. Not the `/heal` chat command.
 - `hscc heal-status` — list the heal-breaker strikes per machine, read-only.
   Not the `/heal` chat command, which restarts unhealthy workers instead.
+- `hscc gateway-leak` — the limits at which the daemon restarts a leaking Hermes gateway:
+  `status`, `set <key> <value>`, `unset <key>`. On by default, no restart needed after a change.
 
 ### Cluster & templates
 

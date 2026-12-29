@@ -334,3 +334,26 @@ def test_tick_rereads_the_file_each_tick_no_restart_needed(
         "daemon restart, which the card forbids")
     assert st["status"] in ("breach-rate-limited", "kickstart-refused",
                             "confirmed-restart") or "action" in st
+
+
+def test_both_gates_waiting_reports_the_longer_wait(tmp_path):
+    """A real restart 10 s ago and a refusal 100 s ago: the answer is the
+    time until BOTH gates are open, never the shorter one."""
+    out, _r, _saved = _restart(
+        tmp_path, {"last_restart_at": 990.0, "last_refused_at": 900.0},
+        now=1000.0)
+    assert out["seconds_until_next"] == pytest.approx(21600.0 - 10.0)
+
+
+def test_a_refusal_keeps_the_last_real_restart_on_record(tmp_path):
+    long_ago = 1000.0
+    now = long_ago + 7 * 3600
+    _out, _r, saved = _restart(
+        tmp_path, {"last_restart_at": long_ago,
+                   "last_restart_reason": "footprint"},
+        now=now, running_seq=[3],
+        cfg=_cfg(drain_timeout_s=30.0, drain_poll_s=10.0))
+    assert saved[0]["last_restart_at"] == now
+    assert saved[-1]["last_restart_at"] == long_ago
+    assert saved[-1]["last_restart_reason"] == "footprint"
+    assert saved[-1]["last_refused_at"] == now

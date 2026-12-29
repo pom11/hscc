@@ -1139,7 +1139,7 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         pass  # garbage: that gate reads as "never refused"
     if waits:
         return {"action": "rate-limited",
-                "seconds_until_next": round(min(waits), 1)}
+                "seconds_until_next": round(max(waits), 1)}
 
     hold_reason = (f"{HOLD_REASON_PREFIX} ({reason}) — do not "
                    "dispatch; resumes automatically")
@@ -1151,6 +1151,8 @@ def run_restart(cfg, record, reason, *, now, ceiling,
         # rate-limit next time is exactly the loop class this guard exists
         # to prevent, so a failed save aborts the sequence, no kickstart.
         record = dict(record)
+        previous = {k: record[k] for k in
+                    ("last_restart_at", "last_restart_reason") if k in record}
         record["last_restart_at"] = now
         record["last_restart_reason"] = reason
         try:
@@ -1227,6 +1229,8 @@ def run_restart(cfg, record, reason, *, now, ceiling,
                 record["last_refused_kind"] = refused
                 record.pop("last_restart_at", None)
                 record.pop("last_restart_reason", None)
+                # The last REAL restart stays on record: status shows it.
+                record.update(previous)
                 try:
                     save_fn(record, record_path)
                 except OSError as e:
