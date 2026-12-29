@@ -25,7 +25,7 @@ os.environ["SPARKRUN_CONFIG_DIR"] = tmp
 venv_py = sb._sparkrun_venv_python()
 print("venv python:", venv_py)
 if not venv_py:
-    print("SKIP: sparkrun not on PATH")
+    print("SKIP: sparkrun not resolvable (no CLI / no venv interpreter)")
     sys.exit(0)
 
 cfg = os.path.join(tmp, "proxy.yaml")
