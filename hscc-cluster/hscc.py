@@ -1385,6 +1385,18 @@ COMMANDS = {
 
 # ── Themed human rendering (back-compat standalone entry) ─────────────────
 
+def _result_error(result):
+    """The failure text of a command result, or None when it succeeded.
+
+    ``error`` alone is not a verdict: ``run_cmd`` also puts the stderr of a
+    SUCCESSFUL call there (a warning), and ``_run_or_print`` sets it to ``""``
+    on a clean run.
+    """
+    if not isinstance(result, dict) or result.get("success") is True:
+        return None
+    return result.get("error") or None
+
+
 def _emit_result(cmd: str, result, as_json: bool = False) -> int:
     """Render a command result the way the standalone ``hscc-cluster`` entry.
 
@@ -1401,21 +1413,16 @@ def _emit_result(cmd: str, result, as_json: bool = False) -> int:
     """
     if as_json:
         print(json.dumps(result, indent=2, default=str))
-        return 1 if (isinstance(result, dict)
-                     and result.get("error")) else 0
+        return 1 if _result_error(result) else 0
     console = _theme.make_console()
-    emit_err = getattr(result, "error", None) if isinstance(result, dict) else None
-    if emit_err is not None:
+    emit_err = _result_error(result)
+    if emit_err:
         body = _theme.escape(str(emit_err))
-        usage = result.get("usage") if isinstance(result, dict) else None
+        usage = result.get("usage")
         if usage:
             body = f"{body}\n\nusage: {_theme.escape(str(usage))}"
         console.print(_theme.status_panel(body, status="error", title=cmd))
-        # NON-EMPTY error => rc 1, matching the ``_fleet_op_verdict``
-        # doctrine: ``_run_or_print`` always sets ``error`` (captured stderr,
-        # ``""`` when clean), and an empty string has never meant "error".
-        # The panel above keeps its pre-existing rendering rule unchanged.
-        return 1 if emit_err else 0
+        return 1
     lines = _human_lines(cmd, result)
     console.print(_theme.panel(cmd, "\n".join(lines)))
     return 0
