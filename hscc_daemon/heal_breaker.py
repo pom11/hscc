@@ -99,10 +99,16 @@ HEAL_BREAKER_MAX = int(os.environ.get("HSCC_HEAL_BREAKER_MAX", "6"))
 # Rolling window for counting actions.
 HEAL_BREAKER_WINDOW_S = float(os.environ.get("HSCC_HEAL_BREAKER_WINDOW_S", "900"))
 
-# After latching, how long to keep refusing heals. The window itself is the
-# suspension: once the strike records age out, healing resumes on its own —
-# "relentless, not infinite", matching lifecycle.WATCHDOG_BACKOFF_MINUTES.
-HEAL_BREAKER_SUSPEND_S = float(os.environ.get("HSCC_HEAL_BREAKER_SUSPEND_S", "900"))
+# There is deliberately NO HSCC_HEAL_BREAKER_SUSPEND_S knob (finding 7, card
+# t_ed79b832). One used to live here and moved ONLY the reported
+# ``suspended_s`` of a trip — every refuse decision reads the WINDOW
+# (:func:`_suspended_from`, :func:`suspended`, :func:`snapshot`), because the
+# design is "the window itself is the suspension: once the strike records age
+# out, healing resumes on its own — relentless, not infinite" (the original
+# comment's own words, matching lifecycle.WATCHDOG_BACKOFF_MINUTES). An env
+# name that changes a printout but no decision is the worst kind of knob: it
+# reads as tunable policy and is actually dead. The reported number now comes
+# from the same arithmetic the decisions use, so the printout cannot lie.
 
 # Repeat-suppression for the operator alert (see module docstring).
 HEAL_BREAKER_NOTIFY_COOLDOWN_S = float(
@@ -213,7 +219,13 @@ def note_heal(node, now=None, window=None, directory=None):
     _save(data)
     over = len(strikes) > HEAL_BREAKER_MAX
     return {"tripped": over, "count": len(strikes),
-            "suspended_s": HEAL_BREAKER_SUSPEND_S if over else 0.0,
+            # Finding 7 (card t_ed79b832): the trip-time report used to echo
+            # the (decision-dead) HSCC_HEAL_BREAKER_SUSPEND_S constant. The
+            # truth is the ONE suspension arithmetic the refuse path already
+            # uses — same strikes, same window — so a caller that trips now
+            # sees the same number `suspended()` will keep returning until
+            # the oldest strike ages out.
+            "suspended_s": _suspended_from(strikes, now, window),
             "paused": False, "paused_reason": ""}
 
 

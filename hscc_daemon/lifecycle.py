@@ -18,7 +18,13 @@ from .util import run_cmd
 
 
 BRIDGE_FILE = os.path.expanduser("~/.hscc/bridge.json")
-WORKER_MAX_RUNTIME_MINUTES = int(os.environ.get("HSCC_WORKER_MAX_RUNTIME_MINUTES", "360"))
+# HSCC_WORKER_MAX_RUNTIME_MINUTES is GONE (finding 6, card t_ed79b832). It was
+# read here at import and referenced nowhere else — no worker runtime cap
+# exists at any value, so the knob only ever moved nothing. Wiring a runtime
+# cap into the watchdog kill path is a different decision (what SHOULD kill a
+# long-running worker?); it was never made, so the honest fix is deletion. If
+# an installed plist still sets it, an unread name is inert — it changes
+# nothing, exactly as before.
 
 
 def reconcile_lifecycle(agents):
