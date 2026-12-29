@@ -149,7 +149,8 @@ def collect_holds(kanban_db=None, registered_only: bool = False,
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc).timestamp()
     if kanban_db is None:
-        kanban_db = autodown._load_kanban_db_or_default()
+        with autodown.silent_read():
+            kanban_db = autodown._load_kanban_db_or_default()
     if kanban_db is None:
         return {"boards": 0, "holds": [], "errors": ["kanban lib unreachable"]}
 
