@@ -227,6 +227,14 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   command truth (dispatch tables vs `COMMAND_HELP` vs reality), hand-rolled
   arg handling + the `flightdeck.cli` argparse lane, exit codes vs reality.
   Read-only; repros live under `tests/` with subprocess stubs. **record**
+- `docs/audit/2026-12/AUDIT-kanban-dispatch.md` — read-only audit of the
+  dispatcher slot math, claim/reclaim, crash/GIVE-UP handling, waker emission
+  and pause/resume: one CONFIRMED finding (a per-board kanban read error
+  silently drops that board from the fleet total, so an at-capacity healthy
+  fleet DECLARES a GENUINE STALL — the residual door into the
+  triple-saturation class, fenced repro at
+  `hscc_daemon/tests/test_dispatcher_wedge_error_masks_capacity_t_ceda8908.py`),
+  plus the verified-clean cap/wake seams. **live** (t_ceda8908)
 - `docs/audit/2026-12/AUDIT-proxy-watchdog.md` — 2026-12 read-only audit of the
   :4000 worker-proxy watchdog / repair / replay seam (`check_proxy` and the
   whole proxy path): F1 replay "verification" is port-presence only — an
