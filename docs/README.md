@@ -41,6 +41,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/DESIGN-api.md` — design spec for the external-app HTTP API (stdlib, Tailscale-bound, token-auth, `speak` field); the reasoning behind `API.md`. **live**
 - `docs/DESIGN-template-explicit-placement.md` — schema-v3 template design: explicit `nodes:` placement + `routing:` blocks; shipped in v1.7.x and the basis of every template since. **live**
 - `docs/DESIGN-probe-before-write.md` — delegation routing + the probe-before-write guard: why `delegation.model` is written from what the worker proxy actually serves (`/v1/models` probe) instead of the routing alias, the two-registries 404 trap, and the one probe contract for the whole fleet. Extracted out of `hscc-cluster/README.md` (R4). **live**
+- `docs/DESIGN-tmux-turn-stop.md` — design spec for stopping a tmux-delivered chat turn (1064-F6): per-project turn registry, `repl_inject.stop_turn` gate chain, never-swallow interrupt, honest five-way ack. Design only — implementation card pending. **record**
 - `docs/PROJECT-COMMANDS.md` — old↔new command mapping (`flightdeck …` → `hscc project …`) and naming notes; the sanctioned survival list for the legacy name. **live**
 - `docs/FLEET.md` — how the fleet is organised: role specs and the profile generator (layered SOUL), the review loop, the autonomy flag, failure escalation, and the launchctl ops lore. Linked from the root README. **live**
 - `docs/WHY.md` — why HSCC exists: the gaps stock Hermes leaves open (cluster control, role roster, review dispatch, autonomy, bootstrap) against what HSCC adds, plus a worked end-to-end example. Linked from the root README. **live**
@@ -65,6 +66,7 @@ handoffs](#roadmap--handoffs) · [Investigations & top-level audits](#investigat
 - `docs/INVESTIGATION-bot-mode-relevance.md` — whether hermes "Bot Mode" (v2026.8.16.2 era) fits HSCC's headless deployment. **record**
 - `docs/INVESTIGATION-flightdeck-port.md` — design record of porting flightdeck into hscc (hscc became the single tool; the port shipped). **record**
 - `docs/INVESTIGATION-per-project-profiles.md` — per-project Hermes profiles ("bots") vs project-linking for the EcoFire family. **record**
+- `docs/audit/2026-12/AUDIT-ws-bridge.md` — t_dc2cb205: HSCC-AUDIT-2026-12 — ws-bridge + chat reconnect handling and message-loss windows (9 findings, 10 repros, 1 CRITICAL reproduced). **record**
 - `docs/bootstrap-audit-1-install-audit.md` — bootstrap audit 1/3: install_payload / install_scripts / install_soul / apply_patches correctness + silent-failure hunt. **record**
 - `docs/bootstrap-audit-2-correctness.md` — bootstrap audit 2/3: detect / doctor / enable_plugins / ensure_review_feature. **record**
 - `docs/bootstrap-audit-3-preserve-serve-template.md` — bootstrap audit 3/3: preserve_autodown / serving_gen / suggest_template / install_triggers. **record**

@@ -17,7 +17,11 @@ Contract summary (locked here, in code):
     gap-free, duplicate-free resume (t_218cb9ec). History (old seq) and the
     live WebSocket stream (new seq) share ONE sequence space, so a client can
     page history down to ``seq`` and then subscribe from ``seq+1`` with no gap
-    and no duplicate. ``seq`` starts at 1 per project and never reuses a value.
+    and no duplicate. ``seq`` starts at 1 per project and never reuses a value
+    — INCLUDING across an api-server restart: consumed values checkpoint to a
+    durable per-project watermark (FIX AUDIT 1064 F5, "Durable seq watermark"
+    section), so a rebuilt store resumes ABOVE the watermark instead of
+    restarting the space under a client's cursor.
     It is NOT a monotonic clock — it is the event ordinal.
   - ``type`` — one of the constants below.
   - ``ts`` — ISO-8601 UTC timestamp the event was produced (server wall clock).
@@ -31,13 +35,18 @@ Contract summary (locked here, in code):
   ``before=s`` and lives from ``s+1``.
 
 * The store is an in-process, per-project ring buffer (bounded at
-  :data:`EVENT_STORE_CAPACITY`). On restart the buffer is empty; a *future*
-  increment persists history so a long-lived project keeps history across an
-  api-server bounce (out of scope for the first contract commit).
+  :data:`EVENT_STORE_CAPACITY`). On restart the buffer is EMPTY — frames
+  themselves are not replayed from disk (still a future increment) — but the
+  seq SPACE does not restart: :func:`get_store` seeds a fresh store above the
+  durable watermark, so a client's pre-bounce cursor keeps ordering the new
+  frames correctly with no client-side change.
 """
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -74,8 +83,9 @@ EVENT_TYPES = frozenset({
 CONTRACT_VERSION = 1
 
 # Per-project in-memory event history cap. Keeps memory bounded; a client that
-# pages back past this silently hits the oldest retained frame (the bridge may
-# restart seq if persistence is later added — see ``persist`` note above).
+# pages back past this silently hits the oldest retained frame — the gap it
+# missed is announced by the hello ``oldest_seq`` field (FIX F4). Seq values
+# are NEVER restarted by eviction or by a process bounce (durable watermark).
 EVENT_STORE_CAPACITY = 2000
 
 
@@ -91,9 +101,18 @@ class HelloPayload:
     # The next seq the client should expect AFTER this hello; i.e. the
     # high-water mark of stored history. Live frames follow from ``next_seq``.
     next_seq: int
+    # FIX F4 (t_dc2cb205): the oldest seq still retained in the ring. A
+    # client whose cursor is BELOW it hit the eviction gap — without this
+    # field the reconnect replay silently starts at the oldest retained
+    # frame and the client cannot tell 'evicted' from 'never existed'.
+    # Omitted from the wire shape when None (contract stays additive).
+    oldest_seq: Optional[int] = None
 
     def to_json(self) -> dict:
-        return {"next_seq": self.next_seq}
+        out = {"next_seq": self.next_seq}
+        if self.oldest_seq is not None:
+            out["oldest_seq"] = self.oldest_seq
+        return out
 
 
 @dataclass(frozen=True)
@@ -289,10 +308,14 @@ class SessionEventStore:
       client backward-scan awareness).
     """
 
-    def __init__(self, capacity: int = EVENT_STORE_CAPACITY):
+    def __init__(self, capacity: int = EVENT_STORE_CAPACITY,
+                 first_seq: int = 1):
         self._capacity = capacity
         self._events: list[Event] = []   # seq-ascending, contiguous from oldest_seq
-        self._first_seq = 1              # seq of self._events[0]
+        # FIX F5: get_store seeds this ABOVE the durable watermark so a store
+        # rebuilt after a process bounce continues the project's seq space.
+        # A direct fresh instance still starts at 1 (the fresh-space default).
+        self._first_seq = max(1, int(first_seq))
         self._lock = threading.Lock()
         self._listeners: set = set()     # callables(Event) notified on append
 
@@ -449,6 +472,103 @@ def _lower_bound(seqs: list, value: int) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# Durable seq watermark — FIX AUDIT 1064 F5 (an api-server bounce must never
+# reuse a consumed seq value).
+#
+# DESIGN — a DURABLE WATERMARK was chosen over a wire epoch/reset field.
+# The never-reuse promise is the contract clients honour TODAY ("render
+# strictly seq > cursor", module docstring). A wire epoch/reset field would
+# leave the reuse ON the wire and make correctness depend on a client change;
+# no client consumes an epoch field yet, so that design ships the same broken
+# promise plus a protocol revision. The durable watermark makes the EXISTING
+# contract true across a bounce with ZERO client change: consumed seq values
+# checkpoint to a local file and a rebuilt store resumes ABOVE the watermark.
+# The reconnect machinery already copes with the resulting discontinuity
+# (hello ``next_seq`` / ``oldest_seq``, FIX F4; a pre-bounce cursor simply
+# replays every new frame, which is exactly what that client has not seen).
+#
+# Cost + policy: one small atomic write per consumed seq value on the append
+# path (frame-rate, not token-rate; same-dir tmp + os.replace + fsync). A
+# failed checkpoint SWALLOWS OSError and warns — a lost checkpoint only
+# re-opens the pre-fix reuse window, while raising would kill a live chat
+# append for a metadata promise. Reads: a missing file is the benign 0
+# ("nothing consumed yet"); a malformed file degrades to 0 WITH a warn rather
+# than refusing service. This lives OUTSIDE ~/.hscc/state/ on purpose: it is
+# a per-connection-plane checkpoint, not a periodic daemon stream.
+# --------------------------------------------------------------------------- #
+
+_WATERMARK_DIR = os.path.join(".hscc", "api_seq")
+
+# watermark path -> last seq THIS PROCESS wrote there. Keeps the file
+# monotone even when two appends to one store fan out to the listener loop
+# out of order (a lower seq may flush last).
+_persisted: dict[str, int] = {}
+
+
+def _warn(msg: str) -> None:
+    print("session_event: %s" % msg, file=sys.stderr)
+
+
+def _watermark_path(project: str) -> str:
+    # SINGLE expanduser call on the full ``~/.hscc/...`` string — an
+    # eagerly-expanded home would sail past the tests' runtime
+    # ``os.path.expanduser`` redirect for ~/.hscc (the _isolate_hscc
+    # pattern (a)) and write the OPERATOR's live home.
+    safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in project)
+    return os.path.expanduser(os.path.join("~", _WATERMARK_DIR,
+                                           "%s.seq" % (safe or "default")))
+
+
+def _read_watermark(project: str) -> int:
+    """Highest seq consumed for a project, 0 when absent/benign."""
+    path = _watermark_path(project)
+    try:
+        with open(path, "r") as f:
+            return max(0, int(f.read().strip()))
+    except FileNotFoundError:
+        return 0
+    except ValueError:
+        _warn("malformed seq watermark %s — starting the seq space fresh"
+              % path)
+        return 0
+    except OSError as exc:
+        _warn("cannot read seq watermark %s: %s" % (path, exc))
+        return 0
+
+
+def _advance_watermark(project: str, seq: int) -> None:
+    """Checkpoint ``seq`` as consumed; never writes below this process's last.
+
+    Runs on the append fan-out (a live listener), so it never holds a store
+    lock; serialised against registry readers by the module ``_lock``.
+    """
+    path = _watermark_path(project)
+    with _lock:
+        if seq <= _persisted.get(path, 0):
+            return
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
+                                       prefix=".", suffix=".seq.tmp")
+            try:
+                with os.fdopen(fd, "w") as f:
+                    f.write("%d\n" % seq)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            _persisted[path] = seq
+        except OSError as exc:
+            _warn("cannot persist seq watermark for a project (%s); "
+                  "a bounce may reuse seq up to %d" % (exc, seq))
+
+
+# --------------------------------------------------------------------------- #
 # Global per-project store registry.
 # The bridge relay (WebSocket ws <-> hermes serve) appends here; the history
 # endpoint reads here. One store per project so seq is per-project-contiguous.
@@ -459,17 +579,31 @@ _STORES: dict[str, SessionEventStore] = {}
 
 
 def get_store(project: str) -> SessionEventStore:
-    """Return (creating on first use) the event store for a project."""
+    """Return (creating on first use) the event store for a project.
+
+    FIX F5: a NEW store is seeded above the project's durable watermark and
+    every consumed append advances that watermark (registered as a live
+    listener, so the checkpoint rides the append path without touching the
+    store's own locking). After an api-server bounce the seq space resumes
+    where it left off — a client holding a pre-bounce cursor keeps seeing
+    strictly-larger seq values, per the never-reuse contract.
+    """
     with _lock:
         store = _STORES.get(project)
         if store is None:
-            store = SessionEventStore()
+            store = SessionEventStore(first_seq=_read_watermark(project) + 1)
+            store.subscribe(
+                lambda ev, _p=project: _advance_watermark(_p, ev.seq))
             _STORES[project] = store
         return store
 
 
 def reset_stores() -> None:
-    """Drop all stores (test isolation only)."""
+    """Drop all stores (test isolation only).
+
+    The next get_store re-reads the durable watermark — exactly what a fresh
+    api-server process does — so a law test can drive a real bounce.
+    """
     global _STORES
     with _lock:
         _STORES = {}
