@@ -953,6 +953,14 @@ def _fake_hermes_checkout(agent: Path, kind: str, artifact_root: Path):
     pin = _pinned_tag(artifact_root)
     agent.mkdir(parents=True, exist_ok=True)
     (agent / "README.md").write_text("fabricated hermes checkout\n")
+    # A real hermes-agent checkout ignores its own bytecode (its .gitignore
+    # carries `__pycache__/` and `*.pyc`). MEASURED: without this line row 6
+    # failed its own "nothing modified" half — dirty-lines 0->1, status
+    # `?? hermes_cli/__pycache__/` — because the install IMPORTS the checkout
+    # (flightdeck.core.hermes_sync) and CPython writes the .pyc beside it. The
+    # install moved nothing; a fabrication without the ignore invented a
+    # violation no real user can have.
+    (agent / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     run(["git", "-C", str(agent), "init", "-q"], timeout=120)
     run(["git", "-C", str(agent), "config", "user.email", "fixture@example.invalid"], timeout=60)
     run(["git", "-C", str(agent), "config", "user.name", "fixture"], timeout=60)
