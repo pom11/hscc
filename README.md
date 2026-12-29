@@ -219,6 +219,8 @@ Anything else — no cache, a cache older than 24 h, a cached "up to date" — p
 | run / stop the external API | `hscc api start [--tailscale]` · `hscc api stop` |
 | the full command surface | `hscc --help` · `hscc help advanced` · `hscc project --help` |
 
+**Exit codes are load-bearing.** A failed or missing sparkrun makes the cluster verbs (including `cluster status`) print an ERROR panel and exit 1; a refused `hscc start` or failed `hscc stop` exits 1 (already-in-end-state stays 0); and a "nothing collected" answer — `hosts` with both reads dead, `throughput`/`autoscale` with zero nodes answering, `stats` with no activity log yet, `escalate` with the board unreachable — exits 1 instead of printing emptiness green. Chainers and scripts may branch on `$?`.
+
 ## Cluster templates
 
 Instead of provisioning by hand, apply a template that declares intent (which recipes, how many workers) and resolves against the live cluster at apply — auto-assigning nodes + ports and refusing layouts that don't fit (checked against `sparkrun show` VRAM). The library ships for 1–8 nodes (the set: `hscc template list`) and is topology-free by default (no IPs, no ports); a template may state placement/routing explicitly, but **omission means do-not-touch**: apply never silently re-routes something tuned by hand. `hscc template validate <name> --structural-only` runs offline (CI-friendly).

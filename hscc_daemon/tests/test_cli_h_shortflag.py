@@ -368,14 +368,21 @@ class TestHShortFlagRealCLI:
 
     def test_escalate_without_help_still_scans(self, sandbox):
         """Positive control with teeth: the read-only verb DOES run when no
-        help token is present (its scan renders the empty-state line —
-        never the COMMAND_HELP header)."""
+        help token is present (never the COMMAND_HELP header). With Hermes
+        importable the scan renders the empty-state line and exits 0; on a
+        machine without it the scan names the failure and exits 1, and it
+        must not claim that nothing is pending (t_90f3e980)."""
         import subprocess
         proc = subprocess.run(
             [sys.executable, "-m", "hscc_daemon.hscc", "escalate"],
             env=sandbox["env"], cwd=str(sandbox["tmp"]),
             capture_output=True, text=True, timeout=60)
-        assert proc.returncode == 0, proc.stderr
+        if proc.returncode == 0:
+            assert "no escalations pending" in proc.stdout, proc.stdout
+        else:
+            assert proc.returncode == 1, proc.stderr
+            assert "escalation scan failed" in proc.stderr, proc.stderr
+            assert "no escalations pending" not in proc.stdout
         assert not proc.stdout.startswith("hscc escalate"), (
             "escalate printed help instead of scanning — the intercept "
             "swallowed the real verb")
