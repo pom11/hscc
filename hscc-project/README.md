@@ -213,6 +213,7 @@ questions that used to cost a morning:
 | `hscc project standup` | What is happening across every project, and what needs me? |
 | `hscc project qa` | What do I actually have to click or run by hand? |
 | `hscc project review <card>` | Is this ready to merge, and does it merge cleanly? |
+| `hscc project gaps` | What did we build and never release, document or connect? |
 
 `qa` and `standup` can also watch live (`--watch`).
 
@@ -261,7 +262,7 @@ can't see board execution, so `report` tells it what shipped.
 
 - **Python 3.10+** and **git**.
 - **Hermes kanban DB** — the board-facing commands (`standup`, `qa`,
-  `review`, `metrics`, `why`, `reconcile`, `hygiene`, `lint-cards`,
+  `review`, `metrics`, `why`, `reconcile`, `hygiene`, `gaps`, `lint-cards`,
   `legacy-cards`, `migrate-card`, `start`, `decompose`, `report`, `roadmap
   progress`) read and reconcile cards. Without a board, those report loudly
   that the board is unreachable rather than crash — and `standup` still

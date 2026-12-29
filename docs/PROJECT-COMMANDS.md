@@ -38,7 +38,7 @@ prefix changes.
 | `flightdeck report` | `hscc project report` |
 | `flightdeck metrics` | `hscc project metrics` |
 | `flightdeck daemon …` | `hscc project daemon …` |
-| `flightdeck doctor/why/monitor/hygiene/reconcile/lint-cards/legacy-cards/migrate-card/incident/ask/update/init` | `hscc project <same>` |
+| `flightdeck doctor/why/monitor/hygiene/gaps/reconcile/lint-cards/legacy-cards/migrate-card/incident/ask/update/init` | `hscc project <same>` |
 | `flightdeck archive-sessions` | `hscc project archive-sessions` |
 
 ---

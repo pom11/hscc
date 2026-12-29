@@ -211,6 +211,7 @@ Anything else — no cache, a cache older than 24 h, a cached "up to date" — p
 | see throughput + queue depth, get scaling advice | `hscc throughput` · `hscc autoscale` |
 | take one node out of the fleet for a while | `hscc node pause <host>` — prints the plan and asks; `hscc node paused` to see what is parked |
 | review + merge a finished card | `hscc project review <card>` |
+| find what was built but never released or documented | `hscc project gaps` |
 | see why a card is stuck / un-stick it | `hscc kanban blocked [--recover <id>]` |
 | preview what would be escalated | `hscc escalate` (dry-run) |
 | shut idle GPUs down | `hscc autodown enable` — OFF by default, see below |

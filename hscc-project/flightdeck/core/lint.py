@@ -13,7 +13,8 @@ its situation:
 1. a ``VERIFY:`` line — how the work will be checked;
 2. an acceptance criterion — how *done* is judged (an ``ACCEPTANCE`` /
    ``ACCEPT:`` marker or a ``TESTS:`` section);
-3. concrete file/function references (``path/to/mod.py:123`` or
+3. a ``README:`` line — what changes there, or ``none`` and why;
+4. concrete file/function references (``path/to/mod.py:123`` or
    ``mod.py:func_name``) whenever the card references a module over
    ``module_line_threshold`` lines — the measured evidence that naming exact
    functions and line numbers is what turns an abstract task (1h45m, zero
@@ -48,6 +49,8 @@ _CONCRETE_REF_RE = re.compile(
     r"[A-Za-z0-9_./-]+\.py\s*:\s*[A-Za-z0-9_]+",
     re.IGNORECASE,
 )
+# The README decision, made when the card is written and not after the merge.
+_README_RE = re.compile(r"^\s*(?:-\s+)?readme\s*:\s*\S", re.MULTILINE | re.IGNORECASE)
 
 
 def _has_verify(body: str) -> bool:
@@ -115,6 +118,9 @@ def lint_card(
 
     if not _has_acceptance(body):
         issues.append("missing acceptance criterion")
+
+    if not _README_RE.search(body):
+        issues.append("missing README: line (what changes there, or none and why)")
 
     large = _large_modules(body, module_line_counts, module_line_threshold)
     if large and not _has_concrete_refs(body):
