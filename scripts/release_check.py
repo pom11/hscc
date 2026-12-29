@@ -1024,6 +1024,12 @@ def row_7(ctx):
     rc, out, err, _ = run(["bash", str(boot), "--yes", "--skip-patches",
                            *STAGE_SKIPS], env=sb.env, timeout=1200)
     ev.append(f"baseline install (patches skipped) rc={rc}")
+    if rc != 0:
+        # Row-local tail (the row_10 pattern, :1330): the runner keeps only an
+        # exception string when a row RAISES, so a downstream FileNotFoundError
+        # here would lose this rc and this tail — the two facts that identify
+        # a failed baseline install. Fail here, with the evidence.
+        return "FAIL", ev + ["tail: " + _short(err, 400)]
     rc2, out2, err2, _ = bootstrap(sb, art)   # patches NOT skipped
     log = out2 + err2
     warn = [ln for ln in log.splitlines()
@@ -1038,6 +1044,12 @@ def row_7(ctx):
     # implied — by `hscc doctor` AND by `project tree`, from the RELEASED
     # console script, over this unpatched fabricated checkout.
     hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    if not hscc.is_file():
+        # Row 9 does the same guard (:1306). Without it a missing console
+        # script raises FileNotFoundError out of `run`, the runner keeps only
+        # that one string, and the row's whole bootstrap history is lost.
+        ev.append(f"released console script MISSING: {hscc}")
+        return "FAIL", ev + ["the row's lock half needs the installed script"]
     (sb.registry.parent / "tree.yaml").write_text(
         "version: 1\nnodes:\n  - name: shop\n    kind: umbrella\n")
     rc_t, out_t, err_t, _ = run([str(hscc), "project", "tree"],
@@ -1332,7 +1344,13 @@ def row_10(ctx):
     rc2, _, _, _ = bootstrap(sb, cur)
     ev.append(f"upgrade to current rc={rc2}")
     # Create a tree (only the current version understands tree.yaml).
-    tree = sb.hscc / "tree.yaml"
+    # 2.24.1 (row 7's cure, same class of bug): tree.yaml is read and written
+    # NEXT TO THE REGISTRY (flightdeck.core.tree.resolve_tree_path), never
+    # under .hscc — row 1's comment records .hscc/tree.yaml as the 2.23.0
+    # "path nothing writes" defect. Planting it anywhere else makes the
+    # read-back assert below grade a file the product never writes or reads:
+    # vacuously green.
+    tree = sb.registry.parent / "tree.yaml"
     tree.write_text("version: 1\nnodes:\n  - name: shop\n    kind: umbrella\n")
     tree_before = hash_tree(tree.parent)
     # Roll back: reinstall prior over the same home.
@@ -1357,7 +1375,8 @@ def row_10(ctx):
     d = diff_trees(tree_before, tree_after)
     tree_now = tree.read_text() if tree.is_file() else "<missing>"
     ev.append(f"tree.yaml after second upgrade: {_short(tree_now, 200)}")
-    ev.append(f"~/.hscc diff across rollback+reupgrade: {len(d)} files")
+    ev.append(f"{tree.parent.relative_to(sb.home)} diff across "
+              f"rollback+reupgrade: {len(d)} files")
     for line in d[:20]:
         ev.append(f"  {line}")
     ok = (rc2 == 0 and rc3 == 0 and rc4 == 0 and rc_old == 0 and rc_new == 0
