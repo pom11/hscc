@@ -11,6 +11,1083 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.24.0] - 2026-12-29
+
+### Added
+* `hscc project gaps [name]` shows what was built and not finished, read from
+  git and GitHub instead of the board: merged code in no release, a tag
+  without a release page, old open PRs, settings no document names, a README
+  behind the code or naming files that are not there, tests no workflow runs.
+  A gap kept on purpose goes in the repo's `.hscc-gaps` file with its reason.
+* Every generated profile, worker and orchestrator, now carries the same
+  "Finished means a person can use it" list: reachable, settable, honest when
+  it fails, safe to run twice, in the README in the same PR, tested where it
+  counts, announced. Orchestrators ask for it on the card, check it before a
+  merge and run `gaps` weekly and before a release. Existing profiles get it
+  from `hscc bootstrap`.
+* The reviewer, qa, architect, product-manager, release-engineer and writer
+  roles say their own part of it.
+* New playbooks have an "Easy to miss here" section.
+* `hscc project lint-cards` reports a card without a `README:` line (advisory).
+* Orchestrators decide themselves between a sub-atomic kanban card and a
+  subagent. The old rule allowed subagents only for read-only lookups; the new
+  text says what each is good at and that branch, PR and an independent check
+  hold for both.
+* video_gen(openai_compat): a non-null `end_image_url` on a model whose
+  capabilities declare fl2va now ships as `task_type=fl2va` + `last_frame_url`
+  (MEDIA-09a); any other model is refused with a descriptive, actionable
+  error — never silently dropped. The end frame must be an http(s) URL: the
+  openai SDK's single file part is taken by the first frame, so a data:/local
+  end frame is refused with the fix (`not_implemented`). `capabilities()`
+  mirrors `supports_end_image` from `supports_fl2va`, so core's
+  `video_generate` schema and its pre-flight gate stay consistent with what
+  the request honours.
+* The first-frame `reference_url` now rides `extra_body` too —
+  openai `videos.create()` never accepted it as a top-level kwarg (TypeError
+  on 2.54.0, reproduced against the real SDK); the request body key is
+  unchanged, so no server-visible change beyond no longer crashing on
+  http(s) image references
+* MiniMax H3 licence (grant excludes EU/UK/KR/US, attribution >$20M/yr)
+  remains a deployment concern, not a code gate — a per-served-id
+  `supports_fl2va: false` override is now effective at request time as well
+* No request without `end_image_url` changes shape, and no default model
+  assumes fl2va (default stays Wan2.2-T2V-A14B) — ruling Q5 untouched
+* `hscc project session-decisions SESSION_ID` answers what one orchestrator
+  gets at its session start (nested-projects design, part 5): the session's
+  registry project, the efforts that use it, and each effort's dated
+  decisions — BOUNDED to the 20 most recent, the earlier count shown,
+  never silently dropped, in the store's append order, never re-sorted.
+  A session no project owns, a project no effort uses, and a missing tree
+  are each a NO-OP that rc 0 and names its reason; an unreadable registry
+  or a broken tree is rc 1 on stderr — a fault is never dressed as a
+  clean nothing. An effort with zero decisions shows `no decisions
+  recorded yet`: a checked zero, visible. Text and `--json` render the
+  same rows; the read never writes — registry, tree and decisions files
+  keep their bytes.
+* `hscc project sync-hermes` writes registry (repo) entries to the shared
+  Hermes store: each entry becomes one project (its folder plus its
+  attached `<name>-orch` profile), matched by PRIMARY folder — a match is
+  only ever added to (the missing agent), never renamed, re-boarded or
+  taken over, and no board is ever set (design part 6, board-link stays
+  OFF per the worktree-bypass RISK note). The adoption `sync` verb is
+  untouched.
+- **Every project orchestrator gets a `PLAYBOOK.md` in its own profile
+  home.** `flightdeck project new` now seeds `<hermes-home>/profiles/
+  <project>-orch/PLAYBOOK.md` from a new shipped template
+  (`hscc-roles/playbook-template.md`) during Step 6a profile provisioning,
+  on BOTH the create and exists paths, with its own report token
+  (`created` / `kept` / `failed:<why>`) rendered in the profile step
+  detail. CREATE-ONCE by law: an existing playbook — however the
+  orchestrator has edited it — is answered `kept` and left byte-identical;
+  no lifecycle run may overwrite, reorder or trim it. Repo path and board
+  are filled from the registry; the registry carries no branch field, so
+  the Branch line ships as `fill in` rather than a guess. An unwritable
+  home reports `failed:<why>` and the project is still created — the
+  playbook is never fatal. The file lives only in the profile home, never
+  in the project repo.
+- **Every existing install gets the playbook on upgrade: `hscc-roles`
+  `orch-sync` now seeds a missing `PLAYBOOK.md`.** Homes provisioned
+  before the playbook existed pick it up on the next `orch-sync`, written
+  by the SAME create-once writer `project new` uses (never a second
+  writer). An existing playbook — however the orchestrator edited it —
+  is answered `kept` and left byte-identical; `--dry-run` only reports
+  (`missing` / `kept`) and writes nothing. The sync table and `--json`
+  carry a new `playbook` token. A sync target that does not resolve to
+  the home hermes would write is refused `failed:home-mismatch`, so no
+  caller can seed a stranger's home.
+- **The project-orchestrator SOUL now names the playbook.** The
+  `## How you manage work` block gained rule 13: read `PLAYBOOK.md` at
+  session start, put its rules into every card, replace stale facts where
+  found, keep the file under 8 KB, and its **Never** and **Operator
+  rules** sections may only grow. Existing homes receive it on the next
+  `orch-sync` like the rest of the `## Operational` tail; a hand-written
+  line naming `PLAYBOOK.md` inside a `## Role:` section is kept
+  byte-for-byte as today — two mentions are harmless.
+* `hscc gateway-leak status|set|unset` — a command for the gateway leak
+  guard's limits, which previously lived only as a hand-edited
+  ~/.hscc/gateway-leak.json the changelog mentioned: status prints the
+  live gateway (pid/threads/footprint/uptime), every limit with its
+  value and source (default | file | file-invalid, a hand-written
+  sub-floor value that had silently fallen back to the default — now
+  named), the last restart, the last refusal, and when the next attempt
+  is possible; set/unset write the same file validated and atomically
+  (an unknown key or a value under the floor is REFUSED with the
+  allowed range). `--json` on status. No daemon restart: the guard
+  re-reads the file every tick, proven test end to end through the
+  command. The README names the command, not the file.
+- **`4node-media-video` / `4node-media-image` templates (media M8, PREPARED only).**
+  The 3-text-nodes + 1-media-node layout: the `4node-flash-next-hibrid48` chat
+  recipe on 3 nodes, and one media unit alone on the 4th — LTX-2.5 FP8 video
+  (0.70) or FLUX.2-klein-9b NVFP4 image (0.25); never both on one node (0.95 >
+  the 0.8 fraction-sum limit). Caps declared at 4/2 while a node is out of the
+  text pool; re-applying `4node-flash-next-hibrid48` restores 6/2. Validate on
+  fakes passes with a free 4th node and refuses with the unit-aware guard when
+  it is occupied — the same guard behind the live `3node-flux2-media` failure,
+  now root-caused to occupied nodes (docs/design/media-4node-layouts.md).
+  Non-chat (`kind: image|video`) units now advertise ONLY their concrete
+  model name — never a chat role alias — and `uniform_pool` recipe uniformity
+  binds chat units only. Nothing here was applied; no unit started, no model
+  downloaded.
+- **Clip edits (V2V) route on the wire.** `video_gen(openai_compat)` now
+  implements the `video_input` contract
+  (`docs/design/video-input-capability-spec.md` §3): a `video_url`
+  reaching the provider maps onto exactly one server clip field —
+  http(s) URL -> JSON `video_url`, data-URL or local path -> multipart
+  `video_reference` part (a Hermes-side path is an upload; the
+  node-side `video_path` is never sent) — with `task_type` sent
+  EXPLICIT as `V2V` on every clip request (never let the server pick
+  the ambiguous clip+prompt shape). The declared specs live in a
+  `_VIDEO_INPUT_SPECS` table keyed like `_MODEL_CAPS` and surface as
+  the flat `video_input` capability the tool gates `video_url` /
+  `source_request_id` on; the shipped entry is MiniMax-H3 ref2va
+  (params without `aspect_ratio` per the companion rule, resolutions
+  the addendum's 768p row only, no duration caps per ruling Q5),
+  overridable whole-dict via
+  `video_gen.openai_compat.models.<id>.video_input`. A clip that
+  resolves to nothing (unreadable path, zero-byte upload, no declared
+  entry, a `task_type` outside the canonical enum or naming two tasks)
+  is refused with `invalid_request` and ZERO create calls — never a
+  silent T2V. `source_request_id` is consumed client-side and
+  deliberately never sent (no server field exists; spec §3 supersedes
+  the card's pass-through wording). `F2V` stays declared-but-unrouted
+  — the multi-task refusal is what keeps extend unreachable.
+* video_gen(openai_compat): an fl2va (last-keyframe) request on a merely believed-capable model is now refused at the moment of USE — the refusal names the unproven model, the smoke command, and the config grant; a passing `scripts/gb10_fl2va_smoke.py` record under `~/.hscc/` or an explicit `supports_fl2va` grant unlocks it. Nothing about this blocks install or release (replaces the closed PR 1140 gate)
+* doctor: one info-only row, `fl2va smokes (proven last-frame models)`, over the local smoke records — never fatal on any path
+* `hscc project decide EFFORT "text"` records ONE dated decision on an
+  effort's shared list. Decisions live under the tree dir
+  (`<tree dir>/decisions/<effort>.md`), one line per decision, stamped with
+  the operator's own clock and UTC offset, and the file is append-only: an
+  append can add bytes and nothing else. A missing file is a checked nothing
+  (`none recorded`); a file that cannot be read says `UNKNOWN` and names the
+  fault — never the empty list. An unknown name, a non-effort node, an
+  empty text and a missing tree are each refused, and every refusal writes
+  NO file and NO directory. `--json` prints the recorded entry as one
+  record. This also wires the NESTED 08 seam: `hscc project status` now
+  lists an effort's recorded decisions, text and JSON from the same read —
+  the pre-store answer `not wired` retires with it.
+- **Doctor `kanban dispatch caps` row gained the live-vs-last-set
+  dimension:** the live root values are diffed against
+  `caps-last-set.json` (the last values a governed apply resolved) —
+  drift is named per key with both values, an absent record is benign, a
+  corrupt record is never green. The shipped template is NOT a comparison
+  input: comparing live 10/3 against the template's 6/2 start pair is the
+  release-check false alarm this card retired.
+* holds (NESTED 07, design "Where it hooks in"): a card the dispatch gate
+  holds stays READY and now surfaces a NAMED reason in all three places:
+  `hscc status` (a "gate holds (ready, refused)" panel), `hscc kanban
+  blocked` (a "gate-held cards" section, plus a `holds` key in `--json`),
+  and the alert plane (one keyed alert per card held past 6 hours, posted
+  through the same deduped feed as `hscc notify`). One reader,
+  `hscc_daemon.gate_holds`, reads the carrier-0021 `dispatch_gated` event
+  plane, so there is no second store; a board that cannot be read reports
+  UNKNOWN, never zero. The alert body names the start of the hold, never a
+  live age, so the feed's per-key dedupe keeps "one alert" to one.
+  Laws: 16, red-first.
+* Three doctor rows for nested projects (design 2026-12-24, Upgrading
+  section), all WARN-only: `nested tree health` (tree.yaml missing is
+  clean, broken is reported with the parse error verbatim and a fix —
+  never rewritten), `one-writer lock` (says NOT active unless the 0021
+  dispatch-gate carrier patch is in the Hermes checkout history — never
+  implied), and `nested sync drift` (every registry entry vs the shared
+  Hermes store with its orchestrator attached — a green row means
+  `hscc project sync-hermes` would write nothing).
+* `hscc verify` runs the RT-1 reporting self-audit over its own battery
+  (RT-1b, REPORTING-TRUTH): a fleet check that cannot see is never read
+  as a clean result there either. `ok: null` checks are UNVERIFIABLE
+  (`ok: false` is VERIFIED — a seen failure saw something); after N
+  blind passes — the SAME `threshold_runs` knob, the SAME shared
+  `~/.hscc/report-audit-counters.json` ledger, one core
+  (`report_audit.rows_from_checks` + `evaluate`) — a check is named:
+  `row verify/<name> has not verified anything since <ts>: <reason>`.
+  The `verify/` namespace keeps a check's budget separate from a daemon
+  stream of the same name. Findings render after the overall line;
+  `--json` stdout stays an exact raw dump (a broken audit names itself
+  on stderr); the exit code never changes — a blind check is a warn,
+  never a new red. Surface tests pin the threshold, the naming, the
+  READ-ONLY ledger law (SEND-BACK 1061: a render never writes — counts
+  advance in memory and the daemon's `persist_pass` is the ledger's
+  only writer) and the raw-dump invariant.
+* `hscc project tree` prints the nested-project tree — nodes, kinds,
+  resources, linked registry entries, and an explicit
+  `one-writer lock: NOT active` line while the patched Hermes is unwired;
+  `--json` carries the same facts.
+* `hscc project tree link CHILD PARENT` and `tree unlink CHILD [PARENT]`
+  edit it: both endpoints validated, cycles refused before anything is
+  written, the registry file never opened for write. The released
+  `hscc project link <project> <session-id>` session binder is unchanged.
+Nested projects, build task 5: the one-writer dispatch gate.
+`flightdeck.core.gate` answers the 0021 carrier hook (`gate(task, board) ->
+reason | None`): a non-declaring card returns None WITHOUT touching tree,
+lock, board or disk; a declaring card is linted by the NESTED 03 grammar,
+then every `Uses: X (write)` must win the resource. Reads never hold; an
+`operator-only` resource never lets a card take it. Check-and-claim is ONE
+critical section under a host-wide lock file (`os.link` acquire, pid-stamped,
+rename-atomic stale-owner reclaim — a crashed dispatcher strands neither the
+lock nor a lease). Leases are derived-live: the owner task is re-read from
+its board and the worker re-tested with Hermes' own pid+fingerprint
+liveness law, so a dead/finished/unreachable-past-backstop owner is
+reclaimed and audit-logged, never leaked; a board that RAISES holds the
+waiting card but is never treated as proof of death. Person holds
+(`hold`/`release`) never go stale; `hold` refuses to evict a running card.
+`Gate` is `claim_resource_lock`'s LockBackend and its `status()` truth-tells
+whether the 0021 hook is actually registered — "the lock says whether it is
+real", never implied. The gate's fast-path predicate is `card_lines.
+declares_text`, corrected on the NESTED 03 branch to count a well-formed
+line as a declaration too — a gate on the broken-lines-only answer would
+wave every valid `Uses: x (write)` card past the one-writer test.
+- **HERMES FEATURES 02 (STEP 1): the plugin internals register for the
+  v1.3.0 cut-over.** Every Hermes-internal import in the shipped plugins
+  (hscc-cluster, hscc-commands, sparkrun-hermes, memori_byodb,
+  install/hscc-plugins, kanban_seal, spawn_guard) is now tabulated in
+  `docs/hermes-plugins-v1.3.0-readiness.md` with its verified status against
+  the pinned Hermes v1.1.1 tag — probed live in a clean venv, not inferred.
+  Headline findings: the old `hermes_cli.kanban_db.connect` compat shim is
+  ALREADY gone at v1.1.1 (our two-step binding is load-bearing);
+  `hermes_sdk.providers` covers only 3 of the 6 video-provider symbols;
+  no public kanban row read/write service exists at v1.1.1; 11 of 14
+  hermes patches must stay patches at API 0.1.0-beta, with the 3 smallest
+  upstream hook asks named. One proposed card per plugin is in the doc.
+- New pin: `hscc_daemon/tests/test_plugin_internals_register.py` walks the
+  plugin trees and reddens CI when the internal-import set drifts from the
+  register (either direction), plus a tripwire that the audit re-runs when
+  the hermes pin leaves v1.1.1. Rides the hscc_daemon leg (registered in
+  `.github/scripts/leg_split.py`).
+* `flightdeck.core.card_lines`: parses the nested-projects Card lines
+  (`Effort:`, `Uses: x (write|read)`, `Waits for: board/task`) from a card
+  body — start-of-line only, exact labels; malformed lines are rejected and
+  named. Lint answers unknown effort, unknown resource, and missing or
+  archived wait targets with one reason per problem, each naming its line;
+  a card that declares nothing is ordinary and stays that way.
+* `hscc project tree add NAME --kind umbrella|effort|repo [--parent P]
+  [--uses a,b] [--brief PATH]` creates a node — the first umbrella no longer
+  needs a hand-written `tree.yaml`, so `tree link` works on a fresh install.
+  Whole-document validation before any write, backup + atomic save, and the
+  registry file stays read-only, same law as `tree link`.
+* `hscc project tree remove NAME` drops a node; refused while children or
+  `parents` rows still point at it, naming each one.
+* `hscc project remove`/`remove --purge` gained `--drop-tree-links`: drop
+  the entry's `parents` rows and effort `uses` from the tree first
+  (re-validated as a whole document, saved atomically), then remove.
+* gate (NESTED 06, design part 3): `Waits for: <board>/<task>` now works
+  across boards — the dispatch gate resolves every wait target through
+  its read-only boards surface and holds the ready card until the named
+  card is `done`. Missing, archived, or any other live target status
+  holds NAMING that status; an unreadable target board holds the waiting
+  card with a reason naming the ref and the fault — a wait that cannot
+  be verified is never a silent pass, and a held card claims nothing.
+  NESTED 03's resolver contract (any live state passed) tightened
+  accordingly: `card_lines.WAIT_DONE` is the single releasing status;
+  a raising resolver yields a per-ref fail-closed reason and lint
+  stays total. Laws: 10 lint + 8 gate, red-first; two mutation probes
+  (old contract restored, resolver un-wired) bite 14 of them.
+* `hscc project playbook <name>` prints an orchestrator's PLAYBOOK.md path
+  and text; `--check` reports the four facts — missing file, over 8 KB,
+  count of `fill in` left, days since last change. Read-only, always exit 0.
+* New doctor row `project playbooks` sweeps the main orchestrator and every
+  registry project with the same four facts from the one reader
+  (`hscc-roles/playbook_status.py`) — WARN only, never FAIL: a playbook is
+  the operator's calendar, never an install blocker.
+* 20 new cases: each of the four findings and a clean file (hscc-roles),
+  the CLI surface incl. never-writes (hscc-project), and the doctor wiring
+  incl. the no-root declaration and the seam-fence (hscc-bootstrap).
+* `hscc project brief EFFORT` posts the ONE brief comment to every
+  unstarted card that enters an effort: the brief path, a clipped digest
+  of the brief, and the effort's decisions from the NESTED 09 store.
+  Idempotent by construction — the comment's marker line carries a sha of
+  its own content, a re-run whose content matches posts nothing, and a
+  card already started is never touched. A card whose brief moved after
+  it was briefed reads `stale`: `kanban_db` has no UPDATE/DELETE for
+  comments, so the stale comment stays and nothing is duplicated — a true
+  refresh is an upstream `update_comment` ask, not a second post. Cards
+  may omit the `Effort:` line only when their board belongs to exactly
+  one effort; every skip (started, other effort, malformed line, board of
+  several efforts) prints its reason.
+* Carrier patch `patches/hermes/0021-…` — a generic kanban dispatch gate:
+  a plugin registers `kanban_dispatch_gate(task, board) -> reason | None`,
+  and a non-empty reason now holds a ready card BEFORE it is claimed —
+  refused, not dropped: the card stays `ready`, spawns once the reason
+  clears, and the reason is booked once per change as a `dispatch_gated`
+  board event. A hook that raises holds with the error named
+  (fail-closed); with nothing registered dispatch behaviour is
+  byte-for-byte unchanged. The nested-projects resource/wait gates
+  (NESTED 05/06) register onto this hook.
+Nested projects, build task 1: the tree file. `flightdeck.core.tree` loads,
+validates and atomically saves `tree.yaml` (version 1: repo/umbrella/effort
+nodes, umbrella resources with `one-writer`/`operator-only` modes inherited
+nearest-first, registry-entry `parents`). A missing file means "no tree" and
+costs nothing; a broken or newer-versioned file is reported and never
+rewritten. The registry file is never opened by this module — names are
+passed in — pinning the upgrade contract that registry bytes stay identical
+through upgrade, use and rollback. `claim_resource_lock` is the single claim
+point for the one-writer lock and fails closed: it refuses while the patched
+Hermes' lock backend is absent or reports not running, and an
+`operator-only` resource is never claimable by a card.
+* video_gen(openai_compat): capabilities now carry a per-model `supports_fl2va`
+  key — MiniMax-H3 advertises it (the only served family with an ✅ FLF2V row,
+  server task `fl2va`, media-serving-support-matrix.md §2/§4); Wan2.2, LTX-2.5
+  and any unknown id default to False, and operators may flip either way via
+  video_gen.openai_compat.models.<id>.capabilities (the MiniMax H3 licence
+  excludes EU/UK/KR/US — deny a served id there when off-limits)
+* Declaration only — no request mapping: honouring `end_image_url` with
+  `task_type=fl2va` is the follow-up MEDIA-09a card
+* No client-side size/seconds/deadline caps introduced — ruling Q5
+  (media-serving.md §8) still binds the whole table
+* `hscc project status EFFORT` answers one effort in one command, text and
+  `--json` from ONE source: one collector reads, the human surface only renders
+  its dict, so the two renderings cannot disagree. It rolls up the effort's
+  identity (parent, brief, the brief's first line as its goal, inherited
+  resources), its **lanes** — one row per registry entry the effort `uses`, with
+  that board's cards per state — the **holds** the dispatch gate has put on
+  those boards (read through the one `gate_holds` reader, rendered in the one
+  line shape, and only ever asked about the effort's own boards), and its
+  **decisions**. Nothing reads as zero when it could not be read: an entry with
+  no `board`, a board that cannot be opened, a hold reader that raises and the
+  not-yet-existing decisions store each answer `UNKNOWN` / `not wired` and name
+  the fault. A non-effort node and an unknown name are refused, naming what was
+  asked for and what it actually is.
+
+### Changed
+* video_gen(openai_compat) capabilities are PER MODEL now: a
+  `ModelCapabilities` envelope (`max_reference_images` /
+  `max_reference_videos` / `max_reference_audios` / `supports_keyframes`)
+  per served model, overridable via
+  `video_gen.openai_compat.models.<id>.capabilities` — the single global
+  `max_reference_images: 0` is gone, and `generate()` refuses reference
+  inputs a model does not advertise instead of keeping only the first
+  image and silently dropping video/audio refs.
+* MiniMax-H3 ships its ref2va envelope (2 reference images, 1 video, 1
+  audio, keyframes) per the MEDIA-09 support-matrix addendum; inputs the
+  client cannot yet put on the wire come back as `not_implemented`
+  naming the follow-up cards MEDIA-09b/c.
+* video_gen(openai_compat): server tunables now pass through —
+  `fps`/`num_frames`/`x264_preset`/`output_quality` and the
+  `enable_upscaling` group ride the video_generate tool's `model_options`
+  object (core's named `upscale` bool maps to the wire `enable_upscaling`;
+  the pin spells the companions `upscaling_model_path`/`upscaling_scale`),
+  with fleet defaults under `video_gen.openai_compat.tunables.<field>`
+  (tool arg wins per field). Each field is opt-in: an absent one ships no
+  key, so the server default stays authoritative (ruling Q5), and no value
+  is clamped, ranged or coerced client-side — the server's 400 is the only
+  verdict. The three `enable_upscaling*` fields ride only with the model's
+  `supports_upscale` capability: tool-requested without the gate refuses,
+  a config-only value omits with a debug log
+* No client-side size/seconds/fps/deadline caps were introduced anywhere on
+  this surface (media-serving.md §8 Q5 still binds)
+* video_gen(openai_compat): reference_image_urls (N>1), reference_video_urls
+  and reference_audio_urls now map to the MiniMax-H3 ref2va wire pair —
+  task=ref2va + a conditions list of {type, uri, role} objects through
+  extra_body (shape verified against docs.sglang.io/cookbook/diffusion/
+  MiniMax/MiniMax-H3.md §2/§4, 2026-12-28) — and end_image_url on such a
+  request rides as the ordered {role: keyframe, frame_index: -1} condition
+  the docs' hybrid row allows; counts stay gated per model by
+  max_reference_* (2/1/1 shipped), and the route only fires for a family
+  that declares the new conditions_task key (operators may grant it per
+  served id)
+* The old 'keep only the first image' truncation and the 'advertised but
+  not yet expressible' not_implemented ladder are gone — what a model
+  advertises is what this client puts on the wire; the single-image legacy
+  path (reference_url / input_reference first-frame slot) is unchanged, and
+  the 09a/09b task_type / last_frame_url emitters never co-fire with the
+  MiniMax pair
+* Explicit refusals, never silent drops: audio_url (avatar) -> 'no
+  audio_input spec: server field not yet defined'; camera_motion -> 'no
+  server-side parameter to wire' (media-serving-support-matrix.md §3: a
+  LoRA + prompt-prefix trick only, no request field); a beyond-single
+  reference set + video_url (two different video doors); and a data:/local
+  reference or keyframe on the conditions route (no file-part transport for
+  a named reference — host it at an http(s) URL)
+* `hscc project remove --apply` of a registry entry the tree points at — a
+  `parents` key or an effort's `uses` — used to succeed and leave the whole
+  `tree.yaml` unreadable on the next load. It now names every such link and
+  refuses (exit 2) until `--drop-tree-links` is passed; the dry run lists
+  the links without touching anything. An unreadable tree fails the remove
+  closed rather than working around it.
+- **The commit-identity policy no longer recognises a personal mailbox
+  address, and a new gate keeps consumer-mailbox addresses out of the
+  tracked tree.** Reviewer decision (drop-everywhere class): a private
+  consumer address had been published in 15 tracked files of this public
+  repo — the 11 carrier `From:` headers (#1150's lane) plus the daemon
+  path: `POM11_EMAILS` carried it, so every patched checkout's identity
+  law cited it. `POM11_EMAILS` is now the noreply identity alone; the
+  gate `test_no_private_email_in_tracked_files.py` greps the WHOLE
+  tracked tree (`git grep -E`, class rule — the detector never embeds
+  an address), so the daemon-path class cannot return unnoticed.
+  Behavior delta is exactly the private address: every other accepted
+  or rejected identity shape is unchanged.
+* video_gen(openai_compat): capabilities() is now per-model — LTX-2.5 and
+  MiniMax-H3 advertise supports_audio (they mux native audio into the MP4 by
+  default, media-serving-support-matrix.md addendum §2) so the video_generate
+  tool routes the audio arg for them, every §2 shortlist family advertises
+  supports_upscale (enable_upscaling is a general /v1/videos server field, §1),
+  unknown models keep the silent base surface, and operators can correct any
+  served id via video_gen.openai_compat.models.<id>.capabilities
+* No client-side size/seconds/deadline caps were introduced — ruling Q5
+  (media-serving.md §8) still binds the whole table
+- HF-01 row 4: the pinned goal-turn budget drops 250 -> 20 (fleet decision: goals stay 20; the 60-turn orch trial runs only as an explicit per-operator override, never shipped)
+- HF-01 row 5: the many-helper-agents queue (delegation.max_tasks_per_call) is pinned to 0 (OFF) fleet-wide — a queue was never proven against the 10/3 dispatch caps, so it ships off; an operator trial flips it per home
+- HF-01 rows 2+7: compression.prepare_ahead=true (background summaries, on) and lsp.enabled=false (language servers, off) are pinned explicitly
+- HF-01 PR review step: the pin stage now converts a goals.max_turns of EXACTLY 250 (the 2.23.0 stamp, written into homes that had none) to the fleet value 20 once — reported on the stage line, file backed up; any other number stays an operator statement
+* The 12-row full check (`scripts/release_check.py`) gates 2.24.0 as the
+  design wrote it: **all twelve rows are release blockers**, no longer just
+  2,3,4,5,6,9,11. The five formerly report-only rows were fixed so each can
+  gate honestly — row 1 checks the tree file where the design puts it (next
+  to the registry; the old `.hscc/` path could only be vacuously green),
+  row 7 passes the artifact root where the shipped call passed a context
+  object and now demands the named `one-writer lock NOT active` lines from
+  `hscc doctor` and `project tree`, row 8 drives the shipped
+  `hscc project sync-hermes` verb twice against a fabricated store and
+  enforces the acceptance laws on the store bytes (no duplicates, no board
+  ever set, foreign projects identity-kept, second pass writes nothing),
+  row 10 proves "old version works" by RUNNING the old console script after
+  the rollback, and row 12 now IS the acceptance list — six named items
+  mapped to their lane files, executed on the artifact inside a sealed
+  throwaway home, where a missing lane file is a FAIL and a skipped item is
+  not green. `--gate` defaults to 2.24.0; the weekly/dispatch CI matrix
+  (macOS + ubuntu) needs no flag change — the script's exit code remains
+  the whole policy.
+* 0021 hook surface extends to `(task, board, dry_run=False)` — two-arg calls
+  from the un-extended carrier keep working verbatim; the carrier-side
+  dry-run plumbing (patch 0021 itself) follows on PR 1148's surface.
+
+### Fixed
+- **A version-bump card no longer tells a worker to upgrade the running
+  Hermes.** The card the dependency watcher makes now asks for a test in a
+  separate folder and a list of steps; the upgrade itself is left to a person
+  in a maintenance window.
+- **The release check removes its own folder.** `scripts/release_check.py`
+  left about 1 GB in `/tmp` after every run. A run where every row passed now
+  removes the folder it made. Any other result keeps it and prints the path,
+  and `--keep` keeps it always.
+* `scripts/release_check.py` takes the two newest published `vX.Y.Z` tags below
+  the current one as its prior releases (exact-shape filter; an arithmetic
+  guess asked GitHub for a never-released v2.22.99 and 404-reddened gate rows
+  2 and 3 at the 2.23.0 cut); an explicit `--prior-tag`/`--prior2-tag` equal to
+  the current tag is refused
+* the merge queue merges a PR head that already contains `origin/<base>` as it
+  is — no rebase invoked — so a release branch holding merge commits is no
+  longer flattened into a phantom conflict while GitHub calls it CLEAN
+* `apply_patches.py` derives patch Subjects through the RFC 2047 decode
+  `git am` performs, so carrier 0020 (the one patch whose non-ASCII Subject
+  `format-patch` encoded) is recognised as already applied on a patched tree
+* `hscc verify` reads a recorded node pause as a skipped stream / skipped
+  `chat_roundtrip` carrying the pause's reason; a node down without a
+  recorded pause stays a failure
+* `hscc kanban monitor` skips a table-less `state.db` (a 0-byte file was
+  enough) and names it once, instead of printing a full traceback every 5 s
+* `hscc-cluster`'s sparkrun bridge now resolves sparkrun's venv python through the daemon's one central resolver (`hscc_daemon.sparkrun_bin`, via the `daemon_path` peer seam) instead of a second, private PATH-only lookup — so remote-exec and proxy.yaml write calls stop silently degrading to "unreachable" under a service-supervised PATH that omits `~/.local/bin`, and the `HSCC_SPARKRUN_BIN` hermetic override finally governs the bridge too (AUDIT-sparkrun-contract F3).
+* a gateway-leak guard mid-drain is no longer reported stale: the drain +
+  kickstart + restart-verify sequence legally spends ~690 s before its
+  tail stamp, past the flat 600 s floor; a stream can now DECLARE its
+  worst-case tick duration and `hscc verify` / the report audit widen
+  that stream's staleness limit to declared + jitter, everything else
+  unchanged (gateway-leak audit F5)
+* `gateway_leak`: the host-pressure stamp no longer puts the string
+  `WARN` in the boolean `ok` field — `ok` stays `True` and the WARN
+  rides a `WARN:`-prefixed `host_pressure` detail (the repo's
+  established warn shape). A string in `ok` was invisible to verify's
+  `ok is False` sweep and truthy to trigger.py's `not ok` gate, so two
+  of three surfaces reported the episode HEALTHY. The
+  `daemon_streams` verify sweep and the `hscc status` table now
+  surface any stream's `WARN:`-prefixed detail by name, so the episode
+  stays visible on every surface without a third `ok` state.
+- **`memori_cloud` capture was one unbounded thread per turn, and a turn it
+  stopped waiting for was lost in silence (AUDIT-memori-plugin F6, the
+  `memori_byodb` finding — this is the same shape in the cloud provider).**
+  `sync_turn` joined a still-running capture for at most
+  `SYNC_JOIN_TIMEOUT_SECS` (5 s) — so a slow API round-trip stalled the
+  turn — and then overwrote the thread handle and spawned anyway, stacking
+  one live daemon thread per turn with no ceiling (the capture is an HTTP
+  call with a 30 s client timeout, so any turn interval under that
+  stacks). Capture backlog was unobservable. It is now the SAME bounded,
+  named pool PR 1085 shipped for `memori_byodb`: at most
+  `HSCC_MEMORI_SYNC_WORKERS` workers (default 2) and
+  `HSCC_MEMORI_SYNC_QUEUE` waiting turns (default 32), both read at call
+  time and clamped to ≥ 1 so a knob can never silently disable capture —
+  the generic names are shared with the BYODB provider on purpose: one
+  provider is active at a time, one operator config tunes either.
+  Submission never blocks. A turn that cannot fit is DROPPED and counted —
+  `sync_capture_stats()` reports `accepted`/`dropped`/`queued` and a
+  `state` that is one of `memori sync-capture healthy` /
+  `memori sync-capture backlog (turn dropped)` /
+  `memori sync-capture drain timeout (capture still running)`, the first
+  drop and every 10th after it also logging that state name at WARNING.
+  `shutdown()` drains within the same 5 s budget and names what it left
+  running; a later `sync_turn` re-opens the pool, so a provider that
+  survives `on_session_end` keeps capturing. The dead
+  `MemoriMemoryProvider._sync_thread` name is gone.
+  `memori_cloud` had no leg in `scripts/run_tests.sh` at all — nothing
+  collected this provider, so every `ALL GREEN` stamp silently excluded
+  it; it is now leg 13 of the roster.
+- **`memori_byodb` capture was one unbounded thread per turn, and a turn it
+  stopped waiting for was lost in silence (AUDIT-memori-plugin F6).**
+  `sync_turn` joined a still-running capture for at most
+  `SYNC_JOIN_TIMEOUT_SECS` (5 s) — so a slow augmentation stalled the turn —
+  and then overwrote the thread handle and spawned anyway, stacking one live
+  daemon thread per turn with no ceiling (capture is budgeted up to 300 s, so
+  any turn interval under that stacks). Capture backlog was unobservable.
+  It is now a named, bounded pool: at most `HSCC_MEMORI_SYNC_WORKERS` workers
+  (default 2) and `HSCC_MEMORI_SYNC_QUEUE` waiting turns (default 32), both
+  read at call time and clamped to ≥ 1 so a knob can never silently disable
+  capture. Submission never blocks. A turn that cannot fit is DROPPED and
+  counted — `sync_capture_stats()` reports `accepted`/`dropped`/`queued` and a
+  `state` that is one of `memori sync-capture healthy` /
+  `memori sync-capture backlog (turn dropped)` /
+  `memori sync-capture drain timeout (capture still running)`, the first drop
+  and every 10th after it also logging that state name at WARNING.
+  `shutdown()` first lets the accepted turns finish within the same 5 s
+  budget, then stops the workers; turns still waiting at the deadline are
+  counted as dropped, and what is still running is named; a later `sync_turn` re-opens the pool, so a provider that survives
+  `on_session_end` keeps capturing. The dead
+  `MemoriBYODBClient.SYNC_JOIN_TIMEOUT_SECS` / `_sync_thread` names are gone.
+* Merge queue: a live gate is no longer invisible. `~/.hscc/merge-queue/.gate-lifecycle/<project>.json` names the runner pid + start-time and the live leg wrappers + resolved pytest pids, republished atomically at runner start/finish and at every leg start/finish (`scripts/gate_lifecycle.sh`, opt-in via `GATE_LIFECYCLE_FILE` — set by the queue, silent for local runs). A queue gate had to die rc=143 under a worker session's wildcard-shaped kill sweep — a false red on the PR it was gating — before the fleet gave it a file to say who it was.
+* Worker hygiene made mechanical, not just prose: a new lint (`scripts/tests/test_worker_hygiene_lint.py`) keeps shipped shell/python surfaces free of any name-swept kill (zero tolerance, scanned across the runner's own DIRS roster; comments and quoted bare names stay legal), and the deployed kanban-worker skill now spells the kill rule as: explicit numeric pids from your own bookkeeping only, checked against the lifecycle publication first.
+* The rc=143 guard selftest no longer proves its point with the incident's own defect: it delivers the same TERM to the same inner bash per-pid through its own spawn tree instead of a name-pattern sweep that could not distinguish its target from a concurrent queue gate running the same script.
+- **Engine-wedge recovery streaks count fresh probe detections, not
+  recovery ticks.** `recover_engine_wedge()` re-read the latest
+  `engine_wedge` stream every 60 s recovery-loop tick and incremented
+  `wedge_streak` for every wedged unit without ever comparing the
+  stream's `last_check` stamp against the last consumed one — one
+  frozen verdict (a probe that failed to publish a fresh stream) was
+  counted once per recovery tick and could fire a container stop off a
+  single detection, against the module's own `N consecutive checks`
+  law (AUDIT t_c8abf13d F1). Consumption is now stamp-gated: each
+  unit's record remembers the last stamp consumed for it and only a
+  newer stamp may advance or reset a streak; a stream with no stamp
+  cannot be deduped and stays fresh, so a missing stamp never silently
+  blocks recovery.
+* a refused gateway-leak kickstart no longer spends the 6 h rate
+  window: workers holding the floor used to leave `last_restart_at`
+  claimed, blinding the guard for six hours while the leaked gateway
+  kept growing. Claim-before-action stays (it is the crash marker), but
+  the refusal now retires the claim and records `last_refused_at`; a
+  new attempt is allowed after `refused_retry_s` (default 1800 s,
+  floor 300). `last_restart_at` now means a real restart only, and a
+  refusal still releases every ready card it held (pinned through the
+  default gate)
+* the doctor's `reviewer readiness (sdlc-review)` row now NAMES every profile whose skills tree lacks `sdlc-review`, not just the reviewer-role set — a review-lane spawn to any assignee is force-injected that skill, and the December crashes (reviews dispatched to `general`) were invisible to the filtered row
+* the bootstrap guarded fan-out (`install_review_skill.py --skill all`) installs `sdlc-review` into EVERY profile present, orchestrator homes included, and the `.no-bundled-skills` marker no longer blocks that one name anywhere; the two extra guarded skills keep both gates, and the fan-out stays collision-guarded, idempotent, and never clobbers a resolving copy
+* apply_patches: `patch_subject()` now decodes RFC2047 encoded-word
+  Subjects, so a non-ASCII carrier subject (0020's em-dash) derives to the
+  same text `git log --format=%s` shows; a second full apply pass now
+  SKIPS 0020 instead of re-attempting it and dying (`git am: already
+  exists in index`). The same derivation feeds the `hermes runtime pin`
+  doctor row, so that row reads the decoded subject too.
+- **`memori_byodb_compact` could never run against the real store
+  (1057-F4).** The 2000-fact pairwise cap was enforced as a
+  whole-store veto, but the fleet's single real entity holds 47k+
+  facts, so every meaningful sweep was permanently "over cap" and
+  refused. Ruling: **bounded windows per run** — `max_facts` now
+  bounds ONE window, not the store. `compact_facts` takes an
+  `after_id` cursor, processes the first `max_facts` facts past it in
+  id order, and reports `scanned`/`has_more`/`next_cursor`; the
+  `memori_byodb_compact` tool schema gains `after_id` so callers
+  page a full sweep in bounded calls. Windowed passes do NOT compare
+  pairs across a window boundary — a named, test-pinned limit.
+  Synthetic fixtures only; the live store is never opened by a test.
+- **A template apply silently lowered the fleet's dispatch caps to the
+  template's start pair.** The shipped 4node templates declare 6/2 while the
+  live fleet has run 10/3 since 2026-12-03, and
+  `cluster_template._apply_caps_declaration` wrote whatever the template
+  declared — so the `hscc template apply --confirm` step bootstrap.sh itself
+  suggests put a 10/3 fleet back on the old numbers. The step now resolves
+  each cap key under a never-lower law: an explicitly-passed
+  `HSCC_MAX_IN_PROGRESS` / `HSCC_MAX_IN_PROGRESS_PER_PROFILE` wins (up or
+  down), a new `--force-caps` flag writes the declared pair over an existing
+  one, anything else KEEPS the value the root config already names, and only
+  a fresh install takes the template's 6/2 — which the templates now say is
+  a fresh-install START value in their own comment. Per-key
+  `{value, source}` is reported in the apply step and recorded in
+  `caps-last-set.json` beside the config.
+- **Bootstrap's two cap variables moved only the fill DEFAULT.** Passing
+  them against an existing pair changed nothing while reading like it did;
+  `_ensure_kanban_routing` now applies an explicit directive, and prints
+  every cap-key resolution with its source (`kept existing` / `explicit
+  env` / `fresh-install default`) so a run's caps posture is attributable
+  from its own stdout. A garbage value raises instead of falling back.
+- **A released `ci-pending` claim went back to the wait list still
+  wearing the claim.** Every release path handed the in-flight dict to
+  `_requeue_waiting`, which appended it verbatim — so the row kept
+  `stage="ci-pending"`, the `pushed_sha` it had just validated,
+  `ci_since`, `ci_base`, `pre_push_sha` and the gate bookkeeping. The
+  tick decides whether a claim is a live pushed head by reading `stage`
+  alone and the claim step promotes an entry verbatim, so a daemon
+  restarting between the claim and the first stage stamp resumed the
+  merge off that stale SHA: a head that still equalled it merged on an
+  old validation, a head that moved false-released with "head moved
+  from the pushed ...". `CLAIM_ONLY_FIELDS` + `_entry_without_flight()`
+  now strip them at every boundary — each writer that returns a claim
+  to `queue`/`waiting` (`_requeue_waiting`, `_release_to_head`,
+  `_retry_or_drop`, `_stop_cancelled`, the drain promotion, the
+  restart-recovery and both batch releases) and the claim step on the
+  way in, which also neutralises a ledger an older daemon already
+  poisoned. `enqueued_at`, `attempts` and `last_error` deliberately
+  survive: the 24 h budget is TOTAL queue time.
+* video_gen(openai_compat): the MEDIA-09c ref2va `task`/`conditions` pair now
+  reaches a real server. `videos.create()` forces
+  `Content-Type: multipart/form-data` on every call (openai 2.54.0), and its
+  multipart encoder explodes a list-of-objects into repeated
+  `conditions[][type]` / `conditions[][uri]` / `conditions[][role]` flat form
+  fields — names the pinned server declares on no surface — so the route
+  QA pinned at `t_11753ae4` 400d on the real wire while reading green
+  against the stub's JSON branch. The pair now ships the way every
+  docs.sglang.io MiniMax-H3 §4 example ships it: a JSON `POST /v1/videos`
+  with a real conditions list, via a new `_create_json` that bypasses
+  `create()` the way `_upload_clip` already does (inverse header: no forced
+  multipart, so the SDK's own JSON branch stands). No new field names.
+  The xfail repro arm is green and its marker is deleted.
+* video_gen tests: closed the stub-fidelity gap that let the defect ship.
+  The fake `OpenAI.post` and `Videos.create` now model the two real
+  `_build_request` transports — form fields with a
+  `ForceMultipartDict`-forced multipart when the header is forced (which
+  is what the real `create()` always does), verbatim `application/json`
+  otherwise — so no future `extra_body` field can ride a JSON branch the
+  real client never takes
+- **The prefetch recall query was asked with the template, not the
+  ask.** Card-shaped turns — a kanban worker's task context, a waker
+  board nudge, a signed orch-to-orch nudge — reached the recall engine
+  verbatim. Measured (MT-3): the engine reads only the first ~2000
+  chars of a query, and queries sharing a long template prefix
+  converge on one result set, so two turns of one card template
+  recalled near-identical facts however different their asks. The
+  provider now builds the query from the ask: recognised scaffolding
+  (card preamble, routing wrapper, waker envelope) comes off
+  pre-query, and a longer remainder is kept as head + tail within a
+  2000-char window. `HSCC_MEMORI_PREFETCH_SANITIZE=0` and
+  `HSCC_MEMORI_PREFETCH_QUERY_WINDOW=0` restore the verbatim and
+  unclipped queries respectively.
+* `project new`: a FAILED ROADMAP.md seed commit no longer reports the
+  roadmap step as `ok` — it fails the run. The untracked seed such a
+  failure leaves is exactly what `project remove --purge`'s repo guard
+  refuses the only exit verb on, so reporting ok hid a deterministic
+  trap (AUDIT-project-provisioning F1, the W2-1 law one step earlier).
+* `project remove --purge` now drops the board from the waker's STATE
+  document too (`orch_waker.drop_board_state`, the real
+  state-directory file, not a config sibling production never writes):
+  a retired board's failure counter used to survive and hand a
+  re-created board of the same slug a dead backoff window on its very
+  first wake (F2).
+* `project new` rollback: a profile-delete that reports failure is
+  checked against a fresh `hermes profile list` before claiming a
+  leftover — hermes removes the home before its typed
+  identity-settlement exit, so an rc-only verdict lied about profiles
+  that were already gone (F3, PR #1022's purge-side look, now
+  same-seam on the rollback).
+- **A bootstrap cap move left the doctor's `kanban dispatch caps` row red
+  against its own fix text.** Only `hscc template apply` wrote
+  `caps-last-set.json`, so an operator who moved the caps through
+  `HSCC_MAX_IN_PROGRESS` / `HSCC_MAX_IN_PROGRESS_PER_PROFILE` moved the
+  config while the record kept the OLD pair — the live-vs-last-set
+  dimension named the drift, and its stated fix ("re-run bootstrap … WITH
+  the variables set") could never clear it.
+  `enable_plugins._ensure_kanban_routing` now writes the same
+  `{generated_at, resolved}` record beside the config it resolved, gated
+  per-RUN: only a run that carried an explicit directive records — a
+  fill-only run re-stamping values it resolved nothing FROM would launder
+  an unsanctioned drift back to green — and without the variables the
+  record is not touched at all.
+* video_gen tests: the hscc_daemon f2v pin (test_f2v_task_type_never_reaches_the_wire)
+  migrated to the faithful-stub invariant — a create() that is always multipart
+  never lands a plain create in the JSON create_calls, so the pin counts
+  create_multipart via last_form_body instead. This cross-leg consumer of the
+  plugin harness was missed by the t_66a388b7 migration sweep (leg
+  hscc_daemon 2/2 caught it: assert 0 == 1)
+* iOS app client now honors the W20 failover contract it was already sharing with the widget client: a 404/5xx from one address is an answer that address cannot serve — the read tries the next one and the failing address is never pinned as "last working"
+* a mutating POST is never re-sent to the next address after a transport timeout or a 5xx (at-most-once, no idempotency key needed); only a 404 — the route absent, nothing can have run — may fail over, and a mutating request keeps its own timeout instead of being clamped to the 4 s per-attempt read ceiling
+* per-resource reads (card detail, review detail, review diffs, orchestrator chat polls) no longer evict the 40-entry offline last-known-state cache they never fed back
+* a cluster switch (or a delete-all) whose per-cluster token is absent or unwritable deletes the legacy api-token mirror instead of leaving the previous cluster's secret published for the widgets, Live Activities and the menu-bar app to sign the new host with
+* `report_audit.save_counters` documented swallowing `OSError` and
+  returning `False`, but its `tempfile.mkstemp` sat OUTSIDE the `try` —
+  a missing parent directory (a fresh machine without `~/.hscc`, a
+  sealed test home) raised `FileNotFoundError` instead of the
+  documented `False`. Moved inside; the False path leaves no stray tmp
+  file. Found while wiring the `hscc verify` surface, whose render path
+  depends on the distinction (`could not be persisted` vs
+  `self-audit unavailable`).
+* bootstrap creates ~/.hscc/api_seq/ with the other runtime state: since
+  1064-F5 it holds the durable seq watermark, and a brand-new home that
+  never had the dir cannot tell "first boot ever" from "watermark lost" —
+  both read as the benign 0, silently
+* Nested-projects gate fixes (the six gaps found reviewing parts 05-10):
+  a `Waits for:` target releases on `done` OR `archived` with
+  `completed_at` (archived-unfinished holds, named); the gate's board read
+  opens `mode=ro` and never creates a board — a typo'd ref now holds as
+  `no such board`; the 6 h gate-hold alert finally has a caller — the new
+  supervised `project_watch` daemon stream (60 s) also posts effort briefs
+  (the same `sweep_effort` the CLI renders, watermark-skipping unchanged
+  boards); held `review` cards list with their real status; a listed hold
+  is re-asked through the gate dry-run and dropped when it says start,
+  marked `NOT re-checked` when the gate cannot be asked; and the brief
+  comment's Playbook line resolves through
+  `playbook_status.playbook_path` (PR 1134's one derivation).
+- **`GET /v1/autodown/status` wrote the daemon's log — verdict: a read route may
+  not** (t_85875291, PR #723's machine twin). The route shares
+  `hscc autodown status`'s payload builder, so on a host with an unreachable
+  Hermes library one authenticated `GET` appended the kanban interlock WARN to
+  `$HSCC_HOME/daemon.log` — the **daemon's** rotating log, from the API process,
+  on a surface its own docstring calls read-only. Verdict + evidence in
+  `docs/audits/verdict-api-autodown-status-read_t_85875291.md`: the parent
+  audit's ACCEPTABLE list is about actors (the daemon's loops, `hscc check`) and
+  never mentions the API; the repo's convention is that a process writes **its
+  own** log (`api_cli.py` passes `log_file=API_LOG_FILE` on every API
+  diagnostic, and `daemon.log` is a rename-rotated `RotatingFileHandler`, so a
+  foreign writer is a lost-write hazard, not a cosmetic one); and
+  `metrics_history.resident_recorder` already settled that a read route in this
+  separate process must not cause daemon-side effects. Fix is PR #723's smallest
+  shape — `autodown.silent_read()` around the ONE borrowed call, kanban leaf
+  only, so the PR/CI WARN stays audible (t_18318fd9) and the once-per-process
+  WARN budget is deferred, not spent. Guarded in the surface's own suite
+  (`hscc-api/tests/test_routes_autodown.py::TestTheRouteWritesNoDaemonLog`: a
+  real server + a real GET in a sealed `HOME`, the payload required to name the
+  sandbox path, `activity.json` required to appear so the handler really ran, and
+  an un-muted control that must still see the WARN). Red-before: 1 failed quoting
+  the written line; green-after: 2 passed.
+- **The doctor row's duplicate mute is gone** — `hscc-bootstrap/doctor_orch_subs.py`
+  carried its own `_silent_read` (PR #716); it now borrows
+  `hscc_daemon.autodown.silent_read`, so the "quiet for one call, budget comes
+  back" semantics live once, next to the seam. The row's read stayed silent
+  either way: `test_the_read_writes_nothing_anywhere` (its cross-directory door
+  guard) and the row's own 36 tests are green, and the raise-path test now drives
+  the real seam instead of a stand-in module object.
+- **`hscc cluster status` is honest when sparkrun fails.** A failed or
+  missing sparkrun now prints an ERROR panel and exits 1 (`--json` gains an
+  `error` key; the success shape is byte-identical — the apps and the API
+  decode it). It used to parse the empty output as an empty fleet and print
+  "no running workloads" with exit 0, while its siblings
+  `cluster jobs`/`monitor` were already honest.
+- **The cluster engine finds sparkrun like the daemon does.** Every cluster
+  verb's argv now resolves through `hscc_daemon.sparkrun_bin` — so
+  `HSCC_SPARKRUN_BIN` finally honours a pinned or neutralising override from
+  the CLI too, and a resolvably-absent binary fails as an error payload
+  without exec'ing anything (no silent PATH fallback).
+- **Daemon verbs propagate their exit code.** A failed `hscc stop` and a
+  refused `hscc start` exit 1 instead of printing an error and exiting 0, so
+  scripts and chainers see the failure. Idempotent end states
+  (start-when-running, stop-when-stopped) stay 0 — the bootstrap restart
+  path, which judges the restart off a pid poll, is unchanged.
+- **"Nothing collected" is no longer green.** `cluster hosts` marks a
+  total-failure payload with an `error` key (both sparkrun reads failed), and
+  `throughput`/`autoscale` exit 1 when zero nodes answered though the fleet
+  was asked, `stats` exits 1 when no activity log exists yet, and `escalate`
+  exits 1 when the kanban board was unreachable rather than printing "no
+  escalations pending".
+- **A merge-queue leg with no runner is not red.** `gh api` answers
+  `--per-page 100` with "unknown flag" rc=1 (measured, gh 2.106.0), so the
+  current-head confirmation and the capacity probe NEVER answered: every
+  rollup red was "confirmed" fail-closed and a 0-step "The job was not
+  acquired by Runner of type hosted" cancel became a fix card for a worker
+  who can change nothing. Pagination now travels in the endpoint query,
+  FakeGh rejects gh-api flags, and a pure no-runner red re-runs instead —
+  at most 3 tries at least 20 minutes apart (paced via a persisted
+  `capacity_rerun_at`, so a daemon restart keeps the gap), then ONE
+  key-deduped alert through the hscc notify feed and the PR stays in the
+  wait list — no fix card, nothing bypassed. A run pairing a no-runner leg
+  with a leg that actually answered still grades red (replayed verbatim
+  from run 52266212010).
+- **An unreachable GitHub never removes a queue entry.** A failed
+  `gh pr view` in `process_entry` was `_retry_or_drop`: during an internet
+  outage the attempts burned tick over tick and at MAX_ERROR_ATTEMPTS the
+  entry vanished from the ledger. A read that cannot answer is not a
+  verdict — the entry keeps its FIFO slot, no attempt is spent, and the
+  next tick asks again.
+- **The merge-step draft guard threw away the SHA it needed to survive a
+  lagging head read (AUDIT-merge-queue F1).** The fail-closed hold passed
+  `pre_push_sha` read off the entry, but the direct post-push caller hands
+  a FIFO entry, which never carries that field — so the held claim lost
+  the one value `_pushed_head_read_state` needs to classify a lagging
+  re-read as "stale", and the next tick false-released a validated claim
+  as a foreign push. The hold now passes the `_settle_pushed_head`
+  parameter, which carries the same value on both callers.
+- **The 24 h wait-list expiry told a DRAFT it had red checks
+  (AUDIT-merge-queue F2).** `_expiry_body` asserted "its checks never went
+  green" and prescribed a re-add for every expired entry; `_pr_ready`
+  refuses drafts, so a draft's checks are never scheduled and a re-added
+  draft just re-enters the wait list to re-expire on the same budget. A
+  draft now gets a body naming the draft as the reason and a reviewer as
+  the way forward. The drop itself is unchanged — the entry leaves the
+  queue either way.
+- **An api-server bounce no longer re-issues chat seq numbers.** The
+  WebSocket event store's own contract said a project's `seq` "never
+  reuses a value", but the seq space restarted at 1 after a restart: a
+  client reconnecting with its pre-bounce cursor rendered NOTHING until
+  the new seq climbed back past it. Consumed seq values now checkpoint
+  to a durable per-project watermark (`~/.hscc/api_seq/<project>.seq`,
+  atomic same-dir replace + fsync) and a rebuilt store resumes ABOVE it,
+  so the never-reuse contract holds across a bounce with no client-side
+  change — the existing `hello` `next_seq`/`oldest_seq` handshake
+  already carries everything a reconnecting client needs. The wire
+  epoch/reset-field alternative was rejected deliberately: it would
+  leave the reuse on the wire and fix nothing until a client consumed a
+  field no client has.
+- **A client can tell that the API restarted.** One `seq` value is skipped on
+  every restart, so `oldest_seq` in `hello` is more than one above the
+  client's last `seq`: it should clear its view and reload, because the
+  history is sent again under new numbers.
+- assert_memori_fleet plugin-copy now compares the DEPLOYED root tree against the
+  payload source (REPO_ROOT/memori_byodb, install_payload.py's own resolution) —
+  fleet-wide consistent staleness (AUDIT-memori-plugin F1/F2, the Dec-16 66/66
+  stale snapshot) can no longer pass the profile-vs-root parity green; an
+  unresolvable payload source says payload-source-absent in the detail instead
+  of a silent ok. bootstrap.sh passes --payload-source "$REPO_ROOT/memori_byodb".
+- memori_byodb curation backups now have retention — each verified snapshot
+  prunes its own timestamped .bak-* siblings to the newest 10; a snapshot
+  named by hand is never removed (AUDIT-memori-plugin F3 measured
+  ~146 MB of unpruned siblings, +1 full copy per mutating call) — and
+  backfill_embeddings --apply takes its snapshot through curation's single
+  verified, collision-safe path instead of its own second-granularity name,
+  which silently overwrote a prior same-second snapshot and skipped the
+  integrity gate.
+* detached-proxy-replay verification now proves PID identity, not port
+  presence: an untracked foreign listener on :4000 no longer resolves the
+  replay VERIFIED, clears the durable failed-replay streak, or writes
+  restart_state verified (AUDIT-proxy-watchdog F1/F2 — both the inline
+  replay and the in-flight observation branch consult the same
+  tri-state ancestry walk every other identity verdict uses)
+* a handled SCOPED drift-repair tick no longer inflates the global
+  relaunch_streak — a dead-backend unit recreate is neither a relaunch
+  attempt nor a failure, and must not arm the replay cap for a fault
+  that never failed (AUDIT-proxy-watchdog F3)
+* the proxy_watchdog verify row's next_step names
+  ~/.hscc/state/proxy-replay.log, where the replay log actually is,
+  instead of the nonexistent ~/.hscc/logs/ path (AUDIT-proxy-watchdog F4)
+* The dispatcher-wedge detector fails SAFE on a per-board kanban
+  read error: the errored board's running tasks used to leave the
+  fleet total silently, an at-capacity healthy fleet looked roomy,
+  and N ticks of unknowable data declared a false GENUINE STALL
+  (feeding the restart ladder). `evaluate_stall_tick` now consults
+  the capture's per-board errors — an unknowable tick never counts
+  and clears a declared stall, the same posture the module keeps for
+  a wholesale-unreachable kanban lib; the errors still ride the
+  stream, named.
+* openai_compat video_gen: a data: or local clip ended in a TypeError on the
+  real client — videos.create on 2.54.0 has no video_reference parameter
+  (measured surface: prompt, input_reference, model, seconds, size,
+  extra_headers, extra_query, extra_body, timeout). The clip upload now ships
+  the same multipart POST the SDK's own create() emits, through client.post
+  on the same client, with the clip as a video_reference file part exactly as
+  the pinned server's create_video form declares.
+* The bootstrap patch stage now renders the apply, not its exit code:
+  a zero-apply run reports `already applied (skipped)` instead of
+  `applied`, a documented-empty set (the sparkrun dir now ships its
+  tracked marker) is a named no-op, and a fresh carrier apply names
+  that the RUNNING gateway is not reloaded yet — the reload verb
+  rides the same line. An absent optional `sparkrun` checkout is a
+  skip in the fleet-wide `--check`, never a structural red (BD-1..BD-5).
+* The `hermes runtime pin` doctor row matches a release TAG with
+  `git describe --tags HEAD` instead of a string prefix over
+  `git log`, so a longer tag that merely starts with the pinned string
+  no longer fakes a green pin (BD-4).
+* `hscc template validate`/apply placement now hard-fails when units that
+  share a node declare more than 0.8 `gpu_memory_utilization` together (media-serving.md §5
+  rule 1), naming the node and every contributing unit — the rule was
+  documented but unenforced, so a co-located 0.25 image + 0.70 video pair
+  passed resolve silently. Free co-tenancy at a legal sum and a
+  single unit alone on its node are unchanged.
+* Memori BYODB: a worker now STARTS without the internet. memori 3.3.6 builds its embedder in `EngineHandle.__new__` and asks huggingface.co for `sentence_bert_config.json` of `Qdrant/all-MiniLM-L6-v2-onnx` — a repo that never had the file, so it is never cached and EVERY start asked again; with the hub unreachable that connect hung for minutes holding the Python lock (2026-12-28 09:02–09:36: every worker on this host died ~5 min after start, exit 130, zero model calls, "Session turn lease refresh stayed locked through its lifetime"). `_cache_env` now writes the missing file itself at check time — atomic, `max_seq_length=512` (the stored vectors are 512-vectors: cosine 1.0 on 7 rows; 256 reads 0.75 on long texts), never overwriting, fail-open like the rest of the module.
+* Memori BYODB: `provider.initialize()` gates SDK construction behind model-cache completeness. An incomplete cache is memory-OFF for the session with ONE warning naming the reason and the repair path; every turn path keeps its fail-open contract and the worker goes on. The first download never runs in a worker again — bootstrap owns it (`ensure_memori_sdk.py --warm-model`: one time-limited subprocess with the launcher env's own interpreter, a named degraded state on timeout/failure).
+* Verified: separate-process fake-hub legs (`memori_byodb/tests/test_offline_hub.py`) — a warm-cache worker START issues ZERO hub requests, and a blackhole hub (accepts nothing) does not delay a cold-cache start past 10 s (measured 0.28 s / 0.12 s child wall). MEASURED beside it: the first `embed_texts` re-validates `model.onnx` (3 GETs) even on a warm cache — a separate hazard, filed as text to `docs/UPSTREAM-memori-offline-startup-t_f28a2f97.md` (not posted).
+* Doctor: new `memori model cache (offline-start complete)` row — complete snapshot green, the incident posture a warn naming the local repair, anything short of a complete download red with the `--warm-model` fix; read-only, `row_kwargs=()`, registry order/seams/no-root tuple updated together.
+* gate (NESTED 05b, PR 1149 review): six holes in the one-writer gate closed,
+  each red-law first — a fresh lease whose owner row reports `ready`/`claimed`
+  is the claim-to-spawn grace, not staleness (two boards ticking the same
+  second could both start); ALL of a card's write resources are evaluated
+  under ONE host-lock with leases written all-or-nothing (X+Y vs Y+X cards
+  could deadlock on half-claims); `gate_home()` is now ONE fixed place per
+  host (`~/.flightdeck`, never `HERMES_HOME`) so a `hold` made from a profile
+  home is visible to the dispatcher and a plain shell; `tree.yaml` is re-read
+  when the file changes (a resource added later was 'unknown' until a gateway
+  restart) and a file broken after the change holds declaring cards naming
+  the fault while ordinary cards keep the fast path; a card omitting
+  `Effort:` on the board's exactly-one effort now passes (design law — the
+  gate finally passes `default_effort` to lint), while a board owned by two
+  efforts is held with a reason naming them; a `--dry-run` dispatch answers
+  exactly as a real tick WOULD but writes NOTHING — no lease, no reclaim,
+  not even the host lock.
+* gate: the 200-round acceptance law — two REAL child processes, two sqlite
+  board FILES, one resource, GO-barriered: zero rounds let two writers
+  through; mutating the fresh-lease grace back makes the same rig fail 37/40
+  rounds, so the law bites.
+* `gateway_leak`: a host with NO swap configured is now UNKNOWN, not
+  swap-exhausted — `total = 0.00M / SwapTotal: 0 kB` used to read as 0 free,
+  which made the swap arm permanently true and restarted a healthy gateway
+  WITHOUT the drain once per rate window (and still indicted a 4-8 GB
+  gateway under the materiality gate).
+* `gateway_leak`: a second episode's holds plan no longer overwrites an
+  unreleased trail — the boards UNION, so a daemon kill mid-episode cannot
+  strand the previous episode's cards on a reason that promises "resumes
+  automatically"; a foreign or malformed entry is never rewritten and the
+  plan then refuses rather than blocking untracked cards.
+* `gateway_leak`: a clock step-back no longer stretches the rate-limit
+  lockout — the returned wait is capped at the window, so 1 h of forward
+  skew cannot make the guard blind for 7 h.
+
+### Security
+- **HERMES FEATURES 01: can per-tool allow/ask/deny rules enforce fleet
+  rules without agent memory?** Answered from the shipped Hermes v1.1.1
+  tree: yes for the tool-dispatch path (`approvals.tools`, enforced at both
+  funnels on final args, strictest-rule-wins, fail-closed, immune to
+  yolo/off), refusals never hang a kanban worker (deny and no-human ask
+  both return an instant `BLOCKED:` tool error — verified live against a
+  scratch HERMES_HOME with dummy tools). All four fleet rules are expressible
+  as per-profile rule sets, with the named ceiling: a `terminal` command
+  with host credentials walks around a tool deny, so the boundary for
+  cluster/mail/BC/publish stays credential/backend isolation. Full analysis
+  and proof transcript in `docs/hermes-features-01-tool-permissions.md`;
+  follow-up cards proposed there (§6), none created.
+
+### Verified
+* one commit + red-first test per defect, 28 Dec: 9 new release-check tests,
+  4 merge-queue (real-git release-branch repro included, 256 green across the
+  queue files), 3 apply-patches RFC 2047 (68 green across the bootstrap
+  patch/doctor files), 5 kanban-monitor (70 green), 7 verify node-pause
+  (202 green with the two existing verify suites)
+* video_gen(openai_compat): MEDIA-09c multi-reference coverage closed out.
+  Five arms the implementation card left open are now pinned on the stubbed
+  suite — a lone `reference_video_urls` and a lone `reference_audio_urls`
+  each taking the conditions route on their own (neither has a legacy
+  first-frame slot), the `reference_video_urls` and `reference_audio_urls`
+  count gates at their advertised 1 each, and a negative control proving the
+  strict fake server's `_unknown_conditions` pair gate actually rejects all
+  fifteen docs-forbidden shapes rather than standing as decoration
+* FINDING, pinned as a strict xfail rather than fixed here: the ref2va
+  conditions route is green only against the test stub. The stub's
+  `videos.create` posts JSON whenever `input_reference` is None, but the real
+  `openai` 2.54.0 `create()` always forces `multipart/form-data`, and its
+  multipart encoder explodes a list-of-objects into repeated
+  `conditions[][type]` / `conditions[][uri]` / `conditions[][role]` form
+  fields grouped per key — names the pinned server does not declare, so the
+  real request is rejected with a 400. The scalar extension fields on the
+  09a fl2va and 09b V2V routes are unaffected (a new green arm proves each
+  stays one field), which is why those routes had e2e coverage and passed
+  while the conditions route shipped with none
+* the audit's 700 s mid-drain repro flipped green; a new cross-surface
+  test pins that verify and the report audit never disagree at the same
+  stamp ages; 12 touched-surface files green (570 passed) and the
+  declaration stays widening-only with a fail-open registry
+- `memori_cloud/tests/test_sync_capture_bounds_t_186a93f5.py`: 9 new
+  cases mirroring the PR 1085 suite — 20-turn burst against a
+  2-worker/3-slot pool never exceeds the bound and
+  `accepted + dropped == 20`; a 3-worker/10-slot config measures 3
+  workers; saturation reports the backlog state name verbatim in a
+  WARNING carrying the drop count; a healthy pool logs nothing; 4 turns
+  submitted behind a stuck worker return in < 1 s (pre-fix: up to 5 s
+  each); accepted captures all still run; the pool re-opens after
+  `on_session_end`; `shutdown()` on a stuck capture returns inside its
+  budget and names the drain timeout.
+  Leg memori_cloud: 9 passed, 28 s; red at base (9 failed / 0.14 s).
+  Mutation probe: worker cap removed in `_ensure_capacity_locked` ->
+  3 of 9 red.
+- `memori_byodb/tests/test_sync_capture_bounds_t_1f0bb030.py`: 9 new cases —
+  20-turn burst against a 2-worker/3-slot pool never exceeds the bound and
+  `accepted + dropped == 20`; a 3-worker/10-slot config measures 3 workers;
+  saturation reports the backlog state name verbatim in a WARNING carrying the
+  drop count; a healthy pool logs nothing; 4 turns submitted behind a stuck
+  worker return in < 1 s (pre-fix: up to 5 s each); accepted captures all
+  still run; the pool re-opens after `on_session_end`; `shutdown()` on a stuck
+  capture returns inside its budget and names the drain timeout.
+  9 passed, 27 s.
+- `hscc-project/tests/test_project_playbook.py`: 9 new cases (seeded with
+  registry fills, all 11 card headings, second-run byte-identical on both
+  provision paths, unwritable home -> `failed:` + project created
+  end-to-end, bootstrap-override template, unreadable template).
+  `-k project` slice: 302 passed / 8 skipped.
+- Real-command demo under a scratch `HERMES_HOME` recorded in the PR body.
+- `hscc-roles/tests/test_orch_sync.py`: 6 new cases (create-missing then
+  kept byte-identical, edited playbook kept byte-for-byte, SOUL without
+  markers left alone while the file is still created, dry-run writes
+  nothing, home-mismatch refuses, hand-written `## Role:` mention
+  survives alongside the new rule). Full hscc-roles leg under the CI
+  HOME seal: 632 passed / 10 skipped.
+* fabricated-fleet legs green on the Mac: a deliberately-stripped non-reviewer profile is named by the doctor row, a stripped home installs clean through a `.no-bundled-skills` marker, a rerun copies nothing, and an operator-edited copy survives a rerun byte-for-byte
+- Red-first: 5 window-law cases (rewritten over-cap refusal + fresh
+  paging/apply/boundary/glue pins) failed at the pre-fix tree, then
+  `memori_byodb` leg: 108 passed.
+- Real bootstrap (`enable_plugins.py --home <temp>`) on temporary HERMES
+  homes: existing 10/3 without the variables stayed 10/3 printed as kept;
+  with the variables set to 12/4 the config moved and printed the
+  directive; a fresh home filled the fleet default 10/3.
+- Real caps step (`_apply_caps_declaration`, shipped
+  `4node-flash-next-all`) against fake root configs: existing 10/3 stayed,
+  fresh install got the 6/2 start pair, explicit variables won,
+  `--force-caps` wrote the declared pair; `caps-last-set.json` accompanied
+  every resolution.
+- Legs green: hscc-cluster 1448 passed / 3 skipped;
+  hscc-bootstrap caps+doctor files 120 + 171 passed.
+- `hscc_daemon/tests/test_mq_ci_pending_release_strip_t_59d771eb.py`:
+  3 cases — the release law, the claim-boundary law driven through a
+  real `tick()` with a raising head read, and the `enqueued_at`
+  no-restamp pin. Both bug-pins shipped under `xfail(strict)`, proved
+  to fail at their own assertion under `--runxfail`, and their markers
+  were deleted on XPASS(strict) against the fix.
+- `waiting_budget_s`'s docstring said "seconds an entry may stay in
+  the wait list" while nothing re-stamps `enqueued_at` per round; it
+  now states the measured law (total queue time) instead of a second,
+  unreachable reading.
+- `scripts/tests/test_memori_query_laws.py`: 9 new cases —
+  same-template/different-ask fixture pair (distinct queries reach
+  the engine), both wire wrappers, head+tail window, both knobs —
+  pinned red-before on the verbatim builder, green with it;
+  `scripts/tests` 871 passed (one unrelated env-only red: a
+  dependency-less venv built by the uv-managed 3.12 dyld-fails at
+  `libpython3.12.dylib`); `memori_byodb/tests` 78 passed, 5 skipped.
+- Red-first, five new tests in `hscc-bootstrap/tests/test_caps_keep.py`:
+  record 10/3 + bootstrap 12/4 → config and record both 12/4 and the
+  doctor row green on the same fixture home; no variables → record
+  byte-identical and a never-recorded home stays recordless; one
+  directive records the run's FULL resolved pair; a direct resolver call
+  without `config_dir` writes nothing into a directory nobody named.
+- hscc-bootstrap leg green twice, before and after folding main:
+  2016 passed / 10 skipped in 267 s at the implementation commit,
+  2069 passed / 15 skipped in 281 s at the fold.
+* two new executed gates — ios-app/scripts/client_failover_check.sh (32 client laws through a stub transport) and cluster_token_mirror_check.sh (14 mirror laws against a stub Keychain) — each committed RED against the unfixed sources first (11 and 4 failures respectively) and green after the fix
+* the fresh-HOME isolated installer now asserts api_seq/ exists (red
+  before the stage change, green after)
+* the watermark seed-failure verdict is pinned as a named law: every read
+  failure path warns on stderr and still serves a fresh seq space
+  (fail-open, deliberate — session_event.py "Durable seq watermark")
+* `hscc-project/tests/test_card_lines.py`: 44 tests, written failing first;
+  seven mutation probes (indent tolerance, duplicate Effort, fail-open
+  resolver, archived-as-live, parse-raises-in-lint, malformed-Uses-as-prose,
+  self-edge-not-cycle) each turn the suite red.
+- `hscc_daemon/tests/test_no_private_email_in_tracked_files.py`: 3
+  cases — the whole-tree gate, a planted consumer address in a
+  throwaway repo must bite, and the sanctioned identities
+  (noreply/example.com/.local) must stay clean. Anti-vacuity caught a
+  real false-green during authoring: without `-E`, git grep runs BRE,
+  the quantifier is literal, and the gate matched nothing while
+  passing. `test_commit_identity.py` (7),
+  `test_precommit_identity_hook.py` (6) and the reworked
+  `test_merge_queue.py` non-fleet-author arm are green on the noreply
+  identity.
+* The stubbed-suite fake now carries exactly the real 2.54.0 parameter names
+  for create/retrieve/download_content and an honest OpenAI.post, guarded by
+  an inspect-signature-parity test that runs wherever the SDK is importable;
+  the four wire shapes (http clip, data: clip, local clip, first+end frame)
+  are pinned against the strict fake server through the real client.
+* Red measured with the honest fake before the fix: the two clip tests failed
+  with the TypeError the old **kw had hidden; 88 passed after it.
+
+### Docs
+- **`docs/design/media-serving-support-matrix.md` gained §4.1 — the EXTEND
+  (`task_type=f2v`) gap is now a tracked decision, not open research**
+  (t_008d5848): the enum and its wire semantics are confirmed documented
+  server-side (first-class `F2V` = video-prefix conditioning, same
+  `video_reference`/`video_url`/`video_path` family as `V2V`); no
+  implementing pipeline exists in SGLang Diffusion `multimodal_gen`; the
+  closest model-native candidate is LongCat-Video (MIT weights, native
+  video-continuation) with no server integration at all. Standing
+  recommendation: track upstream SGLang Diffusion releases, do NOT stub a
+  client-side implementation — a stub would render a fresh clip and call it
+  a continuation. Pinned in CI by
+  `hscc_daemon/tests/test_video_f2v_extend_expected_but_skipped.py` (new,
+  listed in `.github/scripts/leg_split.py`): no `task_type` — never `f2v` —
+  reaches the wire from `video_gen/openai_compat`, and extend-shaped
+  inputs are dropped, not forwarded. Expected-but-skipped as a passing
+  assertion, not a `skip()`.
+- New reference page `docs/hermes-features-01-tool-permissions.md` (indexed
+  in `docs/README.md`): v1.1.1 per-tool permission model, rule grammar and
+  invariants, the four fleet-rule recipes, walk-around analysis, proof
+  outputs. Docs-only — no runtime code, no new tests, so no
+  `.github/scripts/leg_split.py` row is required.
 ## [2.23.0] - 2026-12-28
 
 ### Added
