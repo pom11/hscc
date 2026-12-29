@@ -158,7 +158,7 @@ live (1 name — the same host the merge queue runs on, so the branch was not in
 
 | measurement | result |
 | --- | --- |
-| tracked files scanned (`git ls-files` → `scan_tracked`) | 2571 |
+| tracked files scanned (`git ls-files` → `scan_tracked`) | 2571 (3321 at port time on the unioned tree, still 0) |
 | offenders of any class | **0** |
 | `blocking()` with `HSCC_ADDRESS_GUARD_IDENTITY_ENFORCE=1` | **0** |
 | `python3 scripts/address_guard.py --tracked --repo .` | exit **0**, empty report |
