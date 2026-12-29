@@ -938,7 +938,15 @@ def _print_template_verb_usage(sub: str):
     `--help` printed “Template not found: --help” and exited 1)."""
     width = _template_help_width()
     entry = _TEMPLATE_HELP[sub]
-    print(f"Usage: {entry['usage']}")
+    # The usage line is the only unindented text on this surface, so it is
+    # the only one that can overflow at the gate's widths (t_eaba8f04: the
+    # apply entry's [--take-node <node>] pushed it past 80). Wrap it with a
+    # hanging indent under "Usage: " — a continuation never sits at column 0,
+    # the same layout rule the descriptions follow.
+    for line in textwrap.wrap(entry["usage"], width=width,
+                              initial_indent="Usage: ",
+                              subsequent_indent=" " * len("Usage: ")):
+        print(line)
     print()
     for line in _wrap_template_desc(entry["desc"], width):
         print(line)
