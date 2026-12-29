@@ -499,6 +499,10 @@ def _serve_token_value() -> Optional[str]:
         return _serve_token
 
 
+# Serialises _respawn_serve. Separate from _LOCK, which start_serve takes itself.
+_RESPAWN_LOCK = threading.Lock()
+
+
 def _supervised_serve_dead() -> bool:
     """True when the supervised process has exited.
 
@@ -538,7 +542,18 @@ def _respawn_serve() -> bool:
     degraded-tail / REST-fallback regime ``ensure_mounted`` already owns.
     NEVER raises into the caller.
     """
-    global _serve_up, _drivers
+    with _RESPAWN_LOCK:
+        # One respawn at a time: two sessions opened together both see the
+        # dead chain. The second waits here, re-checks, and uses the serve the
+        # first one started instead of tearing its mounts down again.
+        if not _supervised_serve_dead():
+            return is_serve_up()
+        return _respawn_serve_locked()
+
+
+def _respawn_serve_locked() -> bool:
+    """Body of :func:`_respawn_serve`; the caller holds ``_RESPAWN_LOCK``."""
+    global _serve_up, _serve_proc, _drivers
     with _LOCK:
         drivers = list(_drivers.values())
         _drivers = {}

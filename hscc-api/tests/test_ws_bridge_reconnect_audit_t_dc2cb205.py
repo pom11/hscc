@@ -608,7 +608,65 @@ def test_f5_watermark_checkpoint_is_a_durable_file(tmp_path):
         assert int(f.read().strip()) == 1            # on DISK
     reset_stores()                                   # process death
     fresh = get_store("alpha")
-    assert fresh.next_seq == 2                       # resumed from the file
+    assert fresh.next_seq == 3                       # resumed from the file
+    # One value is skipped, so a client that rendered seq 1 can tell the store
+    # was rebuilt (oldest_seq > cursor + 1) and reloads instead of appending
+    # the re-seeded history to what it already shows:
+    assert fresh.oldest_seq > seq + 1
+
+
+def test_f2_two_sessions_opened_together_respawn_once(monkeypatch):
+    """LAW: two callers that both saw the dead chain start ONE new serve, and
+    the second does not tear down the mounts made over it."""
+    factory, created = _fake_driver_factory_1064b()
+    monkeypatch.setattr(bridge, "GatewayDriver", factory)
+    _booted_supervised_serve(monkeypatch).rc = 1
+    spawns, spawned = _arm_hermetic_start(monkeypatch)
+
+    assert bridge._respawn_serve() is True           # first caller
+    bridge.ensure_mounted("alpha")
+    assert bridge._respawn_serve() is True           # second, arriving late
+    assert len(spawns) == 1
+    assert created[0].stops == 0 and bridge.mounted("alpha")
+    assert bridge._serve_proc is spawned[0]
+
+
+def test_f2_failed_respawn_forgets_the_dead_process(monkeypatch):
+    """LAW: after a failed respawn the bridge holds no dead process."""
+    _booted_supervised_serve(monkeypatch).rc = 1
+    monkeypatch.setattr(bridge, "_probe_tcp_occupied", lambda port: False)
+
+    def _blocked(cmd):
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(bridge, "_spawn_serve", _blocked)
+    assert bridge._respawn_serve() is False
+    assert bridge._serve_proc is None
+
+
+def test_f7_good_frame_before_a_bad_one_is_still_handled(monkeypatch):
+    """LAW: a correct message in the same read as a malformed frame is
+    processed, then the session closes with 1002."""
+    seen = []
+    monkeypatch.setattr(routes_ws, "_process_inbound",
+                        lambda s, p, op, payload: seen.append(payload))
+
+    def _frames(decoder, data):
+        yield routes_ws.ws_frame.OP_TEXT, b"hello"
+        raise routes_ws.ws_frame.WSProtocolError("unmasked")
+
+    monkeypatch.setattr(routes_ws.ws_frame, "iter_frames", _frames)
+    monkeypatch.setattr(routes_ws.select, "select",
+                        lambda r, w, x, t=None: (r, [], []))
+
+    class _Sock(_CaptureSock):
+        def recv(self, n):
+            return b"x"
+
+    sock = _Sock()
+    assert routes_ws._drain_socket(sock, "alpha", None) is False
+    assert seen == [b"hello"]
+    assert sock.frames == [routes_ws.ws_frame.make_close_frame(1002)]
 
 
 # --------------------------------------------------------------------------- #

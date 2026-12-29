@@ -484,8 +484,13 @@ def _lower_bound(seqs: list, value: int) -> int:
 # contract true across a bounce with ZERO client change: consumed seq values
 # checkpoint to a local file and a rebuilt store resumes ABOVE the watermark.
 # The reconnect machinery already copes with the resulting discontinuity
-# (hello ``next_seq`` / ``oldest_seq``, FIX F4; a pre-bounce cursor simply
-# replays every new frame, which is exactly what that client has not seen).
+# (hello ``next_seq`` / ``oldest_seq``, FIX F4).
+#
+# ONE seq value is skipped on every rebuild. After a bounce the backfill puts
+# the project's history into the store again, under new seq values, so a client
+# that kept its old frames would show the conversation twice. The skipped value
+# makes the rebuild visible with the F4 rule: ``oldest_seq > cursor + 1`` means
+# "your frames and mine do not join up — clear and reload".
 #
 # Cost + policy: one small atomic write per consumed seq value on the append
 # path (frame-rate, not token-rate; same-dir tmp + os.replace + fsync). A
@@ -591,7 +596,9 @@ def get_store(project: str) -> SessionEventStore:
     with _lock:
         store = _STORES.get(project)
         if store is None:
-            store = SessionEventStore(first_seq=_read_watermark(project) + 1)
+            mark = _read_watermark(project)
+            # +2, not +1: the skipped value announces the rebuild (see above).
+            store = SessionEventStore(first_seq=mark + 2 if mark else 1)
             store.subscribe(
                 lambda ev, _p=project: _advance_watermark(_p, ev.seq))
             _STORES[project] = store
