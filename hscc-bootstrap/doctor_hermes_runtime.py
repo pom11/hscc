@@ -2,13 +2,16 @@
 
 Three READ-ONLY checks over the shared Hermes runtime, each one doctor row:
 
-1. ``hermes runtime pin`` — the checkout at ``~/.hermes/hermes-agent`` sits on
-   the upstream tag HSCC pins in ``runtime-versions.json``, and EVERY carrier
-   patch subject from ``patches/hermes/*.patch`` is in the commit history above
-   that tag. The 1.0.2 cutover (docs/RELEASE-PLAN-hermes-1.0-deps.md) makes the
+1. ``hermes runtime pin`` — the checkout at ``~/.hermes/hermes-agent`` carries
+   the upstream tag HSCC pins in ``runtime-versions.json`` as an ANCESTOR of
+   HEAD, and the ONLY commits between that tag and HEAD are the carrier patch
+   subjects from ``patches/hermes/*.patch``. The 1.0.2 cutover
+   (docs/RELEASE-PLAN-hermes-1.0-deps.md) makes the
    carrier the whole difference between a working fleet and cards that silently
    die in ``ready``; a checkout that drifted half-way back to pristine upstream
    looks fine to every other row.
+   The verdict is ANCESTRY plus the commit SET — never a ``git describe``
+   name, which is not an identity (see ``check_runtime_pin``; t_782a7562).
 2. ``memori SDK in every env`` — ``import memori.embeddings`` probes EVERY
    managed env (``<home>/installs/*/environments/*/venv``) AND the runtime
    venv ``<root>/hermes-agent/venv``. The 2.5 lesson:
@@ -138,6 +141,13 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                       runtime_versions=None, patches_dir=None) -> dict:
     """Pinned-tag + carrier-patch presence against the live checkout.
 
+    THE VERDICT IS ANCESTRY PLUS THE COMMIT SET, NEVER A NAME: the pinned tag
+    must be an ancestor of HEAD, and the commits between it and HEAD must be
+    exactly the carrier. A ``git describe`` name is only ever SHOWN, and only
+    from a ``--match 'v*'`` describe — one upstream commit can carry a release
+    AND a canary tag, and describe picks between them by its own precedence
+    (t_782a7562 false-failed a healthy install that way).
+
     Seam-injection is REQUIRED under pytest: the default target is the
     operator's runtime checkout (git reads only, but a suite must still not
     shell out there). ``_runner`` runs argv and returns an object with
@@ -170,7 +180,8 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
     #: folder: an INSTALLED payload (the ~/.hermes/plugins fan-out) ships no
     #: patches/ directory, so the carrier MANIFEST is unreadable and this row
     #: failed with "Re-checkout the hscc repo" on a runtime that carried the
-    #: carrier. The checkout-side checks (git describe, git log) need no
+    #: carrier. The checkout-side checks — the pin's ancestry, the commit
+    #: subjects above it — need no
     #: manifest, so the row keeps verifying what it CAN read — the pin, and
     #: the named 0021 dispatch-gate carrier — and SAYS which surface it read.
     #: The other carriers stay named-but-unverified rather than silently
@@ -184,25 +195,47 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
     def git(*args):
         return run(["git", "-C", str(root)] + list(args))
 
-    desc = git("describe", "--tags", "HEAD")
-    if getattr(desc, "returncode", 1) != 0:
-        return fail(f"`git describe` failed in {root}: "
-                    f"{getattr(desc, 'stderr', '').strip()[:120]}",
-                    f"Point the runtime checkout at a tagged tree (the pin is "
-                    f"{tag}); re-run the cutover per "
-                    "docs/RELEASE-PLAN-hermes-1.0-deps.md.")
-    described = desc.stdout.strip()
-    # A TAG match, not a string prefix (AUDIT t_e154cfd7 BD-4).
-    # `git describe` output is "<tag>" when HEAD IS the tag and
-    # "<tag>-<n>-g<sha>" when HEAD is n commits past it — those two shapes and
-    # nothing else sit ON the pin. The old `described.startswith(tag)` also
-    # accepted a LONGER tag that happens to begin with it: a runtime on
-    # v1.0.20 described "v1.0.20-3-g1234567" and satisfied a v1.0.2 pin, so a
-    # row whose entire meaning is "the runtime sits ON the pinned tag" went
-    # green on a drifted runtime. The class is latent only until the next tag
-    # that string-prefixes the pin — pin changes make it live.
-    if described != tag and not described.startswith(f"{tag}-"):
-        return fail(f"runtime describes {described!r}, not the pinned {tag}",
+    def name_for_display() -> str:
+        """The checkout's version NAME — for DISPLAY ONLY, '' when git has
+        none. The verdict below never reads it.
+
+        ``git describe`` used to BE this row's verdict, and it is not one
+        (t_782a7562, measured on a healthy 2.25.0 install): one upstream
+        release commit can carry several names — upstream cuts its canary tag
+        on the very commit it releases — and describe breaks that tie by its
+        own precedence, not by HSCC's pin. The live report was exactly that
+        face: a runtime sitting on v1.1.1 plus the 15 carrier commits
+        described ``canary.<stamp>-v1.1.1-15-g<sha>``, the row read that as
+        "not the pinned v1.1.1", and the advice told the operator to check out
+        a new branch and re-apply the carrier — rebuilding a GOOD install.
+        ``scripts/plugin_load_smoke.py`` learned the same law for the same
+        upstream shape and stopped reading describe for identity at all
+        ("Proof is SHA identity, never ``git describe``"). What survives here
+        is display-only, and it must carry ``--match 'v*'`` so a canary/rc
+        name cannot even reach a report.
+        """
+        desc = git("describe", "--tags", "--match", "v*", "HEAD")
+        return desc.stdout.strip() if getattr(desc, "returncode", 1) == 0 else ""
+
+    # THE PIN, DECIDED BY ANCESTRY: is the pinned tag an ancestor of HEAD?
+    # git's own exit codes split the two ways this fails. 1 = a real checkout
+    # the pin does not sit under — behind the pin, or diverged onto another
+    # version — which stays RED exactly as before (a checkout that is really
+    # off the pin must never read as healthy). Anything else non-zero = a
+    # revision git cannot resolve, i.e. the pinned tag was never fetched.
+    anc = git("merge-base", "--is-ancestor", tag, "HEAD")
+    anc_rc = getattr(anc, "returncode", 1)
+    if anc_rc != 0 and anc_rc != 1:
+        return fail(f"cannot read the pinned tag {tag} in {root}: "
+                    f"{getattr(anc, 'stderr', '').strip()[:120]}",
+                    f"Tag {tag} must exist in the runtime checkout "
+                    f"(`git -C {root} fetch --tags`).")
+    if anc_rc != 0:
+        shown = name_for_display()
+        return fail(f"runtime is not at or above the pinned {tag}"
+                    + (f" (describes {shown!r})" if shown else "")
+                    + f" — {tag} is not an ancestor of HEAD in {root}, so this "
+                      "checkout sits behind the pin or on another version",
                     f"`git -C {root} checkout -b hscc-{tag} {tag}` and re-apply "
                     "the carrier via hscc-bootstrap/apply_patches.py --set hermes.")
 
@@ -212,29 +245,60 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     f"{getattr(hist, 'stderr', '').strip()[:120]}",
                     f"Tag {tag} must exist in the runtime checkout "
                     f"(`git -C {root} fetch --tags`).")
-    present = {line.strip() for line in hist.stdout.splitlines() if line.strip()}
+    lines = [line.strip() for line in hist.stdout.splitlines() if line.strip()]
+    # THE CARRIER, DECIDED BY THE COMMIT SET: every commit above the pin is a
+    # carrier patch, and every carrier patch is among them.
     # Match on the DERIVED subject as a prefix: `git am` re-flows long patch
     # subjects when it writes the commit, so equality is not stable across
     # wrap width. A prefix match is sound here because the carrier subjects
     # are distinct by construction (numbered patch series).
-    missing = [s for s in subjects
-               if not any(c.startswith(s) for c in present)]
+    missing = [s for s in subjects if not any(c.startswith(s) for c in lines)]
     if missing:
         return fail(f"{len(missing)} carrier patch(es) missing above {tag}: "
                     + "; ".join(m[:60] for m in missing[:3])
                     + (f" (+{len(missing) - 3} more)" if len(missing) > 3 else ""),
                     "`hscc-bootstrap/apply_patches.py --target "
                     f"{root} --set hermes` re-applies patches/hermes/.")
+    # The other half of the set: a commit above the pin that is NOT a carrier
+    # patch means this is not the carrier branch — upstream was pulled in, or
+    # something was committed by hand. This is where the BD-4 class now lives
+    # (AUDIT t_e154cfd7 BD-4): a checkout on v1.0.20 against pin v1.0.2 IS an
+    # ancestor hit — the pin does sit under it — and the old name-shape
+    # matcher caught it by reading `describe`. It is caught HERE instead, by
+    # the upstream commits riding above the pin, because a name can be wrong
+    # (t_782a7562) and the commit set cannot.
+    # Skipped when the manifest is missing: with only the named 0021 subject
+    # this row cannot tell a carrier commit from a foreign one, and the other
+    # carriers are already reported UNVERIFIED below rather than pretended to.
+    if not manifest_missing:
+        foreign = [c for c in lines
+                   if not any(c.startswith(s) for s in subjects)]
+        if foreign:
+            shown = name_for_display()
+            return fail(
+                f"{len(foreign)} commit(s) above {tag} are not carrier "
+                "patches: " + "; ".join(f[:60] for f in foreign[:3])
+                + (f" (+{len(foreign) - 3} more)" if len(foreign) > 3 else "")
+                + (f" (runtime describes {shown!r})" if shown else ""),
+                f"The carrier is `git am` over patches/hermes/ and nothing "
+                f"else — extra commits above the pin mean {root} drifted off "
+                f"the carrier branch. Rebuild it: `git -C {root} checkout -b "
+                f"hscc-{tag} {tag}` then "
+                "`hscc-bootstrap/apply_patches.py --set hermes`.")
+    named = name_for_display() or f"{tag} +{len(lines)} commit(s) above the pin"
     if manifest_missing:
+        unattributed = [c for c in lines
+                        if not any(c.startswith(s) for s in subjects)]
         return {"name": CHECK_NAME_PIN, "ok": True, "fatal": False,
-                "detail": f"{described} is on the pin {tag} and carries the "
-                          "0021 dispatch-gate carrier; the other carriers are "
-                          f"UNVERIFIED here — the manifest {pdir} is not part "
-                          "of this installed payload (the checkout at "
-                          f"{root} was the only readable surface)",
+                "detail": f"{named} is on the pin {tag} and carries the "
+                          "0021 dispatch-gate carrier; "
+                          f"{len(unattributed)} other commit(s) above the pin "
+                          "are UNVERIFIED here — the manifest "
+                          f"{pdir} is not part of this installed payload (the "
+                          f"checkout at {root} was the only readable surface)",
                 "fix": ""}
     return {"name": CHECK_NAME_PIN, "ok": True, "fatal": False,
-            "detail": f"{described} carries all {len(subjects)} carrier "
+            "detail": f"{named} carries all {len(subjects)} carrier "
                       f"patch(es) above {tag}", "fix": ""}
 
 

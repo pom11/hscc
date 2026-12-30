@@ -26,8 +26,15 @@ TAG = "v9.9.9"
 PIN_PATCHES = ["fix(kanban): alpha", "feat(kanban): beta"]
 
 
-def _pin_fixture(tmp_path, subjects=PIN_PATCHES, describe=None, tag=TAG):
-    """Fake runtime-versions.json + patches/hermes + a scripted git runner."""
+def _pin_fixture(tmp_path, subjects=PIN_PATCHES, describe=None, tag=TAG,
+                 ancestor=0):
+    """Fake runtime-versions.json + patches/hermes + a scripted git runner.
+
+    ``ancestor`` is the exit code of the ANCESTRY read (0 = the pinned tag sits
+    under HEAD, 1 = it does not) — t_782a7562 moved this row's verdict off
+    `git describe` and onto that read plus the commit set, so a fake that only
+    scripted `describe` no longer describes a runtime at all.
+    """
     rv = tmp_path / "runtime-versions.json"
     rv.write_text(json.dumps(
         {"dependencies": {"hermes-agent": {"repo": "x/y", "tag": tag}}}))
@@ -42,6 +49,8 @@ def _pin_fixture(tmp_path, subjects=PIN_PATCHES, describe=None, tag=TAG):
     def runner(argv):
         if "describe" in argv:
             return _Res(0, described + "\n")
+        if "merge-base" in argv:
+            return _Res(ancestor)
         if "log" in argv:
             return _Res(0, "\n".join(subjects) + "\n")
         return _Res(128, "", "not a git repo")
@@ -58,10 +67,14 @@ def test_runtime_pin_ok_on_full_carrier(tmp_path):
 
 
 def test_runtime_pin_fail_off_pinned_tag(tmp_path):
-    rv, pdir, runner = _pin_fixture(tmp_path, describe="v0.1.0-3-deadbee")
+    """A checkout the pin is NOT an ancestor of (behind, or diverged) stays
+    red — the face t_782a7562 must not regress."""
+    rv, pdir, runner = _pin_fixture(tmp_path, describe="v0.1.0-3-deadbee",
+                                    ancestor=1)
     res = dhr.check_runtime_pin(tmp_path, _runner=runner,
                                 runtime_versions=rv, patches_dir=pdir)
     assert res["ok"] is False
+    assert "not at or above" in res["detail"]
     assert "v0.1.0" in res["detail"] and TAG in res["fix"]
 
 
@@ -80,16 +93,57 @@ def test_runtime_pin_fail_missing_carrier_commit(tmp_path):
 
 
 def test_runtime_pin_fail_tag_unreachable(tmp_path):
+    """The tag itself does not resolve: git exits outside {0, 1} on the
+    ancestry read, which is a missing tag, not a drifted checkout."""
     rv, pdir, runner = _pin_fixture(tmp_path)
 
     def no_tag(argv):
-        if "log" in argv:
-            return _Res(128, "", "unknown revision")
+        if "merge-base" in argv:
+            return _Res(128, "", "Not a valid object name")
         return runner(argv)
 
     res = dhr.check_runtime_pin(tmp_path, _runner=no_tag,
                                 runtime_versions=rv, patches_dir=pdir)
     assert res["ok"] is False and "fetch --tags" in res["fix"]
+    assert "cannot read the pinned tag" in res["detail"]
+
+
+def test_runtime_pin_describe_is_display_only(tmp_path):
+    """t_782a7562: no `git describe` answer can flip this row.
+
+    Upstream cuts a canary tag on the same commit as the release tag and
+    describe breaks that tie by its own precedence, so a describe that names
+    the canary — or fails outright — must not redden a checkout the pin sits
+    under with exactly the carrier above it.
+    """
+    rv, pdir, _ = _pin_fixture(tmp_path)
+
+    def scripted(describe_argv_ok=True, described=""):
+        def runner(argv):
+            if "describe" in argv:
+                if not describe_argv_ok:
+                    return _Res(128, "", "No names found")
+                return _Res(0, described + "\n")
+            if "merge-base" in argv:
+                return _Res(0)
+            if "log" in argv:
+                return _Res(0, "\n".join(PIN_PATCHES) + "\n")
+            return _Res(128, "", "not a git repo")
+        return runner
+
+    canary = "canary.20261224T205128Z-" + TAG
+    res = dhr.check_runtime_pin(tmp_path, _runner=scripted(described=canary),
+                                runtime_versions=rv, patches_dir=pdir)
+    assert res["ok"] is True, res
+    # The name shown is the one describe answered with — a display string,
+    # never the reason the row was red.
+    assert "carrier" in res["detail"]
+
+    res2 = dhr.check_runtime_pin(tmp_path, _runner=scripted(describe_argv_ok=False),
+                                 runtime_versions=rv, patches_dir=pdir)
+    assert res2["ok"] is True, res2
+    assert TAG in res2["detail"], \
+        "with no name available the row names the pin and the commit count"
 
 
 def test_runtime_pin_fail_missing_pinned_tag_in_config(tmp_path):
@@ -468,6 +522,8 @@ def test_runtime_pin_installed_payload_reports_from_checkout(tmp_path):
     def runner(argv):
         if "describe" in argv:
             return _Res(0, f"{TAG}\n")
+        if "merge-base" in argv:
+            return _Res(0)
         if "log" in argv:
             return _Res(0, carried + "\n")
         return _Res(128, "", "not a git repo")
@@ -491,6 +547,8 @@ def test_runtime_pin_installed_payload_still_red_when_gate_absent(tmp_path):
     def runner(argv):
         if "describe" in argv:
             return _Res(0, f"{TAG}\n")
+        if "merge-base" in argv:
+            return _Res(0)
         if "log" in argv:
             return _Res(0, "feat(kanban): something else\n")
         return _Res(128, "", "not a git repo")

@@ -176,16 +176,18 @@ def test_bd3_zero_apply_must_report_already_applied(tmp_path, monkeypatch):
 # ── BD-4 ────────────────────────────────────────────────────────────────────
 
 def test_bd4_longer_colliding_tag_must_not_satisfy_the_pin(tmp_path):
-    """LAW (BD-4): the row's whole meaning is 'the runtime sits ON the
-    pinned tag' — the matcher is a TAG match, not a string prefix.
-    A checkout describing v1.0.20-3-g1234567 against pin v1.0.2 renders as
-    drifted (ok False). Fully stubbed: nothing execs; the test asserts the
-    exact argvs the stub received.
+    """LAW (BD-4): a checkout on v1.0.20 does NOT satisfy a v1.0.2 pin.
 
-    Re-pinned to the shipped shape: the fixed matcher fails at the describe
-    step, so the row never reaches its history read — the argv list is the
-    ONE call it actually attempts now (pre-fix it was two, which is exactly
-    the false green this finding is about)."""
+    t_782a7562 re-derives HOW the row gets there. The old matcher read
+    `git describe --tags HEAD` and required the name to be the pin — a
+    name-shape check. A name is not a verdict: upstream cuts a canary tag on
+    the very commit it releases, and describe picks between them by its own
+    precedence, which is how a healthy v1.1.1-plus-carrier runtime was
+    reported off-pin. The verdict is now the pinned tag's ANCESTRY plus the
+    commit SET above it: v1.0.2 IS an ancestor of a v1.0.20 checkout, so the
+    upstream commits riding above the pin are what call it drifted. Fully
+    stubbed: nothing execs; the test asserts the exact argvs the stub
+    received."""
     calls = []
 
     subject = "audit synthetic carrier change"
@@ -202,16 +204,36 @@ def test_bd4_longer_colliding_tag_must_not_satisfy_the_pin(tmp_path):
         class R:
             returncode = 0
             stderr = ""
-            stdout = ("v1.0.20-3-g1234567\n"
-                      if "describe" in argv else subject + "\n")
-        return R()
+            stdout = ""
+
+        r = R()
+        if "describe" in argv:
+            r.stdout = "v1.0.20-3-g1234567\n"
+        elif "merge-base" in argv:
+            pass                        # 0: v1.0.2 IS an ancestor of HEAD
+        elif "log" in argv:
+            # v1.0.2..HEAD: two upstream commits that shipped in 1.0.20,
+            # then the carrier. Only the last one is a carrier patch.
+            r.stdout = (subject + "\n"
+                        "upstream: a fix that shipped in 1.0.20\n"
+                        "upstream: another 1.0.20 fix\n")
+        return r
 
     res = doctor_hermes_runtime.check_runtime_pin(
         hermes_root=tmp_path / "runtime", _runner=stub_runner,
         runtime_versions=rv, patches_dir=tmp_path / "patches")
 
-    # Stub-call proof: only the describe read was attempted, aimed at the
-    # fake root — no argv reached a binary.
-    assert [c[-3:] for c in calls] == [["describe", "--tags", "HEAD"]]
+    # Stub-call proof: the ancestry read first, the commit set second, and the
+    # NAME last and only once the verdict was already red — no argv reached a
+    # binary, and no argv is an unfiltered describe.
+    assert [c[3:] for c in calls] == [
+        ["merge-base", "--is-ancestor", "v1.0.2", "HEAD"],
+        ["log", "v1.0.2..HEAD", "--format=%s"],
+        ["describe", "--tags", "--match", "v*", "HEAD"]]
     assert res["ok"] is False, res       # LAW: drifted tag = drifted runtime
-    assert "v1.0.20-3-g1234567" in res["detail"] and "v1.0.2" in res["detail"]
+    assert "not carrier" in res["detail"]
+    assert "upstream: a fix that shipped in 1.0.20" in res["detail"]
+    assert "v1.0.2" in res["detail"]
+    # The name still SHOWN on the red row is the v-matched one, for the
+    # operator's eye only.
+    assert "v1.0.20-3-g1234567" in res["detail"]
