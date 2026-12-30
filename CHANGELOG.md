@@ -11,6 +11,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.25.0] - 2026-12-30
+
+### Added
+- **4node-media runtime shape design (MEDIA 09, prepared only).**
+  `docs/design/media-4node-shape-t_5cb98093.md` rules the shape hermes-features.md
+  §2 asks for: 3 text nodes (hibrid48, unchanged) + ONE media unit on the 4th —
+  `flux-klein-gen` image (0.25) or `ltx-video` video (0.70), never both; image is
+  the first-live pick. Sessions are not node-pinned, so the switch drains
+  in-flight requests and stops — nothing migrates; media jobs die with their
+  unit (accepted, media-serving §2). Text failover is zero-impact by
+  construction; the media surface is allowed to be down. One command each
+  way: `hscc template apply --take-node`, in this release.
+  Pre-live checklist A–E made exact (operator OK incl. the held model switch,
+  per-unit staging lists Mac→NAS→local NVMe, licence, no sandbox proof running,
+  re-tested same-session).
+- **CAPS-law correction in the M8 media templates +
+  `docs/design/media-4node-layouts.md`** — their claim that applying a media
+  template lowers live caps (and that re-applying flash-next restores 6/2) is
+  FALSE under the shipped caps law (t_598fae61 → test_caps_never_lower.py):
+  lowering a live pair needs `--force-caps`; the restore is the pre-switch
+  pair via `HSCC_MAX_IN_PROGRESS[_PER_PROFILE]`, never a bare re-apply.
+- **M6 client-defaults files** `hscc-cluster/media-defaults/{ltx-video,
+  flux-klein-gen}.yaml` (media-serving.md §4 location/contract): per-alias
+  request defaults + today-true capability lines. Not apply inputs; absent
+  `name:` key keeps `template list` blind to them by design.
+**`hscc bootstrap` switches on the media provider when a media unit is serving.**
+
+`hscc-bootstrap/enable_plugins.py` gains the ENABLE side of the media
+plugin surface, which bootstrap has never owned until now (until today the
+`video_gen/openai_compat` enable was a hand-step from
+`docs/ops/hermes-media.md` §2).
+
+- **Gate, never blind.** Bootstrap touches the media provider keys only when
+  a `kind: image|video` unit is present in `serving.json` (shape
+  detection — the same rule M4 records and the F3 liveness probe reads), or
+  the operator says so explicitly via `HSCC_MEDIA_ENABLE=1`
+  (`=0` is a hard kill-switch: never touches the keys even with a serving
+  unit). With no media in the fleet the keys stay absent — a request would
+  400 "Invalid model name" at :4000 and the plugin surface would advertise
+  a dead capability (design media-4node-shape §6 D-note).
+- **Single source for ids/defaults.** The served model id, client defaults
+  and per-model capabilities come from
+  `hscc-cluster/media-defaults/<alias>.yaml` (recipe basename minus
+  `-sgld` = the alias, the same naming the M1 recipes already pin). No
+  model literal is repeated in bootstrap.
+- **Per-model capabilities** are written to
+  `video_gen.openai_compat.models.<id>.capabilities` — the addendum §4
+  law: one global `capabilities()` cannot describe a fleet where Wan2.2
+  (T2V/I2V only) and gated models differ. `ltx-video` advertises T2V+I2V
+  only; f2v/v2v/FLF2V stay refused (pinned by
+  `hscc_daemon/tests/test_video_f2v_extend_expected_but_skipped.py`).
+- Video surface ships today (`video_gen/openai_compat` plugin key +
+  `video_gen` toolset + `video_gen.*` config, all fill-empty — a
+  deliberately-set foreign provider is preserved, never clobbered). Image
+  units are DETECTED by the gate but have no plugin surface to enable
+  until hermes ships it — the writer says so instead of guessing.
+- `_prune_cluster_plugins` was already media-neutral (only HSCC-owned
+  names are ever pruned); a new pin keeps it that way for the media key.
+- `hscc template apply <name> --confirm --take-node <node>` — one command to
+  switch a single node out of its current unit and into the new layout
+  (MEDIA 09, t_eaba8f04; design `docs/design/media-4node-shape-t_5cb98093.md`
+  §3). Until this flag, the switch was the M8 two-command dance: a teardown
+  that dropped the node's `serving.json` record, then the apply — because
+  `resolve()` refuses to place a family on a node another family reserves,
+  and that guard runs before apply's stop-pass can tear anything down.
+
+  The reclaim runs FIRST, before any write: the node must be reserved in
+  `serving.json`, must not be the orchestrator's, must hold exactly one unit
+  that runs on that node alone, its chat family must keep a healthy unit, and
+  its backend must read ZERO requests in flight — an unreadable in-flight
+  count refuses too (fail closed, no override flag). A media unit is
+  additionally checked against its job store (`GET /v1/videos`) and refuses
+  while a job is queued or rendering. It then stops that unit through
+  node-pause's own span-aware exec path and removes the record — the same
+  checkpoint `tests/test_media_4node_layouts.py` defines as `resolve()`'s
+  precondition — and continues a normal apply. A failed apply re-runs the
+  stopped unit; a reclaim whose record removal fails rolls back on the spot.
+
+  Caps are untouched by this flag: `--force-caps` and the two operator env
+  vars remain the only caps movers (t_598fae61), and `--take-node` never
+  implies `--force-caps`.
+
+### Changed
+**orchpad pin v0.3.1 -> v0.3.2.** Turning an item into a card twice gives one card, a repeating item starts its next round without the old card, and tool errors are full sentences.
+
+### Removed
+* Dead daemon knob `HSCC_WORKER_MAX_RUNTIME_MINUTES` deleted: it was read at
+  import and referenced nowhere — no worker runtime cap exists at any value,
+  so the name only ever advertised a decision that was never made.
+
+### Fixed
+- top-level hscc --help: the template apply roster line and COMMAND_HELP[template] now list [--take-node <node>], closing the surface lag left when the flag shipped (per-verb usage already carried it). Pinned TWO_LINE_ENTRIES layout expectation and the site landing fixture updated in step.
+- --take-node review fixes (PR 1194): the apply preview now ASKS the real
+  in-flight and media-job readers, so a media node previews the truth
+  (media -> text used to refuse every time with media_jobs_unreadable);
+  the confirmed path runs the post-reclaim placement gate BEFORE the
+  stop and refuses there when it fails; every exit after a reclaim
+  restores the serving.json record AND re-runs the unit; a stop that
+  fails re-issues the launch command and names the node's UNCONFIRMED
+  state; a rollback runs through the reclaim's own resume seam; a media
+  job is idle only on the video_gen plugin's TERMINAL statuses (unknown
+  or missing counts as working); guard 6 requires a surviving family
+  unit to ANSWER /metrics or /v1/models, not merely exist in
+  serving.json.
+- a failed apply after a node was taken puts the serving.json record back too, not only the running unit.
+* A mistyped daemon config value can no longer stop the daemon. All 68
+  module-level guard settings now parse through one validated reader: a
+  bad value (e.g. "60s" for a number) logs ONE WARN naming the setting
+  and keeps its default, instead of raising at import and crash-looping
+  the whole daemon. Non-finite values ("nan", "inf") count as bad — a
+  nan threshold silently disables every guard that compares against it.
+* The heal breaker's trip-time `suspended_s` (the number `hscc` alerts and
+  events carry) is now the SAME arithmetic the refuse path uses — remaining
+  time until the oldest strike ages out of the window — instead of echoing
+  the second, decision-dead knob `HSCC_HEAL_BREAKER_SUSPEND_S`, which is
+  removed with it. A leftover value for either name in an installed plist is
+  now inert, exactly as the second one always was.
+
+### Docs
+* `docs/ops/daemon-config.md`: every `HSCC_` setting the daemon plane reads —
+  name, code default, what it gates, and the blessed way to set one for the
+  installed launchd job (edit the plist template and re-run
+  `launchd-setup.sh force`; no env-file loader exists today).
+* `hscc_daemon/tests/test_daemon_config_docs_t_21c9f2a1.py` enforces the
+  page: the enforced table and the `HSCC_` string literals in
+  `hscc_daemon/*.py` (the guard-env law's own non-recursive walk) must name
+  the same set, and every validated-reader numeric default must equal the
+  row — a new setting without a line, a stale line, a duplicate row or a
+  drifted default is red.
 ## [2.24.1] - 2026-12-30
 
 ### Added
