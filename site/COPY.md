@@ -4,7 +4,9 @@ Source of truth for https://pom11.github.io/hscc/ . The frontend card renders th
 seven sections below **in this order, verbatim**. Do not reword claims, add
 numbers, or add adjectives in the page — if the copy is wrong, fix it here.
 
-Every claim below was checked against the real thing on 2026-11-20: the
+The template list, the gateway limits, the clock warning and `--take-node` were
+checked against hscc 2.25.0 on 2026-12-30. The other claims were checked on
+2026-11-20: the
 installed CLI (`hscc` 2.16.0, `hscc --help` and `hscc help <group>`), the real
 template registry (`hscc template list`), the real widget sources
 (`ios-app/Sources/HSCCWidgets/`, `ios-app/docs/WIDGET_COVERAGE.md`,
@@ -58,6 +60,9 @@ You watch all of it from your phone or your Mac, without opening a terminal.
   gateway, storage, and the AI agents themselves.
 - 🔁 **Heals what it can** — restarts a dead model on its own, and speaks up when
   it can't.
+- 🌡️ **Catches the quiet failures** — a GPU stuck at a low clock shows up as a
+  warning, and an agent gateway that leaks memory is restarted before it takes
+  the machine down; `hscc gateway-leak status` shows the limits.
 - 💤 **Saves power when idle** — puts the GPU serving layer to sleep after a
   quiet period once you turn autodown on, and wakes it when work arrives.
 - ⏸️ **Parks one machine when you need it** — `hscc node pause <host>` frees a
@@ -71,6 +76,8 @@ You watch all of it from your phone or your Mac, without opening a terminal.
 - 🧭 **Keeps one agent in charge** — the main orchestrator, `general` by
   default, wakes on a schedule, checks every board and pane, and does everything
   except a LIVE publish, which asks you first.
+- 📒 **Remembers how each project works** — every project orchestrator keeps its
+  own `PLAYBOOK.md`, created with its profile and updated by the orchestrator.
 - 🔀 **Merges green PRs in order** — one local queue rebases, gates and
   squash-merges one PR at a time; `hscc merge-queue status` shows the queue.
 - 📱 **Shows it on your devices** — five widgets on iOS and macOS, Lock Screen
@@ -86,8 +93,10 @@ command, not an afternoon.
 
 `hscc template preview <name>` shows what would change before anything moves;
 `hscc template apply <name> --confirm` makes it real.
+To hand one machine from text to image or video, add `--take-node <node>`: it
+stops that machine's model and frees its record before the template is applied.
 
-The registry we actually ship — 23 templates, from 1 machine to 8
+The registry we actually ship — 26 templates, from 1 machine to 8
 (from `hscc template list`; run it for the live list, this table drifts):
 
 | Template | What you get |
@@ -107,6 +116,9 @@ The registry we actually ship — 23 templates, from 1 machine to 8
 | `4node-dual-dsv4` | 4 machines: two big models, each over 2 machines — one orchestrator, one reasoning pool |
 | `4node-dual-orch` | 4 machines: two orchestrators (one per project board) + 2 coding workers |
 | `4node-flash-next-all` | 4 machines: the same model everywhere — 1 orchestrator + a load-balanced pool of 3 |
+| `4node-flash-next-hibrid48` | 4 machines: a faster build of the same model everywhere — 1 orchestrator + a load-balanced pool of 3 |
+| `4node-media-image` | 4 machines: 3 for text + 1 that makes images — **prepared, not yet run live** |
+| `4node-media-video` | 4 machines: 3 for text + 1 that makes video — **prepared, not yet run live** |
 | `4node-quality` | 4 machines: a quality-first orchestrator + 2 coding + 1 fast |
 | `4node-review-heavy` | 4 machines: orchestrator + 1 coder + 2 reviewer workers, sized for heavy auto-review |
 | `4node-throughput` | 4 machines: fast orchestrator + 3 fast coders — burst mode |
@@ -114,7 +126,7 @@ The registry we actually ship — 23 templates, from 1 machine to 8
 | `8node-coding-plus-fast` | 8 machines: orchestrator + 4 coding + 3 fast |
 | `colocated-two-models` | One worker family, two models per machine on their own ports behind one proxy |
 | `single-family` | Orchestrator + one coding family across all machines, load-balanced behind a proxy |
-| `hscc-live` | Our own running layout: orchestrator + one coding family across all workers, behind the proxy |
+| `hscc-live` | An earlier layout of ours: orchestrator + one coding family across all workers, behind the proxy |
 
 Which model each template serves lives in the template itself — check
 `hscc template preview <name>` rather than trusting a web page.
@@ -328,9 +340,6 @@ host — hscc is the manager layer, not the hardware.
   and `hscc bootstrap --yes` explicitly does **not** start models. Copy says
   "one command brings the fleet up or down" only, which is the claim the CLI
   supports.
-- REVIEW: `README.md` says "declared fleet layouts for 1–8 nodes (22 today)";
-  the real `hscc template list` reports **23 template(s)**. The registry is the
-  source of truth — the README count is stale and should be fixed or dropped.
 - REVIEW: the phone claim has a real gate — iOS is Ad Hoc and needs the device
   UDID registered. Section 7 says so; do not let the page design imply an
   open/self-serve install (no "download now" button without that line).

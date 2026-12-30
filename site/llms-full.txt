@@ -45,6 +45,9 @@ You watch all of it from your phone or your Mac, without opening a terminal.
   gateway, storage, and the AI agents themselves.
 - 🔁 **Heals what it can** — restarts a dead model on its own, and speaks up when
   it can't.
+- 🌡️ **Catches the quiet failures** — a GPU stuck at a low clock shows up as a
+  warning, and an agent gateway that leaks memory is restarted before it takes
+  the machine down; `hscc gateway-leak status` shows the limits.
 - 💤 **Saves power when idle** — puts the GPU serving layer to sleep after a
   quiet period once you turn autodown on, and wakes it when work arrives.
 - ⏸️ **Parks one machine when you need it** — `hscc node pause <host>` frees a
@@ -58,6 +61,8 @@ You watch all of it from your phone or your Mac, without opening a terminal.
 - 🧭 **Keeps one agent in charge** — the main orchestrator, `general` by
   default, wakes on a schedule, checks every board and pane, and does everything
   except a LIVE publish, which asks you first.
+- 📒 **Remembers how each project works** — every project orchestrator keeps its
+  own `PLAYBOOK.md`, created with its profile and updated by the orchestrator.
 - 🔀 **Merges green PRs in order** — one local queue rebases, gates and
   squash-merges one PR at a time; `hscc merge-queue status` shows the queue.
 - 📱 **Shows it on your devices** — five widgets on iOS and macOS, Lock Screen
@@ -73,8 +78,10 @@ command, not an afternoon.
 
 `hscc template preview <name>` shows what would change before anything moves;
 `hscc template apply <name> --confirm` makes it real.
+To hand one machine from text to image or video, add `--take-node <node>`: it
+stops that machine's model and frees its record before the template is applied.
 
-The registry we actually ship — 23 templates, from 1 machine to 8
+The registry we actually ship — 26 templates, from 1 machine to 8
 (from `hscc template list`; run it for the live list, this table drifts):
 
 | Template | What you get |
@@ -94,6 +101,9 @@ The registry we actually ship — 23 templates, from 1 machine to 8
 | `4node-dual-dsv4` | 4 machines: two big models, each over 2 machines — one orchestrator, one reasoning pool |
 | `4node-dual-orch` | 4 machines: two orchestrators (one per project board) + 2 coding workers |
 | `4node-flash-next-all` | 4 machines: the same model everywhere — 1 orchestrator + a load-balanced pool of 3 |
+| `4node-flash-next-hibrid48` | 4 machines: a faster build of the same model everywhere — 1 orchestrator + a load-balanced pool of 3 |
+| `4node-media-image` | 4 machines: 3 for text + 1 that makes images — **prepared, not yet run live** |
+| `4node-media-video` | 4 machines: 3 for text + 1 that makes video — **prepared, not yet run live** |
 | `4node-quality` | 4 machines: a quality-first orchestrator + 2 coding + 1 fast |
 | `4node-review-heavy` | 4 machines: orchestrator + 1 coder + 2 reviewer workers, sized for heavy auto-review |
 | `4node-throughput` | 4 machines: fast orchestrator + 3 fast coders — burst mode |
@@ -101,7 +111,7 @@ The registry we actually ship — 23 templates, from 1 machine to 8
 | `8node-coding-plus-fast` | 8 machines: orchestrator + 4 coding + 3 fast |
 | `colocated-two-models` | One worker family, two models per machine on their own ports behind one proxy |
 | `single-family` | Orchestrator + one coding family across all machines, load-balanced behind a proxy |
-| `hscc-live` | Our own running layout: orchestrator + one coding family across all workers, behind the proxy |
+| `hscc-live` | An earlier layout of ours: orchestrator + one coding family across all workers, behind the proxy |
 
 Which model each template serves lives in the template itself — check
 `hscc template preview <name>` rather than trusting a web page.
@@ -144,8 +154,11 @@ The background watcher that does the checking and the healing.
 - `hscc escalate` — which failures are waiting for a human, without touching
   them.
 - `hscc heal-clear <node>` — clear one machine's heal-breaker strikes; this
-  mutates the ledger, and `--help` clears nothing.
+  mutates the ledger, and `--help` clears nothing. Not the `/heal` chat command.
 - `hscc heal-status` — list the heal-breaker strikes per machine, read-only.
+  Not the `/heal` chat command, which restarts unhealthy workers instead.
+- `hscc gateway-leak` — the limits at which the daemon restarts a leaking Hermes gateway:
+  `status`, `set <key> <value>`, `unset <key>`. On by default, no restart needed after a change.
 
 ### Cluster & templates
 
@@ -173,17 +186,24 @@ The background watcher that does the checking and the healing.
   read from; prints the pairing QR code (`stop` / `status` too).
 - `hscc autodown` — the idle sleep/wake for the GPU layer, off until you enable
   it: `status`, `enable`, `disable`, `wake`, `cancel`.
-- `hscc kanban` — board hygiene: blocked cards (list and recover), stale cards
-  (list and archive), and a live board monitor.
+- `hscc kanban` — board hygiene: `blocked` cards (list and recover), `stale`
+  cards (list and archive), a live `monitor` of every board, and `pause`,
+  `resume`, `paused`, `enforce` to hold a whole board, let it go again, see
+  what is held, and block cards that became ready or running while it was.
 - `hscc merge-queue` — the local queue of green PRs, on by default for GitHub
   projects with gates: `status`, `list`, `add`, `remove`, `pause`, `resume`,
   `enable`, `disable`.
 - `hscc cards monitor` — one live panel per running card, streaming what its
   worker is doing.
+- `hscc orchpad monitor` — one frame of every orchestrator pad, rendered by
+  the standalone orchpad tool itself; `--live` redraws until Ctrl-C. Without
+  the tool installed it exits non-zero with the install pointer.
 - `hscc main` — the main orchestrator (`general` by default): bring its pane up,
   see whether it is busy, and edit the wake-up schedule the watcher fires into
   it.
-- `hscc orch inject` — send a message into a running agent's session.
+- `hscc orch inject` — type a message into a running agent's live pane. (Three
+  other things share the "orch" name and are not this: the `orch_message`
+  agent tool, the `/orch-restart` chat command, `/v1/orchestrator/chat`.)
 - `hscc orch waker` — the built-in orchestrator waker: `status`, `enable`,
   `disable`.
 - `hscc node pause <host>` — park one machine and only that machine. It prints
@@ -206,8 +226,18 @@ The background watcher that does the checking and the healing.
   widget shows; hscc sends no push notifications.
 - `hscc bootstrap` — the installer, runnable from a repo checkout, a plugin tree
   or a Homebrew install; it creates the main orchestrator and its board.
+- `hscc doctor` — the bootstrap preflight checks without running the installer,
+  under the Hermes venv python. The kanban rows read hermes' kanban lib, which
+  only that venv carries, so the verb refuses to run when no Hermes venv python
+  resolves rather than print UNCHECKED rows. Flags pass through to doctor.py:
+  `[--home <path>] [--json] [--fix] [--skills]`.
 - `hscc update --check` — ask GitHub whether a newer release exists. Reads only;
   it never installs anything.
+- `hscc clean` — archive then remove finished cards' workspaces, and prune
+  rebuildable caches. Dry run until `--apply`; the safe set (package caches,
+  stale pytest dirs) runs there, and the deep set — the whole uv cache, Xcode
+  DerivedData, simulator caches, the Trash — only with `--apply --deep
+  --confirm`, because deep never runs without an operator asking for it.
 
 
 ## 6. How it looks
