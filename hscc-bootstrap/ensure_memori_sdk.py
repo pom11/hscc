@@ -80,7 +80,7 @@ MEMORI_PINS = ("memori==3.3.6", "faiss-cpu==1.16.0", "grpcio==1.85.3",
 #: update lost it and every orchestrator surface then died with no row
 #: noticing — the same class of loss as memori itself. The tag is owned by
 #: install_orchpad.PIN (a test pins the parity); a tag, never a branch.
-ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.1"
+ORCHPAD_PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.2"
 
 #: The named six-package ensure set.
 PINS = MEMORI_PINS + (ORCHPAD_PIN,)
