@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.26.0] - 2026-12-31
+
+### Added
+- **`hscc bootstrap` says what an upgrade will do before it writes anything.**
+  A new `Upgrading` report shows if this is a fresh install or an upgrade, the
+  pinned Hermes version against the one installed, local work it found, the
+  settings this run may change, and how to go back. It never stops the run: a
+  different version, local commits or uncommitted edits give one WARN line with
+  its fix, and the install continues.
+
+### Fixed
+- **Two dispatch-gate tests failed when run with the Hermes Python.** They
+  stood in for an unpatched Hermes, but the editable install still found the
+  real, patched module. The local merge queue went red on them.
 ## [2.25.1] - 2026-12-30
 
 ### Changed
