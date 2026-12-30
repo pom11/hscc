@@ -67,13 +67,14 @@ def test_carrier_absent_is_a_clean_noop(monkeypatch):
 
     Fully hermetic (an empty stub package stands in for hermes_cli, so no
     real-hermes gate is needed): the dynamic import_module form is the
-    carrier import itself, resolved through the stub's empty __path__.
+    carrier import itself. None in sys.modules makes that import raise: an
+    empty __path__ is not enough in the Hermes venv, whose editable-install
+    finder finds the real, patched module by name.
     """
     pkg = types.ModuleType("hermes_cli")
     pkg.__path__ = []                                   # importable, empty
     monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
-    monkeypatch.delitem(sys.modules, "hermes_cli.kanban_dispatch_gate",
-                        raising=False)
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_dispatch_gate", None)
     registered = []
     try:
         importlib.import_module("hermes_cli" + ".kanban_dispatch_gate"
@@ -110,7 +111,6 @@ def test_build_without_carrier_leaves_status_unwired(monkeypatch,
     pkg = types.ModuleType("hermes_cli")
     pkg.__path__ = []
     monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
-    monkeypatch.delitem(sys.modules, "hermes_cli.kanban_dispatch_gate",
-                        raising=False)
+    monkeypatch.setitem(sys.modules, "hermes_cli.kanban_dispatch_gate", None)
     g = dispatch_gate.build_default_gate()
     assert g.gate_module is None              # says NOT running: truthful
