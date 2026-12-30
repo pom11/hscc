@@ -25,6 +25,14 @@ flagged. An operator who has decided the payload should simply win passes
 ``force=True`` (``--force``), which skips detection and overwrites as before.
 The generalises the preserve precedent that previously covered only
 ``autodown.json`` (bootstrap.sh + preserve_autodown.py).
+
+Derived sidecar (t_82412340): after the copies, the pass writes
+``<plugins_dir>/patches/hermes/subjects.txt`` — the carrier MANIFEST the
+deployed ``hermes runtime pin`` doctor row reads (see
+:data:`CARRIER_MANIFEST_DIR`). It is derived by the same
+``apply_patches.patch_subjects`` the row uses, never authored, and a source
+with no readable ``.patch`` series emits nothing rather than an empty
+manifest.
 """
 
 import argparse
@@ -45,6 +53,96 @@ except ImportError:  # pragma: no cover - import-path robustness only
 
 # Never ship these into the runtime dir.
 _EXCLUDE = {"__pycache__", ".pytest_cache", "tests", ".git"}
+
+#: ── the carrier manifest the runtime reads (t_82412340) ────────────────────
+#: ``doctor_hermes_runtime.check_runtime_pin`` decides the ``hermes runtime
+#: pin`` row from the pinned tag plus the carrier MANIFEST, and its manifest
+#: path is ``<its own dir>/../patches/hermes`` — which for the DEPLOYED row is
+#: ``<plugins>/patches/hermes``. ``runtime-versions.json`` rides INSIDE
+#: ``hscc-bootstrap`` and therefore ships, ``patches/`` is not a payload entry
+#: and therefore does not: the installed row had the pin and no manifest, so
+#: it could check one named carrier and nothing else, and PR #1208's
+#: "a commit above the pin that is not a carrier patch" face had to be
+#: skipped there — a runtime that quietly pulled upstream above the pin stayed
+#: GREEN, reporting only how many commits it could not attribute.
+#:
+#: The install pass emits that manifest: one derived subject per line, at the
+#: repo's own layout so the row's existing path convention and its existing
+#: "which surface did I read" detail need no new vocabulary.
+#:
+#: It deliberately needs NO exception in the two deployed-vs-payload
+#: comparisons: those run per PAYLOAD ENTRY (``_iter_shipped_files`` walks
+#: ``repo_root/<entry>``), and this file lives at the tree ROOT, a sibling of
+#: every entry — so it is neither compared for the fixed point (t_76bb199c)
+#: nor reported as drift (GAP-E-1). The
+#: ``test_install_emits_the_derived_manifest`` case pins exactly that: an
+#: install that writes a root-level sidecar still reports nothing installed
+#: extra and nothing drifted.
+CARRIER_MANIFEST_DIR = "patches/hermes"
+
+
+def _manifest_names():
+    """(manifest dir, manifest filename) — the filename is apply_patches'.
+
+    Imported, never re-declared: the writer and the reader of this file are
+    two ends of one name, and a second literal is how an emitted manifest
+    ends up somewhere the row never looks.
+    """
+    import apply_patches  # noqa: PLC0415 — sibling module, same leg
+    return CARRIER_MANIFEST_DIR, apply_patches.CARRIER_SUBJECTS_MANIFEST
+
+
+def write_carrier_manifest(repo_root, plugins_dir):
+    """Emit ``<plugins_dir>/patches/hermes/subjects.txt`` for the deployed row.
+
+    DERIVED, never authored: the list is literally
+    ``apply_patches.patch_subjects(<repo_root>/patches/hermes)`` — the same
+    function ``check_runtime_pin`` reads and ``apply_set`` uses to decide
+    "already applied, skip". Two derivations would drift, and a drifted
+    manifest is worse than none: it greens the pin row against commits that
+    are not the carrier (the 2.5-cutover class of bug).
+
+    Two rules keep the row honest:
+
+    * a source with no readable ``.patch`` series emits NOTHING. An empty
+      manifest would read as "zero carriers, nothing foreign above the pin"
+      — a silent pass. An ABSENT one keeps the row's green-with-count
+      posture, which names what it could not verify.
+    * a write failure is RETURNED, never raised and never swallowed. A
+      derived sidecar must not abort an install, and a manifest that did not
+      land must not be reported as if it had.
+
+    Returns ``{"subjects": n, "path": str|None, "error": str|None}``.
+    """
+    import apply_patches  # noqa: PLC0415 — sibling module, same leg
+
+    _mdir, mfile = _manifest_names()
+    out = {"subjects": 0, "path": None, "error": None}
+    src_dir = Path(repo_root) / _mdir
+    # The SOURCE must carry patch BODIES. Without this guard a pass whose
+    # source is itself a deployed tree would read back the manifest a previous
+    # pass emitted and re-emit it — a self-perpetuating manifest, immune to a
+    # changed series. The .patch files are the only thing that may seed one.
+    if not any(src_dir.glob("*.patch")):
+        return out                              # nothing to derive from
+    try:
+        subjects = apply_patches.patch_subjects(src_dir)
+    except OSError as exc:
+        out["error"] = f"cannot read {src_dir}: {str(exc)[:120]}"
+        return out
+    if not subjects:
+        return out                              # never an empty manifest
+    dst = Path(plugins_dir, _mdir, mfile)
+    out["subjects"], out["path"] = len(subjects), str(dst)
+    body = "\n".join(subjects) + "\n"
+    try:
+        if dst.is_file() and dst.read_text() == body:
+            return out             # fixed point: no write, no mtime touch
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(body)
+    except OSError as exc:
+        out["error"] = f"cannot write {dst}: {str(exc)[:120]}"
+    return out
 
 # Extra deploy destinations for payload entries whose repo staging path is NOT
 # a location Hermes' plugin scanner can discover. Hermes scans each plugins dir
@@ -305,6 +403,9 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
             "installed": [], "backed_up": [], "missing": [], "unchanged": [],
             "drifted": [],
             "retired": [], "drift_detected": False,
+            # t_82412340: the in-place layout ships nothing, so nothing is
+            # emitted — the tree's own patches/hermes already IS the manifest.
+            "carrier_manifest": None,
         }
 
     stamp = ts or datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -409,6 +510,15 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         shutil.move(str(dst), str(bak))
         retired.append(bak.name)
 
+    # The carrier manifest the DEPLOYED pin row reads (see
+    # CARRIER_MANIFEST_DIR). Root-level, one per deployed tree — so it lands
+    # once here and covers this pass's whole plugins_dir, including every
+    # extra destination above. Derived from the SOURCE tree: a source with no
+    # ``patches/hermes`` series emits nothing, which keeps the row's honest
+    # "UNVERIFIED" posture instead of shipping an empty (i.e. false-green)
+    # manifest.
+    carrier_manifest = write_carrier_manifest(repo_root, plugins_dir)
+
     return {
         "skipped": False,
         "installed": installed,
@@ -424,6 +534,11 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         "drifted": drifted,
         "retired": retired,
         "drift_detected": bool(drifted),
+        # t_82412340: what the runtime's carrier manifest says now. A
+        # non-null ``error`` means the deployed row stayed (or became)
+        # manifest-blind — reported here so an install can never call it a
+        # success on the strength of files that did copy.
+        "carrier_manifest": carrier_manifest,
         "plugins_dir": str(plugins_dir),
     }
 

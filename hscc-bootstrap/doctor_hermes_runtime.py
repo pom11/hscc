@@ -187,6 +187,16 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
     #: The other carriers stay named-but-unverified rather than silently
     #: counted, because a row that cannot see the manifest cannot honestly
     #: claim they landed.
+    #:
+    #: t_82412340 narrowed WHEN this fires. The installer now emits the
+    #: derived manifest at the deployed path
+    #: (``install_payload.write_carrier_manifest`` →
+    #: ``<plugins>/patches/hermes/subjects.txt``), so a normal installed
+    #: payload HAS one and verifies the full carrier exactly like a checkout
+    #: does — including the foreign-commit face below, which was unreachable
+    #: there before. What remains here is the genuine case only: a payload
+    #: installed before that emission existed, or from a source with no
+    #: readable series. It stays honest — never a silent pass.
     manifest_missing = not subjects
     if manifest_missing:
         import apply_patches  # noqa: PLC0415 — sibling module, same leg

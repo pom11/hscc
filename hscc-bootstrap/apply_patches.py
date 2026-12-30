@@ -145,9 +145,51 @@ def patch_subjects(patches_dir: Path) -> list[str]:
     :func:`apply_set` below decides "already applied, skip" by the SAME
     predicate. Two derivations would drift, and a drift means the writer
     skips a patch the verifier still calls missing (or the reverse).
+
+    A directory with no ``.patch`` files falls back to the emitted manifest
+    (:func:`read_emitted_subjects`), because the ONE tree that legitimately
+    has the manifest and no patch bodies is the installed payload (see
+    :data:`CARRIER_SUBJECTS_MANIFEST`). The fallback is a READ of a derived
+    file, never an independent derivation: the installer wrote exactly this
+    function's output.
     """
-    return [s for s in (patch_subject(p) for p in sorted(patches_dir.glob("*.patch")))
-            if s]
+    patches_dir = Path(patches_dir)
+    subjects = [s for s in (patch_subject(p) for p in sorted(patches_dir.glob("*.patch")))
+                if s]
+    return subjects or read_emitted_subjects(patches_dir)
+
+
+#: ── the carrier manifest for a payload with no patch bodies (t_82412340) ───
+#: The deployed tree (the ``~/.hermes/plugins`` fan-out) ships
+#: ``hscc-bootstrap/runtime-versions.json`` — so the runtime-pin row HAS the
+#: pinned tag — and ships no ``patches/`` at all, so it had no manifest: with
+#: only :data:`CARRIER_0021_SUBJECT` to go on it could check one carrier, and
+#: the "a commit above the pin is not a carrier patch" face had to be skipped
+#: there. ``install_payload.write_carrier_manifest`` now emits the derived
+#: subject list at exactly this name, in this directory, so the deployed row
+#: reads the same series a checkout has.
+CARRIER_SUBJECTS_MANIFEST = "subjects.txt"
+
+
+def emitted_manifest_path(patches_dir: Path) -> Path:
+    """Where the derived manifest lives beside a carrier directory."""
+    return Path(patches_dir) / CARRIER_SUBJECTS_MANIFEST
+
+
+def read_emitted_subjects(patches_dir: Path) -> list[str]:
+    """The installer-emitted subject list, or ``[]``.
+
+    ``[]`` covers "this tree has no manifest" — the honest state that keeps
+    the runtime-pin row's green-with-count posture. A manifest that exists
+    but cannot be read RAISES rather than returning ``[]``: an unreadable
+    manifest must never be mistaken for a verified empty carrier series,
+    which would read as "zero carriers, nothing foreign above the pin".
+    """
+    path = emitted_manifest_path(patches_dir)
+    if not path.is_file():
+        return []
+    return [line.strip() for line in path.read_text().splitlines()
+            if line.strip()]
 
 
 def _history_subjects(target: Path) -> list[str] | None:
