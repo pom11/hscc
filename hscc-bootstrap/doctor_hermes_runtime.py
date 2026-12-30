@@ -12,6 +12,12 @@ Three READ-ONLY checks over the shared Hermes runtime, each one doctor row:
    looks fine to every other row.
    The verdict is ANCESTRY plus the commit SET — never a ``git describe``
    name, which is not an identity (see ``check_runtime_pin``; t_782a7562).
+   On the INSTALLED payload (the ``~/.hermes/plugins`` fan-out, which ships
+   no ``.patch`` bodies) the manifest is the list the install pass emitted
+   at ``<plugins>/patches/hermes/subjects.txt`` — absent on an old payload,
+   where the row reports what it could not attribute rather than passing
+   silently (t_82412340,
+   ``docs/design-carrier-manifest-installed-payload-t_82412340.md``).
 2. ``memori SDK in every env`` — ``import memori.embeddings`` probes EVERY
    managed env (``<home>/installs/*/environments/*/venv``) AND the runtime
    venv ``<root>/hermes-agent/venv``. The 2.5 lesson:
@@ -175,7 +181,27 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     f"dependencies.{HERMES_DEP_KEY}.tag",
                     f"Restore the pinned tag in {rv_path} (the release bumps "
                     "it there; it is the single source for this row).")
-    subjects = _patch_subjects(pdir)
+    try:
+        subjects = _patch_subjects(pdir)
+    except OSError as exc:
+        #: t_82412340 review r1: an emitted manifest that EXISTS but cannot
+        #: be read RAISES out of the one predicate (read_emitted_subjects
+        #: will not answer [] — an unreadable manifest must never be read
+        #: as a verified zero-carrier series). That raise is the READER's
+        #: honesty; this catch is the ROW's: a doctor row may be red, may
+        #: be UNVERIFIED, may not be a traceback that kills every other
+        #: row in the run. Green-with-count stays reserved for a manifest
+        #: that is genuinely ABSENT — present-and-unreadable is a fault to
+        #: fix, so it fails here rather than joining that posture. The
+        #: detail keeps the phrase the release gate greps for
+        #: (release_check.RUNTIME_PIN_STOP_PATTERNS names 'carrier patch').
+        return fail(
+            f"carrier manifest {pdir} is unreadable: {str(exc)[:120]} — "
+            "the carrier patch set above the pin cannot be verified",
+            f"Restore read access to {pdir}. An installed payload gets "
+            "that file from the installer's carrier-manifest emission "
+            "(hscc-bootstrap/install_payload.py), which re-writes it from "
+            "the source patch series.")
     #: 2.24.0 defect (t_4d99f345), the doctor_nested lock row's same wrong
     #: folder: an INSTALLED payload (the ~/.hermes/plugins fan-out) ships no
     #: patches/ directory, so the carrier MANIFEST is unreadable and this row
@@ -187,6 +213,16 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
     #: The other carriers stay named-but-unverified rather than silently
     #: counted, because a row that cannot see the manifest cannot honestly
     #: claim they landed.
+    #:
+    #: t_82412340 narrowed WHEN this fires. The installer now emits the
+    #: derived manifest at the deployed path
+    #: (``install_payload.write_carrier_manifest`` →
+    #: ``<plugins>/patches/hermes/subjects.txt``), so a normal installed
+    #: payload HAS one and verifies the full carrier exactly like a checkout
+    #: does — including the foreign-commit face below, which was unreachable
+    #: there before. What remains here is the genuine case only: a payload
+    #: installed before that emission existed, or from a source with no
+    #: readable series. It stays honest — never a silent pass.
     manifest_missing = not subjects
     if manifest_missing:
         import apply_patches  # noqa: PLC0415 — sibling module, same leg
