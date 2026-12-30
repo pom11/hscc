@@ -882,17 +882,26 @@ def row_5(ctx):
 #: verdict off `git describe` onto the pinned tag's ancestry, which renamed
 #: the behind-face message (the old match on "runtime describes" would have
 #: gone blind — a stop line this gate cannot see is a stop line that never
-#: happened). The three faces, straight from
-#: hscc-bootstrap/doctor_hermes_runtime.check_runtime_pin:
+#: happened). The five faces, straight from
+#: hscc-bootstrap/doctor_hermes_runtime.check_runtime_pin. The carrier pair
+#: stays SEPARATE and never collapses to "carrier patch": the GREEN row
+#: prints "carries all N carrier patch(es) above <tag>", and a gate that
+#: counts a healthy doctor row as a clear stop is the same blindness
+#: inverted — the coupling both ways is pinned by
+#: scripts/tests/test_runtime_pin_stop_coupling_t_6ef54e2b.py:
 #:   "runtime is not at or above the pinned <tag>"  — HEAD behind / diverged
 #:   "cannot read the pinned tag <tag>"             — the tag was never
 #:                                                    fetched (what the
 #:                                                    fixture below builds)
-#:   "carrier patch(es) missing" / "are not carrier patches" — dirty carrier
+#:   "<n> carrier patch(es) missing above <tag>"    — carrier commits absent
+#:   "<n> commit(s) above <tag> are not carrier patches" — a foreign commit
+#:   "carrier manifest <dir> is unreadable"         — the installed manifest
 RUNTIME_PIN_STOP_PATTERNS = (
     "not at or above the pinned",
     "cannot read the pinned tag",
-    "carrier patch",
+    "carrier patch(es) missing",
+    "are not carrier patches",
+    "is unreadable: ",
 )
 
 

@@ -11,6 +11,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.25.1] - 2026-12-30
+
+### Changed
+- **Landing page brought to 2.25.0.** The template table lists all 26 templates,
+  with the image and video ones marked as prepared only. New cards for the
+  quiet-failure guards and the project playbooks, and a line on `--take-node`.
+  `site/llms-full.txt` is rebuilt from `site/COPY.md`, which it had drifted from.
+- **A forgotten template now fails a test.** The page table is compared with the
+  template files in the repo, not with a fixed number.
+- **`scripts/release_check.py` row 6 could read a HEALTHY doctor row as a
+  clear stop.** One of its `RUNTIME_PIN_STOP_PATTERNS` was the loose
+  `"carrier patch"`, and the GREEN runtime-pin detail —
+  `carries all N carrier patch(es) above <tag>` — contains exactly that.
+  A bootstrap log with a healthy pin row therefore handed row 6 a
+  "stop line" no stop produced: the coupling blindness t_782a7562 fixed
+  in one direction, still live in the other. The carrier patterns are now
+  the two RED phrases verbatim — `carrier patch(es) missing` and
+  `are not carrier patches` — and the tuple carries five entries for the
+  product's five red faces, the unreadable manifest included.
+- The coupling is now pinned by a test, not by reading:
+  `scripts/tests/test_runtime_pin_stop_coupling_t_6ef54e2b.py` calls
+  `check_runtime_pin` over real throwaway git checkouts and asserts every
+  red detail matches a stop pattern, NO green detail matches one, and no
+  pattern is dead — the green face went red on the first run, which is
+  the bug above.
+
+### Fixed
+- **`hscc doctor` called a healthy runtime off-pin when upstream put a
+  second tag on the pinned commit.** The `hermes runtime pin` row read
+  `git describe --tags HEAD` as its verdict. One upstream release commit
+  can carry two names — a canary tag cut on the very commit it releases —
+  and describe breaks that tie by its own precedence, not by the pin. The
+  live report was a runtime on `v1.1.1` plus the 15 carrier commits
+  described as `canary.20261224T205128Z-v1.1.1-15-g<sha>`, read as
+  "not the pinned v1.1.1", with advice to check out a fresh branch and
+  re-apply the carrier: following it rebuilt a GOOD install. The row now
+  decides by the pinned tag itself — is it an ancestor of HEAD, and are the
+  commits above it exactly the carrier — and a name is only ever displayed,
+  from a `--match 'v*'` describe. A checkout that really sits behind the pin,
+  diverged from it, carries a commit that is not a carrier patch, or never
+  fetched the tag is still red (the BD-4 class, a checkout on a later tag
+  against an earlier pin, now fails on the upstream commits above the pin
+  rather than on a name).
+- **The release gate's runtime-pin stop check went blind when that row was
+  renamed.** `scripts/release_check.py` row 6 decides whether a bootstrap run
+  stopped the operator CLEAR by grepping its log for the pin row's message,
+  and matched the old `runtime describes` wording — invisible to the eye, a
+  gate row that fails a release for the wrong reason. It now matches the
+  row's three red faces by name (`RUNTIME_PIN_STOP_PATTERNS`), the same
+  three the doctor prints.
+- **An installed payload could not see the carrier it was supposed to
+  verify, so a runtime that had drifted stayed green.** The
+  `hscc doctor` `hermes runtime pin` row reads two facts: the pinned
+  upstream tag (`hscc-bootstrap/runtime-versions.json`, which ships with
+  the payload) and the carrier manifest (`patches/hermes/*.patch`, which
+  does not). On the deployed tree the manifest was unreadable, so the row
+  fell back to the single named 0021 carrier and — since one known subject
+  cannot tell a carrier commit from a foreign one — skipped the
+  "a commit above the pin is not a carrier patch" check entirely. A
+  runtime that had quietly pulled upstream commits above the pin reported
+  green with an `N other commit(s) above the pin are UNVERIFIED here`
+  note. The install pass now emits the manifest next to the payload —
+  `<plugins>/patches/hermes/subjects.txt`, one subject per line, derived
+  by the same `apply_patches.patch_subjects` the row reads, never a
+  hand-maintained copy — so an installed machine verifies the full carrier
+  exactly as a checkout does and goes RED on a foreign commit above the
+  pin. A payload that genuinely has no manifest (installed before this, or
+  from a source with no readable series) keeps today's honest
+  green-with-count: the emission is skipped rather than written empty,
+  because an empty manifest would read as a verified zero-carrier series —
+  the silent pass this row exists to prevent. A manifest that is present
+  but cannot be read now fails the row outright — it names the surface
+  and the OS error instead of raising out of the doctor run and printing
+  no rows at all.
+
+### Verified
+- `hscc-bootstrap/tests/test_runtime_pin_tag_identity_t_782a7562.py`: 10
+  new cases on **real throwaway git repositories** (two tags on one commit,
+  behind the pin, diverged, a foreign commit above the pin, a later tag
+  pulled in, the tag never fetched, and the installed-payload face with the
+  tag trap set) — 8 of them red at `origin/main`, where the scripted fakes
+  of the old suite had been answering `describe` with one convenient name.
+- `hscc-bootstrap/tests/test_doctor_hermes_runtime_t_ca46414d.py` and
+  `.../test_audit_bootstrap_doctor_t_e154cfd7.py`: the scripted-runner
+  cases re-derived for the ancestry read (BD-4's law kept, its argv proof
+  now names the three reads and their order).
 ## [2.25.0] - 2026-12-30
 
 ### Added
