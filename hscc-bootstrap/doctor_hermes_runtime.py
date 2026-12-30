@@ -12,6 +12,12 @@ Three READ-ONLY checks over the shared Hermes runtime, each one doctor row:
    looks fine to every other row.
    The verdict is ANCESTRY plus the commit SET — never a ``git describe``
    name, which is not an identity (see ``check_runtime_pin``; t_782a7562).
+   On the INSTALLED payload (the ``~/.hermes/plugins`` fan-out, which ships
+   no ``.patch`` bodies) the manifest is the list the install pass emitted
+   at ``<plugins>/patches/hermes/subjects.txt`` — absent on an old payload,
+   where the row reports what it could not attribute rather than passing
+   silently (t_82412340,
+   ``docs/design-carrier-manifest-installed-payload-t_82412340.md``).
 2. ``memori SDK in every env`` — ``import memori.embeddings`` probes EVERY
    managed env (``<home>/installs/*/environments/*/venv``) AND the runtime
    venv ``<root>/hermes-agent/venv``. The 2.5 lesson:

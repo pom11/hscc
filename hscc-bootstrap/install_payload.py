@@ -100,7 +100,11 @@ def write_carrier_manifest(repo_root, plugins_dir):
     function ``check_runtime_pin`` reads and ``apply_set`` uses to decide
     "already applied, skip". Two derivations would drift, and a drifted
     manifest is worse than none: it greens the pin row against commits that
-    are not the carrier (the 2.5-cutover class of bug).
+    are not the carrier (the 2.5-cutover class of bug). The one exception
+    to "literal output of that call" is that the SOURCE here is always a
+    directory of patch BODIES, never one carrying a previous emission —
+    see the guard below, and
+    ``docs/design-carrier-manifest-installed-payload-t_82412340.md``.
 
     Two rules keep the row honest:
 

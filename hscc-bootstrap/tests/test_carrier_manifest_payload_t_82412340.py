@@ -208,6 +208,53 @@ def test_write_reports_a_failed_manifest_honestly(tmp_path):
     assert not _manifest(plugins).exists(), res
 
 
+# ── the shared reader: one function, both surfaces ─────────────────────────
+
+def test_the_reader_resolves_both_surfaces(tmp_path):
+    """``patch_subjects`` is the row's ONE predicate, so it must answer for a
+    directory of patch BODIES and for a directory holding only the emitted
+    manifest — and answer ``[]``, not raise, for a directory with neither.
+
+    The payload was blind precisely because the reader only understood the
+    first shape. It must not grow a second reader on the payload side: a
+    second derivation is how a manifest drifts from its series.
+    """
+    bodies = tmp_path / "checkout-side"
+    bodies.mkdir()
+    for i, s in enumerate(CARRIER):
+        (bodies / f"{i:04d}-x.patch").write_text(
+            f"From 000\nSubject: [PATCH] {s}\n\nbody\n")
+    assert apply_patches.patch_subjects(bodies) == CARRIER
+
+    emitted = tmp_path / "payload-side"
+    emitted.mkdir()
+    apply_patches.emitted_manifest_path(emitted).write_text(
+        "\n".join(CARRIER) + "\n")
+    assert apply_patches.patch_subjects(emitted) == CARRIER, \
+        "the deployed row reads through this same function"
+
+    assert apply_patches.patch_subjects(tmp_path / "nothing") == []
+
+
+def test_a_deployed_tree_cannot_re_emit_its_own_manifest(tmp_path):
+    """The writer seeds from patch BODIES only.
+
+    A pass whose SOURCE is a deployed tree (``patches/hermes`` holding just
+    the subjects a previous pass emitted) must emit nothing. Re-emitting a
+    read-back would make the manifest self-perpetuating — it would survive a
+    changed carrier series forever, which is the drift this file's
+    derivation pin exists to catch.
+    """
+    payload = tmp_path / "plugins"
+    _repo(tmp_path)
+    ip.install_payload(tmp_path / "repo", payload, ["hscc-bootstrap"])
+    _manifest(payload).write_text("fix(kanban): a subject nobody shipped\n")
+
+    res = ip.write_carrier_manifest(payload, tmp_path / "second")
+    assert res == {"subjects": 0, "path": None, "error": None}, res
+    assert not _manifest(tmp_path / "second").exists(), res
+
+
 # ── the row over a real git repo: the posture that was unreachable ─────────
 
 def _deployed_tree(tmp_path, manifest=True):

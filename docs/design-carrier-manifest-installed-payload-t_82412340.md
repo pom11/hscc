@@ -78,6 +78,32 @@ read" needs no new vocabulary.
    summary (`carrier_manifest: failed`) with the error — never a silent
    success. The next doctor pass then reads the surface honestly either way.
 
+## The one seam this actually needed
+
+Giving the payload a manifest is only half of it: the reader had to be able
+to see it. `check_runtime_pin` reads the series through
+`apply_patches.patch_subjects`, which understood only `.patch` BODIES — so a
+directory holding just `subjects.txt` still derived "no carriers", i.e. the
+same blindness. The fix is inside that ONE function: when a directory has no
+`.patch` files it falls back to the emitted manifest
+(`read_emitted_subjects`), and a directory with neither answer stays `[]`.
+
+That keeps a single predicate for both surfaces — the checkout and the
+deployed tree — which is the property `patch_subjects` exists to protect (the
+writer's "already applied, skip" and the row's green/red are the same
+call). Adding a second reader on the payload side would have re-opened the
+drift this card is about: a manifest read by a different rule than it was
+written by is a manifest that can silently disagree.
+
+Two shapes that fall out of it, both pinned by tests:
+
+* an emitted manifest that EXISTS but cannot be read raises (it does not
+  return `[]`), so a read fault can never be read as a verified empty series;
+* the writer seeds only from `.patch` bodies, so a pass whose SOURCE is a
+  deployed tree emits nothing rather than re-emitting the manifest it just
+  read — a self-perpetuating manifest would outlive the carrier series it
+  describes.
+
 ## Deliberately NOT done here
 
 The row's own logic is unchanged: it still cannot tell a carrier from a
