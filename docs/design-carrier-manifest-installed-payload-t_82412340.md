@@ -75,8 +75,13 @@ read" needs no new vocabulary.
    It is written only when absent or different, so re-runs converge with no
    mtime churn.
 4. **Honest when it cannot write.** A failed write is reported in the
-   summary (`carrier_manifest: failed`) with the error — never a silent
+   summary (`carrier_manifest: {error: …}`) with the error — never a silent
    success. The next doctor pass then reads the surface honestly either way.
+   The CLI keeps its existing exit code (it already prints a summary and
+   exits 0 with `missing` entries listed; a non-zero on one derived sidecar
+   would abort a whole fan-out install for a permissions quirk). The
+   detection of "this machine is still manifest-blind" stays where it
+   belongs — the doctor row, which reports it on every pass.
 
 ## The one seam this actually needed
 
