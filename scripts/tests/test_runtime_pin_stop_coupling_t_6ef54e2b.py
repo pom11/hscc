@@ -136,7 +136,7 @@ def _check(repo: Path, where: Path, pdir: Path = None) -> dict:
         patches_dir=pdir if pdir is not None else where / "no-patches")
 
 
-# ── the four RED faces of check_runtime_pin ─────────────────────────────────
+# ── the five RED faces of check_runtime_pin ─────────────────────────────────
 
 def _red_cannot_read(where: Path) -> dict:
     # The 'behind' arm of row 6's fixture has this shape: the pin tag was
@@ -177,6 +177,23 @@ def _red_foreign(where: Path) -> dict:
     return _check(repo, where, _patches_dir(where, [CARRIER]))
 
 
+def _red_unreadable_manifest(where: Path) -> dict:
+    # The installed payload has a manifest that cannot be read (mode 000).
+    repo = _make_checkout(where)
+    _commit(repo, "base", 0)
+    _commit(repo, CARRIER, 1)
+    _git_ok(repo, "tag", PIN, "HEAD~1")
+    pdir = where / "patches"
+    pdir.mkdir()
+    manifest = pdir / apply_patches.CARRIER_SUBJECTS_MANIFEST
+    manifest.write_text(CARRIER + "\n")
+    manifest.chmod(0)
+    try:
+        return _check(repo, where, pdir)
+    finally:
+        manifest.chmod(0o600)
+
+
 # ── the two GREEN details row 6 must NOT read as a stop ─────────────────────
 
 def _green_carried(where: Path) -> dict:
@@ -201,7 +218,7 @@ def _green_manifest_missing(where: Path) -> dict:
 
 
 RED_FACES = [_red_cannot_read, _red_behind, _red_carrier_missing,
-             _red_foreign]
+             _red_foreign, _red_unreadable_manifest]
 GREEN_FACES = [_green_carried, _green_manifest_missing]
 
 

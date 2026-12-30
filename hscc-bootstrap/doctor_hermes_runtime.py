@@ -194,7 +194,7 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
         #: that is genuinely ABSENT — present-and-unreadable is a fault to
         #: fix, so it fails here rather than joining that posture. The
         #: detail keeps the phrase the release gate greps for
-        #: (release_check.RUNTIME_PIN_STOP_PATTERNS names 'carrier patch').
+        #: (release_check.RUNTIME_PIN_STOP_PATTERNS names 'is unreadable: ').
         return fail(
             f"carrier manifest {pdir} is unreadable: {str(exc)[:120]} — "
             "the carrier patch set above the pin cannot be verified",
