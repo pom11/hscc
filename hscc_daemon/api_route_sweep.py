@@ -48,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import time
+import importlib.util
 from urllib.parse import urlencode
 
 # ── Standalone-import bootstrap (t_ef36fe71) ────────────────────────────────
@@ -159,14 +160,34 @@ STARTUP_RESERVE = 40       # what must fit BEFORE the first probe: interpreter
                            # cli_theme), api_base()'s `hscc api status` fallback
                            # (itself capped at 30 s), the Swift parse, printing
                            # the report.
-try:  # standalone-script law (test_api_route_sweep_standalone.py): this
-    # file must survive `python3 <path>/api_route_sweep.py`, and it runs
-    # WITHOUT a package context — but the _PKG_ROOT insert above makes
-    # `hscc_daemon` importable, and guard_env is stdlib-only, so the same
-    # absolute-import shape as the cli_theme block above works here.
-    from hscc_daemon import guard_env
-except ImportError:  # pragma: no cover - only if the insert above failed
-    guard_env = None
+def _load_guard_env():
+    """Load the sibling ``guard_env.py`` BY PATH — never through the package.
+
+    The standalone-script law (module docstring + the 2.15.2 repro) says a
+    bare script path must work, so touching ``hscc_daemon/__init__.py`` (and
+    through it ``daemon_ops`` and the heavy deps) is NOT an option here; the
+    one-file sibling load is the sanctioned pattern (``cron_watchers.py``
+    does the same with ``state.py``). If the sibling is missing entirely,
+    return None: every reader call falls back to the code default, which is
+    strictly kinder than the bare ``int()`` this replaced would have been
+    (that CRASHED the sweep at import on a typo'd knob).
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "guard_env.py")
+    if not os.path.isfile(path):  # pragma: no cover - shipped-tree invariant
+        return None
+    spec = importlib.util.spec_from_file_location("_guard_env_standalone", path)
+    if spec is None or spec.loader is None:  # pragma: no cover
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:  # pragma: no cover - defensive; file shipped + stdlib-only
+        return None
+    return mod
+
+
+guard_env = _load_guard_env()
 
 
 def _sweep_budget(default):
