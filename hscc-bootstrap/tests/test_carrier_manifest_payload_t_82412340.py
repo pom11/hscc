@@ -13,7 +13,7 @@ stayed GREEN, reporting only how much it could not attribute.
 
 So the install pass now emits the manifest next to the payload —
 ``<plugins>/patches/hermes/subjects.txt`` — derived by the same
-``apply_patches.patch_subjects`` the row reads. These cases own three things:
+``apply_patches.patch_subjects`` the row reads. These cases own four things:
 
 * the emission is the DERIVATION, never a hand-written list (the
   2.5-cutover class of bug is a manifest that drifts from its series);
@@ -22,7 +22,10 @@ So the install pass now emits the manifest next to the payload —
   row that is actually blind, while an absent one keeps today's honest
   green-with-count;
 * the sidecar never invents drift against itself, because the repo does not
-  ship the file it generates.
+  ship the file it generates;
+* a manifest that EXISTS but cannot be READ is the reader's raise (never a
+  silent ``[]``) and the row's honest FAIL — a doctor row converts the
+  fault, it does not raise out of the run (review r1).
 
 The row's own logic is deliberately NOT re-decided here: a manifest genuinely
 absent must still report UNVERIFIED (see
@@ -338,25 +341,69 @@ def test_missing_manifest_still_reports_unverified(tmp_path):
         "the row must name the surface it read — the manifest path it could not"
 
 
-def test_unreadable_manifest_is_not_read_as_a_zero_carrier_series(tmp_path):
-    """An unreadable manifest keeps the fallback, it does not become 'empty'.
+def test_an_unreadable_manifest_file_raises_from_the_reader(tmp_path):
+    """The RAISE ARM, exercised — with a fault injected identically on
+    every OS (review r1, items 1+2).
 
-    The failure mode this guards is the quiet one: a read error swallowed
-    into an empty list reads as "zero carriers, nothing foreign above the
-    pin" — the silent pass. The row must fall back to the named 0021 carrier
-    and keep saying what it could not attribute.
+    The shape this file first shipped chmod'd the DIRECTORY, and the two
+    platforms disagree on it: macOS answers ``is_file()`` False and takes
+    the absent-manifest arm (a false green that never reached the raise),
+    while Linux's ``stat`` propagates the EACCES and the case dies. A
+    mode-000 FILE is the deterministic shape: ``is_file()`` is a stat
+    through a readable parent, so it says True everywhere, and the READ
+    then raises everywhere (for any non-root user — root ignores modes).
+
+    What must not happen is the fault collapsing into ``[]``: an empty
+    list is the VERIFIED zero-carrier answer, and a row reading one
+    greens a checkout whose carrier it cannot enumerate.
     """
     if os.geteuid() == 0:
-        pytest.skip("root reads directory modes it should not — no fault to inject")
+        pytest.skip("root reads mode-000 files — no fault to inject")
+    pdir = tmp_path / "payload-side"
+    pdir.mkdir()
+    man = apply_patches.emitted_manifest_path(pdir)
+    man.write_text("\n".join(CARRIER) + "\n")
+    man.chmod(0o000)
+    try:
+        with pytest.raises(PermissionError):
+            apply_patches.read_emitted_subjects(pdir)
+        with pytest.raises(PermissionError):
+            apply_patches.patch_subjects(pdir)
+    finally:
+        man.chmod(0o644)
+    # The mode was the fault, not the fixture: the same call now resolves.
+    assert apply_patches.patch_subjects(pdir) == CARRIER
+
+
+def test_an_unreadable_manifest_fails_the_row_without_raising_out(tmp_path):
+    """A doctor row may be RED, may be UNVERIFIED — it may not be a
+    traceback (review r1, item 2).
+
+    End-to-end at the reviewed head, the reader's raise escaped
+    ``check_runtime_pin`` and killed the whole doctor run, printing no
+    rows at all. The row must convert that fault into an honest NON-PASS:
+    fail, naming the surface and the OS error.
+
+    This is deliberately NOT the absent-manifest posture above:
+    green-with-count is reserved for a manifest that was never there.
+    One that is present and locked away is a fault the operator fixes,
+    not a state to certify.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root reads mode-000 files — no fault to inject")
     repo = tag_identity._make_repo(tmp_path)
     tag_identity._commit(repo, "upstream: the release commit")
     tag_identity._git(repo, "tag", TAG)
     tag_identity._commit(repo, apply_patches.CARRIER_0021_SUBJECT)
     tag_identity._commit(repo, "upstream: a fix that shipped later")
     rv, pdir = _deployed_tree(tmp_path)
-    pdir.chmod(0o000)                            # subjects.txt unreadable
+    man = apply_patches.emitted_manifest_path(pdir)
+    man.chmod(0o000)
     try:
-        res = _row(repo, rv, pdir)
+        res = _row(repo, rv, pdir)                 # pre-fix: PermissionError escapes
     finally:
-        pdir.chmod(0o755)
-    assert res["ok"] is True and "UNVERIFIED" in res["detail"], res
+        man.chmod(0o644)
+    assert isinstance(res, dict) and res["ok"] is False, res
+    assert str(pdir) in res["detail"], \
+        "the row must name the surface it read — the manifest it could not"
+    assert "carrier patch" in res["detail"], res
