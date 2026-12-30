@@ -164,6 +164,14 @@ what it replaced. (Design rationale stays in `design/`; this directory is the
   `~/.hscc/report-audit.json`, the per-stream stale limit reused from
   verify, the two files the audit owns, and why a self-audit that cannot
   run says so instead of going silent. **live**
+- `docs/ops/daemon-config.md` — every `HSCC_` setting the daemon plane reads:
+  name, code default, what it gates, and the blessed way to set one for the
+  installed launchd job (edit the plist template + `launchd-setup.sh force`;
+  no env-file loader exists). The two reader classes (guard_env validated vs
+  plain string) and a per-section table enforced by
+  `hscc_daemon/tests/test_daemon_config_docs_t_21c9f2a1.py` — the table rows
+  and the code's string literals must name the same set, defaults included.
+  **live**
 
 ## audit/
 
