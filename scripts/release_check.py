@@ -876,12 +876,33 @@ def row_5(ctx):
     return ("PASS" if failures == 0 else "FAIL"), ev
 
 
+#: The runtime-pin row's RED faces, as they must appear in a bootstrap log
+#: for row 6 to call the stop CLEAR. Kept as a named tuple because the row's
+#: wording is the product's, not this script's: t_782a7562 moved that row's
+#: verdict off `git describe` onto the pinned tag's ancestry, which renamed
+#: the behind-face message (the old match on "runtime describes" would have
+#: gone blind — a stop line this gate cannot see is a stop line that never
+#: happened). The three faces, straight from
+#: hscc-bootstrap/doctor_hermes_runtime.check_runtime_pin:
+#:   "runtime is not at or above the pinned <tag>"  — HEAD behind / diverged
+#:   "cannot read the pinned tag <tag>"             — the tag was never
+#:                                                    fetched (what the
+#:                                                    fixture below builds)
+#:   "carrier patch(es) missing" / "are not carrier patches" — dirty carrier
+RUNTIME_PIN_STOP_PATTERNS = (
+    "not at or above the pinned",
+    "cannot read the pinned tag",
+    "carrier patch",
+)
+
+
 @_row(6, "hermes behind the pin, or with local commits: clear stop, nothing modified")
 def row_6(ctx):
     """Two facts to measure, per the Upgrading section:
       (a) CLEAR STOP — bootstrap names the version it needs and the version
-          it found ('runtime describes X, not the pinned Y'; the carrier-
-          patch count for the dirty arm). The pin doctor row is ADVISORY (a
+          it found (RUNTIME_PIN_STOP_PATTERNS: 'runtime is not at or above
+          the pinned Y' for a checkout under the pin, the carrier-patch
+          count for the dirty arm). The pin doctor row is ADVISORY (a
           printed ○), so the row asserts the NAMED report, not an rc==1 —
           asserting a hard stop the shipped preflight does not implement
           would make this gate row red on a design gap, not a regression.
@@ -911,7 +932,7 @@ def row_6(ctx):
         commits_after = _git_out(agent, "rev-list", "--count", "HEAD")
         log = out + err
         clear = [ln.strip() for ln in log.splitlines()
-                 if "runtime describes" in ln or "carrier patch" in ln]
+                 if any(pat in ln for pat in RUNTIME_PIN_STOP_PATTERNS)]
         moved = (head_before != head_after or status_before != status_after
                  or commits_before != commits_after)
         ev.append(f"arm {arm}: pin={pin}; bootstrap rc={rc}; clear-stop "
