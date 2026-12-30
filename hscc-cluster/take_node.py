@@ -89,11 +89,13 @@ INFLIGHT_TIMEOUT = 3
 #: One job-store list ask. A render server's list route is local and cheap.
 MEDIA_JOBS_TIMEOUT = 5
 
-#: Job statuses that mean "this unit still has work" (the video_gen
-#: plugin's own vocabulary, ``install/hscc-plugins/video_gen/openai_compat``
-#: — anything NOT in its terminal set is still queued or rendering).
-_ACTIVE_JOB_STATES = ("queued", "in_progress", "in-progress", "pending",
-                      "running", "waiting", "started")
+#: Terminal job statuses per the video_gen plugin's own vocabulary
+#: (install/hscc-plugins/video_gen/openai_compat/__init__.py:63).
+#: Anything NOT in this set (including missing/unknown) counts as active.
+_TERMINAL_JOB_STATES = frozenset({
+    "completed", "succeeded", "failed", "error", "cancelled", "canceled",
+    "expired",
+})
 
 
 # ── the one explicit node (§3 guard 1) ─────────────────────────────────────
@@ -186,10 +188,40 @@ def default_media_jobs(node, port):
             status = str(job.get("status") or job.get("state") or "").lower()
             jid = job.get("id") or job.get("video_id") or "?"
         else:
-            jid, status = "?", ""
-        if status in _ACTIVE_JOB_STATES:
-            active.append(f"{jid}:{status}")
+            jid = "?"
+        # INVERTED rule (PR 1194 review point 5): a job is idle ONLY when it
+        # reports a TERMINAL status. An unknown word ("processing"), a
+        # missing status, an empty string — all read as still-working. The
+        # old active-word list let any vocabulary drift silently count a
+        # live render as idle, which is the ONE thing guard 8 exists to
+        # prevent (M0 §3: the job store dies with the unit).
+        if status not in _TERMINAL_JOB_STATES:
+            active.append(f"{jid}:{status or '?'}")
     return active
+
+
+def default_alive(node, port):
+    """Does a server at ``node:port`` ANSWER? True/False (guard 6, PR 1194
+    review point 6: a serving.json RECORD is not a living server).
+
+    Two asks, first answer wins: ``/metrics`` (a live vLLM's Prometheus
+    surface, the same endpoint guard 7 trusts), then ``/v1/models`` (the
+    OpenAI-compat route every serving runtime — vLLM and SGLang alike —
+    must answer). A connect error, timeout, or non-2xx on BOTH reads False:
+    to fleet traffic that server is down even if its process lingers.
+    """
+    if port in (None, ""):
+        return False
+    for path in ("/metrics", "/v1/models"):
+        try:
+            with urllib.request.urlopen(f"http://{node}:{port}{path}",
+                                        timeout=INFLIGHT_TIMEOUT) as resp:
+                if 200 <= int(getattr(resp, "status", 200)) < 300:
+                    resp.read(64)
+                    return True
+        except Exception:  # noqa: BLE001 — one route answering is enough
+            continue
+    return False
 
 
 # ── the unit being taken ────────────────────────────────────────────────────
@@ -209,13 +241,15 @@ def _family_survivors(reserved, node, family):
 
 # ── the checks (guard order 1-8; read-only, nothing mutates) ────────────────
 def check_take_node(node, *, reserved, inflight=None, media_jobs=None,
-                    orchestrator_node=None):
+                    orchestrator_node=None, alive=None):
     """Every read-only guard for a reclaim, IN ORDER. -> {"verdict", "reason", "lines", "unit"}.
 
     ``reserved`` is the live serving.json dict, ``inflight`` an injectable
     ``(node, port) -> int|None`` (None = unreadable), ``media_jobs`` an
-    injectable ``(node, port) -> list|None``, and ``orchestrator_node`` the
-    applied template's declared orchestrator node when known.
+    injectable ``(node, port) -> list|None``, ``orchestrator_node`` the
+    applied template's declared orchestrator node when known, and ``alive``
+    an injectable ``(node, port) -> bool`` that reports whether a server
+    ANSWERS (guard 6, PR 1194 review point 6).
 
     Nothing here shells out or writes; the caller decides whether an OK is
     executed (:func:`reclaim`) or only reported (a preview).
@@ -289,6 +323,25 @@ def check_take_node(node, *, reserved, inflight=None, media_jobs=None,
                 f"zero.",
                 "  Nothing stops; bring up another unit of that family first.",
             ])
+        # PR 1194 review point 6: a serving.json RECORD is not a living
+        # server. With two records of which one's server is dead, counting
+        # records lets the reclaim take the LAST working unit. Ask each
+        # survivor and require at least one to ANSWER (fail closed the same
+        # way guard 7 does: an unreachable survivor is not a healthy one).
+        if alive is not None:
+            answering = [u for u in survivors
+                         if alive((u.get("nodes") or ["?"])[0], u.get("port"))]
+            if not answering:
+                return _refuse("no_healthy_survivor", [
+                    f"REFUSED: family '{family}' has {len(survivors)} serving "
+                    f"record(s) besides {unit.get('id', '?')} "
+                    f"({', '.join(str(u.get('id', '?')) for u in survivors)}) "
+                    f"but NONE answers its /metrics or /v1/models — records "
+                    f"are not servers.",
+                    f"  Reclaiming {node} would leave the family with zero "
+                    f"WORKING units. Nothing stops.",
+                ])
+            survivors = answering
         out["survivors"] = [str(u.get("id", "?")) for u in survivors]
 
     # 7. the drain: in-flight requests to THIS backend must read 0, and an
@@ -317,6 +370,19 @@ def check_take_node(node, *, reserved, inflight=None, media_jobs=None,
 
     # 8. a MEDIA unit's job store must be idle (video jobs die with the unit —
     # M0 §3 — so an active job is somebody's work, not a detail).
+    # IMAGE units INCLUDED, verified against the recipe's pinned source
+    # (PR 1194 review point 7): the video router is registered
+    # UNCONDITIONALLY for every diffusion pipeline —
+    #   v0.5.22 multimodal_gen/runtime/entrypoints/http_server.py:465
+    #       app.include_router(video_api.router)          # no task_type gate
+    #   v0.5.22 .../openai/video_api.py:63
+    #       router = APIRouter(prefix="/v1/videos", tags=["videos"])
+    #   v0.5.22 .../openai/video_api.py:823-829
+    #       @router.get("") -> VIDEO_STORE.list_page(...)  # process-global
+    # So an image unit ANSWERS GET /v1/videos with an empty page (nothing can
+    # enqueue a video job on an image pipeline) and the way BACK is NOT
+    # refused by a missing route. A server that answers anything else
+    # (no route, auth wall, garbage) still fails CLOSED, as everywhere here.
     if kind and kind != "chat":
         if media_jobs is None:
             return _refuse("media_jobs_unreadable", [
@@ -395,10 +461,10 @@ def default_resume(unit, echo=print):
     return bool((res or {}).get("ok"))
 
 
-def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
-            stop=default_stop, apply=True, resume=default_resume,
-            inflight=default_in_flight, media_jobs=default_media_jobs,
-            orchestrator_node=None, echo=print):
+def reclaim(node, *, reserved, write_serving, plan_reader=None,
+            stop=None, apply=True, resume=None,
+            inflight=None, media_jobs=None,
+            orchestrator_node=None, echo=print, alive=None):
     """Stop ``node``'s unit and remove its serving.json record. -> report dict.
 
     The guards run AGAIN here (the caller may have previewed minutes ago; the
@@ -407,6 +473,11 @@ def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
     nothing and writes nothing: it reports the commands, node-pause's own
     dry-run doctrine.
 
+    None defaults resolve to the module attributes AT CALL TIME — a
+    hermetic suite monkeypatches ``take_node.default_*`` and can prove
+    WHICH reader ran; a def-time default would bake the real function in
+    and a patched module attribute would silently not apply.
+
     Three seams touch the fleet/disk — ``plan_reader`` (read), ``stop`` /
     ``write_serving`` (write) — and ``resume`` is the rollback. A stop that
     fails, or a write that fails, re-runs the stopped unit before returning,
@@ -414,19 +485,46 @@ def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
     record still in place (a stopped unit whose record survived reads as a
     serving unit to every other path in hscc).
     """
+    if plan_reader is None:
+        plan_reader = default_plan_reader
+    if stop is None:
+        stop = default_stop
+    if resume is None:
+        resume = default_resume
+    if inflight is None:
+        inflight = default_in_flight
+    if media_jobs is None:
+        media_jobs = default_media_jobs
+    if alive is None:
+        alive = default_alive
     report = {"node": node, "verdict": TAKE_OK, "reason": None, "lines": [],
               "unit": None, "stopped": False, "removed": False,
               "rolled_back": False, "applied": bool(apply)}
 
-    def _fail(reason, lines, rollback=None):
+    def _fail(reason, lines, rollback=None, stop_unconfirmed=False):
         report["verdict"] = TAKE_REFUSED
         report["reason"] = reason
         # EXTEND, never replace: the guard lines already printed are the
         # context this failure has to be read against.
         report["lines"] = list(report["lines"]) + list(lines)
         if rollback is not None:
-            report["rolled_back"] = _rollback(rollback, echo)
-            if report["stopped"]:
+            # review point 4: the rollback runs through THIS reclaim's
+            # ``resume`` seam — the argument, never a re-derived default.
+            report["rolled_back"] = _rollback(rollback, resume, echo)
+            if stop_unconfirmed:
+                # review point 3: a stop that did not confirm may have left
+                # the unit half down. The docstring's promise is a re-run —
+                # do it, and NAME the state instead of pretending it is up.
+                report["node_state"] = "unconfirmed"
+                report["lines"].append(
+                    "  node state: UNCONFIRMED — the stop neither confirmed "
+                    "the unit down nor proved it up. The unit's launch "
+                    "command was re-issued as the recovery attempt"
+                    if report["rolled_back"] else
+                    "  node state: UNCONFIRMED — the stop did not confirm AND "
+                    "the recovery re-run FAILED TOO. Bring the unit back by "
+                    "hand before anything else touches this node")
+            elif report["stopped"]:
                 report["lines"].append(
                     "  the unit was re-run" if report["rolled_back"] else
                     "  WARNING: the unit could NOT be re-run — bring it back by "
@@ -438,7 +536,7 @@ def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
     # Re-run the read-only guards at mutation time.
     chk = check_take_node(node, reserved=reserved, inflight=inflight,
                           media_jobs=media_jobs,
-                          orchestrator_node=orchestrator_node)
+                          orchestrator_node=orchestrator_node, alive=alive)
     report["lines"].extend(chk["lines"])
     report["unit"] = chk["unit"]
     if chk["verdict"] != TAKE_OK:
@@ -500,9 +598,12 @@ def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
     try:
         res = stop(target, echo=echo)
     except Exception as e:  # noqa: BLE001 — a failed stop is reported, not raised
+        # review point 3: the stop RAISED — the unit may be up, half down,
+        # or fully down, and nobody gets to guess. Re-issue the launch
+        # command (the reclaim's re-run promise) and say the state plainly.
         return _fail("stop_failed", [
             f"REFUSED: stopping {', '.join(ids)} raised: {e}",
-        ])
+        ], rollback=target[0], stop_unconfirmed=True)
     if not (res or {}).get("ok"):
         failed = [str(r.get("unit_id")) for r in ((res or {}).get("units") or [])
                   if not r.get("ok")]
@@ -510,7 +611,7 @@ def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
             f"REFUSED: the stop of {', '.join(failed or ids)} did not confirm — "
             f"a reclaim only frees a node it proved is down.",
             f"  {(res or {}).get('error') or 'see the stop report above'}",
-        ])
+        ], rollback=target[0], stop_unconfirmed=True)
     report["stopped"] = True
     # The caller's rollback handle: the PLAN's own unit record, resume_cmd and
     # all. apply_template restores the FILES on a failure of its own, but only
@@ -536,11 +637,16 @@ def reclaim(node, *, reserved, write_serving, plan_reader=default_plan_reader,
     return report
 
 
-def _rollback(unit, echo):
-    """Re-run a stopped unit through the resume seam (node-pause's own path)."""
+def _rollback(unit, resume, echo):
+    """Re-run a stopped unit through the RESUME seam (review point 4: the
+    reclaim's OWN argument — a test that injects ``resume`` sees the plan's
+    unit record arrive here, and a fake never needs node-pause to exist)."""
     if not unit or not unit.get("resume_cmd"):
         return False
-    ok = default_resume(unit, echo=echo)
+    try:
+        ok = bool(resume(unit, echo=echo))
+    except Exception:  # noqa: BLE001 — a rollback that raises is a failed rollback
+        ok = False
     echo("rollback: the unit was re-run" if ok else
          "rollback: the relaunch did not confirm — check this node before "
          "anything else touches it")

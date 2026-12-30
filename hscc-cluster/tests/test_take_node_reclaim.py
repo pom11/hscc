@@ -68,6 +68,18 @@ def _idle(node, port):
     return 0
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_default_readers(monkeypatch):
+    """PR 1194 review: apply_template's first check now passes the REAL
+    tn.default_* readers, and reclaim resolves them at call time — so the
+    fake fleet NEVER reaches a socket or node-pause_exec from this file.
+    Individual tests re-patch per their own case."""
+    monkeypatch.setattr(tn, "default_in_flight", lambda node, port: 0)
+    monkeypatch.setattr(tn, "default_media_jobs", lambda node, port: [])
+    monkeypatch.setattr(tn, "default_alive", lambda node, port: True)
+    monkeypatch.setattr(tn, "default_resume", lambda unit, echo=print: False)
+
+
 def _plan(serving):
     """node-pause-shaped plan for one node: every serving unit on it, with the
     two argvs a lifecycle call needs (stop_cmd / resume_cmd)."""
