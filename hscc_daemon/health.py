@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from . import guard_env
 import re
 import shutil
 import signal
@@ -60,7 +61,7 @@ NAS_MOUNT = os.environ.get(
 # indefinitely, so every probe runs inside a timeout-bounded daemon thread (see
 # _run_bounded). Env-overridable; default 5s. A timeout reports ok=False, never
 # hangs the daemon thread and never surfaces stale figures as NAS data.
-NAS_PROBE_TIMEOUT = float(os.environ.get("HSCC_NAS_PROBE_TIMEOUT", "5"))
+NAS_PROBE_TIMEOUT = guard_env.read_float("HSCC_NAS_PROBE_TIMEOUT", 5.0)
 
 # NFS CLIENT wedge verdicts + backoff (t_0d151a98). An NFSv4 CLIENT wedge on
 # this host blocks open()/opendir of every path under the mount IN EVERY
@@ -74,9 +75,8 @@ NAS_PROBE_TIMEOUT = float(os.environ.get("HSCC_NAS_PROBE_TIMEOUT", "5"))
 # class) — it re-publishes the named verdict until the re-probe window (which
 # doubles per re-detected wedge, capped) expires. In-memory like every other
 # latch here: a daemon restart may re-attempt immediately.
-NAS_PING_TIMEOUT = float(os.environ.get("HSCC_NAS_PING_TIMEOUT", "2"))
-NAS_WEDGE_BACKOFF_INITIAL = float(
-    os.environ.get("HSCC_NAS_WEDGE_BACKOFF", "60"))
+NAS_PING_TIMEOUT = guard_env.read_float("HSCC_NAS_PING_TIMEOUT", 2.0)
+NAS_WEDGE_BACKOFF_INITIAL = guard_env.read_float("HSCC_NAS_WEDGE_BACKOFF", 60.0)
 NAS_WEDGE_BACKOFF_MAX = 900.0
 
 # The one latch state. reset_nas_wedge_state() is the test seam; the daemon
@@ -229,9 +229,8 @@ def _nas_wedge_latched(now=None, record=False):
 #
 # Both are CONFIGURABLE via env — same pattern as VLLM_LOAD_GRACE_MINUTES /
 # WATCHDOG_BACKOFF_MINUTES in lifecycle.py, never hardcoded.
-WORKER_AUTOHEAL_DEBOUNCE = int(os.environ.get("HSCC_WORKER_AUTOHEAL_DEBOUNCE", "3"))
-WORKER_AUTOHEAL_COOLDOWN_MINUTES = int(
-    os.environ.get("HSCC_WORKER_AUTOHEAL_COOLDOWN_MINUTES", "10"))
+WORKER_AUTOHEAL_DEBOUNCE = guard_env.read_int("HSCC_WORKER_AUTOHEAL_DEBOUNCE", 3)
+WORKER_AUTOHEAL_COOLDOWN_MINUTES = guard_env.read_int("HSCC_WORKER_AUTOHEAL_COOLDOWN_MINUTES", 10)
 # Startup grace (durable, container-age keyed): a unit whose container is
 # younger than this AND has never served is still LOADING, not dead, and must
 # NOT be auto-healed — and that must hold ACROSS a daemon restart. The
@@ -243,8 +242,7 @@ WORKER_AUTOHEAL_COOLDOWN_MINUTES = int(
 # VLLM_LOAD_GRACE_MINUTES (lifecycle.py:125, default 20 min = 1200s) — the
 # documented large-model weight-staging phase (5-10+ min to first serving).
 # Configurable via env, never hardcoded.
-WORKER_AUTOHEAL_LOAD_GRACE = int(
-    os.environ.get("HSCC_WORKER_AUTOHEAL_LOAD_GRACE", "1200"))
+WORKER_AUTOHEAL_LOAD_GRACE = guard_env.read_int("HSCC_WORKER_AUTOHEAL_LOAD_GRACE", 1200)
 
 # In-memory per-unit debounce/cooldown bookkeeping (reset on daemon start, so a
 # restart begins clean). Keyed by (node, port) — the unit identity.
@@ -271,8 +269,7 @@ _drift_last_scoped_repair = {}
 # recovered unit gets a fresh budget. In-memory like _drift_last_scoped_repair
 # above, on the same documented purpose: a daemon restart may re-attempt;
 # it may not keep hammering inside one daemon's life without tripping.
-DRIFT_REPAIR_MAX_NEVER_SERVED = int(
-    os.environ.get("HSCC_DRIFT_REPAIR_MAX_NEVER_SERVED", "3"))
+DRIFT_REPAIR_MAX_NEVER_SERVED = guard_env.read_int("HSCC_DRIFT_REPAIR_MAX_NEVER_SERVED", 3)
 _drift_repair_never_served = {}    # (node, port) -> consecutive never-served recreates
 _drift_repair_cap_alerted = set()  # keys already alerted at the cap (latch, like heal_breaker)
 
@@ -313,7 +310,7 @@ _WORKER_CONTAINER_STATE_FILE = os.path.expanduser(
 # 10 s/host is ~8x the measured healthy per-host cost and equals sparkrun's own
 # SSH `ConnectTimeout` (`orchestration/ssh.py:494`) — a host that cannot connect
 # inside 10 s is unreachable, not slow.
-SPARKRUN_SWEEP_HOST_TIMEOUT = int(os.environ.get("HSCC_SPARKRUN_SWEEP_HOST_TIMEOUT", "10"))
+SPARKRUN_SWEEP_HOST_TIMEOUT = guard_env.read_int("HSCC_SPARKRUN_SWEEP_HOST_TIMEOUT", 10)
 #: Sweep's own worst case: the two host-scope executor rounds run sequentially.
 SPARKRUN_SWEEP_ROUNDS = 2
 SPARKRUN_SWEEP_WORST_CASE = SPARKRUN_SWEEP_ROUNDS * SPARKRUN_SWEEP_HOST_TIMEOUT
@@ -321,7 +318,7 @@ SPARKRUN_SWEEP_WORST_CASE = SPARKRUN_SWEEP_ROUNDS * SPARKRUN_SWEEP_HOST_TIMEOUT
 #: Must stay above SPARKRUN_SWEEP_WORST_CASE + interpreter/import start-up;
 #: tests/test_sparkrun_resolution.py::TestSweepBudgetAlignment pins the
 #: arithmetic so the two cannot drift apart again.
-SPARKRUN_STATUS_TIMEOUT = int(os.environ.get("HSCC_SPARKRUN_STATUS_TIMEOUT", "40"))
+SPARKRUN_STATUS_TIMEOUT = guard_env.read_int("HSCC_SPARKRUN_STATUS_TIMEOUT", 40)
 
 # ── Last-known-good fleet visibility (t_84381a8b, audit §c8-2) ─────────────
 # The pre-fix rule was "no snapshot read ⇒ the fleet is LOST", evaluated on the
@@ -352,14 +349,13 @@ FLEET_LAST_SEEN_FILE = os.path.expanduser("~/.hscc/fleet_last_seen.json")
 #: own 4 m 10 s window still reads as `stale (last good 4 m 10 s ago)` rather
 #: than loss, short enough that an operator gets a hard alarm inside five
 #: minutes of real blindness.
-FLEET_STALE_LOST_AFTER_S = float(os.environ.get("HSCC_FLEET_STALE_LOST_AFTER_S", "300"))
+FLEET_STALE_LOST_AFTER_S = guard_env.read_float("HSCC_FLEET_STALE_LOST_AFTER_S", 300.0)
 #: Consecutive failed sweeps that assert loss regardless of snapshot age. The
 #: age rule needs a snapshot; this one is the floor for the case where the file
 #: exists but the sweep has kept failing across the whole grace window. 3 ticks
 #: = ~3 minutes of a 60 s cadence: a single slow-node blip (the 2026-10-30 case:
 #: one node answering at 20 s) can never reach it.
-FLEET_LOST_AFTER_CONSECUTIVE_FAILURES = int(
-    os.environ.get("HSCC_FLEET_LOST_AFTER_CONSECUTIVE_FAILURES", "3"))
+FLEET_LOST_AFTER_CONSECUTIVE_FAILURES = guard_env.read_int("HSCC_FLEET_LOST_AFTER_CONSECUTIVE_FAILURES", 3)
 #: A snapshot stamped in the FUTURE (bad clock, clock jump, hand-edited file)
 #: is not evidence of anything. Beyond this tolerance it reads as no snapshot.
 _FLEET_STALE_CLOCK_TOLERANCE_S = 60.0
@@ -1422,7 +1418,7 @@ def check_gateway():
     return ok
 
 
-PROXY_PORT = int(os.environ.get("HSCC_PROXY_PORT", "4000"))
+PROXY_PORT = guard_env.read_int("HSCC_PROXY_PORT", 4000)
 
 # ── recorded proxy launch argv (t_e2f9a9ad, incident 2026-11-27) ────────────
 #
@@ -1594,8 +1590,7 @@ def _proxy_models_healthy(probe, expected_aliases):
 # remediation is the pre-existing cooldown / heal-lease / F5-breaker / streak
 # machinery below `check_proxy`. No restart path lives here.
 
-PROXY_COMPLETION_PROBE_TIMEOUT = float(
-    os.environ.get("HSCC_PROXY_COMPLETION_PROBE_TIMEOUT", "10"))
+PROXY_COMPLETION_PROBE_TIMEOUT = guard_env.read_float("HSCC_PROXY_COMPLETION_PROBE_TIMEOUT", 10.0)
 #: errno values meaning "connection DENIED while the host is reachable" —
 #: the TCC shape (t_f92fc770). macOS spells EHOSTUNREACH 65, EHOSTDOWN 64,
 #: ENETUNREACH 51; Linux spells the same conditions 113/112/101.
@@ -1800,8 +1795,7 @@ def _proxy_completion_healthy(probe):
 # verdict block: an in-memory counter resets on daemon restart, and the
 # outage a streak counter exists to catch is precisely the one that
 # outlives restarts.
-PROXY_COMPLETION_HUNG_STREAK = int(
-    os.environ.get("HSCC_PROXY_COMPLETION_HUNG_STREAK", "3"))
+PROXY_COMPLETION_HUNG_STREAK = guard_env.read_int("HSCC_PROXY_COMPLETION_HUNG_STREAK", 3)
 #: Key inside the proxy stream state file holding the consecutive-timeout
 #: count. 0/absent reads as "no streak"; every proxy-state write must
 #: carry it (:func:`_proxy_completion_streak_carry`), because `write_state`
@@ -1880,8 +1874,7 @@ PROXY_SLOW_UNDER_LOAD_ALARM = "proxy SLOW-under-load"
 #: outlives daemon restarts, and a restart must not re-shout the episode.
 PROXY_SLOW_LOAD_STATE_KEY = "slow_under_load"
 #: Per-node budget for the /metrics read, at CALL time so rigs zero it.
-PROXY_SLOW_LOAD_METRICS_TIMEOUT = float(
-    os.environ.get("HSCC_PROXY_SLOW_LOAD_METRICS_TIMEOUT", "2"))
+PROXY_SLOW_LOAD_METRICS_TIMEOUT = guard_env.read_float("HSCC_PROXY_SLOW_LOAD_METRICS_TIMEOUT", 2.0)
 
 
 def _proxy_node_load_signals(serving_data):
@@ -2007,19 +2000,17 @@ PROXY_TCC_LOG_SIGNATURES = ("[Errno 65]", "No route to host")
 #: as a live condition. The log grows with every failed call, so a proxy
 #: under an active blackout re-stamps it constantly; a signature in a log
 #: untouched for > this window is a resolved incident and must not alarm.
-PROXY_TCC_LOG_WINDOW_S = float(os.environ.get("HSCC_PROXY_TCC_LOG_WINDOW_S",
-                                              "600"))
+PROXY_TCC_LOG_WINDOW_S = guard_env.read_float("HSCC_PROXY_TCC_LOG_WINDOW_S", 600.0)
 #: Ceiling on how much of the live log a tick reads. The scan is a substring
 #: check over the TAIL — the outage is currently happening or it is not.
-PROXY_TCC_TAIL_BYTES = int(os.environ.get("HSCC_PROXY_TCC_TAIL_BYTES",
-                                          str(256 * 1024)))
+PROXY_TCC_TAIL_BYTES = guard_env.read_int(
+    "HSCC_PROXY_TCC_TAIL_BYTES", 256 * 1024)
 #: Budget for the post-relaunch completion verification. A cold
 #: litellm-through-uvx bind measures 40-60 s on this fleet
 #: (PROXY_REPLAY_BIND_WAIT_S precedent), and the first completion also rides
 #: a vLLM route — 120 s is the same generous envelope, and it only elapses
 #: on a relaunch this check itself just issued.
-PROXY_TCC_VERIFY_WAIT_S = float(os.environ.get("HSCC_PROXY_TCC_VERIFY_WAIT_S",
-                                               "120"))
+PROXY_TCC_VERIFY_WAIT_S = guard_env.read_float("HSCC_PROXY_TCC_VERIFY_WAIT_S", 120.0)
 PROXY_TCC_VERIFY_POLL_S = 2.0
 
 
@@ -2438,7 +2429,7 @@ def _proxy_start_hosts(relaunch_hosts, pause_directory=None):
     return kept
 
 
-PROXY_RELAUNCH_COOLDOWN_S = int(os.environ.get("HSCC_PROXY_RELAUNCH_COOLDOWN_S", "300"))
+PROXY_RELAUNCH_COOLDOWN_S = guard_env.read_int("HSCC_PROXY_RELAUNCH_COOLDOWN_S", 300)
 
 
 def _proxy_relaunch_stamp():
@@ -2466,18 +2457,15 @@ def _proxy_relaunch_stamp():
 # clears the hollow PID. 3 sits above a one-off transient (one refused tick heals
 # by itself on the next cooldown window) and well below the incident's ~15 min
 # of silent no-ops.
-PROXY_RELAUNCH_MAX_CONSECUTIVE = int(
-    os.environ.get("HSCC_PROXY_RELAUNCH_MAX_CONSECUTIVE", "3"))
-PROXY_STALL_NOTIFY_COOLDOWN_S = float(
-    os.environ.get("HSCC_PROXY_STALL_NOTIFY_COOLDOWN_S", "1800"))
+PROXY_RELAUNCH_MAX_CONSECUTIVE = guard_env.read_int("HSCC_PROXY_RELAUNCH_MAX_CONSECUTIVE", 3)
+PROXY_STALL_NOTIFY_COOLDOWN_S = guard_env.read_float("HSCC_PROXY_STALL_NOTIFY_COOLDOWN_S", 1800.0)
 # `sparkrun proxy start` returns after sparkrun's own 2s startup grace; litellm
 # needs several more seconds to bind the port. A single owner check right after
 # start returns is therefore NOT a verdict — the 2026-10-18 01:41:42
 # "repair UNVERIFIED — port owner None" line was this race, not a dead repair.
 # Verification polls while the port is still unbound (never while a disagreeing
 # owner is already visible — that is an immediate verdict).
-PROXY_REPAIR_VERIFY_WAIT_S = float(
-    os.environ.get("HSCC_PROXY_REPAIR_VERIFY_WAIT_S", "20"))
+PROXY_REPAIR_VERIFY_WAIT_S = guard_env.read_float("HSCC_PROXY_REPAIR_VERIFY_WAIT_S", 20.0)
 # THE REPLAY'S BIND WINDOW IS THE FLEET-MEASURED START TIME, NOT THE CLI'S
 # RETURN (t_352abf50). The detached replay waits for the PORT, and a
 # `sparkrun proxy start` legitimately needs ~40-60 s on this fleet before
@@ -2489,8 +2477,7 @@ PROXY_REPAIR_VERIFY_WAIT_S = float(
 # over the measured 40-60 s start; a replay is judged ONLY at this deadline
 # — a replay whose proxy binds at any point before it resolves as success
 # with no streak increment, exactly like the healthy path.
-PROXY_REPLAY_BIND_WAIT_S = float(
-    os.environ.get("HSCC_PROXY_REPLAY_BIND_WAIT_S", "120"))
+PROXY_REPLAY_BIND_WAIT_S = guard_env.read_float("HSCC_PROXY_REPLAY_BIND_WAIT_S", 120.0)
 
 
 def _proxy_relaunch_streak():
@@ -2561,8 +2548,7 @@ def _proxy_relaunch_cooldown_state():
 # down" where the next tick (a minute away) could have retried. So a failed
 # attempt that ends with NOTHING listening on the port gets this shorter window
 # and an immediate alert instead of a silent 300 s one.
-PROXY_RELAUNCH_DOWN_COOLDOWN_S = int(
-    os.environ.get("HSCC_PROXY_RELAUNCH_DOWN_COOLDOWN_S", "60"))
+PROXY_RELAUNCH_DOWN_COOLDOWN_S = guard_env.read_int("HSCC_PROXY_RELAUNCH_DOWN_COOLDOWN_S", 60)
 
 
 def _proxy_relaunch_window():
@@ -2683,8 +2669,7 @@ def _proxy_restart_in_flight(now=None):
 # ONE GREPPABLE PREFIX. Every line this emits starts `proxy verdict: `, so
 # `grep "proxy verdict:" daemon.log` is the whole timeline — transitions and
 # anchors — with no need to reason about what is missing from it.
-PROXY_VERDICT_HEARTBEAT_TICKS = int(
-    os.environ.get("HSCC_PROXY_VERDICT_HEARTBEAT_TICKS", "30"))
+PROXY_VERDICT_HEARTBEAT_TICKS = guard_env.read_int("HSCC_PROXY_VERDICT_HEARTBEAT_TICKS", 30)
 #: Key holding the last logged verdict inside the proxy stream state file —
 #: the same file and the same durability rule as `last_relaunch`,
 #: `relaunch_streak` and `stall_alerted_at` above. `write_state` REPLACES the
@@ -3605,11 +3590,9 @@ def _archive_proxy_log_before_restart(reason):
 #: Grace for the recorded PIDs to exit after `proxy stop` returns — a stop
 #: issued from a CLI process does not wait by sparkrun's own contract, so
 #: the exit is async and must be awaited, briefly.
-PROXY_STOP_VERIFY_WAIT_S = float(
-    os.environ.get("HSCC_PROXY_STOP_VERIFY_WAIT_S", "15"))
+PROXY_STOP_VERIFY_WAIT_S = guard_env.read_float("HSCC_PROXY_STOP_VERIFY_WAIT_S", 15.0)
 #: After SIGTERM, how long a recorded PID may take to die before SIGKILL.
-PROXY_STOP_KILL_WAIT_S = float(
-    os.environ.get("HSCC_PROXY_STOP_KILL_WAIT_S", "5"))
+PROXY_STOP_KILL_WAIT_S = guard_env.read_float("HSCC_PROXY_STOP_KILL_WAIT_S", 5.0)
 
 
 def _proxy_signal(pid, sig):
@@ -6328,7 +6311,7 @@ _worker_container_created_ts = _default_worker_container_created_ts
 # --------------------------------------------------------------------------
 
 _LAUNCH_STATUS_CACHE = {"at": 0.0, "status": None}
-_LAUNCH_STATUS_TTL = float(os.environ.get("HSCC_LAUNCH_GUARD_TTL_S", "20"))
+_LAUNCH_STATUS_TTL = guard_env.read_float("HSCC_LAUNCH_GUARD_TTL_S", 20.0)
 _LAUNCH_STATUS_LOCK = threading.Lock()
 
 # (host, port) -> last alert epoch. The refusal returns every heal tick; the
@@ -6336,7 +6319,7 @@ _LAUNCH_STATUS_LOCK = threading.Lock()
 # refusal itself still logs every time — the alert cooldown is on the push
 # channel only, never on the ERROR line.
 _LAUNCH_ALERT_AT = {}
-_LAUNCH_ALERT_COOLDOWN_S = float(os.environ.get("HSCC_LAUNCH_GUARD_ALERT_COOLDOWN_S", "1800"))
+_LAUNCH_ALERT_COOLDOWN_S = guard_env.read_float("HSCC_LAUNCH_GUARD_ALERT_COOLDOWN_S", 1800.0)
 
 
 def _sparkrun_cluster_status(force=False):
@@ -7520,27 +7503,26 @@ ENGINE_WEDGE_STREAM = "engine_wedge"
 # + a read of the stream). A healthy engine streams tens of tokens well under
 # this; a wedged engine stalls with zero tokens. Never alert on a single slow
 # response — the consecutive-failure threshold handles that separately.
-ENGINE_WEDGE_TIMEOUT = int(os.environ.get("HSCC_ENGINE_WEDGE_TIMEOUT", "10"))
+ENGINE_WEDGE_TIMEOUT = guard_env.read_int("HSCC_ENGINE_WEDGE_TIMEOUT", 10)
 # A unit may legitimately be mid-load (weights staging) for minutes; a loading
 # unit is NOT a wedged unit. A unit unseen before (first probe since daemon
 # start) within this many seconds of its first probe is reported "loading" and
 # is not a wedge candidate.
-ENGINE_WEDGE_LOAD_GRACE = int(os.environ.get("HSCC_ENGINE_WEDGE_LOAD_GRACE", "240"))
+ENGINE_WEDGE_LOAD_GRACE = guard_env.read_int("HSCC_ENGINE_WEDGE_LOAD_GRACE", 240)
 # Consecutive probe failures required before a unit is declared wedged.
 # Debounce so a single slow response never fires the alert.
-ENGINE_WEDGE_THRESHOLD = int(os.environ.get("HSCC_ENGINE_WEDGE_THRESHOLD", "2"))
+ENGINE_WEDGE_THRESHOLD = guard_env.read_int("HSCC_ENGINE_WEDGE_THRESHOLD", 2)
 # Tokens to request per probe ("tens of tokens" — enough to confirm the engine
 # is actually generating, not just returning the HTTP handshake). Deliberately
 # small so a healthy unit returns within the short timeout.
-ENGINE_WEDGE_MAX_TOKENS = int(os.environ.get("HSCC_ENGINE_WEDGE_MAX_TOKENS", "40"))
+ENGINE_WEDGE_MAX_TOKENS = guard_env.read_int("HSCC_ENGINE_WEDGE_MAX_TOKENS", 40)
 # Wall-clock budget for the /metrics busy-signal check (GET + parse). Must stay
 # MUCH smaller than ENGINE_WEDGE_TIMEOUT (default 10s) so a loaded unit whose
 # probe already burns the full 10s is not made worse by an additional slow
 # metrics fetch. Best-effort: if /metrics cannot answer within this window we
 # treat the signal as unavailable and fall back to the per-unit
 # throughput-derived bound (scope-2 path).
-ENGINE_WEDGE_BUSY_CHECK_TIMEOUT = int(
-    os.environ.get("HSCC_ENGINE_WEDGE_BUSY_CHECK_TIMEOUT", "2"))
+ENGINE_WEDGE_BUSY_CHECK_TIMEOUT = guard_env.read_int("HSCC_ENGINE_WEDGE_BUSY_CHECK_TIMEOUT", 2)
 # How many recent successful probe round-trips each unit retains to derive its
 # own per-unit probe bound (scope-2 fallback when no /metrics busy signal is
 # reachable). Small window: throughput varies over minutes; we only want the
@@ -7567,15 +7549,13 @@ _ENGINE_WEDGE_TIMEOUT_MULTIPLIER = 3.0
 # (and every test that drives ticks) still probes fresh; a CLI
 # `hscc check engine_wedge` run (persist_disabled) neither reads nor writes
 # the share — it probes fresh, as an explicit operator request should.
-ENGINE_WEDGE_PROBE_SHARE_TTL = int(
-    os.environ.get("HSCC_ENGINE_WEDGE_PROBE_SHARE_TTL", "20"))
+ENGINE_WEDGE_PROBE_SHARE_TTL = guard_env.read_int("HSCC_ENGINE_WEDGE_PROBE_SHARE_TTL", 20)
 # Sustained INCONCLUSIVE probes required before a unit starts accruing wedge
 # credit (see _probe_unit_generation's "closed_early" classification). Bounds
 # how long a unit that only ever closes the probe stream early can hide from
 # the wedge signal, while making isolated early-close blips — the actual
 # 2026-10-24 false-positive signature — individually harmless.
-ENGINE_WEDGE_INCONCLUSIVE_THRESHOLD = int(
-    os.environ.get("HSCC_ENGINE_WEDGE_INCONCLUSIVE_THRESHOLD", "3"))
+ENGINE_WEDGE_INCONCLUSIVE_THRESHOLD = guard_env.read_int("HSCC_ENGINE_WEDGE_INCONCLUSIVE_THRESHOLD", 3)
 # Ceiling on waiting for a sibling caller's in-flight probe result before
 # deciding to probe ourselves. MUST stay strictly below ENGINE_WEDGE_TIMEOUT
 # so one tick's worst-case stall (a sibling wedged mid-probe) still fits

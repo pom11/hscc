@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import json
 import os
+from . import guard_env
 import time
 
 # t_e6ee7e60: the durable node-pause overlay. Stdlib-only and it imports nothing
@@ -94,10 +95,10 @@ HEAL_BREAKER_FILE = os.path.expanduser("~/.hscc/heal-breaker.json")
 # 6 sits above a one-time fan-out and below the incident's pace (one unit alone
 # crash-looping hits 6 in ~15 min at the 180s relaunch cooldown, and the log
 # shows one node taking dozens of actions in 35 minutes).
-HEAL_BREAKER_MAX = int(os.environ.get("HSCC_HEAL_BREAKER_MAX", "6"))
+HEAL_BREAKER_MAX = guard_env.read_int("HSCC_HEAL_BREAKER_MAX", 6)
 
 # Rolling window for counting actions.
-HEAL_BREAKER_WINDOW_S = float(os.environ.get("HSCC_HEAL_BREAKER_WINDOW_S", "900"))
+HEAL_BREAKER_WINDOW_S = guard_env.read_float("HSCC_HEAL_BREAKER_WINDOW_S", 900.0)
 
 # There is deliberately NO HSCC_HEAL_BREAKER_SUSPEND_S knob (finding 7, card
 # t_ed79b832). One used to live here and moved ONLY the reported
@@ -111,8 +112,7 @@ HEAL_BREAKER_WINDOW_S = float(os.environ.get("HSCC_HEAL_BREAKER_WINDOW_S", "900"
 # from the same arithmetic the decisions use, so the printout cannot lie.
 
 # Repeat-suppression for the operator alert (see module docstring).
-HEAL_BREAKER_NOTIFY_COOLDOWN_S = float(
-    os.environ.get("HSCC_HEAL_BREAKER_NOTIFY_COOLDOWN_S", "1800"))
+HEAL_BREAKER_NOTIFY_COOLDOWN_S = guard_env.read_float("HSCC_HEAL_BREAKER_NOTIFY_COOLDOWN_S", 1800.0)
 
 
 def _now():

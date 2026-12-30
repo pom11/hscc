@@ -159,9 +159,30 @@ STARTUP_RESERVE = 40       # what must fit BEFORE the first probe: interpreter
                            # cli_theme), api_base()'s `hscc api status` fallback
                            # (itself capped at 30 s), the Swift parse, printing
                            # the report.
-SWEEP_BUDGET = int(os.environ.get(  # probes only; env knob per the
-    "HSCC_SWEEP_BUDGET_SECONDS",   # HSCC_NAS_PROBE_TIMEOUT precedent
-    PARENT_BUDGET - STARTUP_RESERVE))
+try:  # standalone-script law (test_api_route_sweep_standalone.py): this
+    # file must survive `python3 <path>/api_route_sweep.py`, and it runs
+    # WITHOUT a package context — but the _PKG_ROOT insert above makes
+    # `hscc_daemon` importable, and guard_env is stdlib-only, so the same
+    # absolute-import shape as the cli_theme block above works here.
+    from hscc_daemon import guard_env
+except ImportError:  # pragma: no cover - only if the insert above failed
+    guard_env = None
+
+
+def _sweep_budget(default):
+    """SWEEP_BUDGET with the finding-8 law: a bad value keeps the default.
+
+    With guard_env unavailable there is no validated reader to fall back on,
+    and the old bare int() here would CRASH a standalone sweep on a typo —
+    keep the default instead, unlogged, which is strictly kinder than a
+    traceback on a probe tool.
+    """
+    if guard_env is None:  # pragma: no cover - defensive, see import above
+        return default
+    return guard_env.read_int("HSCC_SWEEP_BUDGET_SECONDS", default)
+
+
+SWEEP_BUDGET = _sweep_budget(PARENT_BUDGET - STARTUP_RESERVE)
 
 # A probe with less than this left cannot produce anything but a timeout, so it
 # is not started: the gap is named instead. Keeps `-m 0` (curl: no limit at all)

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+from . import guard_env
 import re
 import subprocess
 import threading
@@ -34,7 +35,7 @@ from rich.text import Text
 
 from hscc_daemon.cli_theme import esc
 
-PROXY_PORT = int(os.environ.get("HSCC_PROXY_PORT", "4000"))
+PROXY_PORT = guard_env.read_int("HSCC_PROXY_PORT", 4000)
 DEFAULT_INTERVAL = 2
 BACKENDS_REFRESH_S = 30  # the router changes rarely; don't ask it every tick
 

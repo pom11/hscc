@@ -69,6 +69,7 @@ happens in this module's test suite.
 
 import json
 import os
+from . import guard_env
 import re
 import time
 
@@ -80,20 +81,17 @@ STREAM = "stream_silence"
 # N: age of the last COMPLETED model call that counts as starvation while the
 # heartbeat is fresh. 600 s is the card's default; the 2026-11-05 incident
 # report (docs/audits/) may tune it when it lands. Env-injectable for ops.
-SILENCE_THRESHOLD_S = float(
-    os.environ.get("HSCC_STREAM_SILENCE_THRESHOLD_S", "600"))
+SILENCE_THRESHOLD_S = guard_env.read_float("HSCC_STREAM_SILENCE_THRESHOLD_S", 600.0)
 
 # A heartbeat older than this is the dead-pane/dispatcher case, covered by
 # orch_waker; suppress here rather than double-report. Kept equal to N: a
 # process whose own heartbeat has not advanced for as long as the starvation
 # threshold is not "alive but starved".
-HEARTBEAT_FRESH_S = float(
-    os.environ.get("HSCC_STREAM_SILENCE_HEARTBEAT_FRESH_S", "600"))
+HEARTBEAT_FRESH_S = guard_env.read_float("HSCC_STREAM_SILENCE_HEARTBEAT_FRESH_S", 600.0)
 
 # One operator notify per session per window; persisted in stream state (the
 # proxy-stall / cooldowns precedent) so a daemon restart does not re-page.
-NOTIFY_COOLDOWN_S = float(
-    os.environ.get("HSCC_STREAM_SILENCE_NOTIFY_COOLDOWN_S", "1800"))
+NOTIFY_COOLDOWN_S = guard_env.read_float("HSCC_STREAM_SILENCE_NOTIFY_COOLDOWN_S", 1800.0)
 
 # Bounded tail read: agent.log can be large; only the newest completion marker
 # matters and the daemon must never burn a tick scanning a multi-GB log.
@@ -101,8 +99,7 @@ LOG_TAIL_BYTES = 256 * 1024
 
 # A worker session id embeds its spawn local time (YYYYMMDD_HHMMSS_suffix).
 # Match that against the card run's started_at the way card-stats.py does.
-SESSION_MATCH_SLACK_S = float(
-    os.environ.get("HSCC_STREAM_SILENCE_SESSION_MATCH_S", "180"))
+SESSION_MATCH_SLACK_S = guard_env.read_float("HSCC_STREAM_SILENCE_SESSION_MATCH_S", 180.0)
 
 # A completion line (incident evidence: `latency=...`) at the start of a log
 # record. Timestamps seen in hermes logs are ISO-ish, local time, optionally

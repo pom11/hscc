@@ -78,6 +78,7 @@ log. Kill switches: ``HSCC_MERGED_PR_RESOLVE=off`` disables the pass entirely,
 
 import json
 import os
+from . import guard_env
 import time
 
 from . import autodown
@@ -98,23 +99,20 @@ from .merge_queue import PR_URL_RE
 #: (``_RESPAWN_GUARD_PR_WINDOW`` = 86400 s): the guard re-asserts itself every
 #: tick while a citing comment is inside that window, so an event older than the
 #: window means the dispatcher is no longer holding this card.
-HOLD_WINDOW_SECONDS = int(
-    os.environ.get("HSCC_MERGED_PR_HOLD_WINDOW_SECONDS", "86400"))
+HOLD_WINDOW_SECONDS = guard_env.read_int("HSCC_MERGED_PR_HOLD_WINDOW_SECONDS", 86400)
 
 #: Minimum seconds between operator notifications for the SAME card (the pass
 #: ticks every dispatcher-wedge interval; a card we keep declining to guess
 #: about must not ping every minute).
-NOTIFY_COOLDOWN_SECONDS = int(
-    os.environ.get("HSCC_MERGED_PR_NOTIFY_SECONDS", "3600"))
+NOTIFY_COOLDOWN_SECONDS = guard_env.read_int("HSCC_MERGED_PR_NOTIFY_SECONDS", 3600)
 
 #: Consecutive failed actions tolerated for one card before this process stops
 #: trying it. In-memory on purpose — same lifetime as the wedge's streak
 #: counters: a daemon restart is allowed one more honest try.
-MAX_ATTEMPTS_PER_CARD = int(
-    os.environ.get("HSCC_MERGED_PR_MAX_ATTEMPTS", "3"))
+MAX_ATTEMPTS_PER_CARD = guard_env.read_int("HSCC_MERGED_PR_MAX_ATTEMPTS", 3)
 
 #: Seconds allowed for one ``gh pr view``.
-GH_TIMEOUT_SECONDS = int(os.environ.get("HSCC_MERGED_PR_GH_TIMEOUT", "20"))
+GH_TIMEOUT_SECONDS = guard_env.read_int("HSCC_MERGED_PR_GH_TIMEOUT", 20)
 
 #: What we ask GitHub for. ``state``/``mergedAt``/``mergeCommit`` answer "is it
 #: merged and what is the covering sha"; ``headRefName``/``title``/``body`` are
