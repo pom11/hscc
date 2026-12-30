@@ -48,6 +48,7 @@ Every external touch is an injectable seam (pipeline_watchdog's
 """
 
 import os
+from . import guard_env
 import time
 
 from .daemon_ops import log
@@ -58,19 +59,17 @@ STREAM = "proxy_stall"
 # Sustained all-true window required before a stall is CONFIRMED. 120 s at the
 # stream's 30 s cadence = 4 consecutive qualifying ticks minimum (a single
 # idle snapshot while a long request finishes is NOT a stall).
-STALL_SUSTAIN_S = float(os.environ.get("HSCC_PROXY_STALL_SUSTAIN_S", "120"))
+STALL_SUSTAIN_S = guard_env.read_float("HSCC_PROXY_STALL_SUSTAIN_S", 120.0)
 # Rate limit: one remediation restart per window. Persisted (see
 # _restart_times) — a daemon restart must NOT reset it, or a crash-looping
 # proxy gets bounce-killed every daemon boot.
-STALL_RESTART_COOLDOWN_S = float(os.environ.get(
-    "HSCC_PROXY_STALL_RESTART_COOLDOWN_S", "600"))
+STALL_RESTART_COOLDOWN_S = guard_env.read_float("HSCC_PROXY_STALL_RESTART_COOLDOWN_S", 600.0)
 # Per-node /metrics GET budget. Same order as ENGINE_WEDGE_BUSY_CHECK_TIMEOUT:
 # a dead node must burn at most this, not the whole tick.
-NODE_METRICS_TIMEOUT = float(os.environ.get(
-    "HSCC_PROXY_STALL_METRICS_TIMEOUT", "3"))
+NODE_METRICS_TIMEOUT = guard_env.read_float("HSCC_PROXY_STALL_METRICS_TIMEOUT", 3.0)
 # Budget for the held-stream probe THROUGH the proxy (5 tokens) and for the
 # single post-restart re-probe.
-PROBE_TIMEOUT = float(os.environ.get("HSCC_PROXY_STALL_PROBE_TIMEOUT", "10"))
+PROBE_TIMEOUT = guard_env.read_float("HSCC_PROXY_STALL_PROBE_TIMEOUT", 10.0)
 PROBE_MAX_TOKENS = 5
 # Budget for the local lsof socket query.
 SOCKET_QUERY_TIMEOUT = 5

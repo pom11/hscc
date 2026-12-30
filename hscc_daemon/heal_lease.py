@@ -47,6 +47,7 @@ import errno
 import json
 import logging
 import os
+from . import guard_env
 import socket
 import time
 
@@ -63,7 +64,7 @@ HEAL_LEASE_FILE = os.path.expanduser("~/.hscc/heal-lease.json")
 # four units is slower still. The window is generous on purpose: the cost of
 # expiring early is back to two repairs at once (the incident), the cost of
 # expiring late is one skipped 60s tick.
-HEAL_LEASE_TTL_S = float(os.environ.get("HSCC_HEAL_LEASE_TTL_S", "600"))
+HEAL_LEASE_TTL_S = guard_env.read_float("HSCC_HEAL_LEASE_TTL_S", 600.0)
 
 
 def _now():

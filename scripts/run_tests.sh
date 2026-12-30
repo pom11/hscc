@@ -618,6 +618,15 @@ _leg_tmp_cleanup() {
 # what a dying shell still has to be able to call (t_b94a2b39's rule above).
 # shellcheck source=leg_kill.sh
 . "$ROOT/scripts/leg_kill.sh"
+# Lifecycle publication (t_2ae3ae18): the runner publishes its pid +
+# lstart and the live-leg wrappers to the file GATE_LIFECYCLE_FILE names —
+# set only when the QUEUE starts a gate (merge_queue.py's
+# gate_lifecycle_file), so an ordinary local run stays silent. Sourced
+# next to leg_kill.sh because both answer the same question — which pids
+# are ours — from opposite sides: leg_kill.sh decides what WE may signal;
+# this file tells everyone else whom they must not.
+# shellcheck source=gate_lifecycle.sh
+. "$ROOT/scripts/gate_lifecycle.sh"
 _on_fatal_signal() {
   # $1 = signal NAME, $2 = the code to fall back on.
   #
@@ -626,9 +635,29 @@ _on_fatal_signal() {
   # So the handler does both, then RE-RAISES with the default disposition — the
   # exit code a shell reads in `$?` stays exactly `128+N`, which is what the
   # dispatcher and the queue already parse (rc=143 being explainable is a
-  # standing contract, t_6bb29d46). SIGPIPE is deliberately NOT routed here: it
-  # measured never to leak the dir, and trapping it in a 967-line script that
-  # pipes through `head`/`tr` changes error paths this card has no evidence for.
+  # standing contract, t_6bb29d46).
+  #
+  # Why SIGPIPE IS routed here (t_5db4cbba, which decided this with measurement
+  # rather than by leaving it out — docs/audits/sigpipe-orphan-legs_t_5db4cbba.md,
+  # reversing the t_b94a2b39 ruling that stood on this line): the fear was that a
+  # `trap … PIPE` turns a BENIGN early-closing consumer into a teardown. Measured
+  # against the shipped bash 3.2.57, the benign case does not exist:
+  # `bash scripts/run_tests.sh | head -c 200` already kills the pack today, with
+  # rc 141, BEFORE any leg launches. The trap cannot make that worse — it only
+  # adds the reap and the dir removal the pack was already owed. And the pipes
+  # that are actually IN this script are all command substitutions with an
+  # EXTERNAL writer — at port time four `$(ps … | tr …)` and one
+  # `$(ls … | wc -l | tr -d ' ')` — where the consumer reads to EOF: the writer
+  # is the external command, so a closed reader kills the child and not the
+  # shell. Trapped and untrapped, those sites are rc 0 and unchanged (t_5db4cbba
+  # measured the three sites of its base; the same class re-measured at five).
+  # The one thing the trap does change is the thing this handler is for: an
+  # external `kill -PIPE` stopped orphaning both legs in flight (2.0 mean
+  # measured before, 0.0 after).
+  #
+  # The handler's OWN banner writes into the very pipe that may have closed, and
+  # that is measured safe too (same arm): bash reports `echo: write error: Broken
+  # pipe` on stderr and keeps going, so the reap and the cleanup still run.
   local _sig="$1" _fallback="$2"
   echo
   echo "!! run_tests.sh RECEIVED SIG${_sig} at $(date '+%Y-%m-%d %H:%M:%S') — elapsed ${SECONDS}s, during suite: ${CURRENT_SUITE:-unknown}"
@@ -648,8 +677,9 @@ on_sigterm() {
   echo "!! run_tests.sh RECEIVED SIGTERM at $(date '+%Y-%m-%d %H:%M:%S') — elapsed ${SECONDS}s, during suite: $CURRENT_SUITE"
   echo "   pid=$$ ppid=$PPID; parent: $(ps -o pid=,ppid=,command= -p "$PPID" 2>/dev/null | tr -s ' ')"
   echo "   This is an EXTERNAL KILL (shell rc=143), NOT a test failure."
-  echo "   Prime suspect: an agent command 'pkill -f run_tests.sh' or a process.kill of"
-  echo "   this suite's process — check the issuing session's transcript before believing"
+  echo "   Prime suspect: an agent's name-pattern kill sweep aimed at a suite like"
+  echo "   this one, or a process.kill of this suite's process — check the issuing"
+  echo "   session's transcript before believing"
   echo "   any 'reaper' theory (docs/audits/rc143-suite-reaper-t_6bb29d46.md)."
   # With a bounded pack (t_6c2123f9) a kill that only stops the shell leaves the
   # legs in flight: they would keep burning CPU on a host running the fleet
@@ -680,6 +710,15 @@ trap on_sigterm TERM
 # orphaned both legs in flight, because only on_sigterm reaped them.
 trap '_on_fatal_signal HUP 129' HUP
 trap '_on_fatal_signal QUIT 131' QUIT
+# t_5db4cbba: the third member of that family, decided by measurement rather than
+# by leaving it out. `kill -PIPE` orphaned both legs in flight (2.0 mean, 3/3
+# trials) and an early-closing reader — the ordinary `run_tests.sh | head` —
+# orphaned one (1.0 mean, 3/3) while the runner was still mid-pack. Both kept
+# their `128+N` code here: the handler re-raises, so a dispatcher and the queue
+# read 141 exactly as before. Full evidence, including the enumeration of every
+# pipe site in this script, is in
+# docs/audits/sigpipe-orphan-legs_t_5db4cbba.md.
+trap '_on_fatal_signal PIPE 141' PIPE
 
 # ━━━ no worker/dispatcher Kanban pin may reach a leg (t_7e143e04) ━──────────
 # Every leg runs with the vars in SUITE_ENV_UNSET REMOVED from its environment.
@@ -1032,11 +1071,16 @@ fi
 
 rc=0
 declare -a summary
+_gate_lifecycle_write runner-start ""
 
 if [ "$PARALLEL_MODE" -eq 0 ]; then
 for d in "${LEGS[@]}"; do
   CURRENT_SUITE="$d"
   echo "━━━ $d ━━━"
+  # Serial legs run pytest in THIS pid's group, so the wrapper published is
+  # the runner itself — gate_lifecycle.sh knows that posture means "do not
+  # resolve a sibling child and call it the leg's pytest".
+  _gate_lifecycle_write leg-start "$d=$$"
   # Run each suite OUTSIDE the delegated-child execution context so a kanban
   # dispatcher worker invoking this script gets an isolated, non-read-only
   # fixture environment. When HERMES_DELEGATED_CHILD_CONTEXT is set (it is for
@@ -1112,6 +1156,7 @@ for d in "${LEGS[@]}"; do
   fi
   code=$?
   [ -n "$HB_PID" ] && kill "$HB_PID" 2>/dev/null
+  _gate_lifecycle_write leg-end ""
   # ── the wall time of THIS leg, on its own summary row ─────────────────────
   # WHY. Until now the runner carried a per-leg clock (`LEG_T0`, started for the
   # heartbeat) and threw it away: the summary said only `✓ <leg>`, so the one
@@ -1161,12 +1206,12 @@ else
   # concatenated blocks stay ROSTER order (index order) — which is the digest
   # contract, and is why everything is keyed by index and never by a cursor into
   # a shifting list.
-  declare -a P_PID P_START P_NAME P_LOG P_T0S P_CODE P_DONE P_END
+  declare -a P_PID P_START P_NAME P_LOG P_T0S P_CODE P_DONE P_END P_ORPHAN
   P_N="${#LEGS[@]}"
   P_NEXT=0; P_HEAD=0; P_LIVE=0; P_REAPED=0
   P_T0="$(date +%s)"
   P_I=0
-  while [ "$P_I" -lt "$P_N" ]; do P_DONE[$P_I]=""; P_I=$((P_I+1)); done
+  while [ "$P_I" -lt "$P_N" ]; do P_DONE[$P_I]=""; P_ORPHAN[$P_I]=""; P_I=$((P_I+1)); done
 
   # ONE watcher for the whole run, told which legs exist by the file it re-reads
   # each tick (scripts/leg_heartbeat.sh's 5th argument). It is a child of THIS
@@ -1198,6 +1243,23 @@ else
       _j=$((_j+1))
     done
     [ -n "$CURRENT_SUITE" ] || CURRENT_SUITE="(draining)"
+  }
+
+  # The live set for the lifecycle publication (t_2ae3ae18) — same walk as
+  # _live_suite, but carrying each live leg's WRAPPER PID as `leg=pid`
+  # entries in roster order. Built through a global, never a command
+  # substitution: the arrays it reads are the pack's, and a subshell
+  # reading them is fine but a subshell is one more thing to get wrong.
+  _live_legs_string() {
+    _LIVE_STR=""
+    _ls_i="$P_HEAD"
+    while [ "$_ls_i" -lt "$P_NEXT" ]; do
+      if [ -z "${P_DONE[$_ls_i]}" ]; then
+        [ -z "$_LIVE_STR" ] || _LIVE_STR="$_LIVE_STR,"
+        _LIVE_STR="$_LIVE_STR${P_NAME[$_ls_i]}=${P_PID[$_ls_i]}"
+      fi
+      _ls_i=$((_ls_i+1))
+    done
   }
 
   # A finished child is one whose STAT starts with Z (a zombie: exited, not yet
@@ -1284,6 +1346,8 @@ else
       printf '%s\t%s\t%s\n' "$d" "$!" "${P_T0S[$P_NEXT]}" >> "$LEG_PIDFILE"
       P_NEXT=$((P_NEXT+1)); P_LIVE=$((P_LIVE+1))
       _live_suite
+      _live_legs_string
+      _gate_lifecycle_write leg-start "$_LIVE_STR"
     done
 
     _k="$P_HEAD"
@@ -1298,6 +1362,28 @@ else
         if [ -f "$LEG_TMP/$_k.rc" ]; then
           read -r rc_inner p_end < "$LEG_TMP/$_k.rc" || true
         fi
+        # ── "the harness could not run this leg" is NOT "this leg's tests failed" ──
+        # Two facts are available here and nowhere else, and together they separate
+        # the two classes: the leg's own `.rc` record (written by the wrapper at the
+        # instant pytest returned) and the leg's own log. When the record is MISSING
+        # and the log holds NOTHING, the pack has no evidence whatsoever about this
+        # leg — the wrapper died before it could record, so what follows is `wait`'s
+        # status, which is a fact about the wrapper, not about any test.
+        # WHY IT HAD TO BE SAID (t_692814f5, measured): a leg whose `> "$logf"` could
+        # not be opened died exactly this way and reported `pytest exit 1, 0s` — the
+        # byte-for-byte shape of a red test — so a roster leg silently stopped being
+        # gated for a whole release. The code `wait` leaves behind depends on HOW the
+        # record was lost (1 for a failed redirect, 137 for a SIGKILLed wrapper), so
+        # it cannot carry the class; only these two facts can.
+        # WHY THE EMPTY LOG IS LOAD-BEARING, NOT DECORATIVE: a leg that got as far as
+        # printing `FAILED path::test` and only then lost its wrapper has real evidence
+        # about a test, and must stay the ordinary red row. Claiming "harness" there
+        # would be a lie and would teach people to distrust the phrase. `-s`, not `-f`:
+        # a failed redirect leaves a zero-byte file that `-f` happily calls present.
+        # Pinned by scripts/tests/test_run_tests_leg_harness_verdict.py.
+        if [ ! -f "$LEG_TMP/$_k.rc" ] && [ ! -s "${P_LOG[$_k]}" ]; then
+          P_ORPHAN[$_k]=1
+        fi
         [ -n "$rc_inner" ] || rc_inner="$wait_rc"
         P_CODE[$_k]="$rc_inner"
         P_END[$_k]="${p_end:-$(date +%s)}"
@@ -1306,9 +1392,16 @@ else
         # LIVE, into the runner's own stream: the one line a reader of a
         # redirected log can act on while the pack is still running. Prefixed
         # `parallel:` so it can never be mistaken for an anchored digest line.
-        printf 'parallel: done leg=%s elapsed=%ss rc=%s pack=%ss\n' \
+        # `record=missing` is that line's share of the verdict above: the summary
+        # row is what the queue parses, but a human tailing a running pack has only
+        # this, and "rc=137 pack=1s" alone does not say the leg never ran.
+        _rec=""
+        [ -n "${P_ORPHAN[$_k]}" ] && _rec=" record=missing"
+        printf 'parallel: done leg=%s elapsed=%ss rc=%s pack=%ss%s\n' \
           "${P_NAME[$_k]}" "$(( ${P_END[$_k]} - ${P_T0S[$_k]} ))" \
-          "${P_CODE[$_k]}" "$(( $(date +%s) - P_T0 ))"
+          "${P_CODE[$_k]}" "$(( $(date +%s) - P_T0 ))" "$_rec"
+        _live_legs_string
+        _gate_lifecycle_write leg-end "$_LIVE_STR"
       fi
       _k=$((_k+1))
     done
@@ -1333,7 +1426,20 @@ else
     # is still a gate whose cost a reader needs to see, and the queue's digest
     # takes the row verbatim.
     LEG_SECS=$(( ${P_END[$P_I]} - ${P_T0S[$P_I]} ))
-    if [ "${P_CODE[$P_I]}" -eq 0 ]; then
+    # The harness verdict is tested BEFORE the exit-code-0 branch, on purpose: a leg
+    # that left no record must never be able to read as the `0` of a green leg, and
+    # with no record the code below is `wait`'s, which the fallback exists to catch.
+    # The row keeps the `  ✗ ` prefix (that is the anchor `merge_queue._LEG_FAILURE_RES`
+    # matches after stripping indentation), the verbatim leg NAME, and the literal
+    # `pytest exit N` token — it only ADDS a phrase inside the parenthetical, so every
+    # existing reader keeps working and the serial row stays byte-identical. The phrase
+    # is what lets .github/scripts/leg_verdict.sh route this to a hard red instead of
+    # the advisory branch: `pytest exit 1` there means "a test failed", and a leg that
+    # never ran must never be advisory.
+    if [ -n "${P_ORPHAN[$P_I]}" ]; then
+      summary+=("  ✗ ${P_NAME[$P_I]} (no leg output — harness failure, pytest exit ${P_CODE[$P_I]}, ${LEG_SECS}s)")
+      rc=1
+    elif [ "${P_CODE[$P_I]}" -eq 0 ]; then
       summary+=("  ✓ ${P_NAME[$P_I]} (${LEG_SECS}s)")
     else
       summary+=("  ✗ ${P_NAME[$P_I]} (pytest exit ${P_CODE[$P_I]}, ${LEG_SECS}s)")
@@ -1347,4 +1453,5 @@ echo
 echo "━━━ Summary ━━━"
 printf '%s\n' "${summary[@]}"
 [ $rc -eq 0 ] && echo "ALL GREEN" || echo "FAILURES ABOVE"
+_gate_lifecycle_write runner-end ""
 exit $rc

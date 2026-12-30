@@ -426,3 +426,26 @@ def test_main_fault_reason_reaches_stderr(tmp_path, monkeypatch, capsys):
     assert rc == 1
     assert "fault:" in cap.err and "not a git checkout" in cap.err
     assert json.loads(cap.out)["ok"] is False
+
+
+# ── the checkout fallback stays pinned to the shipped patch (t_4d99f345) ─────
+
+def test_carrier_0021_fallback_matches_the_shipped_patch_subject():
+    """CARRIER_0021_SUBJECT is the ONLY way an installed payload (no patches/
+    folder) can name the gate carrier, and a runtime check cannot re-derive it.
+    So the derivation is pinned HERE, against the file the repo does ship:
+    reword the 0021 Subject and this fails the suite instead of silently
+    blinding both doctor rows."""
+    hermes_set = apply_patches.SETS["hermes"]
+    carrier = sorted(hermes_set.glob("0021-*.patch"))
+    assert len(carrier) == 1, f"expected exactly one 0021 carrier, got {carrier}"
+    subject = apply_patches.patch_subject(carrier[0])
+    assert subject is not None and subject.startswith(
+        apply_patches.CARRIER_0021_SUBJECT)
+    # The fallback is a PREFIX, and it must not be so short that another
+    # carrier could satisfy it (a prefix every subject shares would turn the
+    # lock row green on any dispatch-related commit).
+    others = [apply_patches.patch_subject(p)
+              for p in sorted(hermes_set.glob("*.patch")) if p != carrier[0]]
+    assert not any((o or "").startswith(apply_patches.CARRIER_0021_SUBJECT)
+                   for o in others)

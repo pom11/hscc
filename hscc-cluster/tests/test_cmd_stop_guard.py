@@ -62,11 +62,27 @@ class TestCmdStopRefusesNonContainerArgs:
         # The refusal is a dead end no more: it names where to get a real id.
         assert "hscc cluster status" in result["usage"]
 
-    def test_real_container_id_still_stops(self, engine):
+    def test_real_container_id_still_stops(self, engine, tmp_path, monkeypatch):
         """The guard must not break the supported call — an over-tight guard
-        turns a help fix into an outage."""
-        result = engine.cmd_stop("294ec31919c6_f4de31453fdf")
+        turns a help fix into an outage.
+
+        t_90f3e980 (finding 12) moved argv[0] from the literal ``sparkrun`` to
+        the resolved CLI — the daemon's ``sparkrun_bin`` resolution the engine
+        now shares, honouring ``HSCC_SPARKRUN_BIN``. The pin therefore names a
+        hermetic fake override: the stop argv is exactly [override, stop, id],
+        never a PATH-guessed name.
+        """
+        fake = tmp_path / "sparkrun"
+        fake.write_text("#!/bin/sh\nexit 0\n")
+        fake.chmod(0o755)
+        monkeypatch.setenv("HSCC_SPARKRUN_BIN", str(fake))
+        from hscc_daemon import sparkrun_bin
+        sparkrun_bin.reset_cache()
+        try:
+            result = engine.cmd_stop("294ec31919c6_f4de31453fdf")
+        finally:
+            sparkrun_bin.reset_cache()
         assert len(self.shell_calls) == 1, self.shell_calls
         argv = self.shell_calls[0][0][0]
-        assert argv == ["sparkrun", "stop", "294ec31919c6_f4de31453fdf"]
+        assert argv == [str(fake), "stop", "294ec31919c6_f4de31453fdf"]
         assert result.get("success") is True

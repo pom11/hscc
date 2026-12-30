@@ -213,7 +213,7 @@ def main():
     lines += [
         "",
         "### Cluster verification checklist",
-        "- [ ] Upgrade the runtime "
+        "- [ ] By a person, in a maintenance window: upgrade the runtime "
         "(`hermes update` / rebase-bump sparkrun) with a recovery point",
     ]
     # sparkrun bumps carry the fork-branch rule (see _fork_rule_lines): the

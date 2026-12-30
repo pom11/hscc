@@ -24,6 +24,7 @@ Build the lint-cards command.
 One command: `flightdeck lint-cards [board]` in flightdeck/commands/lint.py.
 
 - VERIFY: run `pytest -q` against the suite in core/lint.py.
+- README: none, internal rule.
 - ACCEPTANCE: lint-card flags each missing element independently; a good
   card passes; it never mutates a card.
 """
@@ -66,6 +67,7 @@ def test_missing_verify_flagged_alone():
     Do the thing.
 
     - ACCEPTANCE: it works.
+    - README: none, internal.
     """
     issues = lint.lint_card(card(body=body))
     assert issues == ["missing VERIFY: line"]
@@ -76,6 +78,7 @@ def test_missing_acceptance_flagged_alone():
     Do the thing.
 
     - VERIFY: python -m pytest -q.
+    - README: none, internal.
     """
     issues = lint.lint_card(card(body=body))
     assert issues == ["missing acceptance criterion"]
@@ -84,7 +87,14 @@ def test_missing_acceptance_flagged_alone():
 def test_missing_both_flagged_together():
     body = "Just go and do it."
     issues = lint.lint_card(card(body=body))
-    assert issues == ["missing VERIFY: line", "missing acceptance criterion"]
+    assert issues == ["missing VERIFY: line", "missing acceptance criterion",
+                      "missing README: line (what changes there, or none and why)"]
+
+
+def test_the_readme_line_must_say_something():
+    base = "- VERIFY: pytest.\n- ACCEPT: it works.\n"
+    assert lint.lint_card(card(body=base + "README:\n")) != []
+    assert lint.lint_card(card(body=base + "README: new `--all` flag\n")) == []
 
 
 # --------------------------------------------------------------------------- #
@@ -93,12 +103,12 @@ def test_missing_both_flagged_together():
 
 
 def test_acceptance_accept_marker_counts():
-    body = "- VERIFY: run suite.\n- ACCEPT: behaviour is correct."
+    body = "- VERIFY: run suite.\n- README: none, internal.\n- ACCEPT: behaviour is correct."
     assert lint.lint_card(card(body=body)) == []
 
 
 def test_acceptance_tests_section_counts():
-    body = "- VERIFY: run suite.\n- TESTS: a good card passes; report-only."
+    body = "- VERIFY: run suite.\n- README: none, internal.\n- TESTS: a good card passes; report-only."
     assert lint.lint_card(card(body=body)) == []
 
 
@@ -108,7 +118,7 @@ def test_acceptance_tests_section_counts():
 
 
 def test_concrete_refs_required_for_large_referenced_module():
-    body = "- VERIFY: pytest.\n- ACCEPTANCE: it works.\n" \
+    body = "- VERIFY: pytest.\n- README: none, internal.\n- ACCEPTANCE: it works.\n" \
            "Touches flightdeck/core/kanban.py heavily."
     counts = {"flightdeck/core/kanban.py": 600}
     issues = lint.lint_card(card(body=body), module_line_counts=counts)
@@ -116,14 +126,14 @@ def test_concrete_refs_required_for_large_referenced_module():
 
 
 def test_concrete_refs_satisfy_large_module_requirement():
-    body = ("- VERIFY: pytest.\n- ACCEPTANCE: it works.\n"
+    body = ("- VERIFY: pytest.\n- README: none, internal.\n- ACCEPTANCE: it works.\n"
             "Touches flightdeck/core/kanban.py:205 and kanban.py:classify.")
     counts = {"flightdeck/core/kanban.py": 600}
     assert lint.lint_card(card(body=body), module_line_counts=counts) == []
 
 
 def test_small_module_does_not_require_concrete_refs():
-    body = "- VERIFY: pytest.\n- ACCEPTANCE: it works.\n" \
+    body = "- VERIFY: pytest.\n- README: none, internal.\n- ACCEPTANCE: it works.\n" \
            "Touches a small module flightdeck/commands/topics.py."
     counts = {"flightdeck/commands/topics.py": 10}
     assert lint.lint_card(card(body=body), module_line_counts=counts) == []
@@ -132,7 +142,7 @@ def test_small_module_does_not_require_concrete_refs():
 def test_unverified_module_size_not_flagged_large():
     """A referenced module with no known line count is NOT flagged — we never
     call a module large without verifying its size."""
-    body = "- VERIFY: pytest.\n- ACCEPTANCE: it works.\n" \
+    body = "- VERIFY: pytest.\n- README: none, internal.\n- ACCEPTANCE: it works.\n" \
            "Touches flightdeck/core/mystery.py."
     issues = lint.lint_card(card(body=body), module_line_counts={})
     assert issues == []
@@ -140,7 +150,7 @@ def test_unverified_module_size_not_flagged_large():
 
 
 def test_threshold_is_injectable():
-    body = ("- VERIFY: pytest.\n- ACCEPTANCE: it works.\n"
+    body = ("- VERIFY: pytest.\n- README: none, internal.\n- ACCEPTANCE: it works.\n"
             "Touches flightdeck/core/small.py.")
     counts = {"flightdeck/core/small.py": 200}
     # Under the default 500 threshold -> no requirement.
@@ -207,7 +217,7 @@ def test_cmd_lint_failure_exits_zero(capsys):
 
 def test_cmd_lint_uses_injected_line_counts(capsys):
     """A card referencing a large module flags without any filesystem access."""
-    body = ("- VERIFY: pytest.\n- ACCEPTANCE: works.\n"
+    body = ("- VERIFY: pytest.\n- README: none, internal.\n- ACCEPTANCE: works.\n"
             "Touches flightdeck/core/kanban.py.")
     counts = {"flightdeck/core/kanban.py": 600}
     rc = lint_cmd.cmd_lint(

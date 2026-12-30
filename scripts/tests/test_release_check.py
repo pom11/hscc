@@ -109,3 +109,164 @@ def test_ctx_refuses_a_prior2_equal_to_current(tmp_path):
     ctx = _ctx(tmp_path, prior2_tag="v2.23.0")
     with pytest.raises(RuntimeError, match="equals the current tag"):
         ctx.tag("prior2")
+
+
+# ── the run's own folder: gone after green, kept otherwise ──────────────────
+
+def _main_with_rows(monkeypatch, tmp_path, verdicts, *extra):
+    def row(verdict):
+        def fn(ctx):
+            (ctx.workdir / "sandbox").mkdir(exist_ok=True)
+            return verdict, ["ran"]
+        fn.name = "fake"
+        return fn
+    monkeypatch.setattr(release_check, "ROWS",
+                        {i: row(v) for i, v in enumerate(verdicts, 1)})
+    monkeypatch.setattr(release_check, "GATE_ROWS",
+                        tuple(range(1, len(verdicts) + 1)))
+    monkeypatch.setattr(release_check, "build_fabricated_venv",
+                        lambda workdir: workdir)
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "not-ours").mkdir()
+    cache = tmp_path / "cache"
+    rc = release_check.main(["--all", "--workdir", str(base),
+                             "--cache", str(cache), *extra])
+    left = sorted(p.name for p in base.iterdir())
+    assert "not-ours" in left and cache.is_dir()
+    return rc, [n for n in left if n != "not-ours"]
+
+
+def test_green_run_removes_only_its_own_folder(monkeypatch, tmp_path):
+    assert _main_with_rows(monkeypatch, tmp_path, ["PASS", "PASS"]) == (0, [])
+
+
+@pytest.mark.parametrize("bad", ["FAIL", "SKIP"])
+def test_a_row_that_did_not_pass_keeps_the_folder(monkeypatch, tmp_path,
+                                                  capsys, bad):
+    rc, left = _main_with_rows(monkeypatch, tmp_path, ["PASS", bad])
+    assert rc == 1 and len(left) == 1
+    assert left[0] in capsys.readouterr().out
+
+
+def test_keep_flag_keeps_a_green_run(monkeypatch, tmp_path):
+    rc, left = _main_with_rows(monkeypatch, tmp_path, ["PASS"], "--keep")
+    assert rc == 0 and len(left) == 1
+
+
+# ── sandbox files live WHERE THE PRODUCT READS THEM (t_4d99f345) ─────────────
+#
+# 2.24.0's release check failed rows 7 and 8 although the product was right:
+# make_sandbox planted registry.yaml (and row 7's tree.yaml, written via
+# sb.registry.parent) under $HOME/flightdeck, while the released commands
+# resolve both files from flightdeck's own defaults —
+# ~/.flightdeck/registry.yaml, and tree.yaml next to it. HSCC_REGISTRY is read
+# by hscc-roles/orchestrators.py only, NEVER by flightdeck, so the env override
+# never rescued the rows: they drove `project tree` / `sync-hermes` against a
+# registry that did not exist. These tests pin the sandbox to the product's
+# constants, so the two can never drift apart again.
+
+def _product_flightdeck_constants():
+    """The two DEFAULT_* the released commands resolve file paths from.
+
+    Imported from the real product source (hscc-project is a payload dir, not
+    on the scripts leg's path — inserted here, removed after, so no sibling
+    test inherits it). Both modules are stdlib + yaml at import time: pure
+    constants, no product code runs.
+    """
+    import sys as _sys
+    p = str(REPO / "hscc-project")
+    saved = list(_sys.path)
+    _sys.path.insert(0, p)
+    try:
+        from flightdeck.core import registry, tree
+        return registry, tree
+    finally:
+        _sys.path[:] = saved
+
+
+def test_sandbox_registry_lands_on_the_product_default(tmp_path, monkeypatch):
+    """Red the moment the sandbox path and DEFAULT_REGISTRY differ."""
+    registry_mod, tree_mod = _product_flightdeck_constants()
+    # Cross-check the two product defaults name the same directory before
+    # trusting either as the oracle.
+    from pathlib import PurePosixPath
+    assert (PurePosixPath(tree_mod.DEFAULT_TREE).parent
+            == PurePosixPath(registry_mod.DEFAULT_REGISTRY).parent)
+    # A child of a row runs with HOME=<sandbox home>, so os.path.expanduser
+    # THERE resolves ~ to the sandbox home. Redirect it for the oracle's
+    # _expand too — the comparison then asks exactly the product's question:
+    # is the planted path the one DEFAULT_REGISTRY points at under this HOME?
+    # If make_sandbox ever drifts back to `flightdeck/` (or anywhere else),
+    # sb.registry != expected and this goes red.
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    # The shebang guard is a path-LENGTH check for stages that really install
+    # a console script; this test only judges path strings, and pytest's
+    # tmp_path is far past the 127-byte limit. Lift it HERE, not globally.
+    monkeypatch.setattr(release_check, "SHEBANG_LIMIT", 10_000)
+    workdir = tmp_path / "sb"
+    workdir.mkdir()
+    sb = release_check.make_sandbox(workdir, "t", venv, with_gh=False)
+    monkeypatch.setenv("HOME", str(sb.home))
+    # The file exists exactly where the product's own resolver points, under
+    # the sandbox HOME (which the sandbox's child processes run with).
+    expected = Path(registry_mod._expand(registry_mod.DEFAULT_REGISTRY))
+    assert sb.registry == expected
+    assert expected.name == "registry.yaml"
+    assert sb.registry.is_file()
+    # Row 7 writes its tree via sb.registry.parent — same directory the
+    # product reads DEFAULT_TREE from.
+    tree = sb.registry.parent / "tree.yaml"
+    tree.write_text("version: 1\n", encoding="utf-8")
+    assert tree == tree_mod.resolve_tree_path()
+    # The env pointer agrees with the file (hscc-roles reads HSCC_REGISTRY;
+    # it must name the same file, not a second copy).
+    assert sb.env["HSCC_REGISTRY"] == str(sb.registry)
+    # Nothing was left at the OLD, never-read spelling.
+    assert not (sb.home / "flightdeck").exists()
+
+
+def test_sandbox_checkout_ships_the_hermes_cli_the_product_imports(tmp_path,
+                                                                  monkeypatch):
+    """The other half of the same class of bug, measured on the v2.24.0
+    artifact: EVERY row that installs the current tag died in its first
+    bootstrap with
+
+        HermesSyncError: could not import hermes_cli.projects_db from
+        <sandbox>/.hermes/hermes-agent: No module named 'hermes_cli'
+
+    because 2.24.0 fabricated a checkout of README.md + venv, while
+    flightdeck.core.hermes_sync._load_projects_db puts HERMES_AGENT_PATH on
+    sys.path and imports hermes_cli — a path the doctor's nested-sync row
+    walks DURING install. Rows 1-3 stayed green only because they install a
+    PRIOR tag, whose doctor has no such row. A real Hermes checkout always
+    ships hermes_cli, so the row's fabrication was incomplete.
+
+    This pins the stand-in to the five public calls hermes_sync actually
+    makes (grep of the released core/hermes_sync.py: connect,
+    find_by_primary_path, set_project_agents, create_project,
+    profiles.profile_exists), so it can never rot into a package that imports
+    but cannot answer."""
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    monkeypatch.setattr(release_check, "SHEBANG_LIMIT", 10_000)
+    workdir = tmp_path / "sb"
+    workdir.mkdir()
+    sb = release_check.make_sandbox(workdir, "t", venv, with_gh=False)
+    pkg = sb.hermes / "hermes-agent" / "hermes_cli"
+    assert (pkg / "__init__.py").is_file()
+
+    def _surface(name):
+        src = (pkg / name).read_text(encoding="utf-8")
+        ns = {}
+        exec(compile(src, name, "exec"), ns)   # fixture source: stdlib only
+        return ns
+
+    db = _surface("projects_db.py")
+    for fn in ("connect", "find_by_primary_path", "set_project_agents",
+               "create_project"):
+        assert callable(db.get(fn)), f"hermes_cli.projects_db.{fn} missing"
+    profiles = _surface("profiles.py")
+    assert callable(profiles.get("profile_exists")), \
+        "hermes_cli.profile_exists missing"

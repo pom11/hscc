@@ -37,6 +37,7 @@ never touch live operator state.
 
 import json
 import os
+from . import guard_env
 import sys
 import time
 
@@ -50,21 +51,17 @@ RECOVER_STATE_FILE = os.path.expanduser("~/.hscc/recover.json")
 # probe already debounces (ENGINE_WEDGE_THRESHOLD) before declaring a wedge, so
 # this is a SECOND, recovery-specific debounce — several consecutive declared
 # wedges across separate checks, not a single stall.
-RECOVER_CONSECUTIVE_WEDGES = int(
-    os.environ.get("HSCC_RECOVER_CONSECUTIVE_WEDGES", "3"))
+RECOVER_CONSECUTIVE_WEDGES = guard_env.read_int("HSCC_RECOVER_CONSECUTIVE_WEDGES", 3)
 # Min seconds between recovery attempts on the same unit (default 30 min).
-RECOVER_COOLDOWN_SECONDS = int(
-    os.environ.get("HSCC_RECOVER_COOLDOWN_SECONDS", "1800"))
+RECOVER_COOLDOWN_SECONDS = guard_env.read_int("HSCC_RECOVER_COOLDOWN_SECONDS", 1800)
 # Max consecutive recovery attempts on a unit before we give up acting and only
 # keep alerting.
-RECOVER_MAX_ATTEMPTS = int(
-    os.environ.get("HSCC_RECOVER_MAX_ATTEMPTS", "3"))
+RECOVER_MAX_ATTEMPTS = guard_env.read_int("HSCC_RECOVER_MAX_ATTEMPTS", 3)
 
 # How often the daemon recovery thread runs (seconds). Must match the
 # engine_wedge probe cadence so each recovery "check" corresponds to one probe
 # check.
-RECOVER_CHECK_INTERVAL = int(
-    os.environ.get("HSCC_RECOVER_CHECK_INTERVAL", "60"))
+RECOVER_CHECK_INTERVAL = guard_env.read_int("HSCC_RECOVER_CHECK_INTERVAL", 60)
 
 # In-memory per-unit consecutive-wedge streak, keyed by unit id (same key the
 # probe uses). Lives only for the daemon process: a restart re-probes and

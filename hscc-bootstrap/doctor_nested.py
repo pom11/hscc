@@ -167,12 +167,16 @@ def check_lock_state(name: str = CHECK_NAME_LOCK, *, hermes_root=None,
     subjects = [apply_patches.patch_subject(p)
                 for p in sorted(pdir.glob(LOCK_PATCH_PREFIX + "*.patch"))]
     subjects = [s for s in subjects if s]
+    from_files = True
     if not subjects:
-        return {"name": name, "ok": False, "fatal": False,
-                "detail": f"no {LOCK_PATCH_PREFIX}* carrier patch file in "
-                          f"{pdir} — the dispatch gate is not shipped here",
-                "fix": "Update the hscc tree (git pull / brew upgrade) and "
-                       "re-run `hscc bootstrap --yes`."}
+        # 2.24.0 defect (t_4d99f345): an INSTALLED payload ships no patches/
+        # folder, and this branch told the operator "the dispatch gate is not
+        # shipped here" while their running Hermes carried the carrier. The
+        # patch file is one way to learn the carrier's identity, not the only
+        # one: fall back to the named 0021 subject and read the RUNNING
+        # CHECKOUT, which is the thing the row is actually about.
+        subjects = [apply_patches.CARRIER_0021_SUBJECT]
+        from_files = False
     if _history is None:
         if doctor_rows.under_pytest():
             return _refused(
@@ -196,11 +200,15 @@ def check_lock_state(name: str = CHECK_NAME_LOCK, *, hermes_root=None,
                           "are held, never implied)",
                 "fix": "Run `hscc bootstrap --yes` (the patch stage applies "
                        "0021), then restart the gateway once it is green."}
+    detail = ("0021 dispatch-gate patch is in the checkout history — "
+              "it loads when the gateway (re)starts with the patched "
+              "tree; restart after any patch application")
+    if not from_files:
+        detail += (f" (read from {root}: no {LOCK_PATCH_PREFIX}*.patch file "
+                   f"in {pdir} — this installed payload ships no patches/ "
+                   "folder, which says nothing about the runtime)")
     return {"name": name, "ok": True, "fatal": False,
-            "detail": "0021 dispatch-gate patch is in the checkout history — "
-                      "it loads when the gateway (re)starts with the patched "
-                      "tree; restart after any patch application",
-            "fix": ""}
+            "detail": detail, "fix": ""}
 
 
 # ---------------------------------------------------------------------------

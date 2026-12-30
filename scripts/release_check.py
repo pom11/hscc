@@ -337,7 +337,14 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
     binp = root / "bin"
     (hermes / "hermes-agent").mkdir(parents=True, exist_ok=True)
     hscc.mkdir(exist_ok=True)
-    (home / "flightdeck").mkdir(parents=True, exist_ok=True)
+    # 2.24.0 defect (release-check rows 7/8): this was $HOME/flightdeck — a
+    # path NO product code reads. The released commands resolve the registry
+    # from flightdeck.core.registry.DEFAULT_REGISTRY (~/.flightdeck/), which
+    # does NOT consult HSCC_REGISTRY, so those rows ran `project tree` /
+    # `sync-hermes` against a registry that did not exist. The hidden
+    # spelling IS the product location; scripts/tests/test_release_check.py
+    # goes red if this ever drifts from DEFAULT_REGISTRY again.
+    (home / ".flightdeck").mkdir(parents=True, exist_ok=True)
     (home / "recipes").mkdir(parents=True, exist_ok=True)
     (root / "tmp").mkdir(exist_ok=True)
     # Pre-seed a config.yaml so bootstrap's gateway-liveness stage does not
@@ -393,8 +400,21 @@ def make_sandbox(workdir: Path, tag: str, venv_src: Path, *,
                        f"echo '{net}: sealed (row 9 — no network)' >&2\n"
                        "exit 7\n")
 
-    registry = home / "flightdeck" / "registry.yaml"
+    registry = home / ".flightdeck" / "registry.yaml"
     registry.write_text(FAKE_REGISTRY.format(home=home), encoding="utf-8")
+    # A fabricated Hermes checkout must ship the one Hermes module the
+    # RELEASED code imports. MEASURED on the v2.24.0 artifact (the 12-row
+    # run): every row that installs the CURRENT tag died in its first
+    # bootstrap with
+    #   HermesSyncError: could not import hermes_cli.projects_db from
+    #     <sandbox>/.hermes/hermes-agent: No module named 'hermes_cli'
+    # — flightdeck.core.hermes_sync._load_projects_db puts HERMES_AGENT_PATH on
+    # sys.path and imports hermes_cli, and the doctor's nested-sync row calls
+    # it during install. Rows 1-3 passed only because they install a PRIOR
+    # tag, whose doctor has no such row. A real Hermes checkout always ships
+    # hermes_cli, so its absence is a gap in this fabrication, not a product
+    # state; the stand-in is the same one row 8 already needed.
+    _plant_fake_hermes_cli(hermes / "hermes-agent")
 
     env = {
         "HOME": str(home),
@@ -668,7 +688,7 @@ def row_1(ctx):
 #: ever fail — and would have hidden a real session regression in 1524
 #: expected files.
 IMMUTABLE_SURFACES = (
-    "flightdeck/registry.yaml",   # registry
+    ".flightdeck/registry.yaml",   # registry (the product's DEFAULT_REGISTRY dir)
     ".hermes/kanban",             # boards + cards
     "worktrees",                  # in-flight card work
 )
@@ -933,6 +953,14 @@ def _fake_hermes_checkout(agent: Path, kind: str, artifact_root: Path):
     pin = _pinned_tag(artifact_root)
     agent.mkdir(parents=True, exist_ok=True)
     (agent / "README.md").write_text("fabricated hermes checkout\n")
+    # A real hermes-agent checkout ignores its own bytecode (its .gitignore
+    # carries `__pycache__/` and `*.pyc`). MEASURED: without this line row 6
+    # failed its own "nothing modified" half — dirty-lines 0->1, status
+    # `?? hermes_cli/__pycache__/` — because the install IMPORTS the checkout
+    # (flightdeck.core.hermes_sync) and CPython writes the .pyc beside it. The
+    # install moved nothing; a fabrication without the ignore invented a
+    # violation no real user can have.
+    (agent / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     run(["git", "-C", str(agent), "init", "-q"], timeout=120)
     run(["git", "-C", str(agent), "config", "user.email", "fixture@example.invalid"], timeout=60)
     run(["git", "-C", str(agent), "config", "user.name", "fixture"], timeout=60)
@@ -1011,12 +1039,20 @@ def row_7(ctx):
     # _pinned_tag's file read. The artifact root is the argument's contract
     # (row 6 passes it correctly).
     _fake_hermes_checkout(agent, "local", art)   # at pin + a commit
+    # (make_sandbox already gave this checkout its hermes_cli stand-in — the
+    # released install needs it; see the note there.)
     # Real patches against a fabricated upstream: they cannot apply —
     # exactly the user state the row names.
     boot = art / BOOTSTRAP_REL
     rc, out, err, _ = run(["bash", str(boot), "--yes", "--skip-patches",
                            *STAGE_SKIPS], env=sb.env, timeout=1200)
     ev.append(f"baseline install (patches skipped) rc={rc}")
+    if rc != 0:
+        # Row-local tail (the row_10 pattern, :1330): the runner keeps only an
+        # exception string when a row RAISES, so a downstream FileNotFoundError
+        # here would lose this rc and this tail — the two facts that identify
+        # a failed baseline install. Fail here, with the evidence.
+        return "FAIL", ev + ["tail: " + _short(err, 400)]
     rc2, out2, err2, _ = bootstrap(sb, art)   # patches NOT skipped
     log = out2 + err2
     warn = [ln for ln in log.splitlines()
@@ -1031,6 +1067,12 @@ def row_7(ctx):
     # implied — by `hscc doctor` AND by `project tree`, from the RELEASED
     # console script, over this unpatched fabricated checkout.
     hscc = sb.hermes / "hermes-agent" / "venv" / "bin" / "hscc"
+    if not hscc.is_file():
+        # Row 9 does the same guard (:1306). Without it a missing console
+        # script raises FileNotFoundError out of `run`, the runner keeps only
+        # that one string, and the row's whole bootstrap history is lost.
+        ev.append(f"released console script MISSING: {hscc}")
+        return "FAIL", ev + ["the row's lock half needs the installed script"]
     (sb.registry.parent / "tree.yaml").write_text(
         "version: 1\nnodes:\n  - name: shop\n    kind: umbrella\n")
     rc_t, out_t, err_t, _ = run([str(hscc), "project", "tree"],
@@ -1150,8 +1192,16 @@ def create_project(db, name, folders, primary_path, agents, profile=None):
 '''
 
 
-def _plant_fake_hermes_cli(sb: Sandbox):
-    pkg = sb.hermes / "hermes-agent" / "hermes_cli"
+def _plant_fake_hermes_cli(agent: Path):
+    """Stand in for the `hermes_cli` package a real Hermes checkout ships.
+
+    Called from make_sandbox, so EVERY row's checkout carries it — the
+    released flightdeck.core.hermes_sync imports it off HERMES_AGENT_PATH and
+    the doctor's nested-sync row reaches it during install. Fixture-only:
+    implements exactly the five public calls hermes_sync makes, over one JSON
+    file inside the sandbox; never shipped, never a product module.
+    """
+    pkg = agent / "hermes_cli"
     pkg.mkdir(parents=True, exist_ok=True)
     for name, src in (("__init__.py", _ROW8_PACKAGES_PY),
                       ("profiles.py", _ROW8_PROFILES_PY),
@@ -1191,7 +1241,6 @@ def row_8(ctx):
     ev = []
     art = ctx.artifact("current")
     sb = make_sandbox(ctx.workdir, "r8", ctx.venv)
-    _plant_fake_hermes_cli(sb)
     store = _row8_store(sb)
     foreign = _row8_foreign(sb)
     store.write_text(json.dumps({"projects": [dict(p) for p in foreign]},
@@ -1325,7 +1374,13 @@ def row_10(ctx):
     rc2, _, _, _ = bootstrap(sb, cur)
     ev.append(f"upgrade to current rc={rc2}")
     # Create a tree (only the current version understands tree.yaml).
-    tree = sb.hscc / "tree.yaml"
+    # 2.24.1 (row 7's cure, same class of bug): tree.yaml is read and written
+    # NEXT TO THE REGISTRY (flightdeck.core.tree.resolve_tree_path), never
+    # under .hscc — row 1's comment records .hscc/tree.yaml as the 2.23.0
+    # "path nothing writes" defect. Planting it anywhere else makes the
+    # read-back assert below grade a file the product never writes or reads:
+    # vacuously green.
+    tree = sb.registry.parent / "tree.yaml"
     tree.write_text("version: 1\nnodes:\n  - name: shop\n    kind: umbrella\n")
     tree_before = hash_tree(tree.parent)
     # Roll back: reinstall prior over the same home.
@@ -1350,7 +1405,8 @@ def row_10(ctx):
     d = diff_trees(tree_before, tree_after)
     tree_now = tree.read_text() if tree.is_file() else "<missing>"
     ev.append(f"tree.yaml after second upgrade: {_short(tree_now, 200)}")
-    ev.append(f"~/.hscc diff across rollback+reupgrade: {len(d)} files")
+    ev.append(f"{tree.parent.relative_to(sb.home)} diff across "
+              f"rollback+reupgrade: {len(d)} files")
     for line in d[:20]:
         ev.append(f"  {line}")
     ok = (rc2 == 0 and rc3 == 0 and rc4 == 0 and rc_old == 0 and rc_new == 0
@@ -1568,7 +1624,29 @@ def build_parser():
                          "past the 127-byte shebang limit, where uv writes a "
                          "trampoline the released installer refuses — see "
                          "SHEBANG_LIMIT.")
+    ap.add_argument("--keep", action="store_true",
+                    help="keep the run's folder also when every row passed "
+                         "(default: a green run removes it, any other result "
+                         "keeps it and prints where it is)")
     return ap
+
+
+def clean_up(ctx, results, keep=False) -> bool:
+    """Remove the folder THIS run made (``ctx.tmp``, fresh from mkdtemp).
+
+    Only after a run where every row passed: a red or skipped row needs its
+    sandbox to be looked at. A cache given with ``--cache`` lies outside this
+    folder and stays. Returns True when the folder is gone.
+    """
+    if keep or not results or any(r.verdict != "PASS" for r in results):
+        print(f"kept for a look: {ctx.tmp} (about 1 GB, remove it by hand)")
+        return False
+    shutil.rmtree(ctx.tmp, ignore_errors=True)
+    if ctx.tmp.exists():
+        print(f"could not remove all of {ctx.tmp}, remove it by hand")
+        return False
+    print(f"removed the run's folder {ctx.tmp}")
+    return True
 
 
 def main(argv=None):
@@ -1596,7 +1674,9 @@ def main(argv=None):
         for r in rows:
             results.append(RowResult(r, ROWS[r].name, "SKIP",
                                      [f"fabricated venv unavailable: {exc}"]))
-        return report(results, args)
+        rc = report(results, args)
+        clean_up(ctx, results, args.keep)
+        return rc
 
     for r in rows:
         fn = ROWS[r]
@@ -1612,7 +1692,9 @@ def main(argv=None):
         for line in evidence:
             print(f"  {line}", flush=True)
         print(f"  -> {verdict} ({res.duration:.0f}s)", flush=True)
-    return report(results, args)
+    rc = report(results, args)
+    clean_up(ctx, results, args.keep)
+    return rc
 
 
 def report(results, args):

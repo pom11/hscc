@@ -8,7 +8,7 @@
 
 Say *"build X"* in chat and a fleet of role-specialized agents brainstorms, decomposes, codes, reviews, and lands it — across multiple GPU nodes, hands-off.
 
-[![v2.23.0](https://img.shields.io/badge/version-2.23.0-blue.svg)](CHANGELOG.md)
+[![v2.24.1](https://img.shields.io/badge/version-2.24.1-blue.svg)](CHANGELOG.md)
 [![MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![pinned deps](https://img.shields.io/badge/python-pinned%20deps-orange.svg)](requirements.txt)
 [![5,000+ tests](https://img.shields.io/badge/tests-5%2C000%2B-brightgreen.svg)](scripts/README.md)
@@ -211,12 +211,15 @@ Anything else — no cache, a cache older than 24 h, a cached "up to date" — p
 | see throughput + queue depth, get scaling advice | `hscc throughput` · `hscc autoscale` |
 | take one node out of the fleet for a while | `hscc node pause <host>` — prints the plan and asks; `hscc node paused` to see what is parked |
 | review + merge a finished card | `hscc project review <card>` |
+| find what was built but never released or documented | `hscc project gaps` |
 | see why a card is stuck / un-stick it | `hscc kanban blocked [--recover <id>]` |
 | preview what would be escalated | `hscc escalate` (dry-run) |
 | shut idle GPUs down | `hscc autodown enable` — OFF by default, see below |
 | see if a newer release is out | `hscc update --check` — read-only, prints the upgrade command |
 | run / stop the external API | `hscc api start [--tailscale]` · `hscc api stop` |
 | the full command surface | `hscc --help` · `hscc help advanced` · `hscc project --help` |
+
+**Exit codes are load-bearing.** A failed or missing sparkrun makes the cluster verbs (including `cluster status`) print an ERROR panel and exit 1; a refused `hscc start` or failed `hscc stop` exits 1 (already-in-end-state stays 0); and a "nothing collected" answer — `hosts` with both reads dead, `throughput`/`autoscale` with zero nodes answering, `stats` with no activity log yet, `escalate` with the board unreachable — exits 1 instead of printing emptiness green. Chainers and scripts may branch on `$?`.
 
 ## Cluster templates
 

@@ -860,6 +860,7 @@ PLAYBOOK_HEADINGS = (
     "Never",
     "Operator rules",
     "Traps",
+    "Easy to miss here",
     "What every card must say",
     "Cluster",
     "Hermes features",

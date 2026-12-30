@@ -74,8 +74,8 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 #: The pin. A tag, never a branch: bootstrap must be reproducible.
-PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.1"
-PIN_VERSION = "0.3.1"
+PIN = "orchpad @ git+https://github.com/pom11/orchpad@v0.3.2"
+PIN_VERSION = "0.3.2"
 
 #: The plugin name Hermes must find in the profile's ``plugins.enabled``.
 PLUGIN_NAME = "orchpad"

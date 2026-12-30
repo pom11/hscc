@@ -109,6 +109,7 @@ from __future__ import annotations
 
 import json
 import os
+from . import guard_env
 
 from .daemon_ops import log
 from .state import now_iso, write_state
@@ -134,17 +135,17 @@ POST_BOOT_ENABLED = os.environ.get("HSCC_POST_BOOT_RELAUNCH", "1") != "0"
 
 # Cooldown between post-boot launch attempts (seconds). A fleet-up takes
 # minutes; retrying sooner than this just stacks launches.
-POST_BOOT_COOLDOWN_S = float(os.environ.get("HSCC_POST_BOOT_COOLDOWN_S", "600"))
+POST_BOOT_COOLDOWN_S = guard_env.read_float("HSCC_POST_BOOT_COOLDOWN_S", 600.0)
 
 # Max relaunch attempts per (node, boot id). After the cap the node's new
 # boot is ACCEPTED (baseline advances, no further action THIS boot) and the
 # stream reports gave-up — a broken node must not be hammered forever. The
 # next boot id resets the budget.
-POST_BOOT_MAX_ATTEMPTS = int(os.environ.get("HSCC_POST_BOOT_MAX_ATTEMPTS", "3"))
+POST_BOOT_MAX_ATTEMPTS = guard_env.read_int("HSCC_POST_BOOT_MAX_ATTEMPTS", 3)
 
 # Boot-id fetch runs under sparkrun's own venv python (see
 # health._sparkrun_venv_python); bound the whole sweep like the status sweep.
-BOOT_FETCH_TIMEOUT_S = float(os.environ.get("HSCC_POST_BOOT_FETCH_TIMEOUT_S", "45"))
+BOOT_FETCH_TIMEOUT_S = guard_env.read_float("HSCC_POST_BOOT_FETCH_TIMEOUT_S", 45.0)
 
 # One ssh per host; keep each bounded so one cold host cannot stall the pass.
 BOOT_SSH_TIMEOUT_S = 10

@@ -202,7 +202,7 @@ def _failed_after_retirement(conn, retired):
 
 def scan_and_escalate(*, fail_limit=3, strong_profile=None,
                        _kb=None, _reassign=None, _notify=None,
-                       _notified=None):
+                       _notified=None, _failure_out=None):
     """Scan live kanban tasks and escalate repeated failures.
 
     Acting escalation (reassign) is OPT-IN: ``strong_profile`` defaults to
@@ -259,7 +259,13 @@ def scan_and_escalate(*, fail_limit=3, strong_profile=None,
                         _kb.connect_closing = _kbc.connect_closing
                     except Exception:
                         pass
-        except Exception:
+        except Exception as e:
+            # Finding 13 (card t_90f3e980): an empty list from a DEAD board is
+            # not "no escalations needed" — callers that must tell the two
+            # apart pass ``_failure_out=[]`` and read the reason. Default None
+            # keeps every existing caller's behaviour byte-identical.
+            if _failure_out is not None:
+                _failure_out.append(f"kanban board unreachable: {e}")
             return []
 
     if _reassign is None:
@@ -287,7 +293,10 @@ def scan_and_escalate(*, fail_limit=3, strong_profile=None,
                 revived = _failed_after_retirement(conn, retired)
             except Exception:
                 retired, revived = {}, set()
-    except Exception:
+    except Exception as e:
+        # Same signal as the import swallow above (finding 13, t_90f3e980).
+        if _failure_out is not None:
+            _failure_out.append(f"kanban query failed: {e}")
         return []
 
     actions = []

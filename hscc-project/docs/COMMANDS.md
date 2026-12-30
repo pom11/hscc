@@ -840,8 +840,55 @@ flightdeck hygiene --similarity 0.95 --apply
 
 ---
 
+### `flightdeck gaps`
+**Purpose.** What was built and not finished. Cards can all be done while the
+feature is in no release and in no README; this command looks at the repo and
+GitHub instead of the board, so it finds what everybody forgot.
+
+**Usage:**
+```
+flightdeck gaps [name] [--all] [--no-fetch]
+```
+
+| Flag | Effect |
+|------|--------|
+| `name` | One project (default: every project in the registry). |
+| `--all` | Also show the clean rows and the accepted gaps. |
+| `--no-fetch` | Skip `git fetch`; answer from the last fetched state. |
+| `--json` | (before `gaps`) Every row with all its items. |
+
+It reads the remote default branch, so local changes do not matter:
+
+| Check | A gap when |
+|-------|------------|
+| `merged, not released` | code merged since the last tag waits 14 days or more, or there was never a release |
+| `tag without a release page` | the newest tag has no published GitHub release |
+| `changelog names a release that does not exist` | the newest dated version has no tag |
+| `old open PRs` | a PR is open for 7 days or more |
+| `settings nobody can find` | the code reads an environment variable that no `.md` or `.example` file names (changelogs, plans and audits do not count) |
+| `README behind the code` | no README, or 25 code commits and 14 days since it changed |
+| `README names files that are not there` | a link or a path points at nothing |
+| `tests nobody runs` | no tests, no workflow, or no workflow that mentions tests |
+
+A gap you decide to keep goes in a `.hscc-gaps` file in the root of that repo,
+one `check name: reason` per line. It then shows as `accepted`, only with
+`--all`. A line without a reason accepts nothing. `unchecked` means the
+question could not be answered (no remote, `gh` failed); it is never shown as
+clean.
+
+**Mutates?** No. Exit code 0 for every readable outcome, 2 when the project or
+the registry cannot be read.
+
+**Examples:**
+```
+flightdeck gaps
+flightdeck gaps hscc --all
+```
+
+---
+
 ### `flightdeck lint-cards`
-**Purpose.** Flag cards missing VERIFY / acceptance / concrete references;
+**Purpose.** Flag cards missing VERIFY / acceptance / README / concrete references;
 exit non-zero if any card would run in a repo MAIN TREE (read-only).
 
 **Usage:**
@@ -1139,6 +1186,7 @@ deterministically / resolved by model / left unknown, per project.
 | doctor | No | — |
 | reconcile | Yes (closes cards) | `--apply` |
 | hygiene | Yes (applies fixes) | `--apply` |
+| gaps | No | — |
 | lint-cards | No | — |
 | verify | Own state only | — |
 | release | Yes (bumps version) | `--apply` |

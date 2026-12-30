@@ -48,6 +48,7 @@ import shutil
 import subprocess
 import sys
 import time
+import importlib.util
 from urllib.parse import urlencode
 
 # ── Standalone-import bootstrap (t_ef36fe71) ────────────────────────────────
@@ -159,9 +160,50 @@ STARTUP_RESERVE = 40       # what must fit BEFORE the first probe: interpreter
                            # cli_theme), api_base()'s `hscc api status` fallback
                            # (itself capped at 30 s), the Swift parse, printing
                            # the report.
-SWEEP_BUDGET = int(os.environ.get(  # probes only; env knob per the
-    "HSCC_SWEEP_BUDGET_SECONDS",   # HSCC_NAS_PROBE_TIMEOUT precedent
-    PARENT_BUDGET - STARTUP_RESERVE))
+def _load_guard_env():
+    """Load the sibling ``guard_env.py`` BY PATH — never through the package.
+
+    The standalone-script law (module docstring + the 2.15.2 repro) says a
+    bare script path must work, so touching ``hscc_daemon/__init__.py`` (and
+    through it ``daemon_ops`` and the heavy deps) is NOT an option here; the
+    one-file sibling load is the sanctioned pattern (``cron_watchers.py``
+    does the same with ``state.py``). If the sibling is missing entirely,
+    return None: every reader call falls back to the code default, which is
+    strictly kinder than the bare ``int()`` this replaced would have been
+    (that CRASHED the sweep at import on a typo'd knob).
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, "guard_env.py")
+    if not os.path.isfile(path):  # pragma: no cover - shipped-tree invariant
+        return None
+    spec = importlib.util.spec_from_file_location("_guard_env_standalone", path)
+    if spec is None or spec.loader is None:  # pragma: no cover
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:  # pragma: no cover - defensive; file shipped + stdlib-only
+        return None
+    return mod
+
+
+guard_env = _load_guard_env()
+
+
+def _sweep_budget(default):
+    """SWEEP_BUDGET with the finding-8 law: a bad value keeps the default.
+
+    With guard_env unavailable there is no validated reader to fall back on,
+    and the old bare int() here would CRASH a standalone sweep on a typo —
+    keep the default instead, unlogged, which is strictly kinder than a
+    traceback on a probe tool.
+    """
+    if guard_env is None:  # pragma: no cover - defensive, see import above
+        return default
+    return guard_env.read_int("HSCC_SWEEP_BUDGET_SECONDS", default)
+
+
+SWEEP_BUDGET = _sweep_budget(PARENT_BUDGET - STARTUP_RESERVE)
 
 # A probe with less than this left cannot produce anything but a timeout, so it
 # is not started: the gap is named instead. Keeps `-m 0` (curl: no limit at all)

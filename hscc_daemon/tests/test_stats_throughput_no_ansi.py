@@ -108,6 +108,10 @@ def _stub_stats(monkeypatch):
                         lambda since_days: {"since_days": since_days})
     monkeypatch.setattr(stats_mod, "format_stats",
                         lambda s: f"completions={s['since_days']}d,total=12")
+    # t_90f3e980 added an rc rule keyed on the activity-log files existing
+    # (~/.hscc). This file pins RENDERING, so the source's presence is
+    # stubbed too — a rendering test must not inherit the live home.
+    monkeypatch.setattr(hscc_mod, "_activity_log_present", lambda: True)
 
 
 def test_stats_no_ansi_on_non_tty(monkeypatch):
@@ -122,6 +126,7 @@ def test_stats_no_ansi_on_non_tty(monkeypatch):
 def test_stats_json_byte_exact(monkeypatch):
     monkeypatch.setattr(stats_mod, "compute_stats",
                         lambda since_days: {"since_days": since_days})
+    monkeypatch.setattr(hscc_mod, "_activity_log_present", lambda: True)
     text, code = _run(["hscc", "stats", "3", "--json"], monkeypatch)
     assert text == json.dumps({"since_days": 3}) + "\n"
     assert code == 0

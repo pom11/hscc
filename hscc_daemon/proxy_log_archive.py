@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import glob
 import os
+from . import guard_env
 import shutil
 import time
 
@@ -70,11 +71,11 @@ ARCHIVE_SUFFIX = "pre-restart.log"
 PROXY_LOG_DIR = os.path.expanduser("~/.hscc/proxy-logs")
 
 #: How many newest archives to keep. ``0`` disables archiving entirely.
-PROXY_LOG_KEEP = int(os.environ.get("HSCC_PROXY_LOG_KEEP", "5"))
+PROXY_LOG_KEEP = guard_env.read_int("HSCC_PROXY_LOG_KEEP", 5)
 
 #: Ceiling over ALL archives' sizes. The newest archive is never deleted by it.
-PROXY_LOG_CAP_BYTES = int(os.environ.get("HSCC_PROXY_LOG_CAP_BYTES",
-                                         str(64 * 1024 * 1024)))
+PROXY_LOG_CAP_BYTES = guard_env.read_int(
+    "HSCC_PROXY_LOG_CAP_BYTES", 64 * 1024 * 1024)
 
 #: Test seam. When set it *is* the source path, so a test (or the conftest
 #: hermetic floor) can point this module at a tmp file — or, by pointing it at

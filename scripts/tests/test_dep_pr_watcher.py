@@ -272,8 +272,21 @@ def test_card_body_quiet_for_hermes_only_bump():
     body = w._card_body(_pr_named(6, "chore(deps): runtime bump — hermes-agent v2026.9.1 -> v2026.9.2"))
     assert "fork-branch rule" not in body
     assert "feat/proxy-least-in-flight" not in body
-    # the original 6 steps still ship
-    assert "6. Report what worked" in body
+    # all 6 steps ship
+    assert "6. Report what works" in body
+
+
+def test_card_body_never_asks_for_a_live_upgrade():
+    """The card runs on the system it talks about: a worker that follows it
+    must never upgrade, bootstrap or restart the running install."""
+    for title in ("runtime bump — hermes-agent v1 -> v2",
+                  "runtime bump — sparkrun v1 -> v2"):
+        body = w._card_body(_pr_named(8, title))
+        assert "NEVER upgrade the running system" in body
+        assert "separate folder" in body
+        for order in ("Upgrade the runtime", "Re-bootstrap", "Verify live",
+                      "bootstrap.sh"):
+            assert order not in body
 
 
 def test_card_body_loader_failure_is_loud(tmp_path, monkeypatch):

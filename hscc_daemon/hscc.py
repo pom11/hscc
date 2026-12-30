@@ -2780,7 +2780,49 @@ def _handle_stats():
         # DATA that must not be markup-parsed (t_716cf37c).
         body = theme.esc(stats_mod.format_stats(result))
         console.print(theme.make_panel("fleet stats", body))
+    # Finding 13 (card t_90f3e980): with NO activity log on disk the panel
+    # just printed zeros and exited 0 — "nothing collected" was green to
+    # automation. The data source being absent is a failed read: exit 1.
+    # (Files present but empty in the window is a legitimate zero — 0.)
+    # Module-level so the rendering pins (test_stats_throughput_no_ansi)
+    # stub it instead of inheriting whatever the live ~/.hscc holds.
+    if not _activity_log_present():
+        print("no activity log yet (~/.hscc has neither "
+              "task_completions.jsonl nor tool_events.jsonl)",
+              file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
+
+
+def _activity_log_present() -> bool:
+    """True when at least one activity log file exists under ~/.hscc.
+
+    This is stats' ONLY data source (compute_stats reads exactly these two
+    files); with neither on disk there is nothing to compute and the printed
+    zeros are an empty read, not a measurement (finding 13, card t_90f3e980).
+    """
+    hscc_dir = os.path.expanduser("~/.hscc")
+    return (os.path.exists(os.path.join(hscc_dir, "task_completions.jsonl"))
+            or os.path.exists(os.path.join(hscc_dir, "tool_events.jsonl")))
+
+
+def _throughput_total_failure(tp) -> bool:
+    """True when a throughput payload collected NOTHING from ANY node.
+
+    Finding 13 (card t_90f3e980): ``throughput``/``autoscale`` printed a
+    calm empty table and exited 0 with every endpoint unreachable —
+    "nothing collected" was green to automation. ``nodes_ok == 0`` with
+    ``nodes_total > 0`` AND an empty ``by_node`` is the total-failure shape:
+    the fleet was asked, and zero nodes answered. A ``by_node`` that still
+    holds per-node rows is the by_node fallback — data WAS collected
+    (pinned by test_autoscale_fallback_to_by_node_len), so it stays green.
+    (A fleet with no endpoints at all is the no-units-configured case, not
+    a failed read — but zero-ok-with-asked-and-no-rows is never 0.)
+    """
+    fleet = tp.get("fleet", {}) if isinstance(tp, dict) else {}
+    by_node = tp.get("by_node", {}) if isinstance(tp, dict) else {}
+    return (bool(fleet.get("nodes_total", 0)) and not fleet.get("nodes_ok", 0)
+            and not by_node)
 
 
 def _handle_throughput():
@@ -2798,7 +2840,7 @@ def _handle_throughput():
         # format_throughput() embeds node names/labels from the fleet — DATA.
         body = theme.esc(throughput.format_throughput(tp))
         console.print(theme.make_panel("fleet throughput", body))
-    sys.exit(0)
+    sys.exit(1 if _throughput_total_failure(tp) else 0)
 
 
 def _handle_autoscale():
@@ -2827,7 +2869,9 @@ def _handle_autoscale():
         colour = "warn" if d.get("action") == "scale_up" else "ok"
         console = theme.make_console(theme_name)
         console.print(theme.make_status_panel(body, status=d.get("action", "none"), color=colour))
-    sys.exit(0)
+    # A decision computed off a zero-data read must not exit green (same
+    # total-failure rule as `throughput`, finding 13, card t_90f3e980).
+    sys.exit(1 if _throughput_total_failure(tp) else 0)
 
 
 def _handle_escalate():
@@ -2840,9 +2884,11 @@ def _handle_escalate():
 
     args, theme_name = _strip_theme_arg(sys.argv[1:])
     json_mode = "--json" in args
+    fails = []
     actions = escalate_watcher.scan_and_escalate(
         _reassign=lambda *a: None,
         _notify=lambda *a: None,
+        _failure_out=fails,
     )
 
     if json_mode:
@@ -2863,8 +2909,14 @@ def _handle_escalate():
                 table.add_row(f"[{colour}]{theme.esc(task_id)}[/]",
                               theme.esc(action), theme.esc(to))
             console.print(table)
-        else:
+        elif not fails:
             console.print("[dim]no escalations pending[/dim]")
+    # Finding 13 (card t_90f3e980): an empty list from a DEAD board used to
+    # print "no escalations pending" and exit 0. The watcher now names the
+    # swallow through _failure_out — when it did, this verb is a failed read.
+    if fails:
+        print(f"escalation scan failed: {fails[0]}", file=sys.stderr)
+        sys.exit(1)
     sys.exit(0)
 
 
@@ -3653,15 +3705,23 @@ def main():
         print(f"  {COMMAND_HELP[cmd_lower]}")
         sys.exit(0)
 
+    # FINDING 11 (card t_90f3e980): EVERY daemon verb's rc now reaches the
+    # process exit code — a verb that PRINTS an error exits nonzero, the way
+    # `check` and `notify` already did. Verbs that return None still exit 0,
+    # identical to before; only functions that gained an explicit nonzero
+    # verdict (cmd_start refused, cmd_stop failed) change anything.
+    # restart_daemon.sh runs stop/start WITHOUT `set -e` and judges the
+    # restart off the pid poll, so bootstrap is unaffected by a red verb;
+    # an idempotent end state (start-when-running, stop-when-stopped) stays 0.
     if cmd_lower == "start":
         from hscc_daemon.cli import cmd_start
-        cmd_start()
+        sys.exit(cmd_start())
     elif cmd_lower == "stop":
         from hscc_daemon.cli import cmd_stop
-        cmd_stop()
+        sys.exit(cmd_stop())
     elif cmd_lower == "status":
         from hscc_daemon.cli import cmd_status
-        cmd_status()
+        sys.exit(cmd_status())
     elif cmd_lower == "check":
         from hscc_daemon.cli import cmd_check
         # Forward EVERYTHING after `check`: cmd_check separates the optional
@@ -3671,16 +3731,16 @@ def main():
         sys.exit(cmd_check(*args[1:]))
     elif cmd_lower == "watch":
         from hscc_daemon.cli import cmd_watch
-        cmd_watch(args[1] if len(args) > 1 else None)
+        sys.exit(cmd_watch(args[1] if len(args) > 1 else None))
     elif cmd_lower == "triggers":
         from hscc_daemon.cli import cmd_triggers
-        cmd_triggers()
+        sys.exit(cmd_triggers())
     elif cmd_lower == "notify":
         from hscc_daemon.cli import cmd_notify
         sys.exit(cmd_notify(args[1:]))
     elif cmd_lower == "plist":
         from hscc_daemon.install import cmd_plist
-        cmd_plist()
+        sys.exit(cmd_plist())
     elif cmd_lower == "unit-emit":
         # INTERNAL verb (t_d8f13693), deliberately absent from DAEMON_COMMANDS /
         # COMMAND_HELP / the help surface: it is the machine-readable unit-file
@@ -3691,13 +3751,13 @@ def main():
         sys.exit(cmd_unit_emit(args[1:]))
     elif cmd_lower == "install":
         from hscc_daemon.install import cmd_install
-        cmd_install()
+        sys.exit(cmd_install())
     elif cmd_lower == "uninstall":
         from hscc_daemon.install import cmd_uninstall
-        cmd_uninstall()
+        sys.exit(cmd_uninstall())
     elif cmd_lower == "log":
         from hscc_daemon.cli import cmd_log
-        cmd_log()
+        sys.exit(cmd_log())
     elif cmd_lower == "update":
         # Read-only version check (t_a4055572). The `hscc update -h/--help`
         # case never reaches here: the DAEMON_COMMANDS help intercept above
@@ -3706,17 +3766,17 @@ def main():
         sys.exit(_handle_update())
     elif cmd_lower == "start-daemon":
         from hscc_daemon.cli import cmd_start_daemon
-        cmd_start_daemon()
+        sys.exit(cmd_start_daemon())
     elif cmd_lower == "heal-clear":
         # F5 operator override: the breaker's alert text names this command,
         # so it must resolve (an alert pointing at a non-existent command is
         # worse than no alert).
         from hscc_daemon.cli import cmd_heal
-        cmd_heal(node=args[1] if len(args) > 1 else None,
-                 reason=" ".join(args[2:]))
+        sys.exit(cmd_heal(node=args[1] if len(args) > 1 else None,
+                          reason=" ".join(args[2:])))
     elif cmd_lower == "heal-status":
         from hscc_daemon.cli import cmd_heal
-        cmd_heal(status_only=True)
+        sys.exit(cmd_heal(status_only=True))
     else:
         print(f"Unknown command: {cmd}")
         # Derived from TOP_LEVEL_COMMANDS (audit A GAP-A-4): the literal this

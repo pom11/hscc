@@ -3515,8 +3515,27 @@ def check_proxy_tcc(state_read_fn=None):
 #: the "sane bound" judgement this row owns. 3/hour sits above a
 #: one-time-repair-plus-retry pattern and far below a loop; it is an
 #: operator-editable knob, not a hidden constant.
-DRIFT_HEAL_HOURLY_BOUND = int(
-    os.environ.get("HSCC_DRIFT_HEAL_HOURLY_BOUND", "3"))
+try:
+    from . import guard_env as _guard_env
+except Exception:  # pragma: no cover - import-time safety, as _serving above
+    _guard_env = None
+
+
+def _drift_heal_hourly_bound():
+    """Finding 8 (card t_ed79b832): a bad value keeps the default.
+
+    verify.py must survive being path-loaded without a package (the
+    ``_serving``/``_health`` guards above are the precedent); with no
+    package, no validated reader exists, and the old bare ``int()`` here
+    would crash the module at import on a typo — the default stands
+    instead. With the package present, a bad value WARNs and defaults.
+    """
+    if _guard_env is None:
+        return 3
+    return _guard_env.read_int("HSCC_DRIFT_HEAL_HOURLY_BOUND", 3)
+
+
+DRIFT_HEAL_HOURLY_BOUND = _drift_heal_hourly_bound()
 
 
 def check_drift_heal_loop(snapshot_fn=None, now=None, bound=None):

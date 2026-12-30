@@ -677,6 +677,10 @@ class TestStatsNegativeDays:
 
         monkeypatch.setattr(stats_mod, "compute_stats", fake_compute)
         monkeypatch.setattr(stats_mod, "format_stats", lambda s: f"ok:{s['since_days']}d")
+        # t_90f3e980: rc also keys on the activity-log seam (the sealed test
+        # home has no logs). This class pins the DAYS contract, not the
+        # nothing-collected rc — hold the rc precondition true.
+        monkeypatch.setattr(hscc_mod, "_activity_log_present", lambda: True)
 
         out = io.StringIO()
         err = io.StringIO()

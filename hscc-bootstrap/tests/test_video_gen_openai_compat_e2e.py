@@ -260,7 +260,7 @@ def test_core_registry_accepts_the_plugin(real_plugin):
     assert len(registered) == 1 and registered[0].name == "openai_compat"
 
 
-def test_real_sdk_scalar_extra_body_stays_one_form_field(real_plugin, real_fake_server):
+def test_real_sdk_scalar_extra_body_stays_one_form_field(real_plugin, real_fake_server, tmp_path):
     """t_11753ae4 mechanism control, GREEN: the scalar extension fields the
     09a/09b routes ship DO survive the real create()'s forced multipart —
     each lands as exactly one form field under its own name. This is what
@@ -269,7 +269,13 @@ def test_real_sdk_scalar_extra_body_stays_one_form_field(real_plugin, real_fake_
     while the conditions route never was: they only ever ship scalars.
 
     Proven here rather than asserted: seed/negative_prompt ride extra_body
-    on the fl2va pair, and both must appear as plain single fields."""
+    on the fl2va pair, and both must appear as plain single fields.
+
+    t_56a587d0: the request is UNLOCKED first with a passing smoke record in
+    the fake home — belief alone now refuses (pinned in the stubbed suite)."""
+    import fl2va_smoke
+    fl2va_smoke.write_pass_record("MiniMax-H3", "fixture-node",
+                                  root=str(tmp_path / "fake-home" / ".hscc"))
     p = real_plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: real_fake_server.base_url
     p._poll_interval = lambda: 0.05
@@ -286,7 +292,7 @@ def test_real_sdk_scalar_extra_body_stays_one_form_field(real_plugin, real_fake_
         assert raw.count(scalar) == 1, f"{scalar!r} must be ONE field, not exploded"
 
 
-def test_real_sdk_ref2va_conditions_reach_the_server(real_plugin, real_fake_server):
+def test_real_sdk_ref2va_conditions_reach_the_server(real_plugin, real_fake_server, tmp_path):
     """MEDIA-09c against the REAL SDK: the max declared envelope (2 images +
     1 video + 1 audio) plus the -1 keyframe must reach the server as the
     docs' task/conditions PAIR — a conditions list of per-object entries —
@@ -296,8 +302,15 @@ def test_real_sdk_ref2va_conditions_reach_the_server(real_plugin, real_fake_serv
     route shipped green without ever having been put on a real wire.
     t_66a388b7 fixed the route: the pair now ships as the docs §4 JSON
     create via _create_json, and this arm is what that fix turns green —
-    the strict xfail pin was deleted at the green, per the pin's rule."""
+    the strict xfail pin was deleted at the green, per the pin's rule.
+
+    t_56a587d0: the request is UNLOCKED first with a passing smoke record in
+    the fake home — the -1 keyframe makes this an fl2va-bearing request, and
+    belief alone now refuses (pinned in the stubbed suite)."""
+    import fl2va_smoke
     from _video_plugin_harness import _unknown_conditions
+    fl2va_smoke.write_pass_record("MiniMax-H3", "fixture-node",
+                                  root=str(tmp_path / "fake-home" / ".hscc"))
 
     p = real_plugin.OpenAICompatVideoGenProvider()
     p._base_url = lambda: real_fake_server.base_url
