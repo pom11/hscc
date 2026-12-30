@@ -169,6 +169,11 @@ Same installer, same flags — from a checkout `hscc bootstrap [flags]` finds th
 | Homebrew | `brew upgrade hscc`, then `hscc bootstrap --yes` |
 | source checkout | `git pull`, then `hscc bootstrap --yes` (or `bootstrap.sh --yes` on a build that predates the verb) |
 
+Before it writes anything, `hscc bootstrap` prints an "Upgrading" report: new
+install or upgrade, the Hermes version it needs and the one it found, local
+changes in the Hermes checkout, the settings it may add, and how to go back.
+The report never stops the install; a finding is one WARN line with its fix.
+
 Re-running bootstrap is not optional bookkeeping: `~/.hermes/plugins` is the copy Hermes actually loads, so a new release is inert until it is refreshed there. The tap serves the published release only and its formula is re-pinned by the release process — you never touch the tap yourself. From a brew keg the CLI-shim stage skips itself with the reason printed: brew owns `hscc` on PATH, and a shim into the Hermes venv would shadow it with a second, brew-invisible entry point.
 
 ## Check whether you are behind
