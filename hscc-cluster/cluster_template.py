@@ -1502,14 +1502,14 @@ def _drop_serving_unit(unit_id):
 
 def _undo_reclaim(reclaim_report, result):
     """Put a CONFIRMED reclaim back on any exit that cancels the apply
-    (PR 1194 review point 2b). These exits are all PRE-write and
-    pre-snapshot: the reclaim's own record removal is the only change on
-    disk, so the undo is its exact inverse — re-add the serving.json
+    (PR 1194 review point 2b). At that point the reclaim's own
+    record removal is the only change on disk (the main body restored its
+    snapshot first), so the undo is its exact inverse — re-add the serving.json
     record, re-run the unit through node-pause's own resume path — and the
     outcome is written into the result the operator reads. Never raises: a
-    failed part is named, loudly, and the exit proceeds. (The main apply
-    body needs none of this: its own snapshot/restore + resume handler
-    already covers every exception after the snapshot.)"""
+    failed part is named, loudly, and the exit proceeds. The main apply body
+    calls it too, after its snapshot restore: that snapshot is younger than
+    the reclaim and does not hold the record."""
     tn = _take_node_module()
     notes = []
     restored = False
@@ -2068,28 +2068,17 @@ def apply_template(template_name: str, confirm: bool = False,
             "note": ("restored serving/models/config from snapshot"
                      if rolled_back else "no snapshot to restore"),
         })
-        # A reclaim took a RUNNING unit down before any of this. Restoring the
-        # files brings its RECORD back, which without a relaunch leaves the
-        # worst shape of all: serving.json claiming a unit that is down. So the
-        # stopped unit is re-run here, through node-pause's own resume path.
+        # A reclaim took a RUNNING unit down and dropped its record BEFORE the
+        # snapshot was taken, so the restored serving.json does not hold that
+        # record. Put back both: the record and the running unit.
         if reclaim_report and reclaim_report.get("stopped"):
-            resumed = False
-            try:
-                resumed = _take_node_module().default_resume(
-                    reclaim_report.get("unit_record") or {})
-            except Exception as e:  # noqa: BLE001 — reported, never raised
-                result["steps"].append({"step": "take-node-rollback",
-                                        "status": "warn",
-                                        "note": f"relaunch raised: {e}"})
+            _undo_reclaim(reclaim_report, result)
+            undo = result["take_node_undo"]
             result["steps"].append({
                 "step": "take-node-rollback",
-                "status": "ok" if resumed else "warn",
-                "note": (f"reclaimed unit "
-                         f"{(reclaim_report.get('unit') or {}).get('id')} "
-                         f"on {reclaim_report['node']} re-run"
-                         if resumed else
-                         "the reclaimed unit could NOT be re-run — bring it "
-                         "back by hand before anything else touches this node"),
+                "status": ("ok" if undo["unit_rerun"]
+                           and undo["record_restored"] else "warn"),
+                "note": "; ".join(undo["notes"]),
             })
 
     # Record which template is now live (so `status` can answer "what's applied?").

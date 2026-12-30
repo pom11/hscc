@@ -244,6 +244,31 @@ def test_blocked_after_the_reclaim_restores_record_and_reruns_unit(
     assert res["take_node_undo"]["record_restored"] is True
 
 
+def test_apply_failure_after_the_snapshot_restores_record_and_unit(
+        live_flash_next, monkeypatch):
+    """The snapshot is taken AFTER the reclaim dropped the record, so a
+    restore alone leaves a running unit that no hscc path can see."""
+    _apply_probe_fakes(monkeypatch)
+    before = json.loads((live_flash_next / "serving.json").read_text())
+    resumed = []
+    monkeypatch.setattr(tn, "default_resume",
+                        lambda unit, echo=print: resumed.append(unit) or True)
+
+    def boom(plan, **k):
+        raise RuntimeError("provision broke")
+    monkeypatch.setattr(ct, "_provision_models", boom)
+    res = ct.apply_template(
+        "4node-coding", confirm=True, take_node=N4,
+        _reclaim=lambda node, **kw: base._reclaim_ok(node, before, kw))
+    assert res["success"] is False and res["rolled_back"] is True
+    after = json.loads((live_flash_next / "serving.json").read_text())
+    by_id = lambda d: sorted(d["units"], key=lambda u: str(u["id"]))
+    assert by_id(after) == by_id(before)
+    assert len(resumed) == 1
+    assert res["steps"][-1]["step"] == "take-node-rollback"
+    assert res["steps"][-1]["status"] == "ok"
+
+
 # ── point 3 — a failed stop re-runs the unit and names the state ────────────
 
 def _failed_stop(runs):
