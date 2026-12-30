@@ -181,7 +181,27 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
                     f"dependencies.{HERMES_DEP_KEY}.tag",
                     f"Restore the pinned tag in {rv_path} (the release bumps "
                     "it there; it is the single source for this row).")
-    subjects = _patch_subjects(pdir)
+    try:
+        subjects = _patch_subjects(pdir)
+    except OSError as exc:
+        #: t_82412340 review r1: an emitted manifest that EXISTS but cannot
+        #: be read RAISES out of the one predicate (read_emitted_subjects
+        #: will not answer [] — an unreadable manifest must never be read
+        #: as a verified zero-carrier series). That raise is the READER's
+        #: honesty; this catch is the ROW's: a doctor row may be red, may
+        #: be UNVERIFIED, may not be a traceback that kills every other
+        #: row in the run. Green-with-count stays reserved for a manifest
+        #: that is genuinely ABSENT — present-and-unreadable is a fault to
+        #: fix, so it fails here rather than joining that posture. The
+        #: detail keeps the phrase the release gate greps for
+        #: (release_check.RUNTIME_PIN_STOP_PATTERNS names 'carrier patch').
+        return fail(
+            f"carrier manifest {pdir} is unreadable: {str(exc)[:120]} — "
+            "the carrier patch set above the pin cannot be verified",
+            f"Restore read access to {pdir}. An installed payload gets "
+            "that file from the installer's carrier-manifest emission "
+            "(hscc-bootstrap/install_payload.py), which re-writes it from "
+            "the source patch series.")
     #: 2.24.0 defect (t_4d99f345), the doctor_nested lock row's same wrong
     #: folder: an INSTALLED payload (the ~/.hermes/plugins fan-out) ships no
     #: patches/ directory, so the carrier MANIFEST is unreadable and this row
