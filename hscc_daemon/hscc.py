@@ -414,7 +414,8 @@ def _get_help_text():
                 "Validate a template: structural (offline) layer always; "
                 "placement (live) layer unless --structural-only. Exit "
                 "non-zero if either layer fails."),
-        *_entry("template apply <name> [--confirm] [--force-recreate]",
+        *_entry("template apply <name> [--confirm] [--force-recreate] "
+                "[--take-node <node>]",
                 "Apply a template (--confirm executes; --force-recreate "
                 "stops+reruns units so changed serve flags reach vLLM)"),
         *_entry("profiles", "Running kanban task counts per profile"),
@@ -623,7 +624,13 @@ COMMAND_HELP = {
                "  Subcommands: status  hosts  monitor  jobs  info  history\n"
                "               stop <id>  down [--dry-run]  up [--dry-run]\n"
                "  Usage: hscc cluster <subcommand> [args]",
-    "template": "Cluster template commands.\n  Subcommands: list status preview validate apply\n  preview/validate take <name>; validate also takes\n  [--structural-only] [--json]; apply also takes\n  [--confirm] [--force-recreate]. Try 'hscc template --help'.\n  Usage: hscc template <subcommand> [args]",
+    "template": "Cluster template commands.\n"
+                "  Subcommands: list status preview validate apply\n"
+                "  preview/validate take <name>; validate also takes\n"
+                "  [--structural-only] [--json]; apply also takes\n"
+                "  [--confirm] [--force-recreate] [--take-node <node>].\n"
+                "  Try 'hscc template --help'.\n"
+                "  Usage: hscc template <subcommand> [args]",
     "profiles": "Running kanban task counts per profile",
     # Multi-line value: _handle_help prints `  {value}`, so only the FIRST
     # line gets the 2-space prefix — every line is authored to stay <=76 so
@@ -894,9 +901,14 @@ _TEMPLATE_HELP = {
         "example": "hscc template validate 4node-coding --structural-only",
     },
     "apply": {
-        "usage": "hscc template apply <name> [--confirm] [--force-recreate]",
+        "usage": "hscc template apply <name> [--confirm] [--force-recreate] "
+                 "[--take-node <node>]",
         "desc": ("Apply a template (--confirm executes; --force-recreate "
-                 "stops and reruns units so changed serve flags reach vLLM)."),
+                 "stops and reruns units so changed serve flags reach vLLM; "
+                 "--take-node reclaims ONE named node — stops its current "
+                 "unit and frees its serving.json record — before applying. "
+                 "Neither flag moves a caps pair: --force-caps and the two "
+                 "operator env vars are the only caps movers)."),
         "example": "hscc template apply 4node-coding --confirm",
     },
 }
@@ -933,7 +945,15 @@ def _print_template_verb_usage(sub: str):
     `--help` printed “Template not found: --help” and exited 1)."""
     width = _template_help_width()
     entry = _TEMPLATE_HELP[sub]
-    print(f"Usage: {entry['usage']}")
+    # The usage line is the only unindented text on this surface, so it is
+    # the only one that can overflow at the gate's widths (t_eaba8f04: the
+    # apply entry's [--take-node <node>] pushed it past 80). Wrap it with a
+    # hanging indent under "Usage: " — a continuation never sits at column 0,
+    # the same layout rule the descriptions follow.
+    for line in textwrap.wrap(entry["usage"], width=width,
+                              initial_indent="Usage: ",
+                              subsequent_indent=" " * len("Usage: ")):
+        print(line)
     print()
     for line in _wrap_template_desc(entry["desc"], width):
         print(line)

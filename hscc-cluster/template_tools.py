@@ -32,6 +32,26 @@ APPLY_TEMPLATE_SCHEMA = {
             "description": "Must be true to execute; without it returns a preview",
             "default": False,
         },
+        "force_caps": {
+            "type": "boolean",
+            "description": "Write the template's kanban caps over an existing "
+                           "root-config pair. The ONLY way a plain apply may "
+                           "lower a live pair (t_598fae61); without it, and "
+                           "without the two operator env vars, the existing "
+                           "pair is KEPT.",
+            "default": False,
+        },
+        "take_node": {
+            "type": "string",
+            "description": "Reclaim ONE explicitly named node before applying: "
+                           "stop its current unit and remove its serving.json "
+                           "record, so this apply may place a family on it. "
+                           "Never implied, never a list, never the "
+                           "orchestrator's node; refuses while the node's "
+                           "backend still has requests in flight or a media "
+                           "unit still has a queued/rendering job. It does NOT "
+                           "imply force_caps.",
+        },
     },
     "required": ["template"],
     "additionalProperties": False,
@@ -70,9 +90,15 @@ def apply_template(args, **kwargs):
     # t_598fae61: an existing root-config cap pair is KEPT by default;
     # force_caps=True (or the two operator env vars) is the only way through.
     force_caps = args.get("force_caps") is True
+    # t_eaba8f04: one explicit node, reclaimed under the same guards the CLI
+    # path runs — there is no agent-only route past them (the node_pause_tools
+    # doctrine: the tool calls the SAME engine, so a tool call cannot mutate
+    # what the CLI would refuse to mutate).
+    take_node = args.get("take_node")
     try:
         ct = _get_cluster_template()
-        return ct.apply_template(tpl, confirm=confirm, force_caps=force_caps)
+        return ct.apply_template(tpl, confirm=confirm, force_caps=force_caps,
+                                 take_node=take_node)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 

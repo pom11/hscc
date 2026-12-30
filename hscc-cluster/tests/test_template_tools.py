@@ -30,7 +30,8 @@ class FakeClusterTemplate:
             ],
         }
 
-    def apply_template(self, name, confirm=False, force_caps=False):
+    def apply_template(self, name, confirm=False, force_caps=False,
+                       take_node=None):
         if not confirm:
             return {
                 "status": "preview",
@@ -150,7 +151,8 @@ def test_apply_template_string_false_does_not_execute(monkeypatch):
     received = {}
 
     class ConfirmChecker:
-        def apply_template(self, name, confirm=False, force_caps=False):
+        def apply_template(self, name, confirm=False, force_caps=False,
+                       take_node=None):
             received["confirm"] = confirm
             if not confirm:
                 return {"status": "preview", "confirm_received": confirm}
@@ -168,7 +170,8 @@ def test_apply_template_string_true_does_not_execute(monkeypatch):
     received = {}
 
     class ConfirmChecker:
-        def apply_template(self, name, confirm=False, force_caps=False):
+        def apply_template(self, name, confirm=False, force_caps=False,
+                       take_node=None):
             received["confirm"] = confirm
             if not confirm:
                 return {"status": "preview", "confirm_received": confirm}
@@ -186,7 +189,8 @@ def test_apply_template_int_1_does_not_execute(monkeypatch):
     received = {}
 
     class ConfirmChecker:
-        def apply_template(self, name, confirm=False, force_caps=False):
+        def apply_template(self, name, confirm=False, force_caps=False,
+                       take_node=None):
             received["confirm"] = confirm
             if not confirm:
                 return {"status": "preview", "confirm_received": confirm}
@@ -204,7 +208,8 @@ def test_apply_template_propagates_confirm_false(monkeypatch):
     received = {}
 
     class ConfirmChecker:
-        def apply_template(self, name, confirm=False, force_caps=False):
+        def apply_template(self, name, confirm=False, force_caps=False,
+                       take_node=None):
             received["confirm"] = confirm
             received["name"] = name
             return {"status": "preview", "confirm_received": confirm}
@@ -220,7 +225,8 @@ def test_apply_template_propagates_confirm_true(monkeypatch):
     received = {}
 
     class ConfirmChecker:
-        def apply_template(self, name, confirm=False, force_caps=False):
+        def apply_template(self, name, confirm=False, force_caps=False,
+                       take_node=None):
             received["confirm"] = confirm
             received["name"] = name
             return {"status": "applied", "confirm_received": confirm}

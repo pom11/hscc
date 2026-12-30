@@ -15,7 +15,13 @@
 # (hscc-cluster/tests/test_media_4node_layouts.py).
 #
 # Kanban caps 4/2 are the deliberate lowering while one node is out of the
-# text pool; restoring 6/2 is a re-apply of 4node-flash-next-hibrid48.
+# text pool, but WRITING them is governed by the caps law (t_598fae61,
+# tests/test_caps_never_lower.py): the declared 4/2 reaches a live fleet only
+# via `--force-caps`, and the way back is a re-apply of
+# 4node-flash-next-hibrid48 with the pre-switch pair passed as
+# HSCC_MAX_IN_PROGRESS/_PER_PROFILE — never a bare re-apply. See
+# 4node-media-video.yaml's caps header and
+# docs/design/media-4node-shape-t_5cb98093.md §3.
 name: 4node-media-image
 version: 4
 

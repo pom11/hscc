@@ -60,7 +60,11 @@ The template **format reference** is
 
 Merged into the main `hscc` CLI (this plugin also exposes the same engine as a
 library the merged CLI imports):
-- `hscc template <list|status|validate|preview|apply> [name] [--confirm]`
+- `hscc template <list|status|validate|preview|apply> [name] [--confirm] [--take-node <node>]`
+  (`--take-node` on `apply` reclaims ONE explicitly named node first — guarded
+  stop of its current unit + release of its serving.json record — so the apply
+  may place a different family there; refuses the orchestrator node, a draining
+  backend, an active media job store, and a family left with no ANSWERING unit)
 - `hscc cluster <status|hosts|monitor|jobs|info|stop|down|up>`
 - `hscc orch inject <profile> "<message>" [--mode auto|plain|queue|steer] [--pane PANE] [--dry-run] [--json]`
 

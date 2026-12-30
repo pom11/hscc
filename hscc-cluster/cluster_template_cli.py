@@ -82,13 +82,33 @@ def cmd_cluster_template(args):
     elif subcmd == "apply":
         if len(args) < 2:
             return {"error": "Missing template name",
-                    "usage": "cluster-template apply <name> [--confirm] [--force-recreate] [--force-caps]"}
+                    "usage": "cluster-template apply <name> [--confirm] "
+                             "[--force-recreate] [--force-caps] "
+                             "[--take-node <node>]"}
         confirm = "--confirm" in args
         recreate = ("--force-recreate" in args) or ("--recreate-on-change" in args)
         force_caps = "--force-caps" in args
+        # --take-node takes a VALUE, and exactly one. Read it positionally and
+        # refuse a missing/duplicated/flag-shaped value: the flag's whole
+        # contract is ONE explicit node per apply (take_node.normalize_take_node
+        # owns the shape rules; the apply path owns the verdict).
+        take_node = None
+        if "--take-node" in args:
+            idx = args.index("--take-node")
+            value = args[idx + 1] if idx + 1 < len(args) else None
+            if value is None or value.startswith("--"):
+                return {"error": "--take-node needs exactly one node address",
+                        "usage": "cluster-template apply <name> --confirm "
+                                 "--take-node <node>"}
+            if args.count("--take-node") > 1:
+                return {"error": "--take-node takes ONE node per apply — "
+                                "run one apply per node",
+                        "usage": "cluster-template apply <name> --confirm "
+                                 "--take-node <node>"}
+            take_node = value
         try:
             return apply_template(args[1], confirm=confirm, recreate=recreate,
-                                  force_caps=force_caps)
+                                  force_caps=force_caps, take_node=take_node)
         except FileNotFoundError as e:
             return {"error": str(e)}
 

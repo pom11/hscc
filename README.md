@@ -66,6 +66,10 @@ hscc status                                 # daemon health + all streams at a g
 hscc template list                          # declared fleet layouts for 1–8 nodes
 hscc template preview 4node-coding          # dry-run against the live cluster
 hscc template apply 4node-coding --confirm  # bring up the serving layer
+hscc template apply 4node-coding --confirm --take-node 192.0.2.4
+                                            # first reclaim ONE named node
+                                            # (guarded stop of its current
+                                            # unit; refuses busy/drain/orch)
 hscc project standup                        # fleet digest: NEEDS YOU / FAILING / STALE / RUNNING
 hscc api start --tailscale                  # HTTP API for external apps (prints pairing QR)
 ```

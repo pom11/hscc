@@ -51,7 +51,7 @@ Cluster & templates
   template validate <name> [--structural-only] [--json]
       Validate a template: structural (offline) layer always; placement (live)
       layer unless --structural-only. Exit non-zero if either layer fails.
-  template apply <name> [--confirm] [--force-recreate]
+  template apply <name> [--confirm] [--force-recreate] [--take-node <node>]
       Apply a template (--confirm executes; --force-recreate stops+reruns
       units so changed serve flags reach vLLM)
   profiles             Running kanban task counts per profile

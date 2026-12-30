@@ -242,7 +242,7 @@ sentinel and `to_dict()` omits them, `template_intent.py:30-38`):
   `validate` rejects it (same pipeline that rejects out-of-range
   `gpu_memory_utilization` at parse time, `_gpu_mem_from`).
 - **One serving-template/workflow file per alias.** New location
-  `hscc-cluster/templates/media/<alias>.yaml` — a **client-facing defaults
+  `hscc-cluster/media-defaults/<alias>.yaml` — a **client-facing defaults
   file, not an apply input**. Contents: the OpenAI-call shape this fleet
   promises for that alias — `kind`, default `size`, default `steps`,
   default `seed` (`null` = random), `n` cap, video `seconds`/fps tier, plus
