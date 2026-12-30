@@ -100,10 +100,17 @@ call). Adding a second reader on the payload side would have re-opened the
 drift this card is about: a manifest read by a different rule than it was
 written by is a manifest that can silently disagree.
 
-Two shapes that fall out of it, both pinned by tests:
+Three shapes fall out of it, all pinned by tests:
 
 * an emitted manifest that EXISTS but cannot be read raises (it does not
-  return `[]`), so a read fault can never be read as a verified empty series;
+  return `[]`), so a read fault can never be read as a verified empty
+  series. The fault is pinned with a mode-000 FILE, injected identically
+  on both OSes (a chmod'd DIRECTORY is not portable: macOS answers
+  `is_file()` False and takes the absent arm, Linux's stat raises —
+  review r1); and the row-level half is pinned separately —
+  `check_runtime_pin` converts that raise into a FAIL naming the surface,
+  because a doctor row may be red, may be UNVERIFIED, may not be a
+  traceback escaping the run;
 * the writer seeds only from `.patch` bodies, so a pass whose SOURCE is a
   deployed tree emits nothing rather than re-emitting the manifest it just
   read — a self-perpetuating manifest would outlive the carrier series it
@@ -111,7 +118,11 @@ Two shapes that fall out of it, both pinned by tests:
 
 ## Deliberately NOT done here
 
-The row's own logic is unchanged: it still cannot tell a carrier from a
-foreign commit without a manifest, and it still says so. This card only
-removes the reason it lacked a manifest. The manifest-missing branch
-survives as "manifest genuinely absent/unreadable", and its tests stay.
+The row's own CHECKS are unchanged: it still cannot tell a carrier from a
+foreign commit without a manifest, and it still says so. This card
+removes the reason it lacked a manifest, and (review r1) adds the one
+posture fix: three shapes stay distinct, each with its tests — a
+manifest genuinely ABSENT keeps the honest green-with-count, a PRESENT
+one verifies exactly like a checkout, and a present-but-UNREADABLE one
+is an honest fail (certifying "UNVERIFIED, green" about a file that is
+there and locked away would be the silent pass by another name).
