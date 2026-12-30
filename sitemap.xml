@@ -2,7 +2,7 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://pom11.github.io/hscc/</loc>
-    <lastmod>2026-11-20</lastmod>
+    <lastmod>2026-12-30</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
   </url>
@@ -18,12 +18,12 @@
   </url>
   <url>
     <loc>https://pom11.github.io/hscc/llms.txt</loc>
-    <lastmod>2026-11-20</lastmod>
+    <lastmod>2026-12-30</lastmod>
     <priority>0.5</priority>
   </url>
   <url>
     <loc>https://pom11.github.io/hscc/llms-full.txt</loc>
-    <lastmod>2026-11-20</lastmod>
+    <lastmod>2026-12-30</lastmod>
     <priority>0.5</priority>
   </url>
 </urlset>
