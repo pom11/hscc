@@ -2,6 +2,7 @@
 
 import json
 import os
+from . import guard_env
 import re
 import shutil
 import time
@@ -18,7 +19,13 @@ from .util import run_cmd
 
 
 BRIDGE_FILE = os.path.expanduser("~/.hscc/bridge.json")
-WORKER_MAX_RUNTIME_MINUTES = int(os.environ.get("HSCC_WORKER_MAX_RUNTIME_MINUTES", "360"))
+# HSCC_WORKER_MAX_RUNTIME_MINUTES is GONE (finding 6, card t_ed79b832). It was
+# read here at import and referenced nowhere else — no worker runtime cap
+# exists at any value, so the knob only ever moved nothing. Wiring a runtime
+# cap into the watchdog kill path is a different decision (what SHOULD kill a
+# long-running worker?); it was never made, so the honest fix is deletion. If
+# an installed plist still sets it, an unread name is inert — it changes
+# nothing, exactly as before.
 
 
 def reconcile_lifecycle(agents):
@@ -127,11 +134,11 @@ def refresh_live_workers():
 # ── Pipeline Watchdog ────────────────────────────────────────────────────
 
 WATCHDOG_BLOCK_FILE = os.path.expanduser("~/.hscc/watchdog-block.json")
-VLLM_LOAD_GRACE_MINUTES = int(os.environ.get("HSCC_VLLM_LOAD_GRACE_MINUTES", "20"))
+VLLM_LOAD_GRACE_MINUTES = guard_env.read_int("HSCC_VLLM_LOAD_GRACE_MINUTES", 20)
 # After the breaker trips, back off this long, then auto-clear and resume trying.
 # "Relentless, not infinite": repeated failures slow retries instead of stopping
 # them forever, so a transient outage self-heals once the cluster recovers.
-WATCHDOG_BACKOFF_MINUTES = int(os.environ.get("HSCC_WATCHDOG_BACKOFF_MINUTES", "10"))
+WATCHDOG_BACKOFF_MINUTES = guard_env.read_int("HSCC_WATCHDOG_BACKOFF_MINUTES", 10)
 
 
 def load_watchdog_block():
@@ -177,12 +184,12 @@ def cleanup_old_failures(failures, window_minutes=10):
 # nobody was watching. A verified probe is slow to arm (a model load takes
 # minutes) — the daemon's 30s tick re-checks, and the load-grace window keeps
 # the breaker quiet meanwhile.
-VLLM_SERVE_VERIFY_TIMEOUT_S = float(os.environ.get("HSCC_VLLM_SERVE_VERIFY_TIMEOUT_S", "180"))
-VLLM_SERVE_VERIFY_INTERVAL_S = float(os.environ.get("HSCC_VLLM_SERVE_VERIFY_INTERVAL_S", "5"))
+VLLM_SERVE_VERIFY_TIMEOUT_S = guard_env.read_float("HSCC_VLLM_SERVE_VERIFY_TIMEOUT_S", 180.0)
+VLLM_SERVE_VERIFY_INTERVAL_S = guard_env.read_float("HSCC_VLLM_SERVE_VERIFY_INTERVAL_S", 5.0)
 
 # How long an unresolved launch (serve probe gave up) may sit unverified before
 # the operator alarm fires — see _record_launch_verdict.
-WATCHDOG_VERIFY_ALARM_AFTER = int(os.environ.get("HSCC_WATCHDOG_VERIFY_ALARM_AFTER", "2"))
+WATCHDOG_VERIFY_ALARM_AFTER = guard_env.read_int("HSCC_WATCHDOG_VERIFY_ALARM_AFTER", 2)
 
 
 # ── Node-pause overlay skip (t_4ecbd9d0) ───────────────────────────────────

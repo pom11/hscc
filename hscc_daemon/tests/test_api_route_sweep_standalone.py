@@ -47,6 +47,7 @@ import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SWEEP_SRC = os.path.join(REPO, "hscc_daemon", "api_route_sweep.py")
+GUARD_ENV_SRC = os.path.join(REPO, "hscc_daemon", "guard_env.py")
 CLI_THEME_SRC = os.path.join(REPO, "hscc_daemon", "cli_theme.py")
 
 # A closed loopback port: connecting to it fails instantly, so the sweep runs
@@ -84,6 +85,10 @@ def _fake_keg(tmp_path, *, theme=_BROKEN_THEME, with_client=True,
     pkg = root / "hscc_daemon"
     pkg.mkdir(parents=True)
     shutil.copyfile(SWEEP_SRC, pkg / "api_route_sweep.py")
+    # The deployed tree ships guard_env.py beside the sweep — the fake must
+    # too, or the fake would exercise a fallback no real deployment hits
+    # (a fake must behave like the real thing it replaces).
+    shutil.copyfile(GUARD_ENV_SRC, pkg / "guard_env.py")
     (pkg / "__init__.py").write_text("")
     if theme is not None:
         (pkg / "cli_theme.py").write_text(theme)

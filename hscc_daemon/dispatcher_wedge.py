@@ -98,6 +98,7 @@ touches live operator state.
 import inspect
 import json
 import os
+from . import guard_env
 import re
 import time
 
@@ -141,12 +142,10 @@ BENIGN_HOLD_REASONS = frozenset({
 # The dispatcher logs the stuck warning at most once per 300s while bad_ticks
 # run; a warning older than this lookback no longer describes the CURRENT
 # zero-spawn state, so it must not explain (or silence) anything.
-DISPATCHER_HOLD_LOOKBACK_SECONDS = int(
-    os.environ.get("HSCC_DISPATCHER_HOLD_LOOKBACK_SECONDS", "900"))
+DISPATCHER_HOLD_LOOKBACK_SECONDS = guard_env.read_int("HSCC_DISPATCHER_HOLD_LOOKBACK_SECONDS", 900)
 # Minimum seconds between operator notifications for the SAME explained stall
 # (the gate itself re-evaluates every recovery tick; notify once, not hourly).
-DISPATCHER_HOLD_NOTIFY_COOLDOWN_SECONDS = int(
-    os.environ.get("HSCC_DISPATCHER_HOLD_NOTIFY_COOLDOWN_SECONDS", "3600"))
+DISPATCHER_HOLD_NOTIFY_COOLDOWN_SECONDS = guard_env.read_int("HSCC_DISPATCHER_HOLD_NOTIFY_COOLDOWN_SECONDS", 3600)
 
 # Gateway log the dispatcher's stuck warning is written to. Module constant
 # (computed at import) so the test conftest can redirect it per-test — same
@@ -174,27 +173,22 @@ _LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 # N consecutive genuine-stall *ticks* before the detector DECLARES a stall and
 # turns the stream red. A single transient tick (one board pausing between
 # spawns while a worker writes a completion back) must never page.
-DISPATCHER_DETECT_TICKS = int(
-    os.environ.get("HSCC_DISPATCHER_DETECT_TICKS", "5"))
+DISPATCHER_DETECT_TICKS = guard_env.read_int("HSCC_DISPATCHER_DETECT_TICKS", 5)
 
 # ── Recovery debounce + guards (recovery-level, mirrors recover.py) ───────
 # M consecutive genuine-stall DETECTIONS (each a tick where the probe declares
 # a stall) before the heavy action (restart) is considered at all.
-DISPATCHER_RESTART_AFTER_DETECTIONS = int(
-    os.environ.get("HSCC_DISPATCHER_RESTART_AFTER", "3"))
+DISPATCHER_RESTART_AFTER_DETECTIONS = guard_env.read_int("HSCC_DISPATCHER_RESTART_AFTER", 3)
 # Min seconds between restarts (default 30 min) — never restart-loop a gateway
 # that wedges again immediately.
-DISPATCHER_RECOVER_COOLDOWN_SECONDS = int(
-    os.environ.get("HSCC_DISPATCHER_RECOVER_COOLDOWN_SECONDS", "1800"))
+DISPATCHER_RECOVER_COOLDOWN_SECONDS = guard_env.read_int("HSCC_DISPATCHER_RECOVER_COOLDOWN_SECONDS", 1800)
 # Max consecutive restarts before we GIVE UP acting and only keep alerting.
-DISPATCHER_RECOVER_MAX_ATTEMPTS = int(
-    os.environ.get("HSCC_DISPATCHER_RECOVER_MAX_ATTEMPTS", "3"))
+DISPATCHER_RECOVER_MAX_ATTEMPTS = guard_env.read_int("HSCC_DISPATCHER_RECOVER_MAX_ATTEMPTS", 3)
 
 # How often the daemon dispatcher recovery thread runs (seconds). Must match
 # the dispatcher probe cadence so each recovery "detection" corresponds to one
 # probe check.
-DISPATCHER_RECOVER_CHECK_INTERVAL = int(
-    os.environ.get("HSCC_DISPATCHER_RECOVER_CHECK_INTERVAL", "60"))
+DISPATCHER_RECOVER_CHECK_INTERVAL = guard_env.read_int("HSCC_DISPATCHER_RECOVER_CHECK_INTERVAL", 60)
 
 # Persisted cooldown/attempt state. Computed at RUNTIME via expanduser so the
 # conftest ``_isolate_hscc`` redirect (which patches os.path.expanduser) moves

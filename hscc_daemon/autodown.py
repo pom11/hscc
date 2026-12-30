@@ -16,6 +16,7 @@ testable without the daemon running and without touching the real ~/.hscc or
 import datetime
 import json
 import os
+from . import guard_env
 import re
 import subprocess
 import sys
@@ -1348,7 +1349,7 @@ DEFAULT_PRCI_REPOS = tuple(
 # the GitHub API on every tick. Cacheable only off the real subprocess path —
 # an injected checker (always used in tests) bypasses it entirely, so tests
 # never observe caching. Default 90s ≈ 3 daemon ticks.
-PRCI_CACHE_TTL = float(os.environ.get("HSCC_AUTODOWN_PRCI_TTL", "90"))
+PRCI_CACHE_TTL = guard_env.read_float("HSCC_AUTODOWN_PRCI_TTL", 90.0)
 _prci_cache = {"at": 0.0, "key": None, "result": None}
 
 
@@ -1781,8 +1782,7 @@ def _invoke_teardown():
 # resurrected fleet reconciles within about a minute instead of sitting in the
 # lying half-state. Configurable via env, not hardcoded (matches the project's
 # knob convention).
-RECONCILE_UP_DEBOUNCE = int(
-    os.environ.get("HSCC_AUTODOWN_RECONCILE_DEBOUNCE", "2"))
+RECONCILE_UP_DEBOUNCE = guard_env.read_int("HSCC_AUTODOWN_RECONCILE_DEBOUNCE", 2)
 
 # In-memory consecutive-up counter for the reconcile debounce (reset on daemon
 # start). Incremented while state==down AND the layer probes up; reset to 0
@@ -1805,8 +1805,7 @@ _reconcile_up_fn = None
 # 60s: short enough that a genuinely stalled wake (the reproduced wedge) is
 # recovered within about a minute, not the 20+ min grace window. Configurable
 # via env, matching RECONCILE_UP_DEBOUNCE's knob convention.
-WAKE_STALL_DEBOUNCE = int(
-    os.environ.get("HSCC_AUTODOWN_WAKE_STALL_DEBOUNCE", "2"))
+WAKE_STALL_DEBOUNCE = guard_env.read_int("HSCC_AUTODOWN_WAKE_STALL_DEBOUNCE", 2)
 
 # In-memory consecutive-no-live-holder counter for the stalled-wake debounce
 # (reset on daemon start). Incremented while state==waking AND no live lock
