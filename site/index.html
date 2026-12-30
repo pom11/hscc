@@ -167,6 +167,12 @@
         <p>Restarts a dead model on its own, and speaks up when it can't.</p>
       </div>
       <div class="card">
+        <span class="title">🌡️ Catches the quiet failures</span>
+        <p>A GPU stuck at a low clock shows up as a warning, and an agent gateway
+        that leaks memory is restarted before it takes the machine down;
+        <code>hscc gateway-leak status</code> shows the limits.</p>
+      </div>
+      <div class="card">
         <span class="title">💤 Saves power when idle</span>
         <p>Puts the GPU serving layer to sleep after a quiet period once you turn
         autodown on, and wakes it when work arrives.</p>
@@ -192,6 +198,11 @@
         publish, which asks you first.</p>
       </div>
       <div class="card">
+        <span class="title">📒 Remembers how each project works</span>
+        <p>Every project orchestrator keeps its own <code>PLAYBOOK.md</code>, created
+        with its profile and updated by the orchestrator.</p>
+      </div>
+      <div class="card">
         <span class="title">🔀 Merges green PRs in order</span>
         <p>One local queue rebases, gates and squash-merges one PR at a time;
         <code>hscc merge-queue status</code> shows the queue.</p>
@@ -214,9 +225,12 @@
     <p><code>hscc template preview &lt;name&gt;</code> shows what would change
     before anything moves; <code>hscc template apply &lt;name&gt; --confirm</code>
     makes it real.</p>
+    <p>To hand one machine from text to image or video, add
+    <code>--take-node &lt;node&gt;</code>: it stops that machine's model and
+    frees its record before the template is applied.</p>
 
     <table class="tpl">
-      <caption>The registry we actually ship — 23 templates, from 1 machine to 8
+      <caption>The registry we actually ship — 26 templates, from 1 machine to 8
       (from <code>hscc template list</code>; run it for the live list, this table
       drifts):</caption>
       <thead>
@@ -238,6 +252,9 @@
         <tr><th scope="row"><code>4node-dual-dsv4</code></th><td class="desc">4 machines: two big models, each over 2 machines — one orchestrator, one reasoning pool</td></tr>
         <tr><th scope="row"><code>4node-dual-orch</code></th><td class="desc">4 machines: two orchestrators (one per project board) + 2 coding workers</td></tr>
         <tr><th scope="row"><code>4node-flash-next-all</code></th><td class="desc">4 machines: the same model everywhere — 1 orchestrator + a load-balanced pool of 3</td></tr>
+        <tr><th scope="row"><code>4node-flash-next-hibrid48</code></th><td class="desc">4 machines: a faster build of the same model everywhere — 1 orchestrator + a load-balanced pool of 3</td></tr>
+        <tr><th scope="row"><code>4node-media-image</code></th><td class="desc">4 machines: 3 for text + 1 that makes images — <strong>prepared, not yet run live</strong></td></tr>
+        <tr><th scope="row"><code>4node-media-video</code></th><td class="desc">4 machines: 3 for text + 1 that makes video — <strong>prepared, not yet run live</strong></td></tr>
         <tr><th scope="row"><code>4node-quality</code></th><td class="desc">4 machines: a quality-first orchestrator + 2 coding + 1 fast</td></tr>
         <tr><th scope="row"><code>4node-review-heavy</code></th><td class="desc">4 machines: orchestrator + 1 coder + 2 reviewer workers, sized for heavy auto-review</td></tr>
         <tr><th scope="row"><code>4node-throughput</code></th><td class="desc">4 machines: fast orchestrator + 3 fast coders — burst mode</td></tr>
@@ -245,7 +262,7 @@
         <tr><th scope="row"><code>8node-coding-plus-fast</code></th><td class="desc">8 machines: orchestrator + 4 coding + 3 fast</td></tr>
         <tr><th scope="row"><code>colocated-two-models</code></th><td class="desc">One worker family, two models per machine on their own ports behind one proxy</td></tr>
         <tr><th scope="row"><code>single-family</code></th><td class="desc">Orchestrator + one coding family across all machines, load-balanced behind a proxy</td></tr>
-        <tr><th scope="row"><code>hscc-live</code></th><td class="desc">Our own running layout: orchestrator + one coding family across all workers, behind the proxy</td></tr>
+        <tr><th scope="row"><code>hscc-live</code></th><td class="desc">An earlier layout of ours: orchestrator + one coding family across all workers, behind the proxy</td></tr>
       </tbody>
     </table>
 

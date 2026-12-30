@@ -659,9 +659,15 @@ def test_every_shipped_template_row_appears_in_the_page(page_text):
     sections = copy_sections()
     rows = [r for r in sections["4. Templates"].splitlines()
             if r.startswith("| `")]
-    assert len(rows) == 23, (
-        f"expected the 23 shipped templates, found {len(rows)} — the copy card "
-        "changed and the page table did not follow")
+    listed = {r.split("`")[1] for r in rows}
+    shipped = {m.group(1).strip("\"'") for f in (REPO / "hscc-cluster" / "templates").rglob("*.yaml")
+               for m in [re.search(r"^name:\s*(\S+)", f.read_text(encoding="utf-8"), re.M)] if m}
+    assert shipped, "no template file found: this check would pass for nothing"
+    assert listed == shipped, (
+        "site/COPY.md and hscc-cluster/templates/ differ: "
+        f"missing on the page {sorted(shipped - listed)}, "
+        f"no longer shipped {sorted(listed - shipped)}")
+    assert f"{len(shipped)} templates" in sections["4. Templates"]
     for row in rows:
         name, desc = [c.strip() for c in row.strip().strip("|").split("|")[0:2]]
         line = normalize(f"{name} {desc}")
