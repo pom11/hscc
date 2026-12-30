@@ -1500,6 +1500,53 @@ def _drop_serving_unit(unit_id):
     return serving
 
 
+def _undo_reclaim(reclaim_report, result):
+    """Put a CONFIRMED reclaim back on any exit that cancels the apply
+    (PR 1194 review point 2b). These exits are all PRE-write and
+    pre-snapshot: the reclaim's own record removal is the only change on
+    disk, so the undo is its exact inverse — re-add the serving.json
+    record, re-run the unit through node-pause's own resume path — and the
+    outcome is written into the result the operator reads. Never raises: a
+    failed part is named, loudly, and the exit proceeds. (The main apply
+    body needs none of this: its own snapshot/restore + resume handler
+    already covers every exception after the snapshot.)"""
+    tn = _take_node_module()
+    notes = []
+    restored = False
+    rec = (reclaim_report or {}).get("unit") or {}
+    try:
+        served = _load_serving()
+        units = list(served.get("units") or [])
+        if rec and not any(str(u.get("id")) == str(rec.get("id"))
+                           for u in units):
+            served["units"] = units + [rec]
+            write_json(SERVING_JSON, served, backup=True)
+            restored = True
+            notes.append(f"serving.json record {rec.get('id')} restored")
+        else:
+            restored = True
+            notes.append("serving.json still holds the record — nothing to "
+                         "restore")
+    except Exception as e:  # noqa: BLE001 — named, never swallowed
+        notes.append(f"WARNING: serving.json record NOT restored ({e})")
+    resumed = False
+    try:
+        resumed = bool(tn.default_resume(
+            (reclaim_report or {}).get("unit_record") or {}))
+    except Exception as e:  # noqa: BLE001 — reported, never raised
+        notes.append(f"relaunch raised: {e}")
+    notes.append("unit re-run" if resumed else
+                 "WARNING: the reclaimed unit could NOT be re-run — bring it "
+                 "back by hand before anything else touches this node")
+    result["take_node"] = reclaim_report
+    result["take_node_undo"] = {"record_restored": restored,
+                                "unit_rerun": resumed, "notes": notes}
+    if isinstance(result.get("errors"), list):
+        result["errors"] = list(result["errors"]) + [
+            n for n in notes if n.startswith("WARNING")]
+    return result
+
+
 def apply_template(template_name: str, confirm: bool = False,
                    recreate: bool = False, force_caps: bool = False,
                    take_node: Optional[str] = None,
@@ -1562,29 +1609,46 @@ def apply_template(template_name: str, confirm: bool = False,
                     "errors": [err]}
         serving_now = _load_serving()
         applied = read_json(APPLIED_STATE) or {}
+        # PR 1194 review point 1: the preview check gets the REAL readers too.
+        # Without them guard 7 silently skipped (inflight=None) and guard 8
+        # answered ``media_jobs_unreadable`` for EVERY media unit — so
+        # media -> text was refused every time, and a busy chat node
+        # previewed as free. Attribute access at call time keeps
+        # ``tn.default_*`` injectable for the hermetic suite.
         chk = tn.check_take_node(
             node, reserved=serving_now,
+            inflight=tn.default_in_flight, media_jobs=tn.default_media_jobs,
+            alive=tn.default_alive,
             orchestrator_node=applied.get("orchestrator_node"))
         if chk["verdict"] != tn.TAKE_OK:
             return {"status": "blocked", "success": False,
                     "note": f"--take-node {node} is not reclaimable.",
                     "errors": chk["lines"], "take_node": chk}
-        if not confirm:
-            # Report the guard + what a reclaim would do. The placement answer
-            # for the POST-reclaim world comes from the same resolver, fed the
-            # reserved map as it will read once this node's record is gone —
-            # never a guess, and never a stop.
+
+        def _post_reclaim_plan():
+            """Placement answer for the POST-reclaim world — ONE resolver
+            call, used by the preview AND as the pre-stop gate below.
+            -> (plan, problems) | (None, [error])."""
             reserved_after = {k: v for k, v in _existing_serving_units().items()
                               if k != node}
             try:
                 plan_chk = _resolve(template_name, probe=True,
                                     reserved=reserved_after)
             except (_ti().TemplateIntentError, FileNotFoundError) as e:
+                return None, [str(e)]
+            return plan_chk, validate_resolved_plan(plan_chk)
+
+        if not confirm:
+            # Report the guard + what a reclaim would do. The placement answer
+            # for the POST-reclaim world comes from the same resolver, fed the
+            # reserved map as it will read once this node's record is gone —
+            # never a guess, and never a stop.
+            plan_chk, problems = _post_reclaim_plan()
+            if plan_chk is None:
                 return {"status": "blocked", "success": False,
                         "note": f"--take-node {node} would free the node, but "
                                 f"the template still does not place.",
-                        "errors": [str(e)], "take_node": chk}
-            problems = validate_resolved_plan(plan_chk)
+                        "errors": problems, "take_node": chk}
             return {"status": "blocked" if problems else "preview",
                     "note": ("Dry run — NOTHING stopped. Re-call with "
                              "--confirm to stop the unit named above, free "
@@ -1593,9 +1657,24 @@ def apply_template(template_name: str, confirm: bool = False,
                     "units_after_reclaim": [f"{u.nodes[0]}:{u.port}"
                                             for u in plan_chk.all_units],
                     "errors": problems}
-        # Confirmed: reclaim now. A refusal here stopped nothing (or already
-        # rolled its own stop back inside take_node.reclaim), so the apply has
-        # not written a byte and returns exactly as a blocked gate does.
+        # Confirmed — but the SAME post-reclaim resolve + validate_resolved_plan
+        # the preview just reported runs FIRST (PR 1194 review point 2a):
+        # a template that would NOT place once the record is gone must not get a
+        # stop at all. Refusing here is free; refusing after the stop is how a
+        # node stayed down (old point-2 bug: validate/_resolve/validate_resolved_plan
+        # exited AFTER the reclaim with nothing to put the unit back).
+        plan_chk, problems = _post_reclaim_plan()
+        if plan_chk is None or problems:
+            return {"status": "blocked", "success": False,
+                    "note": f"--take-node {node} refused BEFORE the stop: the "
+                            f"template does not place (cleanly) once {node}'s "
+                            f"record is gone — nothing was stopped.",
+                    "errors": [str(p) for p in (problems or [])],
+                    "take_node": chk}
+        # Confirmed AND placeable: reclaim now. A refusal here stopped nothing
+        # (or already rolled its own stop back inside take_node.reclaim), so
+        # the apply has not written a byte and returns exactly as a blocked
+        # gate does.
         report = (_reclaim or tn.reclaim)(
             node, reserved=serving_now, write_serving=_drop_serving_unit,
             apply=True)
@@ -1616,7 +1695,7 @@ def apply_template(template_name: str, confirm: bool = False,
     # (this saved the fleet on 2026-08-07: a failed apply left it untouched).
     validation = validate_template(template_name)
     if not validation["ok"]:
-        return {
+        gate = {
             "status": "blocked",
             "success": False,
             "note": "Template is NOT deployable.",
@@ -1624,6 +1703,11 @@ def apply_template(template_name: str, confirm: bool = False,
                        + validation["placement"]["errors"]),
             "validation": validation,
         }
+        if reclaim_report is not None:
+            # PR 1194 review point 2b: the reclaim already stopped a unit.
+            # A blocked gate here used to be an exit that left it down.
+            return _undo_reclaim(reclaim_report, gate)
+        return gate
 
     # Load + resolve against the live topology. The gate above guarantees this
     # resolves clean, so we re-resolve here only to obtain the concrete plan
@@ -1633,21 +1717,39 @@ def apply_template(template_name: str, confirm: bool = False,
         tpl = _load_intent(template_name)
         plan = _resolve(template_name, probe=True)
     except _ti().TemplateIntentError as e:
-        return {"status": "blocked", "success": False,
+        gate = {"status": "blocked", "success": False,
                 "note": "Template is NOT deployable.", "errors": [str(e)]}
+        if reclaim_report is not None:
+            return _undo_reclaim(reclaim_report, gate)
+        return gate
+    except Exception:
+        # Any OTHER fault on this pre-write stretch (FileNotFoundError from
+        # _load_intent, a resolver crash) used to propagate and leave a
+        # confirmed reclaim un-put-back. Undo first, propagate unchanged (2b:
+        # EVERY exit after the reclaim restores unit AND record).
+        if reclaim_report is not None:
+            _undo_reclaim(reclaim_report, {"status": "blocked"})
+        raise
 
     problems = validate_resolved_plan(plan)
 
     if not confirm:
-        return {
+        gate = {
             "status": "blocked" if problems else "preview",
             "note": ("Template is NOT deployable — fix the errors below."
                      if problems else "Re-call with confirm=true to execute"),
             "errors": problems,
             "changes": preview_template(template_name),
         }
+        if reclaim_report is not None:
+            # Unreachable today (a reclaim needs confirm) — but this is one
+            # of the exits 2b names, so it puts the unit back too.
+            return _undo_reclaim(reclaim_report, gate)
+        return gate
 
     if problems:
+        if reclaim_report is not None:
+            _undo_reclaim(reclaim_report, {"status": "blocked"})
         raise TemplateValidationError(problems)
 
     result = {"template": tpl.name, "steps": [], "success": True}
@@ -1671,7 +1773,14 @@ def apply_template(template_name: str, confirm: bool = False,
 
     # Snapshot the live state BEFORE any write, so a half-completed apply can be
     # rolled back atomically (G4/5e — we corrupted a live cluster once this way).
-    snapshot = _snapshot_state()
+    # A snapshot failure is one more pre-try exit: with a reclaim behind it,
+    # the unit must not be left down un-recorded (2b), so undo, then propagate.
+    try:
+        snapshot = _snapshot_state()
+    except Exception:
+        if reclaim_report is not None:
+            _undo_reclaim(reclaim_report, {"status": "blocked"})
+        raise
     result["rollback_bundle"] = str(snapshot) if snapshot else None
 
     try:
