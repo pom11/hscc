@@ -37,11 +37,16 @@ import datetime
 import json
 from typing import Callable, Optional
 
+from . import guard_env
+
 #: Carrier 0021's event kind for "the gate refused this card".
 HOLD_KIND = "dispatch_gated"
 
-#: Design: "a card held for more than 6 hours raises one alert."
-HOLD_ALERT_AFTER_S = 6 * 3600
+#: Design: "a card held for more than 6 hours raises one alert." Default
+#: 6 h, retunable via ``HSCC_GATE_HOLD_ALERT_AFTER_S`` (seconds) — the
+#: alert title always names the patience actually in force.
+HOLD_ALERT_AFTER_S = guard_env.read_int("HSCC_GATE_HOLD_ALERT_AFTER_S",
+                                        6 * 3600)
 
 #: Event kinds that mean the card LEFT the held-and-ready state after a
 #: refusal (it claimed/started/finished/failed). A hold is current only when
@@ -51,6 +56,13 @@ _CLEAR_KINDS = (
     "completed", "review", "blocked", "crashed", "timed_out", "gave_up",
     "done", "archived", "reclaimed", "recovered", "escalated",
 )
+
+
+def _past_label(s: float) -> str:
+    """The patience in the alert title: \"6h\" at the default, the configured
+    value otherwise — never a stale 6h while a different threshold gates."""
+    s = int(s)
+    return f"{s // 3600}h" if s >= 3600 and s % 3600 == 0 else f"{s}s"
 
 
 def _fmt_age(s: float) -> str:
@@ -272,9 +284,11 @@ def hold_alerts(kanban_db=None, registered_only: bool = False,
             h["first_held"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         post = {
             "key": f"gate-hold:{h['board']}/{h['id']}",
-            "title": (f"gate hold past 6h: {h['board']}/{h['id']} "
+            "title": (f"gate hold past {_past_label(threshold_s)}: "
+                      f"{h['board']}/{h['id']} "
                       f"({h['title']})" if h["title"] else
-                      f"gate hold past 6h: {h['board']}/{h['id']}"),
+                      f"gate hold past {_past_label(threshold_s)}: "
+                      f"{h['board']}/{h['id']}"),
             "body": (f"{h.get('status', 'ready')} but held since {since} — "
                      f"{h['reason']}"),
             "level": "action",

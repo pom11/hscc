@@ -61,6 +61,7 @@ from __future__ import annotations
 import os
 import time
 
+from . import guard_env
 from .daemon_ops import log
 from .metrics_history import TIER1_BUCKET_S, TIER1_WINDOW_S
 from .state import now_iso
@@ -73,11 +74,13 @@ CONDITION = "gpu-low-power-wedge"
 
 #: Utilisation strictly ABOVE this, and clock strictly BELOW this, hold the
 #: wedge signature (healthy under load is ~2180 MHz; the wedged parts measured
-#: ~513 and ~800 MHz).
-UTIL_GT = 80.0
-CLOCK_LT = 1500.0
-#: The AND must hold across a contiguous window of at least this many seconds.
-SUSTAIN_S = 600.0
+#: ~513 and ~800 MHz). Defaults as ordered; each is retunable via its
+#: HSCC_ setting (documented in docs/ops/daemon-config.md).
+UTIL_GT = guard_env.read_float("HSCC_GPU_WEDGE_UTIL_GT", 80.0)
+CLOCK_LT = guard_env.read_float("HSCC_GPU_WEDGE_CLOCK_LT", 1500.0)
+#: The AND must hold across a contiguous window of at least this many
+#: seconds (default 600 = 10 min, retunable via HSCC_GPU_WEDGE_SUSTAIN_S).
+SUSTAIN_S = guard_env.read_float("HSCC_GPU_WEDGE_SUSTAIN_S", 600.0)
 
 #: How far back one tick reads: tier 1's own retention window (24 h) — the
 #: detector never asks the store for more than the store keeps.

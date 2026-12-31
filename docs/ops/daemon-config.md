@@ -272,6 +272,21 @@ cadence and must point the window at it. Seconds.
 | `HSCC_PRESERVE_MANIFEST` | unset | Manifest path naming artifacts verify must NOT remove. |
 | `HSCC_RELEASED_PAYLOAD` | unset | Explicit path to the released payload — authoritative the same way the installed record is. |
 
+## Disk pressure, gate holds, GPU wedge (`disk_pressure.py`, `gate_holds.py`, `gpu_low_power_wedge.py`)
+
+The last hard-coded guard trip points (audit 2026-12-28, finding 9). Defaults
+are exactly the historical values; a wrong value is refused with a WARN and
+the default stands.
+
+| Setting | Default | What it gates |
+| --- | --- | --- |
+| `HSCC_DISK_WARN_FREE_BYTES` | 16106128384 | Free-disk WARN watermark in bytes (15 GB): below it the `disk` stream names a `warn` episode once. |
+| `HSCC_DISK_REFUSE_FREE_BYTES` | 5368709120 | Free-disk REFUSE watermark in bytes (5 GB): the dispatcher-start gate refuses new card starts below it. Read by TWO processes — the daemon surface here and hermes' dispatch gate (carrier 0019 + 0022, same name) — so set it in the gateway's environment too, or do not set it at all. |
+| `HSCC_GATE_HOLD_ALERT_AFTER_S` | 21600 | How long (s) a card may sit gate-held before one keyed alert fires (6 h). The alert title names the patience actually in force. |
+| `HSCC_GPU_WEDGE_UTIL_GT` | 80.0 | GPU utilisation strictly ABOVE this holds the wedge signature. |
+| `HSCC_GPU_WEDGE_CLOCK_LT` | 1500.0 | GPU clock (MHz) strictly BELOW this holds the wedge signature. |
+| `HSCC_GPU_WEDGE_SUSTAIN_S` | 600.0 | Seconds the AND of the two must hold, contiguously, before the wedge is confirmed. |
+
 ## Appendices (outside the enforced table, on purpose)
 
 **Install-time schedules.** The three watcher installers under `scripts/`

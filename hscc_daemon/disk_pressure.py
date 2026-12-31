@@ -34,21 +34,30 @@ from __future__ import annotations
 import logging
 import os
 
+from . import guard_env
+
 STREAM = "disk"
 CHECK_NAME = "disk"
 
 log = logging.getLogger("hscc.daemon")
 
-#: Free-space WARN watermark (15 GB). Below it the stream names a ``warn``
-#: condition once per episode. Chosen so a full volume is named while there
-#: is still room for a clean worker shutdown + a replay-gate checkout.
-WARN_FREE_BYTES = 15 * 1024 ** 3
+#: Free-space WARN watermark (default 15 GB, retunable via
+#: ``HSCC_DISK_WARN_FREE_BYTES`` — bytes). Below it the stream names a
+#: ``warn`` condition once per episode. Chosen so a full volume is named
+#: while there is still room for a clean worker shutdown + a replay-gate
+#: checkout.
+WARN_FREE_BYTES = guard_env.read_int("HSCC_DISK_WARN_FREE_BYTES",
+                                     15 * 1024 ** 3)
 
-#: Free-space REFUSE watermark (5 GB). The dispatcher-start gate (carrier
-#: 0019) refuses new spawns below it; this stamp carries it so the surface
-#: and the refusal always agree. Pin equality with hermes'
-#: ``DISK_REFUSE_FREE_BYTES`` (hscc-bootstrap disk-gate test).
-REFUSE_FREE_BYTES = 5 * 1024 ** 3
+#: Free-space REFUSE watermark (default 5 GB, retunable via
+#: ``HSCC_DISK_REFUSE_FREE_BYTES`` — bytes). The dispatcher-start gate
+#: (carrier 0019 + 0022) refuses new spawns below it; the hermes side reads
+#: the SAME setting name, and this stamp publishes the value so the surface
+#: and the refusal always agree. Default equality with hermes'
+#: ``DISK_REFUSE_FREE_BYTES`` default is pinned (hscc-bootstrap
+#: disk-gate test).
+REFUSE_FREE_BYTES = guard_env.read_int("HSCC_DISK_REFUSE_FREE_BYTES",
+                                       5 * 1024 ** 3)
 
 #: The volume under watch: HOME is the volume the fleet's data actually
 #: lives on (worker homes, kanban DBs, worktrees, scratch all share it).
