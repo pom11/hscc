@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.26.3] - 2026-12-31
+
+### Added
+The last five hard-coded guard trip points are now documented settings, each
+keeping its exact historical value as the default: `HSCC_DISK_WARN_FREE_BYTES`
+and `HSCC_DISK_REFUSE_FREE_BYTES` (the disk WARN/REFUSE watermarks — the
+refuse floor is read by the daemon surface AND hermes' dispatch gate, carrier
+0022, so set the one name in both processes' environments),
+`HSCC_GATE_HOLD_ALERT_AFTER_S` (gate-hold alert patience; the alert title now
+names the patience actually in force), and `HSCC_GPU_WEDGE_UTIL_GT` /
+`HSCC_GPU_WEDGE_CLOCK_LT` / `HSCC_GPU_WEDGE_SUSTAIN_S` (the GPU
+low-power-wedge triple). All rows in `docs/ops/daemon-config.md`; a wrong
+value is refused with one WARN and the default stands.
+
 ## [2.26.2] - 2026-12-31
 
 ### Fixed
