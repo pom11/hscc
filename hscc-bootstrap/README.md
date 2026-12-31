@@ -49,6 +49,19 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
    pointer write the CLI makes; the legacy `default` board keeps its cards.
    The doctor row kanban current board (main orchestrator) warns (never
    fatal) on drift with the one-line `hermes kanban boards switch <name>` fix.
+4a1. **Install: orchpad package in Hermes environments** —
+   `ensure_orchpad.py --apply` ships the pinned orchpad (`--no-deps`) to every
+   live Hermes interpreter: each managed
+   `$HERMES_HOME/installs/*/environments/*/venv` and the runtime venv. The
+   gateway and the chats load orchpad from those environments, not from the
+   command-line venv, so an environment **older than the pin is upgraded to
+   it** — a pin bump reaches the chats on the next bootstrap (never a
+   downgrade, never a user's local/editable checkout, and an environment
+   whose version cannot be read is only reported, never installed over). The
+   line names what happened (`N/M environment(s) current; K updated from
+   <version>`); after an update it adds that running chats pick up the new
+   version on the next gateway restart — nothing is restarted here.
+   Non-fatal: a failed install warns, same posture as the memori stage.
 4a2. **Install: orchpad (orchestrator pads)** — `install_orchpad.py --apply`
    installs the pinned orchpad into the Hermes venv, runs its `orchpad-hermes`
    plugin installer on the main orchestrator and every `<project>-orch`
