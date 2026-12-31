@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.26.2] - 2026-12-31
+
+### Fixed
+- **`hscc bootstrap` now updates orchpad where your chats really load it.**
+  Before, a Hermes install that had once run its own tests was skipped, so only
+  the command line got the new version while bootstrap said it was present
+  everywhere. The line now says how many environments are current and which
+  version was updated; running chats use it after the next gateway restart.
+- **`hscc doctor` warns when a chat environment has an old orchpad**, and its
+  memori row now checks the environment the gateway runs instead of reporting
+  "all 0 managed env(s)" as healthy.
 ## [2.26.1] - 2026-12-31
 
 ### Fixed
