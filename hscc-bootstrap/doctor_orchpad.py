@@ -1,4 +1,6 @@
-"""Doctor row: is the orchpad plugin on every orchestrator profile? (t_2d87d94d)
+"""Doctor row: is the orchpad plugin on every orchestrator profile, and is
+the package in every Hermes environment current with the pin? (t_2d87d94d,
+version posture added by t_0f9ce3ca)
 
 Bootstrap installs orchpad into the Hermes venv and runs its plugin installer
 for the main orchestrator and every ``<project>-orch`` profile only. The ways
@@ -10,15 +12,24 @@ own ``plugins.enabled`` (``_get_enabled_plugins`` in
 does not inherit the root list). The pad is exactly the surface nobody notices
 missing until an orchestrator has lost its follow-ups.
 
-READ-ONLY: this row stats the plugin files and reads each profile's config. The
-repair belongs to bootstrap (or a direct ``orchpad-hermes`` run plus the enable
-step), and the fix text says so.
+The second half is the version: a pin bump lands in the command-line venv and
+NOT in the managed environments the gateway and the chats actually load, so
+every chat keeps running the old orchpad while the plugin files look
+perfect. The verdict is taken from ``ensure_orchpad.ensure(apply=False)`` —
+the SAME sweep bootstrap repairs with — so the row can never drift from the
+repair (no second version logic here).
+
+READ-ONLY: this row stats the plugin files, reads each profile's config, and
+runs ensure_orchpad's REPORT-ONLY pass (probe subprocesses only, zero
+installs). The repair belongs to bootstrap (or a direct ``orchpad-hermes``
+run plus the enable step), and the fix text says so.
 
 Inside a pytest process with no injected seam the row refuses, naming the seam:
 its default target is the operator's live ``~/.hermes``, so a suite must never
 decide its assertions from a real profile tree (the ``doctor_main_only`` fence
 shape). ``doctor_check(hermes_home=<tmp>)`` is the test seam; ``main_name=``
-keeps a suite independent of the operator's stored identity.
+keeps a suite independent of the operator's stored identity, and ``run=``
+injects the interpreter probe so a suite never execs a python.
 """
 
 from __future__ import annotations
@@ -120,10 +131,55 @@ def refused() -> dict:
                    "operator's live ~/.hermes."}
 
 
+def _cap(items: List[str], n: int = 3) -> str:
+    shown = ", ".join(items[:n])
+    return shown + (f", +{len(items) - n} more" if len(items) > n else "")
+
+
+def environment_findings(root: Path, run) -> List[str]:
+    """Red-detail parts for Hermes environments not current with the pin.
+
+    Verdict via ``ensure_orchpad.ensure(apply=False)`` — the report-only pass
+    of the exact sweep bootstrap repairs with (t_0f9ce3ca). Zero targets is
+    NOT a finding: an unmanaged install has no managed environments by design
+    (same reading as the memori stage's hermes-not-managed posture), and a
+    runtime venv alone still resolves, so a real install always reports at
+    least one target.
+    """
+    import ensure_orchpad  # flat sibling; the ONE orchpad sweep
+    import install_orchpad  # flat sibling; the ONE pin
+
+    envs = ensure_orchpad.ensure(root, apply=False, run=run)["environments"]
+    behind = [e for e in envs if e["status"] in ("outdated", "missing")]
+    unreadable = [e for e in envs if e["status"] == "unreadable"]
+    parts: List[str] = []
+    if behind:
+        parts.append(
+            f"{len(behind)} of {len(envs)} Hermes environment(s) behind the "
+            f"orchpad pin {install_orchpad.PIN_VERSION}: "
+            + _cap([f"{Path(e['python']).name} of {Path(e['python']).parents[2].name}"
+                    f" @ {e['found'] or 'missing'}" for e in behind]))
+    if unreadable:
+        parts.append(
+            f"{len(unreadable)} of {len(envs)} Hermes environment(s) where the "
+            "orchpad version could not be read: "
+            + _cap([f"{Path(e['python']).name} of "
+                    f"{Path(e['python']).parents[2].name}" for e in unreadable]))
+    return parts
+
+
+ENV_FIX = ("Re-run bootstrap — its 'Install: orchpad package in Hermes "
+           "environments' stage upgrades every behind environment to the pin "
+           "(--no-deps, never a downgrade). Report only: python3 "
+           "hscc-bootstrap/ensure_orchpad.py --hermes-home <hermes home>.")
+
+
 def doctor_check(hermes_home: Optional[str] = None, *,
                  main_name: Optional[str] = None,
-                 hscc_dir: Optional[str] = None) -> dict:
-    """WARN when an orchestrator profile is missing the orchpad plugin."""
+                 hscc_dir: Optional[str] = None,
+                 run=None) -> dict:
+    """WARN when an orchestrator profile is missing the orchpad plugin, or a
+    Hermes environment carries an orchpad older than the pin (t_0f9ce3ca)."""
     if hermes_home is None and doctor_rows.under_pytest():
         return refused()
     if hermes_home is None:
@@ -137,34 +193,43 @@ def doctor_check(hermes_home: Optional[str] = None, *,
                           "— orchestrator pads cannot be verified",
                 "fix": "Restore hscc-roles/main_orch.py next to the bootstrap "
                        "(re-run bootstrap)."}
+    red: List[str] = []
+    green: List[str] = []
+    fixes: List[str] = []
     homes = orchestrator_homes(root, main)
-    if not homes:
-        return {"name": CHECK_NAME, "ok": True, "fatal": False,
-                "detail": "no orchestrator profiles found — nothing to verify",
-                "fix": ""}
-    missing = [home.name for home in homes if not plugin_present(home)]
-    disabled = [home.name for home in homes
-                if plugin_present(home) and not plugin_enabled(home)]
-    if missing or disabled:
-        parts = []
+    if homes:
+        missing = [home.name for home in homes if not plugin_present(home)]
+        disabled = [home.name for home in homes
+                    if plugin_present(home) and not plugin_enabled(home)]
+        if missing or disabled:
+            fixes.append("Re-run bootstrap (it installs the plugin and adds "
+                         "'orchpad' to each orchestrator profile's own "
+                         "config.yaml plugins.enabled), or install it directly: "
+                         "orchpad-hermes --hermes-home <hermes home> --profile "
+                         "<name>.")
         if missing:
-            parts.append(f"{len(missing)} of {len(homes)} orchestrator "
-                         f"profile(s) missing the orchpad plugin: "
-                         f"{', '.join(missing)}")
+            red.append(f"{len(missing)} of {len(homes)} orchestrator "
+                       f"profile(s) missing the orchpad plugin: "
+                       f"{', '.join(missing)}")
         if disabled:
-            parts.append(f"{len(disabled)} of {len(homes)} orchestrator "
-                         f"profile(s) have the orchpad files but do not name "
-                         f"orchpad in their own config.yaml plugins.enabled: "
-                         f"{', '.join(disabled)}")
+            red.append(f"{len(disabled)} of {len(homes)} orchestrator "
+                       f"profile(s) have the orchpad files but do not name "
+                       f"orchpad in their own config.yaml plugins.enabled: "
+                       f"{', '.join(disabled)}")
+        if not red:
+            green.append(
+                f"orchpad plugin on all {len(homes)} orchestrator "
+                f"profile(s): {', '.join(home.name for home in homes)}")
+    else:
+        green.append("no orchestrator profiles found — nothing to verify")
+    env_red = environment_findings(Path(root), run)
+    if env_red:
+        red.extend(env_red)
+        fixes.append(ENV_FIX)
+    if red:
         return {"name": CHECK_NAME, "ok": False, "fatal": False,
-                "detail": "; ".join(parts),
-                "fix": "Re-run bootstrap (it installs the plugin and adds "
-                       "'orchpad' to each orchestrator profile's own "
-                       "config.yaml plugins.enabled), or install it directly: "
-                       "orchpad-hermes --hermes-home <hermes home> --profile "
-                       "<name>."}
-    names = ", ".join(home.name for home in homes)
+                "detail": "; ".join(red),
+                "fix": " ".join(fixes)}
     return {"name": CHECK_NAME, "ok": True, "fatal": False,
-            "detail": f"orchpad plugin on all {len(homes)} orchestrator "
-                      f"profile(s): {names}",
+            "detail": "; ".join(green),
             "fix": ""}
