@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 _Entries now live in `changelog.d/` (in the source repo) — one `<task-id>.md` per kanban card. Run `python3 scripts/changelog_fragments.py sync` to materialise them here (the release step does; see `changelog.d/README.md`)._
 
+## [2.26.1] - 2026-12-31
+
+### Fixed
+`hscc bootstrap` no longer prints "OPERATOR DRIFT" for files nobody edited: a
+normal upgrade is now compared against what the last install wrote, so only a
+file you actually changed is kept aside (in the folder the warning names). The
+first upgrade after this fix keeps any differing files as before and prints
+one plain line instead of the warning.
+
 ## [2.26.0] - 2026-12-31
 
 ### Added
