@@ -13,11 +13,17 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
    `~/.hscc/main-orchestrator.json` and never changed by a re-run); suggests a
    node-count template.
 3. **Install: plugin files** — copies the plugin tree into `~/.hermes/plugins/`
-   (backup-then-overwrite; `--no-backup` to overwrite in place). Deployed files
-   that differ from the payload (operator patches) are preserved to
-   `plugins-backups/<entry>.drifted.bak-<ts>/` and flagged loudly — never
-   silently overwritten, never auto-merged; `--force` opts in to a silent
-   overwrite (GAP-E-1). The repo is the
+   (backup-then-overwrite; `--no-backup` to overwrite in place). Drift is
+   measured against an install record the pass itself writes per destination
+   (`.hscc-install-record.json` at the plugins root): a deployed file that
+   differs from what the installer LAST wrote is an operator patch — preserved
+   to `plugins-backups/<entry>.drifted.bak-<ts>/` and flagged loudly with a
+   per-file places count, never silently overwritten, never auto-merged. A
+   plain version bump over an unedited tree is therefore SILENT. The first
+   upgrade that finds no record keeps differing files, prints one plain
+   "first upgrade" line naming the real folders, and exits 0 — nothing is
+   lost, nothing is blamed. `--force` opts in to a silent overwrite
+   (GAP-E-1, record law t_f1b0abf8). The repo is the
    source of truth; the runtime is a copy. Hard-stops on copy failure.
 3b. **Install: hscc CLI entry point** — installs `hscc-cli` INTO the Hermes venv
    (`install_cli.py`) so the console script's shebang points at the Hermes venv
@@ -160,7 +166,7 @@ turns an official Hermes + sparkrun machine into a fully-wired HSCC node.
 | `doctor_role_soul.py` | the doctor's role-SOUL identity check (each worker SOUL's `## Role:` header vs its profile dir name and its spec, any heading `compose_soul()` cannot emit, and — since t_5b362400 — the CONTENT loss list: live lines a positional compose-vs-live diff shows `generate` would delete, with sandbox identifiers masked). Bridge only — the audit lives in `hscc-roles/role_soul_check.py`, which owns `PROFILES_DIR`/`ROLES_DIR`/`compose_soul`; read-only, WARNING-severity, honest ERROR when the hscc-roles sibling is absent |
 | `doctor_hermes_runtime.py` | the doctor's runtime check group (t_ca46414d, three registry rows): the runtime checkout sits on the `runtime-versions.json` pinned tag with every `patches/hermes/` carrier subject above it; `import memori.embeddings` probed in EVERY managed env **and** the runtime `hermes-agent/venv` (the gap `ensure_memori_sdk`'s glob leaves); the gateway launchd plist still carries the HSCC env block (caps + memori augment pair). Read-only; every default target is operator state, so each check refuses under pytest unless its probes are injected |
 | `detect.py` | parse `sparkrun cluster list` |
-| `install_payload.py` | copy repo → runtime (backup/drift-guard/exclude tests); drifted deployed files are preserved to `plugins-backups/*.drifted.bak-*` + flagged, `--force` overwrites silently |
+| `install_payload.py` | copy repo → runtime (backup/drift-guard/exclude tests); drift = a deployed file differing from the install record (`.hscc-install-record.json`), so a plain upgrade is silent; operator edits are preserved to `plugins-backups/*.drifted.bak-*` + flagged once per file with a places count (`--report-drift` renders the text), `--force` overwrites silently |
 | `install_cli.py` | durable `hscc` CLI entry-point install (into Hermes venv) — shebang correct by construction, verify/repair on drift |
 | `enable_plugins.py` | idempotent config wiring |
 | `install_soul.py` | SOUL + ops personality (sentinel blocks) |

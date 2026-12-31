@@ -1120,15 +1120,23 @@ def test_drifted_standalone_file_entry_is_preserved(tmp_path):
 
 def test_dir_replacing_a_file_and_symlink_are_whole_entry_drift(tmp_path):
     """Shape changes (file -> dir, symlink in the way) destroy the whole old
-    entry: flagged as one drift record for the entry, preserved wholesale."""
+    entry: flagged as one drift record for the entry, preserved wholesale.
+
+    t_f1b0abf8 retune: the record law only trusts a tree it recorded, so the
+    scenario starts at version A (payload ships `thing` as a FILE, installed,
+    record written) — then B ships a DIR and the deployed file was edited."""
     repo = tmp_path / "repo"
     src = repo / "thing"
-    src.mkdir(parents=True)
-    (src / "a.py").write_text("payload\n")
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text("thing v1\n")
     plugins = tmp_path / "plugins"
     plugins.mkdir()
+    install_payload.install_payload(repo, plugins, ["thing"], ts="A")
 
-    # deployed `thing` is a FILE, payload ships a DIR
+    # version B ships a DIR where a FILE was deployed; operator edited it
+    src.unlink()
+    src.mkdir()
+    (src / "a.py").write_text("payload\n")
     (plugins / "thing").write_text("operator single-file hack\n")
     res = install_payload.install_payload(repo, plugins, ["thing"], ts="B")
     assert [d["path"] for d in res["drifted"]] == ["thing"]

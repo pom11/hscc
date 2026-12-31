@@ -14,15 +14,27 @@ differ: an existing runtime ``<dir>`` is moved aside to a sibling
 plugins_dir) before the fresh copy lands. Build artifacts and tests are
 not shipped to the runtime dir.
 
-Operator-drift guard (GAP-E-1, audit E t_f7d94a76): before the tree moves,
-every deployed file whose content differs from the incoming payload (or that
-exists only on the deployed side) is MOVED into
+Operator-drift guard (GAP-E-1, audit E t_f7d94a76; record law t_f1b0abf8):
+after a successful copy the pass records WHAT IT INSTALLED at the
+destination (``INSTALL_RECORD_FILE``, a plugins-root sidecar like the
+carrier manifest below — never a payload file, never compared, never
+backed up). Drift is then measured against THAT RECORD: a deployed file
+that differs from it is an operator edit and is MOVED into
 ``plugins-backups/<dir>.drifted.bak-<ts>/`` and reported in the summary's
-``drifted`` key — operator-modified plugin files must never be silently
-overwritten at bootstrap. Files are never auto-merged: the payload wins the
-live path, the operator copy survives in plugins-backups, and the drift is
-flagged. An operator who has decided the payload should simply win passes
-``force=True`` (``--force``), which skips detection and overwrites as before.
+``drifted`` key; a deployed file equal to the record but different from
+the incoming payload is a NORMAL UPGRADE — overwrite, no warning (the
+two-way compare this guard shipped with screamed drift on every version
+bump, five destinations at a time, until the warning meant nothing).
+A user-deleted file is not drift. A destination with no readable record
+(every install predating this check, or a corrupt record) takes the
+FIRST-UPGRADE path: differing-vs-payload files are still preserved
+exactly as before, but they land under ``first_run_preserved`` with
+``first_run: True`` and do NOT flip the exit-3 drift signal — one plain
+line naming the real folders is enough. Files are never auto-merged: the
+payload wins the live path, the operator copy survives in
+plugins-backups, and the drift is flagged. An operator who has decided
+the payload should simply win passes ``force=True`` (``--force``), which
+skips detection and overwrites as before.
 The generalises the preserve precedent that previously covered only
 ``autodown.json`` (bootstrap.sh + preserve_autodown.py).
 
@@ -334,6 +346,130 @@ def _detect_entry_drift(src, dst):
     return [_WHOLE_ENTRY]
 
 
+# ── install record (BOOTSTRAP-DRIFT t_f1b0abf8) ──────────────────────────────
+# The two-way compare above asks "does the deployed file equal the INCOMING
+# payload?" — which is the wrong question, because on an upgrade the answer is
+# "no" for every file the release touched, and the operator is blamed for
+# edits nobody made (measured: 2.25.1 -> 2.26.0 flagged bootstrap.sh,
+# README.md, CHANGELOG.md and VERSION five times each, ×5 = the root and four
+# profile homes, for zero operator edits). The right question is "does the
+# deployed file equal what the LAST INSTALL wrote?" — and the only witness to
+# that is a record the installer itself keeps. One file per destination
+# (install_payload runs per plugins_dir, and so does its record), keyed by
+# plugins_dir-relative posix path: a payload DIR contributes "<entry>/<rel>"
+# keys, a payload FILE contributes "<entry>".
+#
+# It sits at the plugins ROOT as a hidden sidecar — the exact precedent set
+# by CARRIER_MANIFEST_DIR above: the per-entry comparisons walk
+# ``plugins_dir/<entry>``, so a root-level sibling is invisible to the copy,
+# the fixed-point "unchanged" check and the drift walk without any exception
+# list. It is likewise invisible to _sweep_old_backups (no ``.bak-`` infix).
+INSTALL_RECORD_FILE = ".hscc-install-record.json"
+
+
+def _install_record_path(plugins_dir):
+    return Path(plugins_dir) / INSTALL_RECORD_FILE
+
+
+def _load_install_record(plugins_dir):
+    """The record dict, or ``None`` for "no usable record".
+
+    A missing, unreadable, unparseable or wrongly-shaped file is ALL the
+    same thing — a destination no install has certified — because a
+    half-trusted record is exactly how a normal upgrade becomes a phantom
+    drift again (or worse: a real edit becomes a silent overwrite).
+    """
+    try:
+        raw = json.loads(_install_record_path(plugins_dir).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
+        return None
+    return raw
+
+
+def _write_install_record(plugins_dir, record):
+    """Atomically write the merged record; returns None or an error string.
+
+    Fixed point like every other write here (t_76bb199c): identical bytes
+    means NO write and no mtime touch — a converged re-run must stay a true
+    no-op, and it is (the idempotence pin snapshots mtimes of everything
+    under plugins/). Atomic via same-dir tmp + ``os.replace``: a torn record
+    would be a "no record" on the next pass, never a half-true one.
+    """
+    p = _install_record_path(plugins_dir)
+    body = json.dumps(record, indent=0, sort_keys=True) + "\n"
+    try:
+        if p.is_file() and p.read_text() == body:
+            return None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + f".tmp-{os.getpid()}")
+        try:
+            tmp.write_text(body)
+            os.replace(tmp, p)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except OSError as exc:
+        # The record still on disk describes the PREVIOUS install. Left there,
+        # the next upgrade would call every file this pass wrote an operator
+        # edit. No record is the honest state (first-run path), so drop it.
+        try:
+            p.unlink()
+        except OSError:
+            pass
+        return f"cannot write {p}: {str(exc)[:120]}"
+    return None
+
+
+def _payload_hashes(src, label):
+    """Record keys -> sha256 for what this entry SHIPS (dir: ``label/rel``,
+    file: ``label``). Unreadable payload file -> None value, which the
+    merge drops: an install cannot certify a byte it never read (fail-safe
+    — the next pass then sees no record for that file and preserves, never
+    silently destroys).
+    """
+    if src.is_dir():
+        out = {f"{label}/{rel}": _sha_file(src / rel)
+               for rel in _iter_shipped_files(src)}
+    else:
+        out = {label: _sha_file(src)}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _record_covers(record, label):
+    """True when the record has certified ANY file of this entry."""
+    return any(k == label or k.startswith(label + "/") for k in record)
+
+
+def _detect_entry_drift_recorded(dst, label, record):
+    """Posix paths (relative to ``dst``) differing from the INSTALL RECORD.
+
+    Same return contract as ``_detect_entry_drift`` (paths relative to dst,
+    ``_WHOLE_ENTRY`` when the entire old entry is at stake). A deployed file
+    the record lacks is operator-made work and IS drift — this is the
+    generalised form of the operator-extra-file case the two-way compare
+    already flagged. An unreadable deployed file hashes to None, matches no
+    recorded digest, and is preserved (fail-closed, as before).
+    """
+    if not (dst.exists() or dst.is_symlink()):
+        return []
+    if dst.is_dir() and not dst.is_symlink():
+        drifted = []
+        for rel in _iter_shipped_files(dst):
+            want = record.get(f"{label}/{rel}")
+            if want is None or want != _sha_file(dst / rel):
+                drifted.append(rel)
+        return drifted
+    # deployed is a file or a symlink: the entry lands as one piece either
+    # way, so one record key answers for the whole of it.
+    return [] if record.get(label) == _sha_file(dst) else [_WHOLE_ENTRY]
+
+
 def _preserve_drifted(label, stamp, drifted, bak, bak_dir):
     """Copy the drifted deployed files out of the whole-tree backup ``bak``.
 
@@ -349,8 +485,13 @@ def _preserve_drifted(label, stamp, drifted, bak, bak_dir):
     dest = bak_dir / f"{label.replace('/', '__')}{_DRIFTED_MARK}.bak-{stamp}"
     records = []
     for rel in drifted:
+        # ``dir`` is the ABSOLUTE path of the folder holding this file —
+        # t_f1b0abf8: the warning must name a folder that exists on disk
+        # (the hand-written bootstrap.sh glob ``*.bak-*-drifted/`` named a
+        # shape that never existed; the report may only print paths like
+        # this one).
         rec = {"path": f"{label}/{rel}" if rel != _WHOLE_ENTRY else label,
-               "backup": dest.name, "preserved": False}
+               "backup": dest.name, "dir": str(dest), "preserved": False}
         try:
             dest.mkdir(parents=True, exist_ok=True)
             if rel == _WHOLE_ENTRY:
@@ -406,6 +547,8 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
             "reason": "repo_root == plugins_dir (in-place layout); nothing to copy",
             "installed": [], "backed_up": [], "missing": [], "unchanged": [],
             "drifted": [],
+            "first_run_preserved": [], "first_run": False,
+            "install_record_error": None,
             "retired": [], "drift_detected": False,
             # t_82412340: the in-place layout ships nothing, so nothing is
             # emitted — the tree's own patches/hermes already IS the manifest.
@@ -419,6 +562,11 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
     _sweep_old_backups(plugins_dir, _backups_dir(plugins_dir))
 
     installed, backed_up, missing, drifted, unchanged = [], [], [], [], []
+    # Per-destination install record (see INSTALL_RECORD_FILE). None = no
+    # usable record: the whole pass is the FIRST with this check.
+    record = _load_install_record(plugins_dir)
+    first_run_preserved = []
+    record_updates = {}  # label -> {record key: sha} this pass certifies
 
     def _copy_into(src, dst, label):
         """One backup-then-overwrite copy (dir or file) into ``dst``."""
@@ -435,11 +583,35 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
             # destroys strictly less than force-overwriting would.
             if _deployed_matches_payload(src, dst):
                 unchanged.append(label)
+                # Re-certify the entry even though nothing moved: this is
+                # what heals a record that never existed or lost a key.
+                record_updates[label] = _payload_hashes(src, label)
                 return
-            # Detect operator drift BEFORE the tree moves — after the move the
-            # deployed files are no longer at dst. force=True is the operator's
-            # opt-in to skip detection and let the payload overwrite silently.
-            entry_drift = [] if force else _detect_entry_drift(src, dst)
+            # Detect BEFORE the tree moves — after the move the deployed
+            # files are no longer at dst. force=True is the operator's
+            # opt-in to skip detection and let the payload overwrite
+            # silently.
+            entry_drift, first_run = [], False
+            if not force:
+                if record is None:
+                    # Nothing certifies this tree (an install predating the
+                    # record, or a corrupt one): keep the old two-way
+                    # compare's PRESERVATION, but the verdict is a
+                    # first-upgrade note, not a drift accusation (rc 0).
+                    entry_drift = _detect_entry_drift(src, dst)
+                    first_run = True
+                elif _record_covers(record, label):
+                    # The record law: drift = deployed differs from what
+                    # the last install WROTE. Equal-to-record but
+                    # different-from-payload is a normal upgrade — silent.
+                    entry_drift = _detect_entry_drift_recorded(dst, label,
+                                                               record)
+                else:
+                    # A deployed entry this record never certified is
+                    # operator-made work (a genuinely NEW payload entry has
+                    # nothing deployed yet at all): the old compare's
+                    # differ-from-payload verdict stays DRIFT.
+                    entry_drift = _detect_entry_drift(src, dst)
             if backup:
                 bak_dir = _backups_dir(plugins_dir)
                 bak_dir.mkdir(parents=True, exist_ok=True)
@@ -453,9 +625,13 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
                     # Additional, explicitly-named preservation of exactly the
                     # files that differ (see _preserve_drifted); the whole-tree
                     # backup above is left byte-identical to its pre-guard form.
-                    drifted.extend(
-                        _preserve_drifted(label, stamp,
-                                          entry_drift, bak, bak_dir))
+                    # First-run files are preserved IDENTICALLY — only the
+                    # summary key (and the exit code) tells them apart from
+                    # an operator edit; nothing is ever lost by the missing
+                    # record.
+                    recs = _preserve_drifted(label, stamp, entry_drift, bak,
+                                             bak_dir)
+                    (first_run_preserved if first_run else drifted).extend(recs)
                 # Retain-limit the pile this stage creates (t_9462260b):
                 # plugins-backups/ grew to 3,385 entries / 1.2 GB here.
                 # Default stamped_only keeps operator-labelled bookmarks alive.
@@ -464,10 +640,10 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
                 # backup=False AND drift: the old files are about to be gone
                 # with NO backup anywhere. Still detected, still flagged —
                 # preserved=False records the destruction honestly.
-                drifted.extend(
-                    {"path": f"{label}/{r}" if r != _WHOLE_ENTRY else label,
-                     "backup": None, "preserved": False}
-                    for r in entry_drift)
+                recs = [{"path": f"{label}/{r}" if r != _WHOLE_ENTRY else label,
+                         "backup": None, "dir": None, "preserved": False}
+                        for r in entry_drift]
+                (first_run_preserved if first_run else drifted).extend(recs)
             if dst.is_dir() and not dst.is_symlink():
                 shutil.rmtree(dst)
             elif dst.exists() or dst.is_symlink():
@@ -478,6 +654,7 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
         installed.append(label)
+        record_updates[label] = _payload_hashes(src, label)
 
     for name in payload:
         src = repo_root / name
@@ -498,6 +675,7 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
     # shadowing the installed memori SDK for every process with the plugins
     # dir on sys.path.
     retired = []
+    retired_labels = set()
     for old, new in RETIRED_PAYLOAD.items():
         if new not in payload or new not in installed:
             continue
@@ -513,6 +691,22 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
             n += 1
         shutil.move(str(dst), str(bak))
         retired.append(bak.name)
+        retired_labels.add(old)
+
+    # Certify this pass (see INSTALL_RECORD_FILE). Keys under a label this
+    # pass touched are REPLACED wholesale — a file the new release dropped
+    # loses its key with its bytes — everything else is carried forward, so
+    # a targeted pass (--profile, --main-only) never forgets the entries it
+    # did not run over. The write is atomic and a fixed point (no rewrite
+    # of identical bytes).
+    touched = set(record_updates) | retired_labels
+    merged = {}
+    for k, v in (record or {}).items():
+        if not any(k == lbl or k.startswith(lbl + "/") for lbl in touched):
+            merged[k] = v
+    for upd in record_updates.values():
+        merged.update(upd)
+    record_error = _write_install_record(plugins_dir, merged)
 
     # The carrier manifest the DEPLOYED pin row reads (see
     # CARRIER_MANIFEST_DIR). Root-level, one per deployed tree — so it lands
@@ -532,10 +726,20 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         # byte-identical (shipped-set rules). No backup, no write, no mtime
         # touch — the fixed-point evidence two re-runs match on.
         "unchanged": unchanged,
-        # GAP-E-1: every deployed file that differed from the payload and was
-        # therefore preserved (or destroyed) by this install. Empty list =
-        # nothing was silently overwritten.
+        # GAP-E-1 (record law, t_f1b0abf8): deployed files that differ from
+        # what the LAST INSTALL wrote (or that it never certified) — real
+        # operator work, preserved (or destroyed) by this install.
         "drifted": drifted,
+        # t_f1b0abf8: files preserved on a destination with no usable
+        # record. Same preservation, different meaning: these are NOT an
+        # operator edit, they are what a pre-record deploy looked like on
+        # the day of its first checked upgrade. Not drift, not exit 3.
+        "first_run_preserved": first_run_preserved,
+        "first_run": record is None,
+        # Non-None = this pass could not certify what it installed; the
+        # next pass will read no record and take the first-run path
+        # (preserve-everything, no drift signal) until the write heals.
+        "install_record_error": record_error,
         "retired": retired,
         "drift_detected": bool(drifted),
         # t_82412340: what the runtime's carrier manifest says now. A
@@ -545,6 +749,74 @@ def install_payload(repo_root, plugins_dir, payload, *, backup=True, ts=None,
         "carrier_manifest": carrier_manifest,
         "plugins_dir": str(plugins_dir),
     }
+
+
+def drift_report(result):
+    """The warning text for an install summary (BOOTSTRAP-DRIFT law,
+    t_f1b0abf8) — one line per drifted path, listed ONCE no matter how many
+    destinations it drifted in (``README.md (5 places)``), and only folder
+    paths the preservation actually created.
+
+    bootstrap.sh must not hand-write drift text any more: the one
+    hand-written folder glob (``*.bak-*-drifted/``) named a shape that never
+    existed on disk — the opposite of ``<entry>.drifted.bak-<stamp>`` — so
+    the very instruction telling an operator where to look was wrong. The
+    module that creates the folders is now the only one that names them.
+    """
+    def collect(key):
+        out = list(result.get(key) or [])
+        for p in (result.get("profiles") or []):
+            out.extend(p.get(key) or [])
+        return out
+
+    def dirs_of(records):
+        out = []
+        for r in records:
+            d = r.get("dir")
+            if d and d not in out:
+                out.append(d)
+        return out
+
+    lines = []
+    drift = collect("drifted")
+    if drift:
+        lines.append("OPERATOR DRIFT: deployed plugin file(s) differ from "
+                     "what this installer last wrote —")
+        counts = {}
+        for r in drift:
+            counts[r["path"]] = counts.get(r["path"], 0) + 1
+        items = list(counts.items())
+        for path, n in items[:20]:
+            lines.append(f"    - {path}" if n == 1
+                         else f"    - {path} ({n} places)")
+        if len(items) > 20:
+            lines.append(f"    ... and {len(items) - 20} more")
+        lines.append("  preserved to:")
+        dirs = dirs_of(drift)
+        for d in dirs[:5]:
+            lines.append(f"    - {d}")
+        if len(dirs) > 5:
+            lines.append(f"    ... and {len(dirs) - 5} more folders")
+        if any(r.get("preserved") is False for r in drift):
+            lines.append("  (some files could NOT be preserved — see the "
+                         "preserved flags in the summary JSON)")
+        lines.append("  Restore yours from there, or re-run with --force to "
+                     "accept the payload silently next time.")
+    first = collect("first_run_preserved")
+    if first:
+        dirs = dirs_of(first)
+        if dirs:
+            where = ", ".join(dirs[:3])
+            if len(dirs) > 3:
+                where += f" (and {len(dirs) - 3} more folders)"
+            lines.append("First upgrade with the drift check: previous files "
+                         f"are kept in {where} — nothing to do.")
+        else:
+            # --no-backup + no record: nothing was kept, and the line says
+            # so instead of pointing at a folder that does not exist.
+            lines.append("First upgrade with the drift check: differing files "
+                         "were not kept (--no-backup) — nothing to do.")
+    return lines
 
 
 # ── target-profile selection (t_32f97d20, operator decision option 3) ────────
@@ -884,6 +1156,8 @@ def install_main_payload(
                 "reason": "not a root layout — cannot derive a profiles sibling",
                 "installed": [], "backed_up": [], "missing": [], "unchanged": [],
                 "drifted": [],
+                "first_run_preserved": [], "first_run": False,
+                "install_record_error": None,
                 "retired": [], "drift_detected": False}
     pdir = plugins_dir.parent / "profiles" / main / "plugins"
     if not pdir.parent.is_dir():
@@ -891,6 +1165,8 @@ def install_main_payload(
                 "reason": f"main profile home {pdir.parent} does not exist yet",
                 "installed": [], "backed_up": [], "missing": [], "unchanged": [],
                 "drifted": [],
+                "first_run_preserved": [], "first_run": False,
+                "install_record_error": None,
                 "retired": [], "drift_detected": False}
     created = not pdir.is_dir()
     summary = install_payload(repo_root, pdir, payload,
@@ -983,7 +1259,26 @@ if __name__ == "__main__":
                          "plugin tree carries the memori curation pair "
                          "(memori_byodb + hscc-roles as siblings); exit 4 "
                          "when either is missing")
+    # BOOTSTRAP-DRIFT (t_f1b0abf8): bootstrap.sh renders its drift warning
+    # ONLY through this verb, so every folder it names is a folder the
+    # preservation actually created (the old hand-written
+    # ``*.bak-*-drifted/`` glob never matched any real name).
+    ap.add_argument("--report-drift", action="store_true",
+                    help="print-only: read an install summary JSON from "
+                         "STDIN and print its operator-drift / first-"
+                         "upgrade lines; never installs, always exits 0")
     ns = ap.parse_args()
+
+    if ns.report_drift:
+        try:
+            summary = json.load(sys.stdin)
+        except ValueError:
+            print("install summary unreadable — no drift report",
+                  file=sys.stderr)
+            sys.exit(0)
+        for line in drift_report(summary if isinstance(summary, dict) else {}):
+            print(line)
+        sys.exit(0)
 
     boot_dir = Path(__file__).resolve().parent
     repo_root = os.environ.get("REPO_ROOT") or str(boot_dir.parent)
