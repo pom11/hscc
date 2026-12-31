@@ -36,7 +36,13 @@ def _runtime(home: Path) -> Path:
 
 class FakeRunner:
     """Probe answers from `state` (python path -> version str or None);
-    an install sets the target to the pin unless `fail_install`."""
+    an install sets the target to the pin unless `fail_install`.
+
+    Answers ONLY what the real tooling offers: the version probe
+    (``install_orchpad._PROBE``) exits non-zero when the distribution is
+    absent, and the existence probe (``ensure_orchpad._ABSENT_PROBE``)
+    prints 'absent' for exactly that case (t_0f9ce3ca).
+    """
 
     def __init__(self, state: dict[str, str | None], fail_install: bool = False,
                  local: set[str] | None = None):
@@ -53,6 +59,10 @@ class FakeRunner:
                 return subprocess.CompletedProcess(argv, 1, "", "No module named orchpad")
             out = json.dumps({"version": version, "local": argv[0] in self.local})
             return subprocess.CompletedProcess(argv, 0, out, "")
+        if argv[:3] == [argv[0], "-I", "-c"] and argv[3] == eo._ABSENT_PROBE:
+            absent = self.state.get(argv[0]) is None
+            return subprocess.CompletedProcess(
+                argv, 0, "absent\n" if absent else "present\n", "")
         if "install" in argv:
             if self.fail_install:
                 return subprocess.CompletedProcess(argv, 1, "", "resolver said no")
@@ -151,3 +161,120 @@ def test_failed_install_is_reported_not_hidden(tmp_path):
     assert report["ok"] is False
     assert report["environments"][0]["status"] == "failed"
     assert "resolver said no" in report["environments"][0]["error"]
+
+
+# ── t_0f9ce3ca: an upgrade must actually reach the environments ─────────────
+
+
+def test_environment_older_than_the_pin_is_updated_from_recorded(tmp_path):
+    """The card's red-on-main case: 0.3.1 under a 0.3.2 pin gets the pinned
+    ref, and the report names the version it was updated FROM so bootstrap's
+    line can say it (the old main shipped the status but no from-version)."""
+    old = _env(tmp_path, "i1", "e1")
+    run = FakeRunner({str(old): "0.3.1"})
+    report = eo.ensure(tmp_path, apply=True, run=run, uv="uv")
+    env = report["environments"][0]
+    assert env["status"] == "installed"
+    assert env["updated_from"] == "0.3.1"
+    assert env["found"] == io.PIN_VERSION
+    assert run.installs == [
+        ["uv", "pip", "install", "--quiet", "--no-deps", "--python",
+         str(old), io.PIN]]
+
+
+def test_updated_from_is_none_for_a_missing_package(tmp_path):
+    missing = _env(tmp_path, "i1", "e1")
+    report = eo.ensure(tmp_path, apply=True,
+                       run=FakeRunner({str(missing): None}), uv="uv")
+    assert report["environments"][0]["updated_from"] is None
+
+
+def test_only_the_outdated_environment_is_touched(tmp_path):
+    current = _env(tmp_path, "i1", "e1")
+    old = _env(tmp_path, "i1", "e2")
+    run = FakeRunner({str(current): io.PIN_VERSION, str(old): "0.3.1"})
+    report = eo.ensure(tmp_path, apply=True, run=run, uv="uv")
+    assert [e["status"] for e in report["environments"]] == ["present",
+                                                             "installed"]
+    assert [c[c.index("--python") + 1] for c in run.installs] == [str(old)]
+
+
+def _broken_probe_runner(presence):
+    """Version probe: a FOREIGN error (broken metadata, not a missing
+    package). Presence probe: whatever `presence` says ('absent' rc 0,
+    'present' rc 0, or an rc-1 error). Any install call fails the test."""
+
+    class Runner:
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, argv):
+            self.calls.append(list(argv))
+            if argv[:3] == [argv[0], "-I", "-c"]:
+                if presence is None:
+                    return subprocess.CompletedProcess(
+                        argv, 1, "",
+                        "OSError: <...>.dist-info/METADATA: broken record")
+                return subprocess.CompletedProcess(argv, 0, f"{presence}\n", "")
+            raise AssertionError(f"install fired on an unreadable target: {argv}")
+
+    return Runner()
+
+
+def test_unreadable_version_is_reported_never_installed_over(tmp_path):
+    """Both honest shapes of 'cannot be read': the existence probe itself
+    errors (environment broken), and the package is present but its version
+    probe died (metadata corrupt). Neither may see an install (card item 3)."""
+    for presence in (None, "present"):
+        broken = _env(tmp_path, f"i{presence}", "e1")
+        run = _broken_probe_runner(presence)
+        report = eo.ensure(tmp_path, apply=True, run=run, uv="uv")
+        matches = [e for e in report["environments"]
+                   if e["python"] == str(broken)]
+        assert len(matches) == 1
+        env = matches[0]
+        assert env["status"] == "unreadable", presence
+        assert "nothing was installed over it" in env["note"]
+        # A report, not a failure: ok stays True, same contract as `missing`
+        # in a report-only pass (ensure() docstring).
+        assert report["ok"] is True
+
+
+def test_unreadable_never_blocks_the_other_environments(tmp_path):
+    good = _env(tmp_path, "i1", "e1")
+    broken = _env(tmp_path, "i1", "e2")
+
+    class Runner:
+        def __init__(self):
+            self.state = {str(good): "0.3.1"}
+            self.calls = []
+
+        def __call__(self, argv):
+            self.calls.append(list(argv))
+            if argv[:3] == [argv[0], "-I", "-c"] and argv[3] == io._PROBE:
+                if argv[0] == str(broken):
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", "OSError: broken record")
+                version = self.state.get(argv[0])
+                if version is None:
+                    return subprocess.CompletedProcess(argv, 1, "", "gone")
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"version": version, "local": False}),
+                    "")
+            if argv[:3] == [argv[0], "-I", "-c"] and argv[3] == eo._ABSENT_PROBE:
+                if argv[0] == str(broken):
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", "OSError: broken record")
+                return subprocess.CompletedProcess(argv, 0, "absent\n", "")
+            if "install" in argv:
+                self.state[argv[argv.index("--python") + 1]] = io.PIN_VERSION
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            raise AssertionError(argv)
+
+    run = Runner()
+    report = eo.ensure(tmp_path, apply=True, run=run, uv="uv")
+    assert [e["status"] for e in report["environments"]] == ["installed",
+                                                             "unreadable"]
+    assert report["ok"] is True
+    assert [c[c.index("--python") + 1] for c in
+            [c for c in run.calls if "install" in c]] == [str(good)]

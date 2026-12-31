@@ -30,8 +30,16 @@ The pin, the probe and the user-managed rules are ``install_orchpad.py``'s, by
 import, so the two orchpad installers can never drift: a missing package or a
 regular install older than the pin is installed to the pin with ``--no-deps``;
 a local/editable checkout is ``user-managed`` and never touched; a version at
-or above the pin is ``present`` and never reinstalled. Idempotent: the second
-run probes every target, installs nothing, changes nothing.
+or above the pin is ``present`` and never reinstalled. An environment whose
+version cannot be read at all is ``unreadable`` (t_0f9ce3ca): it is reported
+and never installed over — an upgrade must not blind-write into an
+environment it cannot verify. Idempotent: the second run probes every target,
+installs nothing, changes nothing.
+
+An installed environment carries ``updated_from`` (the version found before
+the install, ``None`` for a package that was missing entirely) so the
+bootstrap stage can say how many environments it updated from which version,
+instead of the old unconditional "present in every Hermes environment".
 """
 
 from __future__ import annotations
@@ -51,6 +59,39 @@ Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, timeout=600)  # noqa: S603
+
+
+#: Existence probe, run ONLY when the version probe (``install_orchpad._PROBE``)
+#: fails, to tell a MISSING package (install it) from a BROKEN one (report it,
+#: never install over it — t_0f9ce3ca). ``importlib.metadata`` offers exactly
+#: this split: ``PackageNotFoundError`` is raised only when the distribution is
+#: absent; any other error means the environment is present-but-broken, and a
+#: pip install there would be a write into an unverified interpreter.
+_ABSENT_PROBE = (
+    "import importlib.metadata as m, sys\n"
+    "try:\n"
+    "    m.distribution('orchpad')\n"
+    "except m.PackageNotFoundError:\n"
+    "    print('absent')\n"
+    "    sys.exit(0)\n"
+    "except Exception:\n"
+    "    sys.exit(1)\n"
+    "print('present')\n"
+)
+
+
+def _presence(python: Path, run: Runner) -> str:
+    """'absent' or 'unreadable' for a target whose version probe failed.
+
+    Only the PROVEN-absent answer releases an install (fail-closed, the same
+    posture as ``install_orchpad.package_install_refused``): an rc-0 'present',
+    a non-zero exit, or anything unparseable all report ``unreadable``.
+    """
+    res = run([str(python), "-I", "-c", _ABSENT_PROBE])
+    tail = (res.stdout or "").strip().splitlines()[-1:]
+    if res.returncode == 0 and tail == ["absent"]:
+        return "absent"
+    return "unreadable"
 
 
 def targets(hermes_home: Path, runtime_python: str | None = None) -> list[Path]:
@@ -74,24 +115,63 @@ def targets(hermes_home: Path, runtime_python: str | None = None) -> list[Path]:
     return out
 
 
+def _readable_version(text: str) -> bool:
+    """True when *text* parses as a version at all (install_orchpad's own
+    ladder: ``packaging.Version``, else its ``_numeric`` release prefix).
+
+    ``installed_info``'s documented fallback turns ANY non-JSON stdout into a
+    ``version`` string, so a broken environment can surface as the version
+    ``"present"``; such a string is not a version, and an environment whose
+    version is not a version is ``unreadable``, not ``outdated`` (t_0f9ce3ca).
+    """
+    try:
+        from packaging.version import InvalidVersion, Version
+        try:
+            Version(text)
+            return True
+        except InvalidVersion:
+            return False
+    except ImportError:
+        pass
+    return bool(install_orchpad._numeric(text))
+
+
 def _ensure_one(python: Path, apply: bool, run: Runner,
                 uv: str | None) -> dict:
     """One target's package verdict, mirroring install_orchpad._ensure_package.
 
     Statuses are that function's vocabulary (``user-managed``, ``present``,
-    ``outdated``, ``missing``, ``installed``, ``failed``) so a bootstrap
-    reader sees one language across both installers. The body is a copy
-    rather than a call only because ``_ensure_package`` cannot thread the
-    test-injectable ``uv``; the pin semantics stay single-sourced through
-    install_orchpad's public helpers.
+    ``outdated``, ``missing``, ``installed``, ``failed``) plus ``unreadable``
+    (t_0f9ce3ca: the version probe failed and absence was NOT proven, so
+    nothing is installed over it), so a bootstrap reader sees one language
+    across both installers. The body is a copy rather than a call only
+    because ``_ensure_package`` cannot thread the test-injectable ``uv``; the
+    pin semantics stay single-sourced through install_orchpad's public
+    helpers.
     """
     info = install_orchpad.installed_info(python, run)
     before = info["version"] if info else None
     pkg: dict = {"python": str(python), "pin": install_orchpad.PIN,
                  "expected": install_orchpad.PIN_VERSION, "found": before}
+    if info is None:
+        # Absence must be PROVEN before an install fires (module docstring);
+        # anything else is a broken target we report instead of writing to.
+        if _presence(python, run) != "absent":
+            pkg["status"] = "unreadable"
+            pkg["note"] = ("the orchpad version could not be read and the "
+                           "package's presence is unproven — nothing was "
+                           "installed over it; inspect this environment by "
+                           "hand")
+            return pkg
     if info and info["local"]:
         pkg["status"] = "user-managed"
         pkg["note"] = "installed from a local checkout; left as the user installed it"
+        return pkg
+    if info and not _readable_version(before):
+        pkg["status"] = "unreadable"
+        pkg["note"] = (f"the orchpad version read back as {before!r}, which is "
+                       "not a version — nothing was installed over it; inspect "
+                       "this environment by hand")
         return pkg
     if install_orchpad.satisfies_pin(before):
         pkg["status"] = "present"
@@ -105,6 +185,7 @@ def _ensure_one(python: Path, apply: bool, run: Runner,
     after = install_orchpad.installed_version(python, run)
     if res.returncode == 0 and after == install_orchpad.PIN_VERSION:
         pkg["status"] = "installed"
+        pkg["updated_from"] = before   # None = the package was missing
         pkg["found"] = after
         return pkg
     pkg["status"] = "failed"
