@@ -548,12 +548,47 @@ hdr "Install: orchpad package in Hermes environments (orchestrator REPLs)"
 # that the installs glob does not cover hermes-agent/venv). A Hermes update
 # that rebuilds an environment is repaired by the next bootstrap; a failure
 # only warns, same posture as the memori stage above.
+# t_0f9ce3ca: an OLD version is an out-of-date version — ensure_orchpad.py
+# upgrades every environment older than the pin to it (never a downgrade,
+# never a user's local checkout), and reports an environment whose version
+# cannot be read without installing over it. This stage's line used to be
+# an unconditional "present in every Hermes environment", which stayed green
+# while the gateway's environments sat on the previous
+# release after a pin bump — a fixed orchpad never reached the chats. Now
+# the line summarises what the sweep actually did, and an update is followed
+# by the one fact the user needs: the running chats switch over on the next
+# gateway restart (this stage never restarts anything).
 if $SKIP_ORCHPAD_PACKAGE; then warn "skipped (--skip-orchpad-package: venvs are shared and real)"
 elif $DRY_RUN; then
-  plan "orchpad package: $BOOT_DIR/ensure_orchpad.py --apply --python $PYBIN (uv pip install --no-deps the pinned ref into each $HERMES_HOME/installs/*/environments/*/venv + the runtime venv missing it)"
+  plan "orchpad package: $BOOT_DIR/ensure_orchpad.py --apply --python $PYBIN (uv pip install --no-deps the pinned ref into each $HERMES_HOME/installs/*/environments/*/venv + the runtime venv that is missing it or older than the pin; never a downgrade, never a user's checkout)"
 elif OPK_JSON=$(HERMES_HOME="$HERMES_HOME" "$PYBIN" "$BOOT_DIR/ensure_orchpad.py" \
     --apply --hermes-home "$HERMES_HOME" --python "$PYBIN" 2>&1); then
-  ok "orchpad package present in every Hermes environment"
+  ORCHPAD_SUMMARY_PY='import sys, json
+d = json.load(sys.stdin)
+envs = d.get("environments", [])
+cur = [e for e in envs if e["status"] in ("present", "user-managed", "installed")]
+upd = [e for e in envs if e["status"] == "installed"]
+unr = [e for e in envs if e["status"] == "unreadable"]
+parts = [f"{len(cur)}/{len(envs)} environment(s) current"]
+if upd:
+    parts.append(f"{len(upd)} updated from " + ", ".join(
+        sorted({str(e.get("updated_from") or "missing") for e in upd})))
+print("ok\torchpad package in Hermes environments: " + "; ".join(parts))
+if upd:
+    print("ok\tRunning chats pick up the new version after the next gateway restart — this run restarted nothing.")
+if unr:
+    print("warn\t" + f"{len(unr)} environment(s) UNREADABLE — the version could not be read, so nothing was installed over them; inspect those venvs by hand.")
+'
+  if ! OPK_LINES=$(printf '%s' "$OPK_JSON" | "$PYBIN" -c "$ORCHPAD_SUMMARY_PY" 2>/dev/null); then
+    warn "orchpad sweep exited 0 but its report could not be read — re-run: $BOOT_DIR/ensure_orchpad.py --apply --hermes-home $HERMES_HOME --python $PYBIN (raw: ${OPK_JSON:0:200})"
+  else
+    while IFS=$'\t' read -r _opk_lvl _opk_msg; do
+      case "$_opk_lvl" in
+        warn) warn "$_opk_msg" ;;
+        *)    ok "$_opk_msg" ;;
+      esac
+    done <<< "$OPK_LINES"
+  fi
 else
   warn "orchpad package install failed in some Hermes environment — orchpad plugin cannot load there: $OPK_JSON"
 fi

@@ -342,15 +342,24 @@ def check_runtime_pin(hermes_root=None, *, _runner: Optional[Runner] = None,
 # 2. memori SDK — every managed env AND the runtime venv
 # ---------------------------------------------------------------------------
 
-def _managed_env_pythons(hermes_home: Path) -> list:
-    """Managed-env interpreters, test-environment installs excluded.
+def _managed_env_pythons(hermes_home: Path, agent_dir: Path) -> list:
+    """Managed-env interpreters, test-environment installs excluded, except
+    the one the launcher of *agent_dir* runs.
 
-    Deliberately mirrors (does not import) ``ensure_memori_sdk.environments``:
-    that module's install root is a self-healing door, this one only reads.
+    Hermes leaves the marker on the LIVE install once its tests ran there, so
+    a marker-only filter reported "all 0 managed env(s)" as healthy. The
+    launcher's environment comes from ``ensure_memori_sdk.environments``,
+    which only reads.
     """
+    import ensure_memori_sdk  # flat sibling
+
     found = sorted(hermes_home.glob("installs/*/environments/*/venv/bin/python"))
-    return [p for p in found if p.exists()
-            and not (p.parents[4] / "test-environment").exists()]
+    out = [p for p in found if p.exists()
+           and not (p.parents[4] / "test-environment").exists()]
+    seen = {p.parent.resolve() for p in out}
+    return out + [p for p in ensure_memori_sdk.environments(
+                      hermes_home, agent_dir=agent_dir)
+                  if p.parent.resolve() not in seen]
 
 
 def check_memori_envs(hermes_home=None, *, hermes_root=None,
@@ -375,7 +384,7 @@ def check_memori_envs(hermes_home=None, *, hermes_root=None,
     home = Path(hermes_home) if hermes_home else _default_home()
     root = _resolve_runtime_root(hermes_root, home)
 
-    envs = (_glob(home) if _glob is not None else _managed_env_pythons(home))
+    envs = (_glob(home) if _glob is not None else _managed_env_pythons(home, root))
     runtime_py = root / "venv" / "bin" / "python"
     missing_envs, missing_runtime = [], False
     for py in envs:
