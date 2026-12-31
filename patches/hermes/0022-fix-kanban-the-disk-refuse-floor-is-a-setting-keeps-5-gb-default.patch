@@ -1,0 +1,88 @@
+From f3c581230c4f8bdd0bc13bc6c52670db08465d87 Mon Sep 17 00:00:00 2001
+From: pom11 <60760299+pom11@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 12:30:11 +0200
+Subject: [PATCH] =?UTF-8?q?fix(kanban):=20the=20disk-refuse=20floor=20is?=
+ =?UTF-8?q?=20a=20setting=20=E2=80=94=20HSCC=5FDISK=5FREFUSE=5FFREE=5FBYTE?=
+ =?UTF-8?q?S?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Carrier 0022. Audit 2026-12-28 finding 9 (hscc): the REFUSE watermark an
+operator must retune when the data volume differs was a code edit on BOTH
+sides. The gate half now reads HSCC_DISK_REFUSE_FREE_BYTES (bytes), the
+same name the hscc daemon surface reads, default unchanged at 5 GB;
+non-numeric, non-positive or non-finite text keeps the default. Read once
+at import, like the constant it replaces — a restart retunes, exactly as
+before.
+---
+ hermes_cli/kanban_db_dispatch.py           | 26 +++++++++++++++++++---
+ tests/hermes_cli/test_kanban_disk_guard.py | 15 +++++++++++++
+ 2 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/hermes_cli/kanban_db_dispatch.py b/hermes_cli/kanban_db_dispatch.py
+index b8f4a2c9582..5dfead4179f 100644
+--- a/hermes_cli/kanban_db_dispatch.py
++++ b/hermes_cli/kanban_db_dispatch.py
+@@ -2381,9 +2381,29 @@ def _run_reclaim_phase(
+ # lives: a doomed spawn costs an attempt (failure_limit budget, a doomed
+ # run row); a refused START costs nothing — the card stays ready, nothing
+ # is claimed, locked, or run. Read-only statvfs; fail-open when unreadable.
+-# Mirrors the hscc daemon's REFUSE_FREE_BYTES watermark (hscc pins the
+-# equality in its carrier-gate test).
+-DISK_REFUSE_FREE_BYTES = 5 * 1024 ** 3
++#
++# Carrier 0022: the floor is a SETTING, not a code edit. The default
++# mirrors the hscc daemon's REFUSE_FREE_BYTES watermark default (hscc pins
++# name + default equality in its carrier-gate test); the
++# HSCC_DISK_REFUSE_FREE_BYTES setting (bytes) retunes BOTH readers — the
++# hscc daemon surface and this dispatch gate — so an operator sets the one
++# name in both processes' environments. Read once at import, like the
++# constant it replaces: changing it takes a restart, same as before.
++# Non-numeric, non-positive or non-finite text keeps the default — a
++# mistyped plist value must never silently open or close the spawn gate.
++DISK_REFUSE_DEFAULT_BYTES = 5 * 1024 ** 3
++
++
++def _disk_refuse_free_bytes() -> int:
++    raw = (os.environ.get("HSCC_DISK_REFUSE_FREE_BYTES") or "").strip()
++    try:
++        val = int(raw)
++    except ValueError:
++        return DISK_REFUSE_DEFAULT_BYTES
++    return val if val > 0 else DISK_REFUSE_DEFAULT_BYTES
++
++
++DISK_REFUSE_FREE_BYTES = _disk_refuse_free_bytes()
+ 
+ 
+ def _disk_free_bytes(path=None) -> Optional[int]:
+diff --git a/tests/hermes_cli/test_kanban_disk_guard.py b/tests/hermes_cli/test_kanban_disk_guard.py
+index 817c76187c7..0334dc5f101 100644
+--- a/tests/hermes_cli/test_kanban_disk_guard.py
++++ b/tests/hermes_cli/test_kanban_disk_guard.py
+@@ -49,6 +49,21 @@ def test_threshold_is_a_named_constant():
+     assert kbd.DISK_REFUSE_FREE_BYTES == 5 * GB
+ 
+ 
++def test_env_setting_moves_the_floor(monkeypatch):
++    """carrier 0022: the floor is a setting, read at import like the
++    constant it replaced; the reader is tested directly (fresh env)."""
++    monkeypatch.setenv("HSCC_DISK_REFUSE_FREE_BYTES", str(8 * GB))
++    assert kbd._disk_refuse_free_bytes() == 8 * GB
++
++
++def test_bad_env_text_keeps_the_default(monkeypatch):
++    """A mistyped value must neither crash nor silently open/close the
++    gate: every non-usable spelling keeps 5 GB."""
++    for bad in ("5g", "6h", "0", "-1", "nan", "inf", "2.5", "  ", ""):
++        monkeypatch.setenv("HSCC_DISK_REFUSE_FREE_BYTES", bad)
++        assert kbd._disk_refuse_free_bytes() == 5 * GB, bad
++
++
+ def test_dispatch_refuses_starts_under_the_watermark(
+     kanban_home, all_assignees_spawnable, monkeypatch,
+ ):
+-- 
+2.54.0 (Apple Git-157)
+
