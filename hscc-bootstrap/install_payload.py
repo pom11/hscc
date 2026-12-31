@@ -415,6 +415,13 @@ def _write_install_record(plugins_dir, record):
                 except OSError:
                     pass
     except OSError as exc:
+        # The record still on disk describes the PREVIOUS install. Left there,
+        # the next upgrade would call every file this pass wrote an operator
+        # edit. No record is the honest state (first-run path), so drop it.
+        try:
+            p.unlink()
+        except OSError:
+            pass
         return f"cannot write {p}: {str(exc)[:120]}"
     return None
 

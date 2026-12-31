@@ -331,7 +331,11 @@ else
     REPORT=""
     REPORT=$(printf '%s' "$COPY" | "$PYBIN" "$BOOT_DIR/install_payload.py" --report-drift 2>/dev/null) || REPORT=""
     if [ -n "$REPORT" ]; then
-      printf '%s\n' "$REPORT" | while IFS= read -r _rl; do warn "$_rl"; done
+      # rc 3 = a real edit: warn. rc 0 = the first-upgrade note, which asks
+      # for nothing and so must not look like a warning.
+      printf '%s\n' "$REPORT" | while IFS= read -r _rl; do
+        if [ "$COPY_RC" -eq 3 ]; then warn "$_rl"; else ok "$_rl"; fi
+      done
     fi
   else
     echo "$COPY" >&2

@@ -399,3 +399,60 @@ def test_bootstrap_sh_routes_through_the_report_and_drops_the_phantom_path():
     text = boot.read_text()
     assert "--report-drift" in text
     assert "bak-*-drifted" not in text
+
+
+def test_failed_record_write_never_blames_the_user_next_time(
+        tmp_path, monkeypatch):
+    """The record cannot be written on upgrade B: the record of A must not
+    survive, or upgrade C reports every file B wrote as a user edit."""
+    repo, payload = _repo_at(tmp_path, 1)
+    plugins = tmp_path / "plugins"
+    install_payload.install_payload(repo, plugins, payload, ts="A")
+
+    _bump(repo)
+    real_replace = os.replace
+
+    def refuse(src, dst, **kw):
+        if str(dst).endswith(install_payload.INSTALL_RECORD_FILE):
+            raise OSError("disk full")
+        return real_replace(src, dst, **kw)
+
+    monkeypatch.setattr(install_payload.os, "replace", refuse)
+    res = install_payload.install_payload(repo, plugins, payload, ts="B")
+    assert "disk full" in res["install_record_error"]
+    monkeypatch.undo()
+
+    (repo / "VERSION").write_text("100.0\n")
+    res = install_payload.install_payload(repo, plugins, payload, ts="C")
+    assert res["drifted"] == []
+    assert res["first_run"] is True
+
+
+def _bootstrap_report_block():
+    """The exact lines bootstrap.sh runs after the copy, cut from the file."""
+    text = (pathlib.Path(install_payload.__file__).parent
+            / "bootstrap.sh").read_text()
+    start = text.index('    REPORT=""\n')
+    end = text.index("  else\n", start)
+    return text[start:end]
+
+
+def _render(summary, rc):
+    boot = pathlib.Path(install_payload.__file__).parent
+    script = ('ok() { echo "OK $1"; }\nwarn() { echo "WARN $1"; }\n'
+              + _bootstrap_report_block())
+    return subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, timeout=60,
+        env={**os.environ, "COPY": json.dumps(summary), "COPY_RC": str(rc),
+             "PYBIN": sys.executable, "BOOT_DIR": str(boot)}).stdout
+
+
+def test_bootstrap_first_upgrade_note_is_not_a_warning(tmp_path):
+    """"Nothing to do" with a warning sign in front is the noise this law
+    removes; a real edit still warns."""
+    rec = {"path": "VERSION", "backup": "b", "dir": str(tmp_path),
+           "preserved": True}
+    note = _render({"first_run_preserved": [rec]}, 0)
+    assert note.startswith("OK First upgrade") and "WARN" not in note
+    edit = _render({"drifted": [rec]}, 3)
+    assert edit.startswith("WARN OPERATOR DRIFT") and "OK " not in edit
