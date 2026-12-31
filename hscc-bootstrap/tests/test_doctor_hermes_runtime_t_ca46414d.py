@@ -257,6 +257,29 @@ def test_memori_envs_fail_managed_env_missing_sdk(tmp_path):
     assert res["ok"] is False and str(bad) in res["detail"]
 
 
+def test_memori_envs_probe_a_live_install_with_the_test_marker(tmp_path):
+    """Hermes leaves test-environment/ on the live install after its own
+    tests; the row must still probe the environment the launcher runs."""
+    import hashlib
+
+    home, _ = _memori_tree(tmp_path)
+    checkout = home / "hermes-agent"
+    (checkout / ".hermes" / "bin").mkdir(parents=True)
+    (checkout / ".hermes" / "bin" / "hermes").write_text("#!/bin/sh\n")
+    root = home / "installs" / hashlib.sha256(
+        str(checkout.resolve()).encode()).hexdigest()[:16]
+    live = root / "environments" / "live" / "venv" / "bin" / "python"
+    live.parent.mkdir(parents=True)
+    live.write_text("")
+    (live.parents[1] / "pyvenv.cfg").write_text("home = bin\n")
+    (root / "facts.json").write_text(json.dumps(
+        {"packages": {"venv": {"environment": str(live.parents[1])}}}))
+    (root / "test-environment").mkdir()
+    res = dhr.check_memori_envs(str(home), hermes_root=checkout,
+                                _runner=_memori_runner(fail_for=[live]))
+    assert res["ok"] is False and str(live) in res["detail"]
+
+
 def test_memori_envs_fail_runtime_venv_missing_sdk(tmp_path):
     """The 2.5 regression: every managed env green, runtime venv dark."""
     home, runtime = _memori_tree(tmp_path)
