@@ -322,6 +322,10 @@ def test_tick_rereads_the_file_each_tick_no_restart_needed(
             write_state_fn=lambda s, d: stamps.append(d),
             load_record_fn=lambda path=None: {},
             executor_fn=lambda *a, **k: {"action": "rate-limited"},
+            # Deterministic quiet gate — never the ambient board
+            # (CI-red 53192065819: a runner without a board is UNKNOWN
+            # and the gate lawfully holds at waiting-for-a-quiet-moment).
+            running_fn=lambda: 0,
             now=100.0)
         return stamps[-1]
 

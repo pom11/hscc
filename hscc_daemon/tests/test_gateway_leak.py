@@ -185,6 +185,13 @@ def _tick(tmp_path, pid=74857, threads=40, footprint=0.85, swap=12000.0,
         write_state_fn=_ws,
         load_record_fn=lambda path=None: {},
         emit_fn=emit,
+        # The quiet gate's running-count must be DETERMINISTIC: the
+        # default _default_running_workers reads the ambient kanban
+        # board — an empty local board is 0 (quiet, executor runs), but
+        # a CI runner with no board to open is UNKNOWN, which the gate
+        # lawfully holds at 'waiting-for-a-quiet-moment' (red CI run
+        # 53192065819, 5 tick tests). A fully-faked tick fakes it too.
+        running_fn=over.pop("running_fn", lambda: 0),
         **over,
     )
     return ok, stamped
