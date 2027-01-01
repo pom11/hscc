@@ -185,6 +185,13 @@ def _tick(tmp_path, pid=74857, threads=40, footprint=0.85, swap=12000.0,
         write_state_fn=_ws,
         load_record_fn=lambda path=None: {},
         emit_fn=emit,
+        # The quiet gate's running-count must be DETERMINISTIC: the
+        # default _default_running_workers reads the ambient kanban
+        # board — an empty local board is 0 (quiet, executor runs), but
+        # a CI runner with no board to open is UNKNOWN, which the gate
+        # lawfully holds at 'waiting-for-a-quiet-moment' (red CI run
+        # 53192065819, 5 tick tests). A fully-faked tick fakes it too.
+        running_fn=over.pop("running_fn", lambda: 0),
         **over,
     )
     return ok, stamped
@@ -429,7 +436,7 @@ def test_drain_timeout_refuses_the_kickstart(tmp_path):
     # workers (five named past-grace cards plus two fresh spawns, the
     # 11:43 drain having run fully blind).
     out, r, saved = _restart(None, {}, running_seq=[3], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0),
+        planned_drain_s=30.0, drain_poll_s=10.0),
         record_path=str(tmp_path / "state.json"))
     sleeps = [c for c in r.calls if c.startswith("sleep")]
     assert len(sleeps) == 3 and out["drain"] == "timeout"
@@ -452,7 +459,7 @@ def test_drain_unknown_never_kickstarts(tmp_path):
     # module's own doctrine — a failed scan may never read as drained,
     # UNKNOWN acts on nothing — now gates the kickstart itself.
     out, r, _ = _restart(None, {}, running_seq=[None], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0),
+        planned_drain_s=30.0, drain_poll_s=10.0),
         record_path=str(tmp_path / "state.json"))
     assert out["action"] == "kickstart-refused"
     assert out["refused"] == "workers-unknown"
@@ -465,7 +472,7 @@ def test_unknown_then_confirmed_drain_does_restart():
     # [None, 0] ends on a confirmed 0 -> restart proceeds (drain keeps the
     # honest "unknown" episode label).
     out, r, _ = _restart(None, {}, running_seq=[None, 0], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0))
+        planned_drain_s=30.0, drain_poll_s=10.0))
     assert "kickstart" in r.calls
     assert out["action"] == "confirmed-restart"
     assert out["drain"] == "unknown"

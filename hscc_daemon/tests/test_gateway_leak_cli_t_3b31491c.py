@@ -43,9 +43,9 @@ def test_set_writes_the_file_and_survives_load(tmp_path, capsys):
 
 def test_set_merges_other_keys(tmp_path):
     gcli.cmd_gateway_leak(["set", "threads_threshold", "999"])
-    gcli.cmd_gateway_leak(["set", "drain_timeout_s", "900"])
+    gcli.cmd_gateway_leak(["set", "planned_drain_s", "900"])
     doc = json.loads(_cfg_file(tmp_path).read_text())
-    assert doc == {"threads_threshold": 999, "drain_timeout_s": 900.0}
+    assert doc == {"threads_threshold": 999, "planned_drain_s": 900.0}
 
 
 def test_set_enabled_true_false(tmp_path):
@@ -79,7 +79,7 @@ def test_set_refused_below_refused_retry_floor(tmp_path, capsys):
 
 
 def test_set_non_numeric_refused(tmp_path, capsys):
-    rc = gcli.cmd_gateway_leak(["set", "drain_timeout_s", "six hundred"])
+    rc = gcli.cmd_gateway_leak(["set", "planned_drain_s", "six hundred"])
     assert rc == 1
     assert "number" in capsys.readouterr().err
     assert not _cfg_file(tmp_path).exists()
@@ -122,7 +122,7 @@ def test_status_json_shape_and_sources(tmp_path, capsys):
     # the silent-default trap, now NAMED:
     assert view["limits"]["footprint_gb_threshold"]["source"] == "file-invalid"
     assert view["limits"]["footprint_gb_threshold"]["value"] == 8.0
-    assert view["limits"]["drain_timeout_s"]["source"] == "default"
+    assert view["limits"]["planned_drain_s"]["source"] == "default"
     assert view["limits"]["refused_retry_s"]["floor"] == 300.0
 
 

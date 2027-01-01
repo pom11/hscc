@@ -14,7 +14,13 @@ given a bounded grace, kickstart ONLY once a final running-count reads
 0 (a grace TIMEOUT or an UNKNOWN board read REFUSES the kickstart —
 the 2026-12-24 11:43 kill proved a timed-out restart is a worker kill),
 verify the gateway check is GREEN,
-re-enable dispatch — then report (status row + event log).
+re-enable dispatch — then report (status row + event log). A drain only
+STARTS at a quiet moment (at most ``quiet_running_max`` cards running)
+or once the footprint is past ``URGENT_HOLD_MULTIPLIER`` x the
+threshold; while it runs it HOLDS EVERY card, including those becoming
+ready mid-drain (t_f4e7fb4a: holding only the READY-at-start cards
+meant a busy cluster never drained, the limit had no effect until swap
+was nearly empty, and the emergency path then killed every worker).
 
 It is a GUARD, not a fix: the leak is upstream. Deliberate design lines
 shared with ``dispatcher_wedge`` / ``proxy_stall``:
@@ -87,9 +93,22 @@ CONFIG_DEFAULTS = {
     # breach means "clearly leaked", never "one extra thread".
     "threads_threshold": 1500,        # absolute thread count
     "footprint_gb_threshold": 8.0,    # process footprint, GiB
-    # Drain: bounded grace for RUNNING workers before the kickstart.
-    "drain_timeout_s": 600.0,
+    # Planned drain: the bounded budget for ONE drain episode. A drain
+    # only ever starts at a quiet moment (quiet_running_max) or past the
+    # urgent bar (URGENT_HOLD_MULTIPLIER x footprint threshold), and
+    # while it runs EVERY card is held — also the ones that become
+    # ready mid-drain (t_f4e7fb4a: the old 600 s drain held only the
+    # READY-at-start cards, a busy cluster kept dispatching, and the
+    # restart never came). Both a sleep-sum and a real monotonic bound
+    # stop the wait, whichever comes first (reviewer 2027-01-01 19:29:
+    # 600 counted seconds of sleep carried 29 real minutes over ~30
+    # boards per scan).
+    "planned_drain_s": 3600.0,
     "drain_poll_s": 10.0,
+    # Quiet moment: a breach holds the drain until at most this many
+    # cards run. Over it (and under the urgent bar) the cluster keeps
+    # working and the row says 'waiting-for-a-quiet-moment'.
+    "quiet_running_max": 3,
     # Rate limit: never more than one leak restart per window (6 h).
     "rate_limit_s": 21600.0,
     # Hard ceiling: free swap below this => skip the drain, restart now
@@ -119,8 +138,14 @@ CONFIG_DEFAULTS = {
 _KNOB_FLOOR = {
     "threads_threshold": 100,
     "footprint_gb_threshold": 1.0,
-    "drain_timeout_s": 0.0,
+    # A sub-minute planned drain is an un-drain: the workers on a real
+    # board need minutes, and a drain that always times out re-blocks
+    # the fleet every refused_retry_s for nothing.
+    "planned_drain_s": 60.0,
     "drain_poll_s": 1.0,
+    # 0 = only drain when NOTHING runs. Negative would make every tick
+    # a quiet moment.
+    "quiet_running_max": 0,
     "rate_limit_s": 60.0,
     "swap_free_floor_mb": 0.0,
     # A near-zero ratio would make every readable footprint "material"
@@ -131,6 +156,14 @@ _KNOB_FLOOR = {
     # class (every tick would re-hold the ready cards for a fresh grace).
     "refused_retry_s": 300.0,
 }
+
+#: A footprint this far past ``footprint_gb_threshold`` is URGENT: the
+#: planned drain starts at ANY running count (new cards still hold,
+#: workers still finish — never a kill). Below it, the drain waits for a
+#: quiet moment (``quiet_running_max``) so a busy cluster keeps working
+#: while a merely-leaky gateway is not worth freezing 10 workers for
+#: (t_f4e7fb4a, wanted-rule 3).
+URGENT_HOLD_MULTIPLIER = 1.5
 
 
 def _hscc_file(name):
@@ -246,13 +279,16 @@ def worst_case_tick_s(cfg=None):
     """The config-bounded worst case of one legal tick, in seconds.
 
     A mutation tick spends, ALL of it before the tail stamp lands
-    (``_tick`` -> ``run_restart``): ``drain_timeout_s`` waiting for
+    (``_tick`` -> ``run_restart``): ``planned_drain_s`` waiting for
     RUNNING workers to reach 0, up to ``_KICKSTART_BUDGET_S`` for the
     kickstart subprocess, and ``restart_verify_timeout_s`` polling for
     green (``_await_green``). With CONFIG_DEFAULTS that is
-    600 + 30 + 60 = 690 s — past verify's flat 600 s floor, which is how
-    a guard performing its one designed duty read STALE mid-sequence
-    (AUDIT t_f73d5f21 F5).
+    3600 + 30 + 60 = 3690 s — past verify's flat 600 s floor, which is
+    how a guard performing its one designed duty read STALE
+    mid-sequence (AUDIT t_f73d5f21 F5). The drain row stays FRESH
+    through the wait (t_f4e7fb4a rule 4 rewrites the state file every
+    poll), so the widened limit shields a drain in progress, not a
+    silent stream.
 
     What is deliberately NOT declared: the hold/release gate
     bookkeeping — one ``hermes kanban`` CLI call per held card, bounded
@@ -261,7 +297,7 @@ def worst_case_tick_s(cfg=None):
     margin reads stale on purpose — a bound that quietly absorbed
     unbounded work would hide the one stall class this guard must keep
     visible. The default config declares the bound: a hand-boosted
-    ``drain_timeout_s`` is an operator choice whose staleness consequence
+    ``planned_drain_s`` is an operator choice whose staleness consequence
     stays visible rather than silently widening a consumer's tolerance.
 
     Consumers (``daemon_ops.declared_worst_cases`` ->
@@ -271,7 +307,7 @@ def worst_case_tick_s(cfg=None):
     """
     if cfg is None:
         cfg = CONFIG_DEFAULTS
-    return (float(cfg["drain_timeout_s"]) + _KICKSTART_BUDGET_S
+    return (float(cfg["planned_drain_s"]) + _KICKSTART_BUDGET_S
             + float(cfg["restart_verify_timeout_s"]))
 
 
@@ -989,7 +1025,7 @@ def _default_running_workers():
     The empty-vs-error split lives at the SOURCE (t_e97a0f2e, PR 1033
     review): the old ``if not cards: return None`` read every EMPTY board
     as UNKNOWN, so any drain against an empty board burned the full
-    ``drain_timeout_s`` for nothing. Now an empty board is 0 running — a
+    ``planned_drain_s`` for nothing. Now an empty board is 0 running — a
     concluded answer — and only a READ ERROR (``ok=False``, or a failing
     enumeration) poisons the total to UNKNOWN. The reverse shortcut is
     equally forbidden: a failed scan may never read as "drained", which
@@ -1064,7 +1100,8 @@ def evaluate_sample(threads, footprint_gb, swap_free_mb, cfg):
 def run_restart(cfg, record, reason, *, now, ceiling,
                 hold_fn=None, running_fn=None, release_fn=None,
                 kickstart_fn=None, gateway_ok_fn=None, sleep_fn=None,
-                emit_fn=None, save_fn=None, record_path=None):
+                emit_fn=None, save_fn=None, record_path=None,
+                mono_fn=None, status_fn=None):
     """One rate-limited, drained gateway restart. Never raises.
 
     Order is the SPEC order, and the seams make each step observable:
@@ -1073,15 +1110,24 @@ def run_restart(cfg, record, reason, *, now, ceiling,
          still count against the window (the loop-forever class is the
          one both this guard and dispatcher_wedge exist to prevent);
       2. engage the dispatch gate (hold READY cards — never RUNNING);
-      3. drain: wait for RUNNING -> 0, bounded by ``drain_timeout_s``.
-         A hard ceiling SKIPS this step. The bound expires the WAIT, not
-         the gate: only a final, positive 0 releases the kickstart —
-         a timeout (``workers-still-running``) or an unreadable board
-         (``workers-unknown``) REFUSES it (t_c5a05226).
+      3. drain: wait for RUNNING -> 0, bounded by ``planned_drain_s``
+         on BOTH clocks — the counted sleeps AND a real monotonic
+         reading (``mono_fn``), whichever expires first (reviewer
+         2027-01-01 19:29: counting only sleeps let a 600 s bound run
+         29 real minutes, because one ~30-board scan costs more than a
+         poll). Each poll RE-HOLDS (t_f4e7fb4a): cards that become
+         ready mid-drain are blocked too, or a busy cluster never
+         drains and the episode just burns the gate for nothing. Each
+         poll also refreshes the status row via ``status_fn``.
+         A hard ceiling SKIPS this step. The bound expires the WAIT,
+         not the gate: only a final, positive 0 releases the kickstart
+         — a timeout (``workers-still-running``) or an UNKNOWN board
+         read REFUSES it (t_c5a05226).
       4. kickstart via the operator-approved path (fenced under pytest);
       5. verify the EXISTING gateway health check is GREEN (bounded poll
          of the same probe the daemon's gateway stream uses);
-      6. release the gate (unblock exactly what we held);
+      6. release the gate (unblock exactly what we held — every hold
+         generation accumulated during the drain);
       7. emit the event-log row; persist history.
     """
     hold_fn = hold_fn or _default_hold_dispatch
@@ -1090,6 +1136,7 @@ def run_restart(cfg, record, reason, *, now, ceiling,
     kickstart_fn = kickstart_fn or _default_kickstart
     gateway_ok_fn = gateway_ok_fn or _gateway_is_green
     sleep_fn = sleep_fn or time.sleep
+    mono_fn = mono_fn or time.monotonic
     save_fn = save_fn or _save_record
     # The holds bookkeeping belongs to the DEFAULT gate path (the
     # production one): a test that injects hold_fn owns its own
@@ -1174,25 +1221,59 @@ def run_restart(cfg, record, reason, *, now, ceiling,
                 "without the gate", "WARN")
             held = {}
 
-        # 3. drain. The loop keeps its own VIRTUAL clock (each sleep_fn
-        # call advances the budget by one poll): a real-time race has no
-        # place in a bound we must be able to prove hermetically.
+        # 3. drain. The loop bounds ITSELF on two clocks: a VIRTUAL one
+        # (each sleep_fn call advances the counted budget by one poll —
+        # a real-time race has no place in a bound we must be able to
+        # prove hermetically) AND a real monotonic reading, stopping at
+        # whichever comes first. The second clock is what the 19:09
+        # episode proved necessary: every board scan costs real seconds
+        # the counted sleeps never saw (reviewer 19:29: 29 wall-clock
+        # minutes against a 600 s counted bound).
         refused = None
         if not ceiling:
             waited = 0.0
+            t_start = mono_fn()
+            budget = float(cfg["planned_drain_s"])
             n = None
             while True:
                 n = running_fn()
+                if status_fn is not None:
+                    # Rule 4 (t_f4e7fb4a): the row stays FRESH through
+                    # the drain — 'draining, N running, since HH:MM' —
+                    # instead of sitting OK on the pre-drain sample.
+                    try:
+                        status_fn(n)
+                    except Exception as e:  # noqa: BLE001 - a status row
+                        log(f"gateway-leak: drain status write failed ({e})",
+                            "WARN")           # never breaks a drain
                 if n == 0:
                     break
                 if n is None and drain == "ok":
                     drain = "unknown"   # cannot see progress: bounded anyway
-                if waited >= cfg["drain_timeout_s"]:
+                if (waited >= budget
+                        or (mono_fn() - t_start) >= budget):
                     if drain == "ok":
                         drain = "timeout"
                     break
                 sleep_fn(cfg["drain_poll_s"])
                 waited += cfg["drain_poll_s"]
+                # t_f4e7fb4a rule 1: HOLD, not just wait. The 19:09
+                # episode held only the READY-at-start cards; the
+                # dispatcher kept feeding workers and the running-count
+                # never fell. Every poll re-engages the gate, so cards
+                # that become ready mid-drain are blocked too. The
+                # default gate merges its plan into the persisted
+                # holds trail BEFORE blocking (the crash-durable law),
+                # so a daemon restart mid-drain still replays EVERY
+                # generation and releases exactly what was held.
+                try:
+                    more = hold_fn(hold_reason) or {}
+                    for board, ids in more.items():
+                        acc = held.setdefault(board, [])
+                        acc.extend(i for i in ids if i not in acc)
+                except Exception as e:  # noqa: BLE001 - the gate is
+                    log(f"gateway-leak: mid-drain re-hold failed ({e}) — "
+                        "continuing with the cards already held", "WARN")
             # THE GATE (t_c5a05226, the 2026-12-24 11:43 fleet-kill): the
             # grace bounds the WAIT, never the workers' right to finish.
             # Only a FINAL, POSITIVE running-count of 0 releases the
@@ -1208,7 +1289,7 @@ def run_restart(cfg, record, reason, *, now, ceiling,
                            else "workers-still-running")
                 log(f"gateway-leak: kickstart REFUSED ({refused}): last "
                     f"running-count {n!r} past the "
-                    f"{cfg['drain_timeout_s']} s grace — NOT restarting "
+                    f"{cfg['planned_drain_s']} s grace — NOT restarting "
                     "(workers hold the floor; the leak stays actionable "
                     "after the refusal-retry window)", "ERROR")
                 # t_3b31491c: retire the claim. A refusal is NOT a
@@ -1342,10 +1423,16 @@ def _await_green(gateway_ok_fn, sleep_fn, timeout_s):
 def check_gateway_leak(pid_fn=None, threads_fn=None, footprint_fn=None,
                        swap_free_fn=None, config_fn=None, executor_fn=None,
                        write_state_fn=None, load_record_fn=None,
-                       emit_fn=None, now=None):
+                       emit_fn=None, now=None, running_fn=None):
     """One guard tick (the ``gateway_leak`` CHECK STREAM). Never raises.
 
-    Sample -> evaluate -> (on breach/ceiling) run the restart sequence
+    Sample -> evaluate -> on breach, the QUIET GATE (t_f4e7fb4a): a
+    cluster with more cards running than ``quiet_running_max`` is NOT
+    held at all — the row says 'waiting-for-a-quiet-moment' with the
+    footprint and the running count, and the gate is re-checked every
+    tick; at (or under) the max, or once the footprint is past
+    ``URGENT_HOLD_MULTIPLIER`` x the threshold, the planned drain runs
+    and holds EVERY card for its duration. Then (breach action only)
     through the rate limiter -> stamp the stream -> report.
 
     Fail-open policy (proxy_stall precedent): a sampling read that
@@ -1357,16 +1444,39 @@ def check_gateway_leak(pid_fn=None, threads_fn=None, footprint_fn=None,
     try:
         return _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn,
                      config_fn, executor_fn, write_state_fn, load_record_fn,
-                     emit_fn, now)
+                     emit_fn, now, running_fn)
     except Exception as exc:  # pragma: no cover - stream must never die
         log(f"gateway-leak: unexpected {type(exc).__name__}: {exc} — "
             "fail open (no restart)", "ERROR")
         return True
 
 
+def _running_txt(running):
+    return "unknown" if running is None else str(running)
+
+
+def _drain_stamper(write_state_fn, stamp, now):
+    """The ``status_fn`` handed to a legal drain: rewrite the stream
+    state file EVERY poll so the row never sits 'OK' on a pre-drain
+    sample (2027-01-01 19:09-19:25: the whole 29-minute drain reported
+    the old green row). Rule 4: 'draining, N running, since HH:MM'."""
+    since = time.strftime("%H:%M", time.localtime(now))
+
+    def status_fn(running):
+        st = dict(stamp)
+        st["status"] = "draining"
+        st["ok"] = True                     # honest work, not a failure
+        st["running"] = running
+        st["draining"] = (f"draining, {_running_txt(running)} running, "
+                          f"since {since}")
+        write_state_fn(STREAM, st)
+    return status_fn
+
+
 def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
-          executor_fn, write_state_fn, load_record_fn, emit_fn, now):
-    from .state import write_state, read_state
+          executor_fn, write_state_fn, load_record_fn, emit_fn, now,
+          running_fn=None):
+    from .state import write_state
     if write_state_fn is None:
         write_state_fn = write_state
     if load_record_fn is None:
@@ -1383,6 +1493,8 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
         swap_free_fn = _default_swap_free_mb
     if executor_fn is None:
         executor_fn = run_restart
+    if running_fn is None:
+        running_fn = _default_running_workers
     if now is None:
         now = time.time()
 
@@ -1508,7 +1620,56 @@ def _tick(pid_fn, threads_fn, footprint_fn, swap_free_fn, config_fn,
         except Exception:  # noqa: BLE001 - reporting never blocks guarding
             pass
 
-    outcome = executor_fn(cfg, record, reason, now=now, ceiling=ev["ceiling"])
+    # ---- the quiet gate (t_f4e7fb4a) --------------------------------
+    # A busy cluster never drains: the 19:09 episode proved a breach
+    # over a working fleet only freezes cards, waits for a grace that
+    # cannot end, and burns the refusal cycle. Wanted law:
+    #   ceiling (swap emergency)  -> straight to the executor, drains
+    #       are a luxury a host about to lose swap cannot afford
+    #       (existing law, unchanged);
+    #   footprint > 1.5x threshold -> planned drain at ANY running
+    #       count (holds new cards, never kills a worker);
+    #   running <= quiet_running_max -> planned drain now;
+    #   otherwise                  -> NO hold, NO executor: the cluster
+    #       keeps working and the row names the wait, re-checked every
+    #       tick.
+    if ev["ceiling"]:
+        outcome = executor_fn(cfg, record, reason, now=now, ceiling=True)
+    else:
+        running = running_fn()
+        stamp["running"] = running
+        urgent = (footprint_gb is not None
+                  and footprint_gb
+                  > URGENT_HOLD_MULTIPLIER * cfg["footprint_gb_threshold"])
+        quiet = (running is not None
+                 and running <= cfg["quiet_running_max"])
+        if not urgent and not quiet:
+            stamp["status"] = "waiting-for-a-quiet-moment"
+            stamp["ok"] = False             # leak unaddressed is RED
+            stamp["waiting"] = (
+                f"{reason}; {_running_txt(running)} running > "
+                f"quiet_running_max {cfg['quiet_running_max']} — the "
+                "cluster keeps working; no cards held; re-checked "
+                "every tick")
+            write_state_fn(STREAM, stamp)
+            return False
+        # A legal drain is ENTERED: the row says so, fresh, from the
+        # first poll on (rule 4) — _drain_stamper rewrites the state
+        # file inside run_restart's loop, this first write opens it.
+        _drain_stamp = dict(stamp)
+        _drain_stamp["status"] = "draining"
+        _drain_stamp["draining"] = (
+            f"draining, {_running_txt(running)} running, since "
+            + time.strftime("%H:%M", time.localtime(now)))
+        write_state_fn(STREAM, _drain_stamp)
+        extra = {}
+        if executor_fn is run_restart:
+            # only the real executor knows the status_fn seam; injected
+            # fakes keep their current shape
+            extra["status_fn"] = _drain_stamper(write_state_fn, _drain_stamp,
+                                                now)
+        outcome = executor_fn(cfg, record, reason, now=now, ceiling=False,
+                              **extra)
     action = (outcome or {}).get("action", "restart-failed")
     stamp["action"] = action
     stamp["drain"] = (outcome or {}).get("drain")

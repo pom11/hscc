@@ -270,7 +270,7 @@ And the promise: the templates, `serving.json`, the applied-template record, kan
 
 ## The gateway leak guard
 
-The Hermes gateway leaks threads and memory per served profile (an open upstream defect). The daemon's `gateway_leak` stream watches the gateway's thread count and footprint and, when a reading is *clearly* leaked, restarts it — **drained**: ready cards are held, running workers get a bounded grace, and the restart only fires once the running-count reads a positive 0 (a timeout or an unreadable board REFUSES it). One `hscc gateway-leak` command is the whole operator surface — you never edit the JSON by hand:
+The Hermes gateway leaks threads and memory per served profile (an open upstream defect). The daemon's `gateway_leak` stream watches the gateway's thread count and footprint and, when a reading is *clearly* leaked, restarts it — **drained, at a quiet moment**: a drain only starts when at most `quiet_running_max` cards run (default 3), or once the footprint passes 1.5 x the threshold, and while it runs EVERY card is held — including those that become ready mid-drain. Running workers get a bounded grace, and the restart only fires once the running-count reads a positive 0 (a timeout or an unreadable board REFUSES it, and the bound is spent on whichever comes first — the counted polls or real time). A breach over a busier cluster holds nothing: the row says `waiting-for-a-quiet-moment` with the footprint and the running count, re-checked every tick, and the cluster keeps working. During a drain the row stays fresh: `draining, N running, since HH:MM`. One `hscc gateway-leak` command is the whole operator surface — you never edit the JSON by hand:
 
 ```
 hscc gateway-leak status [--json]     # read-only: footprint/threads/uptime, every
@@ -282,7 +282,7 @@ hscc gateway-leak set <key> <value>   # write one limit (validated: an unknown k
 hscc gateway-leak unset <key>         # back to the default
 ```
 
-Changes reach the guard on its **next tick — no daemon restart**. A refused kickstart (workers held the floor) is NOT a restart: it retries after `refused_retry_s` (default 30 min), while a real restart keeps the 6 h rate window. When the host itself is out of swap but the gateway is not a material contributor, the guard says so (`WARN` host-pressure) and restarts nothing. Audit trail: `docs/audit/2026-12/AUDIT-gateway-leak.md`.
+Changes reach the guard on its **next tick — no daemon restart**. The drain budget is `planned_drain_s` (default 3600 s, bounded on the counted polls AND on real time, whichever expires first); a drain that expires REFUSES the kickstart, releases exactly the cards it held, and retries after `refused_retry_s` — a refused kickstart is NOT a restart, so it does not spend the 6 h rate window, while a real restart keeps it. When the host itself is out of swap but the gateway is not a material contributor, the guard says so (`WARN` host-pressure) and restarts nothing. Audit trail: `docs/audit/2026-12/AUDIT-gateway-leak.md`.
 
 ## The fleet
 
