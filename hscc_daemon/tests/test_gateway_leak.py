@@ -429,7 +429,7 @@ def test_drain_timeout_refuses_the_kickstart(tmp_path):
     # workers (five named past-grace cards plus two fresh spawns, the
     # 11:43 drain having run fully blind).
     out, r, saved = _restart(None, {}, running_seq=[3], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0),
+        planned_drain_s=30.0, drain_poll_s=10.0),
         record_path=str(tmp_path / "state.json"))
     sleeps = [c for c in r.calls if c.startswith("sleep")]
     assert len(sleeps) == 3 and out["drain"] == "timeout"
@@ -452,7 +452,7 @@ def test_drain_unknown_never_kickstarts(tmp_path):
     # module's own doctrine — a failed scan may never read as drained,
     # UNKNOWN acts on nothing — now gates the kickstart itself.
     out, r, _ = _restart(None, {}, running_seq=[None], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0),
+        planned_drain_s=30.0, drain_poll_s=10.0),
         record_path=str(tmp_path / "state.json"))
     assert out["action"] == "kickstart-refused"
     assert out["refused"] == "workers-unknown"
@@ -465,7 +465,7 @@ def test_unknown_then_confirmed_drain_does_restart():
     # [None, 0] ends on a confirmed 0 -> restart proceeds (drain keeps the
     # honest "unknown" episode label).
     out, r, _ = _restart(None, {}, running_seq=[None, 0], cfg=_cfg(
-        drain_timeout_s=30.0, drain_poll_s=10.0))
+        planned_drain_s=30.0, drain_poll_s=10.0))
     assert "kickstart" in r.calls
     assert out["action"] == "confirmed-restart"
     assert out["drain"] == "unknown"

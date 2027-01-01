@@ -103,7 +103,7 @@ def test_refusal_retires_the_claim_and_stamps_last_refused(tmp_path):
     # drain leaves behind); saved[-1] is the refusal transition: the
     # claim key is GONE, last_refused_at took its place.
     out, r, saved = _restart(tmp_path, {}, running_seq=[3],
-                             cfg=_cfg(drain_timeout_s=30.0,
+                             cfg=_cfg(planned_drain_s=30.0,
                                       drain_poll_s=10.0))
     assert out["action"] == "kickstart-refused"
     assert saved[0]["last_restart_at"] == 1000.0          # claim, before acting
@@ -115,7 +115,7 @@ def test_refusal_retires_the_claim_and_stamps_last_refused(tmp_path):
 
 def test_refusal_of_unknown_drain_stamps_workers_unknown(tmp_path):
     out, r, saved = _restart(tmp_path, {}, running_seq=[None],
-                             cfg=_cfg(drain_timeout_s=30.0,
+                             cfg=_cfg(planned_drain_s=30.0,
                                       drain_poll_s=10.0))
     assert out["action"] == "kickstart-refused"
     assert saved[-1]["last_refused_kind"] == "workers-unknown"
@@ -176,7 +176,7 @@ def test_failed_refusal_save_keeps_the_claim_and_never_raises(tmp_path):
         if "last_refused_at" in record:
             raise OSError("disk gone")
     out, r, saved = _restart(tmp_path, {}, running_seq=[3], save_fn=_boom,
-                             cfg=_cfg(drain_timeout_s=30.0,
+                             cfg=_cfg(planned_drain_s=30.0,
                                       drain_poll_s=10.0))
     assert out["action"] == "kickstart-refused"      # never raises
     assert "kickstart" not in r.calls
@@ -224,7 +224,7 @@ class _BoardCli:
 def test_refusal_with_default_gate_releases_every_held_card(
         tmp_path, monkeypatch):
     """Card item 3: each attempt holds the READY cards for up to
-    drain_timeout_s — and a REFUSAL must give every one of them back.
+    planned_drain_s — and a REFUSAL must give every one of them back.
     Whole-sequence through the DEFAULT gate: the card really goes
     blocked, the drain times out, the kickstart is refused, and the
     card ends READY again with the holds trail cleared."""
@@ -241,7 +241,7 @@ def test_refusal_with_default_gate_releases_every_held_card(
         return 2
 
     out = gl.run_restart(
-        _cfg(drain_timeout_s=30.0, drain_poll_s=10.0), {},
+        _cfg(planned_drain_s=30.0, drain_poll_s=10.0), {},
         "threads 4489 > 1500", now=1.0, ceiling=False,
         running_fn=_running, kickstart_fn=lambda: {"success": True},
         gateway_ok_fn=lambda: True, sleep_fn=lambda s: None,
@@ -285,7 +285,7 @@ def test_config_with_sources_labels_file_and_invalid(tmp_path):
     assert cfg["footprint_gb_threshold"] == 8.0
     assert src["footprint_gb_threshold"] == "file-invalid"
     assert cfg["enabled"] is False and src["enabled"] == "file"
-    assert src["drain_timeout_s"] == "default"
+    assert src["planned_drain_s"] == "default"
 
 
 # ------------------------------------------------------------- uptime parse
@@ -352,7 +352,7 @@ def test_a_refusal_keeps_the_last_real_restart_on_record(tmp_path):
         tmp_path, {"last_restart_at": long_ago,
                    "last_restart_reason": "footprint"},
         now=now, running_seq=[3],
-        cfg=_cfg(drain_timeout_s=30.0, drain_poll_s=10.0))
+        cfg=_cfg(planned_drain_s=30.0, drain_poll_s=10.0))
     assert saved[0]["last_restart_at"] == now
     assert saved[-1]["last_restart_at"] == long_ago
     assert saved[-1]["last_restart_reason"] == "footprint"

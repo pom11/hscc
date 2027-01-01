@@ -268,6 +268,33 @@ def test_ceiling_emergency_never_waits_for_quiet(monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# the new settings ride the SAME grammar and floors as the other limits
+# --------------------------------------------------------------------------
+
+
+def test_new_knobs_have_defaults_floors_and_refuse_below_them():
+    from hscc_daemon import gateway_leak_cli as gcli
+    assert gl.CONFIG_DEFAULTS["quiet_running_max"] == 3
+    assert gl.CONFIG_DEFAULTS["planned_drain_s"] == 3600.0
+    ok, v = gcli.parse_knob("quiet_running_max", "0")
+    assert ok and v == 0                          # 0 = only when idle
+    ok, err = gcli.parse_knob("quiet_running_max", "-1")
+    assert not ok and "0" in err
+    ok, err = gcli.parse_knob("planned_drain_s", "30")
+    assert not ok and "60" in err                 # sub-minute un-drain
+    ok, v = gcli.parse_knob("planned_drain_s", "7200")
+    assert ok and v == 7200.0
+    # a legal count lands as an INT (it counts cards)
+    ok, v = gcli.parse_knob("quiet_running_max", "5.0")
+    assert ok and v == 5 and isinstance(v, int)
+    # the retired knob is GONE: load_config never carries it, the CLI
+    # refuses it (an old hand-edit is ignored, not honoured)
+    assert "drain_timeout_s" not in gl.CONFIG_DEFAULTS
+    ok, _err = gcli.parse_knob("drain_timeout_s", "600")
+    assert not ok
+
+
+# --------------------------------------------------------------------------
 # 4. the row stays FRESH during the drain
 # --------------------------------------------------------------------------
 
@@ -277,7 +304,9 @@ def test_drain_refreshes_the_row_each_poll(tmp_path, monkeypatch):
     # sample. Every poll must rewrite it: 'draining, N running, since
     # HH:MM'. Wire the drain through the tick with a scripted scan; the
     # record/save surfaces go to tmp so the real ~/.hscc is never read.
-    seq = [4, 3, 2, 1, 0]
+    # 2 running PASSES the quiet gate (<= 3); the drain then consumes
+    # the rest of the script: 2 -> 1 -> 0.
+    seq = [2, 2, 1, 0]
     monkeypatch.setattr(gl, "_default_running_workers",
                         lambda: seq.pop(0) if seq else 0)
     # the mutation-side defaults stay fenced too — this test is about the

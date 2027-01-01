@@ -116,7 +116,8 @@ def parse_knob(key, raw):
     if value < floor:
         return False, (f"{key} must be >= {floor} (got {value}); default "
                        f"is {default}")
-    if key == "threads_threshold" and float(value).is_integer():
+    if key in ("threads_threshold", "quiet_running_max") \
+            and float(value).is_integer():
         return True, int(value)
     return True, value
 

@@ -175,8 +175,9 @@ PERIODIC_INTERVALS = {
     # (max(600, 2*60+90) = the 600 s floor) never cries wolf on an idle
     # guard, and a red row means "still leaking" — never "guard unwell".
     # A MUTATION tick is a different bound than the idle one: the drain +
-    # kickstart + verify-green sequence legally spends ~690 s before the
-    # tail stamp, which is why this stream also appears in
+    # kickstart + verify-green sequence legally spends ~3690 s before the
+    # tail stamp (and a drain IN PROGRESS refreshes its own row every
+    # poll, t_f4e7fb4a), which is why this stream also appears in
     # declared_worst_cases() below (AUDIT gateway-leak F5).
     "gateway_leak": 60,
     # t_8e8b0656 (registration of t_4b4460ef): the GPU low-power wedge
@@ -199,7 +200,7 @@ def declared_worst_cases():
     ``PERIODIC_INTERVALS`` answers how often a stream WAKES; nothing
     today answered how long one legal tick may TAKE — so a stream whose
     mutation path legitimately runs past the 600 s floor (gateway_leak:
-    drain 600 + kickstart 30 + restart-verify 60, all BEFORE the tail
+    drain 3600 + kickstart 30 + restart-verify 60, all BEFORE the tail
     stamp) read STALE while performing its one designed duty. The fix is
     a second, orthogonal map: each stream DECLARES its own bound, next to
     the code that spends it (``gateway_leak.worst_case_tick_s`` sums its

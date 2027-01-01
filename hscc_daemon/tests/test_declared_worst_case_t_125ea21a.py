@@ -1,7 +1,7 @@
 """Declared worst-case tick durations (AUDIT t_f73d5f21 F5, fix t_125ea21a).
 
 The mechanism: a stream DECLARES how long one legal tick may TAKE
-(gateway_leak: drain 600 + kickstart 30 + restart-verify 60 = 690 s), the
+(gateway_leak: drain 3600 + kickstart 30 + restart-verify 60 = 3690 s), the
 ``daemon_ops.declared_worst_cases`` registry carries the declaration, and
 both staleness consumers — ``verify.check_daemon_streams`` and
 ``report_audit.rows_from_states`` — widen that stream's limit to
@@ -46,16 +46,16 @@ def _streams_stamp(seconds):
 # ── the declaration itself lives next to the code that spends it ────────
 
 def test_declaration_sums_the_modules_own_budgets():
-    # 600 drain + 30 kickstart (_run_argv's own ceiling) + 60 green-poll.
-    assert gl.worst_case_tick_s() == 690.0
+    # 3600 drain + 30 kickstart (_run_argv's own ceiling) + 60 green-poll.
+    assert gl.worst_case_tick_s() == 3690.0
     # Follows the injected config, not a constant: the number is a SUM
     # of the module's budgets, so re-tuning one moves the declaration.
     assert gl.worst_case_tick_s(
-        {"drain_timeout_s": 0.0, "restart_verify_timeout_s": 5.0}) == 35.0
+        {"planned_drain_s": 0.0, "restart_verify_timeout_s": 5.0}) == 35.0
 
 
 def test_registry_carries_the_declaration():
-    assert daemon_ops.declared_worst_cases() == {"gateway_leak": 690.0}
+    assert daemon_ops.declared_worst_cases() == {"gateway_leak": 3690.0}
 
 
 # ── verify: the declared arm of _limit_for ──────────────────────────────
