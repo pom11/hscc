@@ -52,6 +52,13 @@ jobs:
         os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # release_check.py names the prior releases from `git tag --list`
+          # in THIS checkout (pick_prior_tags). The default single-commit,
+          # tags-less checkout gave "fewer than two vX.Y.Z tags below
+          # v2.27.0 (found: none)" — rows 1,2,3,10 all die on it (run
+          # 53280627879, the workflow's FIRST scheduled run, 2027-01-02).
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
