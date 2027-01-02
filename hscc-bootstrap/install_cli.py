@@ -72,17 +72,46 @@ def _trampolined_interpreter(entry: Path, venv_python: Path):
     return None
 
 
+def _is_this_interpreter(current, venv_python: Path):
+    """True when a direct shebang names a path that IS `venv_python`'s file,
+    reached through symlinks. MEASURED on release-check row 4 (scheduled run
+    53280627879, macos): the runner's installer wrote the RESOLVED path of a
+    venv whose dir is itself a symlink (`/private/tmp/.../fabricated-venv/
+    bin/python3` for `<sandbox>/.../venv/bin/python3`). Same inode, same
+    interpreter — the script RUNS ON THE VENV PYTHON, which is this module's
+    entire purpose. Refusing it is the trampoline mistake again: correct
+    scripts failed the stage and no force-reinstall could fix them.
+    A foreign interpreter resolves to a different inode and stays refused."""
+    if not current or not current.startswith("#!"):
+        return False
+    target = current[2:].strip()
+    if not target:
+        return False
+    candidates = [target] if " " not in target else [target.split()[0], target]
+    for cand in candidates:
+        try:
+            if os.path.samefile(cand, str(venv_python)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _shebang_acceptable(current, entry: Path, venv_python: Path):
     """True + a printable shape when `current` runs the script on the venv's
-    interpreter. Two legal shapes (see _TRAMPOLINE_RE's measurement): a direct
-    `#!<venv_python>` shebang, or uv's long-path trampoline exec'ing a python
-    of the same venv bin dir."""
+    interpreter. Three legal shapes (see _TRAMPOLINE_RE's measurement): a
+    direct `#!<venv_python>` shebang, uv's long-path trampoline exec'ing a
+    python of the same venv bin dir, or a direct shebang whose path is this
+    venv python through symlinks (_is_this_interpreter's measurement)."""
     if current == _expected_shebang(venv_python):
         return True, "direct shebang"
     if current and _TRAMPOLINE_RE.match(current):
         target = _trampolined_interpreter(entry, venv_python)
         if target is not None:
             return True, f"long-path trampoline -> {target}"
+    if _is_this_interpreter(current, venv_python):
+        return True, f"direct shebang, same file as {venv_python} " \
+                     "(path resolved through symlinks)"
     return False, "drift"
 
 
